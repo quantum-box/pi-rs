@@ -1934,8 +1934,9 @@ Native rejects incomplete or ambiguous matches. Unresolved dotted
 members appended to a flat tool prefix use the same comparison. Crossing an
 embedded `__` in a server name this way requires its exact spelling.
 Selecting a server namespace explicitly keeps that server for nested members.
-Exact namespace names take precedence over aliases. Native accepts a
-case-insensitive namespace only when it identifies one server. Calls use normal
+Exact namespace names take precedence over aliases, including when the selected
+server's connection has already failed. Native accepts a case-insensitive
+namespace only when it identifies one server. Calls use normal
 nested tool authorization and dispatch. Missing members and failed connections
 reject the call. Each wait is bound to the connection attempt
 captured at script startup. Cancellation stops a wait. Reconnect, reload, and
@@ -3119,9 +3120,10 @@ takes precedence over a loosely matching tool here. For example,
 [Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
 
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP. For a server-qualified tool
-selector, `api()` keeps the same server candidates when waiting and rendering,
-even if a selected server is still connecting or fails. `api()`,
+with an explicit `mcp__` prefix stay within MCP. `api()` resolves a name to
+a tool lookup or a namespace before waiting and keeps that choice when
+rendering. A server-qualified tool lookup keeps its original server
+candidates while those connections settle. `api()`,
 `describeNamespace()` and namespace-filtered `searchTools()` group MCP tools
 by their registered server namespace, including when the server name contains
 `__` or the registered tool name is shortened.

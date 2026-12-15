@@ -1394,35 +1394,21 @@ fn render_api(
         let in_scope = |document: &SearchDocument| {
             owners.is_none_or(|owners| owners.contains(document.namespace.as_str()))
         };
-        let exact = namespace
-            .is_none()
-            .then(|| {
-                documents
-                    .iter()
-                    .find(|document| in_scope(document) && document.tool.name == name)
-            })
-            .flatten();
-        let (mut matches, is_namespace) = if let Some(document) = exact {
-            (vec![document], false)
-        } else if owners.is_some() {
-            (Vec::new(), false)
-        } else {
-            let mut matches: Vec<_> = documents
+        // Namespace selectors were already resolved before waiting.
+        let is_namespace = namespace.is_some();
+        let mut matches: Vec<_> = if is_namespace {
+            documents
                 .iter()
                 .filter(|document| document.namespace == name)
-                .collect();
-            // Explicit namespaces were resolved before loading the catalog.
-            // Do not substitute a folded neighbor when its peer is unavailable.
-            if matches.is_empty() && namespace.is_none() {
-                matches = documents
-                    .iter()
-                    .filter(|document| matches_name(&document.namespace))
-                    .collect();
-            }
-            let is_namespace = !matches.is_empty();
-            (matches, is_namespace)
+                .collect()
+        } else {
+            documents
+                .iter()
+                .find(|document| in_scope(document) && document.tool.name == name)
+                .into_iter()
+                .collect()
         };
-        if matches.is_empty() && namespace.is_none() {
+        if matches.is_empty() && !is_namespace {
             matches = documents
                 .iter()
                 .filter(|document| in_scope(document) && matches_name(&document.tool.name))

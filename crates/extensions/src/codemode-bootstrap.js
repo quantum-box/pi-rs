@@ -336,7 +336,7 @@
             .map(path => path.slice(parts.length).join("__"));
         const group = () => {
             if (!keys.length) {
-                throw new TypeError(label + " is a connecting namespace. Call a tool by name or await api(" + JSON.stringify(prefix) + ").");
+                throw new TypeError(label + " is a namespace. Call a tool by name or await api(" + JSON.stringify(prefix) + ").");
             }
             throw new TypeError(label + " is a namespace, not a tool: call one of its tools, " +
                 label + "." + keys[0] + "(args). await api(" + JSON.stringify(prefix) + ") shows them.");

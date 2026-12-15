@@ -980,6 +980,7 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
                 );
                 let ready = {
                     let startups = self.catalog.startups.lock().unwrap();
+                    assert_eq!(startups.status("Docs"), Some("failed"));
                     assert_eq!(startups.status("docs"), Some("connecting"));
                     assert_eq!(startups.status("blocked"), Some("connecting"));
                     startups.pending["docs"].readiness()
@@ -1000,6 +1001,25 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
                             if (!found.some(tool => tool.name === "mcp__docs__shared")) throw Error(JSON.stringify(found));
                             const apiText = await api("mcp__docs");
                             if (!apiText.includes("mcp__docs__shared") || apiText.includes("mcp__docs__excluded")) throw Error(apiText);
+                            const catalog = await api({query:"shared"});
+                            if (!catalog.includes("still connecting: mcp__blocked") ||
+                                catalog.includes("mcp__Docs") || catalog.includes("mcp__DOCS")) throw Error(catalog);
+                            const scoped = await searchTools("shared", {namespace:"docs"});
+                            if (scoped[0]?.name !== "mcp__docs__shared") throw Error(JSON.stringify(scoped));
+                            if ((await searchTools("shared", {namespace:"Docs"})).length) {
+                                throw Error("failed server resolved to the ready peer");
+                            }
+                            if (await describeNamespace("Docs")) throw Error("failed namespace listed");
+                            const failed = await api("Docs", {query:"shared", namespace:"Docs"});
+                            if (failed.includes("tools.mcp__docs__") || failed.includes("still connecting")) {
+                                throw Error(failed);
+                            }
+                            let error;
+                            try { await tools.mcp.Docs.shared(); } catch (caught) { error = caught; }
+                            if (!error?.message.includes("mcp__Docs failed to connect")) throw Error(String(error));
+                            let folded;
+                            try { await tools.mcp.DOCS.shared(); } catch (caught) { folded = caught; }
+                            if (!folded?.message.includes("Ambiguous namespace")) throw Error(String(folded));
                             text("found ready docs");
                         "#}).to_string(),
                     }],
@@ -1055,12 +1075,25 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
             mcp_config::connect(&args, "docs", &config).await
         }
     });
+    let mut startups = McpStartups::default();
+    for (name, exposure) in [("Docs", "codemode"), ("DOCS", "hidden")] {
+        let mut config = config.clone();
+        config.exposure = Some(exposure.into());
+        let failed = mcp_config::BackgroundDiscovery::spawn(name.into(), config, false, async {
+            Err(pi_rs::Error::Config("fixture connection failure".into()))
+        });
+        failed.readiness().await;
+        startups.pending.insert(name.into(), failed);
+    }
+    assert!(startups.take_ready(None, |_, _, result| result).is_empty());
     let blocked = mcp_config::BackgroundDiscovery::spawn(
         "blocked".into(),
         config,
         false,
         std::future::pending(),
     );
+    startups.pending.insert("docs".into(), target);
+    startups.pending.insert("blocked".into(), blocked);
     let catalog = Arc::new(LiveMcpCatalog {
         args,
         builtin_tool_search: false,
@@ -1071,10 +1104,7 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
             declarations: Default::default(),
             installed_ids: Default::default(),
         }),
-        startups: Mutex::new(McpStartups {
-            pending: [("docs".into(), target), ("blocked".into(), blocked)].into(),
-            ..McpStartups::default()
-        }),
+        startups: Mutex::new(startups),
         allow_background: true,
         refresh: tokio::sync::Mutex::new(()),
         closing: Default::default(),

@@ -17,6 +17,8 @@ pub(super) type ApiToolOwners<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
 struct NamedDiscovery<'a> {
     namespaces: BTreeSet<&'a str>,
     api_tool_owners: ApiToolOwners<'a>,
+    api_selectors: Vec<Value>,
+    scope: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -70,8 +72,8 @@ enum Namespace<'a> {
 }
 
 impl Discovery {
-    // Use the same resolution for waiting and rendering. A folded match
-    // cannot shadow an exact spelling, even when it connected earlier.
+    // A folded match cannot shadow an exact spelling, even when it
+    // connected earlier.
     fn namespace<'a>(&'a self, selector: &str, documents: &'a [SearchDocument]) -> Namespace<'a> {
         if is_builtin_namespace(selector) {
             return Namespace::One("builtin");
@@ -281,13 +283,10 @@ impl Discovery {
         documents: &'a [SearchDocument],
     ) -> NamedDiscovery<'a> {
         let mut named = NamedDiscovery::default();
-        let mut select = |selector: &'a Value, allow_tool: bool| {
-            let Some(name) = selector.as_str().filter(|name| !name.trim().is_empty()) else {
-                return;
-            };
+        let mut select = |name: &'a str, allow_tool: bool| {
             // An exact, already visible tool must not start any additional waits.
             if allow_tool && documents.iter().any(|d| d.tool.name == name) {
-                return;
+                return None;
             }
             // describeTool asks for a tool even if a server has exactly
             // the same name. Only namespace selectors can consume that name.
@@ -299,6 +298,7 @@ impl Discovery {
             match target {
                 Namespace::One(target) => {
                     named.namespaces.insert(target);
+                    Some(target.to_owned())
                 }
                 Namespace::Unknown if allow_tool => {
                     let owners = self.tool_owners(name, documents);
@@ -306,28 +306,41 @@ impl Discovery {
                     if op == "api" && !owners.is_empty() {
                         named.api_tool_owners.insert(name, owners);
                     }
+                    None
                 }
-                _ => {}
+                Namespace::Ambiguous => Some(name.trim().to_owned()),
+                Namespace::Unknown => Some(target_name(name)),
             }
         };
         match op {
             "api" => {
                 for arg in args {
-                    if arg.is_object() {
-                        select(&arg["namespace"], false);
-                    } else {
-                        select(arg, true);
+                    // Decide whether a string names a namespace or a tool
+                    // before another lookup can publish an exact tool name.
+                    let mut selector = arg.clone();
+                    if let Some(name) = arg.get("namespace").and_then(Value::as_str) {
+                        selector["namespace"] = json!(select(name, false));
+                    } else if let Some(namespace) = arg.as_str().and_then(|name| select(name, true))
+                    {
+                        selector = json!({"namespace":namespace});
                     }
+                    named.api_selectors.push(selector);
                 }
             }
             "search" => {
-                if let Some(namespace) = args.get(2) {
-                    select(namespace, false);
-                }
+                named.scope = args
+                    .get(2)
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .and_then(|name| select(name, false));
             }
-            "tool" | "namespace" => {
-                if let Some(name) = args.first() {
-                    select(name, op == "tool");
+            "namespace" => {
+                let name = args.first().and_then(Value::as_str).unwrap_or_default();
+                named.scope = select(name, false);
+            }
+            "tool" => {
+                if let Some(name) = args.first().and_then(Value::as_str) {
+                    select(name, true);
                 }
             }
             _ => {}
@@ -349,6 +362,8 @@ impl Discovery {
         let NamedDiscovery {
             namespaces,
             api_tool_owners,
+            api_selectors,
+            scope,
         } = self.named(op, args, &before_wait);
         let named: Vec<_> = self
             .pending
@@ -390,47 +405,19 @@ impl Discovery {
                 published_owners.insert(name.to_owned(), owner.to_owned());
             }
         };
-        let namespace = |name: &str| match self.namespace(name, &visible.documents) {
-            Namespace::One(canonical) => canonical.to_owned(),
-            // No exact name was found. Preserve the original spelling for
-            // diagnostics without treating a folded collision as an owner.
-            Namespace::Ambiguous => name.trim().to_owned(),
-            Namespace::Unknown => target_name(name),
-        };
         let text = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
         let answer = match op {
-            "api" => {
-                let mut selectors = args.to_vec();
-                for selector in &mut selectors {
-                    if let Some(value) = selector.get_mut("namespace")
-                        && let Some(name) = value.as_str()
-                    {
-                        *value = Value::String(namespace(name));
-                    } else if let Some(name) = selector.as_str()
-                        && !api_tool_owners.contains_key(name)
-                        && !documents.iter().any(|d| d.tool.name == name)
-                        && !matches!(self.namespace(name, &visible.documents), Namespace::Unknown)
-                    {
-                        *selector = json!({"namespace":namespace(name)});
-                    }
-                }
-                Value::String(render_api_with_pending(
-                    &documents,
-                    &schemas,
-                    &selectors,
-                    &api_tool_owners,
-                    &connecting,
-                    &mut record_owner,
-                ))
-            }
+            "api" => Value::String(render_api_with_pending(
+                &documents,
+                &schemas,
+                &api_selectors,
+                &api_tool_owners,
+                &connecting,
+                &mut record_owner,
+            )),
             "search" => {
                 let limit = args.get(1).and_then(Value::as_f64).unwrap_or(8.0) as usize;
-                let within = args
-                    .get(2)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(namespace);
-                let found = search(&documents, text(0), within.as_deref(), limit);
+                let found = search(&documents, text(0), scope.as_deref(), limit);
                 Value::Array(
                     found
                         .into_iter()
@@ -448,10 +435,9 @@ impl Discovery {
                 })
                 .unwrap_or(Value::Null),
             "namespace" => {
-                let name = namespace(text(0));
                 let tools: Vec<_> = documents
                     .iter()
-                    .filter(|d| d.namespace == name)
+                    .filter(|d| scope.as_deref() == Some(d.namespace.as_str()))
                     .map(|d| {
                         record_owner(&d.tool.name);
                         describe_tool(&d.tool, &schemas)
@@ -460,7 +446,7 @@ impl Discovery {
                 if tools.is_empty() {
                     Value::Null
                 } else {
-                    json!({"name":name,"tools":tools})
+                    json!({"name":scope,"tools":tools})
                 }
             }
             _ => return Err("unknown discovery operation".into()),
@@ -650,6 +636,7 @@ mod tests {
         ready_tool: Option<(&'static str, &'static str)>,
         renames: BTreeMap<&'static str, (&'static str, &'static str)>,
         arrived_on_read: Mutex<Option<String>>,
+        gate: Option<(&'static str, tokio::sync::Semaphore)>,
         waits: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String, Value)>>,
     }
@@ -680,6 +667,7 @@ mod tests {
                 ready_tool,
                 renames: BTreeMap::new(),
                 arrived_on_read: Mutex::default(),
+                gate: None,
                 waits: Mutex::default(),
                 calls: Mutex::default(),
             })
@@ -770,6 +758,12 @@ mod tests {
             ns: &PendingToolNamespace,
         ) -> ExtensionResult<Option<ScriptToolCatalog>> {
             assert!(self.servers.contains(ns));
+            if let Some((server, ready)) = &self.gate
+                && *server == ns.name
+                && ready.available_permits() == 0
+            {
+                return Ok(None);
+            }
             let arrived = self.arrived_on_read.lock().unwrap().as_ref() == Some(&ns.name);
             if !arrived
                 && (ns.name == "mcp__capped" || !self.waits.lock().unwrap().contains(&ns.name))
@@ -796,6 +790,11 @@ mod tests {
             }
             if ns.name == "mcp__stalled" {
                 return std::future::pending().await;
+            }
+            if let Some((server, ready)) = &self.gate
+                && *server == ns.name
+            {
+                drop(ready.acquire().await.unwrap());
             }
             if ns.name == "mcp__capped" && self.ready_tool_namespace(ns)?.is_none() {
                 return Err(format!("{} is still connecting after a minute", ns.name));
@@ -1961,6 +1960,53 @@ mod tests {
                 .iter()
                 .all(|ns| ns != "mcp__stalled")
         );
+    }
+
+    #[tokio::test]
+    async fn api_keeps_its_namespace_when_a_parallel_search_publishes_an_exact_tool() {
+        let key = "mcp__ready__v2";
+        let mut host = Late::with_servers(&["ready", "ready__v2"]);
+        Arc::get_mut(&mut host).unwrap().gate = Some((key, tokio::sync::Semaphore::new(0)));
+        let discovery = Discovery {
+            registered_count: 0,
+            visible: Mutex::default(),
+            pending: host.servers.clone(),
+            host: host.clone(),
+            cancellation: CancellationToken::new(),
+        };
+
+        let selectors = [json!(key)];
+        let lookup = discovery.lookup("api", &selectors);
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(lookup.as_mut()).is_pending());
+        assert_eq!(*host.waits.lock().unwrap(), [key]);
+
+        let (hits, owners) = discovery
+            .lookup("search", &[json!("manual"), json!(8), json!("ready")])
+            .await
+            .unwrap();
+        assert_eq!(hits[0]["name"], key);
+        assert_eq!(owners.get(key).map(String::as_str), Some("mcp__ready"));
+
+        host.gate.as_ref().unwrap().1.add_permits(1);
+        let (answer, owners) = lookup.await.unwrap();
+        let answer = answer.as_str().unwrap();
+        assert!(answer.contains("tools.mcp__ready__v2__lookup("), "{answer}");
+        assert!(!answer.contains("tools.mcp__ready__v2("), "{answer}");
+        assert_eq!(
+            owners.get("mcp__ready__v2__lookup").map(String::as_str),
+            Some(key)
+        );
+
+        // A fresh selection sees the exact tool published by the search.
+        let (answer, _) = discovery.lookup("api", &selectors).await.unwrap();
+        let answer = answer.as_str().unwrap();
+        assert!(answer.contains("tools.mcp__ready__v2("), "{answer}");
+        assert!(
+            !answer.contains("tools.mcp__ready__v2__lookup("),
+            "{answer}"
+        );
+        assert_eq!(*host.waits.lock().unwrap(), [key, "mcp__ready"]);
     }
 
     #[tokio::test]

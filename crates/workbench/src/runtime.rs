@@ -2035,6 +2035,18 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
                 && catalog.declarations.get(name) == declarations.get(name))
             .then(|| attempt.namespace.clone())
         });
+        // A failed attempt still owns its name for script lookups. Its
+        // readiness check returns the failure without waiting for a connection.
+        let failed = startups.failed.iter().filter_map(|(name, failure)| {
+            let exposure = failure.exposure;
+            if (exposure.codemode || exposure.deferred || exposure.direct)
+                && catalog.declarations.get(name) == declarations.get(name)
+            {
+                failure.namespace.clone()
+            } else {
+                None
+            }
+        });
         let published = catalog.servers.iter().filter_map(|server| {
             let namespace = server.startup_namespace()?;
             let extension: Arc<dyn Extension> = server.clone();
@@ -2046,7 +2058,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         });
         // A previous script in this reply may have published tools after the
         // dispatch registry was captured. Keep the exact attempt callable.
-        pending.chain(published).collect()
+        pending.chain(failed).chain(published).collect()
     }
 
     fn ready_tool_namespace(
