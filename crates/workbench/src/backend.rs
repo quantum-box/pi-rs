@@ -1994,12 +1994,6 @@ async fn run_worker(
         let queued_prompt = matches!(&request, Request::Prompt { queued_only: true, .. });
         if queued_prompt {
             resume_inputs.ids.clear();
-            if !resume_inputs.prompts.is_empty() {
-                let queued = Session::snapshot(&args.session)
-                    .map(|session| session.queued_inputs())
-                    .unwrap_or_default();
-                prompt_response = resume_inputs.take_prompt(&queued);
-            }
         } else {
             // An intervening operation keeps these inputs on the ordinary queue.
             resume_inputs.acknowledge_prompts();
@@ -2291,19 +2285,20 @@ async fn run_worker(
                         begin_prompt_preparation()?;
                         let mut observe_delivery = |event: pi_rs::Notification<'_>| {
                             // Delivery can commit input before returning Cancelled.
-                            if let pi_rs::Notification::Committed(record) = &event
-                                && matches!(
-                                    &record.event,
-                                    pi_rs::Event::User {
-                                        input_id: Some(_),
-                                        ..
-                                    } | pi_rs::Event::UserWithImages {
-                                        input_id: Some(_),
-                                        ..
-                                    } | pi_rs::Event::CustomMessageDelivered { .. }
-                                )
-                            {
-                                agent_preflight = false;
+                            if let pi_rs::Notification::Committed(record) = &event {
+                                match &record.event {
+                                    pi_rs::Event::User { input_id: Some(id), .. }
+                                    | pi_rs::Event::UserWithImages { input_id: Some(id), .. } => {
+                                        agent_preflight = false;
+                                        if prompt_response.is_none() {
+                                            prompt_response = resume_inputs.take_prompt(*id);
+                                        }
+                                    }
+                                    pi_rs::Event::CustomMessageDelivered { .. } => {
+                                        agent_preflight = false;
+                                    }
+                                    _ => {}
+                                }
                             }
                             observer(event);
                         };
@@ -2320,6 +2315,9 @@ async fn run_worker(
                                 )
                                 .await?
                         };
+                        // Other prompts are already queued, even if this batch
+                        // starts a model run for an earlier steering input.
+                        resume_inputs.acknowledge_prompts();
                         if !delivered {
                             return Ok(());
                         }
@@ -2820,6 +2818,12 @@ async fn run_worker(
             }
         };
         drop(operation);
+        // Shutdown can cancel queue preflight before any input is delivered.
+        let shutdown_error = result
+            .as_ref()
+            .err()
+            .filter(|_| shutdown_prompt.is_cancelled());
+        resume_inputs.finish_prompts(shutdown_error);
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
@@ -3073,18 +3077,22 @@ struct ResumeInputs {
 }
 
 impl ResumeInputs {
-    fn take_prompt(&mut self, queued: &[QueuedMessage]) -> Option<Option<serde_json::Value>> {
-        let selected = self.prompts.iter().position(|(id, _)| {
-            queued.iter().any(|message| message.input.id == *id)
-        });
-        let response = selected.map(|index| self.prompts.remove(index).1);
-        self.acknowledge_prompts();
-        response
+    fn take_prompt(&mut self, input_id: Uuid) -> Option<Option<serde_json::Value>> {
+        let index = self.prompts.iter().position(|(id, _)| *id == input_id)?;
+        Some(self.prompts.remove(index).1)
     }
 
     fn acknowledge_prompts(&mut self) {
+        self.finish_prompts(None);
+    }
+
+    fn finish_prompts(&mut self, error: Option<&Error>) {
         for (_, id) in self.prompts.drain(..) {
-            control_response("prompt", id, Ok(json!({"disposition":"queued"})));
+            let result = match error {
+                Some(error) => Err(Error::Config(error.to_string())),
+                None => Ok(json!({"disposition":"queued"})),
+            };
+            control_response("prompt", id, result);
         }
     }
 }

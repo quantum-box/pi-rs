@@ -109,6 +109,7 @@ pub(super) fn run(
     let mut live_prompt = false;
     let mut pending_shutdown = None;
     let mut shutdown_deadline = None;
+    let mut eof_clear_timed_out = false;
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
@@ -437,8 +438,7 @@ pub(super) fn run(
         let clear_pending = pending_inputs
             .iter()
             .any(|pending| pending.request["type"] == "clear_queue")
-            || (pending_start.is_some()
-                && deferred.iter().any(|request| request["type"] == "clear_queue"));
+            || deferred.iter().any(|request| request["type"] == "clear_queue");
         // Wait until every stdin line has been routed before starting EOF grace.
         let eof_waiting_for_clear = clear_pending
             && input_eof.load(Ordering::Acquire)
@@ -457,6 +457,7 @@ pub(super) fn run(
                         && shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline))
                 {
                     // Use the exit drain for replies and committed shutdown entries.
+                    eof_clear_timed_out |= eof_waiting_for_clear;
                     active.stop();
                     continue;
                 }
@@ -483,12 +484,10 @@ pub(super) fn run(
             && transition.is_none()
             && pending_start.is_none()
             && pending_thinking.is_none()
-            && !mode_application_pending
-            && (pending_modes.is_empty()
-                || !deferred
-                    .front()
-                    .is_some_and(|request| mode_waits_for_settings(request, &worker)))
-            && !deferred.is_empty();
+            && deferred.front().is_some_and(|request| {
+                !mode_blocks_dispatch(request, mode_application_pending)
+                    && (pending_modes.is_empty() || !mode_waits_for_settings(request, &worker))
+            });
         let request = if from_deferred {
             deferred.pop_front().expect("deferred request")
         } else {
@@ -614,7 +613,7 @@ pub(super) fn run(
             && active_command.is_none()
             && (startup_blocked
                 || pending_thinking.is_some()
-                || mode_application_pending
+                || mode_blocks_dispatch(&request, mode_application_pending)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
                 || (!from_deferred && !deferred.is_empty()))
             && !bypasses_deferred(&request)
@@ -760,6 +759,16 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "clear_queue" {
+            if eof_clear_timed_out {
+                // This request was still deferred when EOF grace expired.
+                response(
+                    &request,
+                    Err(Error::Config(
+                        "worker stopped before processing clear_queue".into(),
+                    )),
+                )?;
+                continue;
+            }
             let pending = PendingInput::new(request);
             match Worker::control(
                 &mut worker,
@@ -1497,6 +1506,12 @@ fn reconcile_worker_queue_modes(
             }
         }
     }
+}
+
+fn mode_blocks_dispatch(request: &Value, application_pending: bool) -> bool {
+    // The worker orders a clear behind the mode in its queue dispatcher.
+    // Reserve the clear there before the journal owner can resume queued input.
+    application_pending && request["type"] != "clear_queue"
 }
 
 fn mode_waits_for_settings(request: &Value, worker: &Option<Worker>) -> bool {

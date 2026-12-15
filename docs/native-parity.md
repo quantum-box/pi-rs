@@ -873,14 +873,15 @@ queue accepts prompts with `streamingBehavior` during a turn, expands prompt
 templates and skills, and emits `queue_update` as inputs are saved or consumed.
 If the preceding model turn settles successfully while the new prompt's input
 hook is still running, the prepared prompt can start the next turn and reports
-`started` when that turn begins.
+`started` when it is delivered in that turn's first input batch and the turn
+begins. It reports `queued` if an earlier steering batch leaves it pending.
 A concurrent prompt accepted as `queued` during an RPC input hook can start a
 turn automatically if the hook handles the original prompt without starting
 the model, including when the concurrent hook finishes after the worker returns
 to idle. Clearing the inputs that scheduled a continuation cancels that
 continuation. A pending `clear_queue` applies before a later prompt can
 start a new turn, including when the preceding prompt settles while the
-clear is waiting behind an input hook.
+clear is waiting behind an input hook or a queue mode change.
 Successful RPC steering and follow-up mode changes omit `data`, matching Pi.
 Native applies mode changes in order and persists their settings in the same
 order. Unlike Pi's asynchronously queued settings save, native reports a mode
@@ -985,7 +986,8 @@ acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
 An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
 commands up to five seconds to reply. Stdin EOF gives pending `clear_queue`
-requests the same grace period, including during `session_start`. Shutdown
+requests the same grace period, including during `session_start` and while
+waiting for mode application. Shutdown
 interrupts an outstanding MCP catalog
 refresh during prompt preparation so queued inputs can reach the journal owner
 during that grace period. A pending input hook can still acknowledge a handled

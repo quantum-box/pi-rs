@@ -1868,9 +1868,11 @@ if r["type"] == "describe":
               "before_agent_start_hook":hook == "before_agent_start",
               "lifecycle_hook":hook in ("agent_end", "shutdown_trigger"),
               "lifecycle_host_calls":hook == "shutdown_trigger",
-              "input_hook":hook in ("shutdown_trigger", "handled_prompt", "late_prompt")}
+              "input_hook":hook in ("shutdown_trigger", "handled_prompt") or hook.startswith("late_prompt")}
 elif r["type"] == "input":
-    if hook == "late_prompt":
+    if hook.startswith("late_prompt"):
+        if hook == "late_prompt_with_steer" and r["event"]["text"] == "steering":
+            wait_for_release("steering")
         if r["event"]["text"] == "follow-up":
             with (root / "follow-up-calls").open("a") as calls:
                 calls.write("called\n")
@@ -1913,7 +1915,8 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
     let listener = loopback_model(root);
     let (send_request, requests) = mpsc::channel();
-    let model_gate = (hook == "late_prompt").then(|| root.to_path_buf());
+    let model_gate = hook.starts_with("late_prompt").then(|| root.to_path_buf());
+    let gate_continuation = hook == "late_prompt_with_steer";
     let server = std::thread::spawn(move || {
         for index in 0..expected_requests {
             let (socket, request) = read_loopback_request(&listener);
@@ -1922,6 +1925,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             {
                 std::fs::write(root.join("model-started"), "").unwrap();
                 wait_for_callback_file(root, "model", "release-model", Duration::from_secs(20));
+            }
+            let hold_response = index == 1 && gate_continuation;
+            if hold_response {
+                send_request.send(request.clone()).unwrap();
+                wait_for_callback_file(
+                    model_gate.as_deref().unwrap(),
+                    "continuation model",
+                    "release-continuation",
+                    Duration::from_secs(20),
+                );
             }
             write_loopback_response(
                 socket,
@@ -1933,7 +1946,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                     "data: [DONE]\n\n",
                 ),
             );
-            send_request.send(request).unwrap();
+            if !hold_response {
+                send_request.send(request).unwrap();
+            }
         }
     });
     let journal = root.join("session.jsonl");
@@ -1956,6 +1971,194 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         gate_queue_resume.then_some(("PI_RS_TEST_RPC_QUEUE_RESUME_GATE", root)),
     );
     (rpc, requests, server)
+}
+
+#[cfg(unix)]
+#[test]
+fn mode_change_does_not_delay_clear_past_queue_resume() {
+    use pi_rs::{Event, Session};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("settings.json"),
+        r#"{"followUpMode":"one-at-a-time"}"#,
+    )
+    .unwrap();
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "late_prompt", false, 1);
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    assert_eq!(rpc.response("first")["data"]["disposition"], "started");
+    wait_for_callback_file(root, "model", "model-started", Duration::from_secs(20));
+    rpc.send(json!({
+        "type":"prompt","id":"late","message":"follow-up","streamingBehavior":"followUp"
+    }));
+    wait_for_callback_file(root, "input", "follow-up-started", Duration::from_secs(20));
+    rpc.send(json!({"type":"set_follow_up_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    assert_eq!(rpc.response("barrier")["success"], true);
+    std::fs::write(root.join("release-model"), "").unwrap();
+    while rpc.next()["type"] != "agent_settled" {}
+    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    // Keep the controller from seeing the mode application event until
+    // the worker has committed the clear.
+    let pid = rpc.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let paused = PausedWorker(pid);
+    std::fs::write(root.join("release-follow-up"), "").unwrap();
+    let journal = root.join("session.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(session) = Session::snapshot(&journal) {
+            assert!(!session.records().iter().any(|record| {
+                matches!(&record.event, Event::User { content, .. } if content == "follow-up")
+            }));
+            if let Some(clear_index) = session.records().iter().position(|record| {
+                matches!(&record.event, Event::InputQueueCleared { ids } if !ids.is_empty())
+            }) {
+                assert!(
+                    session.records()[..clear_index].iter().any(|record| {
+                        matches!(
+                            &record.event,
+                            Event::QueueModeSelected {
+                                kind: pi_rs::InputKind::FollowUp,
+                                mode: pi_rs::QueueMode::All,
+                            }
+                        )
+                    }),
+                    "clear overtook the mode change"
+                );
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "clear waited for the controller");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(paused);
+
+    let (mut mode, mut late, mut clear) = (false, false, false);
+    while !(mode && late && clear) {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        match event["id"].as_str() {
+            Some("mode") => {
+                assert_eq!(event["success"], true, "{event}");
+                mode = true;
+            }
+            Some("late") => {
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                late = true;
+            }
+            Some("clear") => {
+                assert_eq!(event["data"]["followUp"], json!(["follow-up"]), "{event}");
+                clear = true;
+            }
+            _ => {}
+        }
+    }
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn eof_expires_clear_deferred_behind_mode_and_state_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "agent_end", false, 1);
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    assert_eq!(rpc.response("first")["data"]["disposition"], "started");
+    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    wait_for_callback_file(root, "agent_end", "hook-started", Duration::from_secs(20));
+
+    rpc.send(json!({"type":"set_follow_up_mode","id":"mode","mode":"all"}));
+    // The state query needs the applied mode and is ahead of the clear.
+    rpc.send(json!({"type":"get_state","id":"state"}));
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    loop {
+        let event = rpc.next();
+        assert!(
+            !matches!(event["id"].as_str(), Some("mode" | "state" | "clear")),
+            "{event}"
+        );
+        if event["id"] == "barrier" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    drop(rpc.input.take());
+    // Keep agent_end blocked beyond the five-second input grace. It can
+    // finish before the worker's normal termination deadline.
+    std::thread::sleep(Duration::from_secs(7));
+    std::fs::write(root.join("release-hook"), "").unwrap();
+
+    let clear = rpc.response("clear");
+    assert_eq!(clear["success"], false, "{clear}");
+    assert_eq!(
+        clear["error"],
+        "worker stopped before processing clear_queue"
+    );
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn late_prompt_queued_while_steering_starts_the_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut rpc, requests, server) =
+        command_boundary_fixture(root, "late_prompt_with_steer", false, 2);
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    assert_eq!(rpc.response("first")["data"]["disposition"], "started");
+    wait_for_callback_file(root, "model", "model-started", Duration::from_secs(20));
+
+    rpc.send(json!({"type":"steer","id":"steer","message":"steering"}));
+    wait_for_callback_file(root, "input", "steering-started", Duration::from_secs(20));
+    rpc.send(json!({
+        "type":"prompt","id":"late","message":"follow-up","streamingBehavior":"followUp"
+    }));
+    rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    assert_eq!(rpc.response("barrier")["success"], true);
+    std::fs::write(root.join("release-model"), "").unwrap();
+    while rpc.next()["type"] != "agent_settled" {}
+    requests.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    std::fs::write(root.join("release-steering"), "").unwrap();
+    wait_for_callback_file(root, "input", "follow-up-started", Duration::from_secs(20));
+    std::fs::write(root.join("release-follow-up"), "").unwrap();
+    let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    let users: Vec<_> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(users, ["first", "steering"], "{request}");
+    let late = rpc.response("late");
+    assert_eq!(late["data"]["disposition"], "queued", "{late}");
+
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    let clear = rpc.response("clear");
+    assert_eq!(clear["data"]["followUp"], json!(["follow-up"]), "{clear}");
+    std::fs::write(root.join("release-continuation"), "").unwrap();
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["id"], "late", "{event}");
+        if event["type"] == "agent_settled" {
+            break;
+        }
+    }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
 }
 
 #[cfg(unix)]
