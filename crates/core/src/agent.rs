@@ -20763,6 +20763,7 @@ mod tree_tests {
             },
         });
 
+        let prefix = retention.prepare_summary(&session).unwrap();
         let states = session.extension_states();
         let (sender, mut inputs) = mpsc::channel(1);
         let mut observer = |_: Notification<'_>| {};
@@ -20773,13 +20774,14 @@ mod tree_tests {
                     &states,
                     SummaryScope {
                         prestart: None,
-                        retention,
+                        prefix,
                         instructions: None,
                         output_limit: 0,
                         retry_budget: (0, 0),
                         cancellation: &cancel,
                         reason: crate::CompactionTrigger::Threshold,
                         will_retry: false,
+                        abort_checkpoint: None,
                         skip_without_model: false,
                     },
                     &mut observer,
@@ -20795,7 +20797,7 @@ mod tree_tests {
         })
         .await
         .unwrap();
-        assert_eq!(compacted.unwrap(), Some((0, true, 0)));
+        assert_eq!(compacted.unwrap(), SummaryOutcome::Completed(0, true, 0));
         assert!(
             matches!(result.unwrap(), Err(Error::Session(message)) if message.contains("session compaction"))
         );

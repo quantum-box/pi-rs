@@ -523,6 +523,12 @@ struct ParkCheckpoint {
     park_attempt: Option<uuid::Uuid>,
 }
 
+fn parked_task_woke(task: &Task) -> bool {
+    task.ended_children().is_some()
+        || (task.replay_safe()
+            && (task.registry_wake().is_some() || task.code_mode_submission_woke()))
+}
+
 pub(crate) fn park_cancel_provenance_checks(
     store: &durable_store::Store,
     task: &Task,
@@ -531,7 +537,7 @@ pub(crate) fn park_cancel_provenance_checks(
     if !task.replay_safe() {
         return super::unsafe_park_proof::cancel_checks(store, task, graph_version);
     }
-    if task.ended_children().is_some() || task.registry_wake().is_some() {
+    if parked_task_woke(task) {
         return Err("park epoch was already woken".into());
     }
     let parked: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
@@ -587,7 +593,7 @@ pub(crate) fn park_cancel_provenance_checks(
         }
         if later.attempt_id() != Some(attempt)
             && later.checkpoint() == task.checkpoint()
-            && (later.ended_children().is_some() || later.registry_wake().is_some())
+            && parked_task_woke(&later)
         {
             return Err("park epoch has a woken execution intent".into());
         }
@@ -1232,7 +1238,48 @@ impl DurableTaskHost for Host<'_, '_> {
         request: super::ForegroundSubagentRequest,
     ) -> Result<crate::owned_subagent::Admission, String> {
         self.admission
-            .admit_checkpointable_subagent(request, self.cancellation)
+            .admit_checkpointable_subagent(request, false, self.cancellation)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn start_code_mode_foreground(
+        &self,
+        request: super::ForegroundSubagentRequest,
+    ) -> Result<crate::owned_subagent::CodeModeForegroundCall, String> {
+        self.admission
+            .admit_checkpointable_subagent(request, true, self.cancellation)
+            .and_then(|admission| crate::owned_subagent::CodeModeForegroundCall::new(&admission))
+            .map_err(|error| error.to_string())
+    }
+
+    fn admitted_code_mode_foreground(
+        &self,
+        request: &super::ForegroundSubagentRequest,
+    ) -> Result<Option<crate::owned_subagent::CodeModeForegroundCall>, String> {
+        crate::owned_subagent::CodeModeForegroundCall::existing(
+            self.admission.owner_store(),
+            &self.task,
+            request,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn code_mode_submission_deadline_reached(&self) -> Option<i64> {
+        match self.task.typed_wake() {
+            Some(crate::task::TypedWake::SubmissionDeadline(at)) => Some(*at),
+            _ => None,
+        }
+    }
+
+    async fn code_mode_foreground_result(
+        &self,
+        child: &crate::owned_subagent::CodeModeForegroundCall,
+    ) -> Result<Option<Outcome>, String> {
+        if self.cancellation.is_cancelled() {
+            return Err("Code Mode foreground result requires a live parent".into());
+        }
+        child
+            .outcome(self.admission.owner_store(), &self.task)
             .map_err(|error| error.to_string())
     }
 
@@ -1240,43 +1287,15 @@ impl DurableTaskHost for Host<'_, '_> {
         &self,
         request: super::NamespacedChildRequest,
     ) -> Result<super::NamespacedChild, String> {
-        use super::NamespacedChild;
-        use crate::task_scheduler::NamespacedToolResolution;
+        self.admit_namespaced_child(request, None)
+    }
 
-        let docs = self.docs.lock().map_err(|error| error.to_string())?;
-        self.check_immediate_child_key(&docs, &request.key)?;
-        match self
-            .admission
-            .resolve_namespaced_child(&request)
-            .map_err(|error| error.to_string())?
-        {
-            NamespacedToolResolution::Registered(tool) => {
-                let name = tool.spec_ref().name.clone();
-                let id = self
-                    .admission
-                    .admit_namespaced_child(
-                        &tool,
-                        &request.key,
-                        request.namespace,
-                        request.name,
-                        request.input,
-                    )
-                    .map_err(|error| error.to_string())?;
-                let call = self.record_immediate_child(id)?;
-                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
-                Ok(NamespacedChild::Started { name, call })
-            }
-            NamespacedToolResolution::Pending {
-                observed,
-                until_millis,
-            } => Ok(NamespacedChild::Pending {
-                observed,
-                until_millis,
-            }),
-            NamespacedToolResolution::Unavailable(reason) => {
-                Ok(NamespacedChild::Unavailable { reason })
-            }
-        }
+    async fn start_code_mode_namespaced_child_now(
+        &self,
+        request: super::NamespacedChildRequest,
+        deadline_millis: i64,
+    ) -> Result<super::NamespacedChild, String> {
+        self.admit_namespaced_child(request, Some(deadline_millis))
     }
 
     fn registry_epoch(&self) -> Result<uuid::Uuid, String> {
@@ -1358,7 +1377,51 @@ impl DurableTaskHost for Host<'_, '_> {
             .admission
             .admit_checkpointable_child(child, key, input)
             .map_err(|error| error.to_string())?;
-        self.record_immediate_child(id)
+        Ok(self
+            .record_immediate_child(id)?
+            .with_admission_key(key.into()))
+    }
+
+    fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, String> {
+        self.admission
+            .code_mode_namespaces()
+            .map_err(|error| error.to_string())
+    }
+
+    fn supports_code_mode_start(&self) -> bool {
+        self.task.replay_safe()
+    }
+
+    async fn code_mode_start(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.admission
+            .code_mode_start(self.cancellation, Some(&candidate))
+    }
+
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        legacy_fingerprint: Option<String>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.admission.code_mode_start_compatible(
+            self.cancellation,
+            Some(&candidate),
+            legacy_fingerprint.as_deref(),
+        )
+    }
+
+    async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        self.admission.code_mode_journal(self.cancellation, None)
+    }
+
+    async fn commit_code_mode_journal(
+        &self,
+        batch: crate::code_mode_journal::CodeModeJournalBatch,
+    ) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        self.admission
+            .code_mode_journal(self.cancellation, Some(&batch))
     }
 
     async fn settled_children_in_commit_order(
@@ -1375,6 +1438,80 @@ impl DurableTaskHost for Host<'_, '_> {
             .lock()
             .map_err(|error| error.to_string())?
             .settled_children_in_commit_order(&ids)
+    }
+
+    fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
+        self.docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .cancel_children_on_completion = true;
+        Ok(())
+    }
+
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        self.task
+            .child_wait_deadline()
+            .filter(|_| self.task.child_wait_timed_out())
+    }
+
+    fn admitted_code_mode_child(
+        &self,
+        key: &str,
+        namespace: Option<&str>,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<Option<(AsyncTaskCall, Option<i64>)>, String> {
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        docs.admitted_tool_child(key, namespace, name, arguments)?
+            .map(|(id, deadline)| {
+                self.record_immediate_child(id)
+                    .map(|call| (call.with_admission_key(key.into()), deadline))
+            })
+            .transpose()
+    }
+
+    async fn code_mode_child_wait_snapshot(
+        &self,
+        calls: &[AsyncTaskCall],
+    ) -> Result<(Vec<uuid::Uuid>, bool), String> {
+        if self.cancellation.is_cancelled()
+            || calls.iter().any(|call| !call.0.belongs_to(self.task.id()))
+        {
+            return Err("Code Mode wait requires a live parent and its direct children".into());
+        }
+        let ids: Vec<_> = calls.iter().map(AsyncTaskCall::task_id).collect();
+        self.docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .child_wait_snapshot(&ids)
+    }
+
+    async fn code_mode_work_snapshot(
+        &self,
+        calls: &[super::CodeModeChild],
+    ) -> Result<(Option<usize>, bool), String> {
+        if self.cancellation.is_cancelled() {
+            return Err("Code Mode wait requires a live parent".into());
+        }
+        let targets = calls
+            .iter()
+            .map(|call| match call {
+                super::CodeModeChild::Task(call) if call.belongs_to(self.task.id()) => {
+                    Ok(crate::task_store::CodeModeWaitTarget::Task(call.task_id()))
+                }
+                super::CodeModeChild::Task(_) => {
+                    Err("Code Mode wait requires its direct children".into())
+                }
+                super::CodeModeChild::Foreground(call) => call
+                    .signal_key(self.admission.owner_store(), &self.task)
+                    .map(crate::task_store::CodeModeWaitTarget::Submission)
+                    .map_err(|error| error.to_string()),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        crate::task_store::TaskStore::new(self.admission.owner_store())
+            .code_mode_work_snapshot(&self.task, &targets)
+            .map(|(ready, may_park)| (ready.first().copied(), may_park))
+            .map_err(|error| error.to_string())
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
@@ -1483,6 +1620,34 @@ impl DurableTaskHost for Host<'_, '_> {
         })
     }
 
+    async fn child_subject(
+        &self,
+        child: &AsyncTaskCall,
+    ) -> Result<Option<pi_rs_core::NestedToolSubject>, String> {
+        if !child.belongs_to(self.task.id()) {
+            return Err("child belongs to another parent".into());
+        }
+        let task = self
+            .docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .get_owned_child(child.task_id())?;
+        if let Some(subject) = task.nested_cancel_subject() {
+            if task.woken_interrupted_attempt().is_some() {
+                let after = self.child_result_with_after(child).await?;
+                return Ok(after
+                    .is_some_and(|(_, after)| after.is_some())
+                    .then(|| subject.clone()));
+            }
+            return self
+                .docs
+                .lock()
+                .map_err(|error| error.to_string())?
+                .read_nested_park_cancel_subject(child.task_id());
+        }
+        Ok(task.nested_tool_subject().cloned())
+    }
+
     async fn wait_child_result(
         &self,
         child: &AsyncTaskCall,
@@ -1571,6 +1736,49 @@ impl DurableTaskHost for Host<'_, '_> {
     }
 }
 impl Host<'_, '_> {
+    fn admit_namespaced_child(
+        &self,
+        request: super::NamespacedChildRequest,
+        deadline_millis: Option<i64>,
+    ) -> Result<super::NamespacedChild, String> {
+        use super::NamespacedChild;
+        use crate::task_scheduler::NamespacedToolResolution;
+
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        self.check_immediate_child_key(&docs, &request.key)?;
+        match self
+            .admission
+            .resolve_namespaced_child(
+                &request,
+                self.task.registry_wait_deadline().filter(|_| {
+                    self.task.registry_wake() == Some(crate::task::RegistryWake::Deadline)
+                }),
+            )
+            .map_err(|error| error.to_string())?
+        {
+            NamespacedToolResolution::Registered(tool) => {
+                let name = tool.spec_ref().name.clone();
+                let key = request.key.clone();
+                let id = self
+                    .admission
+                    .admit_namespaced_child(&tool, request, deadline_millis)
+                    .map_err(|error| error.to_string())?;
+                let call = self.record_immediate_child(id)?.with_admission_key(key);
+                Ok(NamespacedChild::Started { name, call })
+            }
+            NamespacedToolResolution::Pending {
+                observed,
+                until_millis,
+            } => Ok(NamespacedChild::Pending {
+                observed,
+                until_millis,
+            }),
+            NamespacedToolResolution::Unavailable(reason) => {
+                Ok(NamespacedChild::Unavailable { reason })
+            }
+        }
+    }
+
     fn check_immediate_child_key(
         &self,
         documents: &crate::document::TaskDocuments<'_>,
@@ -1596,6 +1804,80 @@ impl Host<'_, '_> {
             self.task.id(),
             id,
         )))
+    }
+
+    fn code_mode_wait(
+        &self,
+        calls: &[AsyncTaskCall],
+        registry: Option<(uuid::Uuid, i64)>,
+    ) -> Result<WaitFor, String> {
+        let start = self.admission.code_mode_start(self.cancellation, None)?;
+        let journal = self.admission.code_mode_journal(self.cancellation, None)?;
+        let deadline = start
+            .deadline_millis()?
+            .into_iter()
+            .chain(journal.pending_child_deadline())
+            .min();
+        let children = if calls.is_empty() && (registry.is_some() || deadline.is_some()) {
+            Vec::new()
+        } else {
+            self.validate_wait(calls)?
+        };
+        if let Some((observed, registry_until_millis)) = registry {
+            Ok(WaitFor::TasksAnyOrRegistry {
+                children,
+                observed,
+                registry_until_millis,
+                until_millis: deadline,
+            })
+        } else if let Some(until_millis) = deadline {
+            Ok(WaitFor::TasksAnyUntil {
+                children,
+                until_millis,
+            })
+        } else {
+            Ok(WaitFor::TasksAny(children))
+        }
+    }
+
+    fn code_mode_work_wait(
+        &self,
+        calls: &[super::CodeModeChild],
+        submission_until_millis: Option<i64>,
+        registry: Option<(uuid::Uuid, i64)>,
+    ) -> Result<WaitFor, String> {
+        use super::CodeModeChild;
+        let mut children = Vec::new();
+        let mut submissions = Vec::new();
+        for call in calls {
+            match call {
+                CodeModeChild::Task(call) => children.push(call.clone()),
+                CodeModeChild::Foreground(call) => {
+                    let key = call
+                        .signal_key(self.admission.owner_store(), &self.task)
+                        .map_err(|error| error.to_string())?;
+                    if !submissions.contains(&key) {
+                        submissions.push(key);
+                    }
+                }
+            }
+        }
+        let children = if children.is_empty() {
+            Vec::new()
+        } else {
+            self.validate_wait(&children)?
+        };
+        let until_millis = self
+            .admission
+            .code_mode_start(self.cancellation, None)?
+            .deadline_millis()?;
+        Ok(WaitFor::CodeModeWork {
+            children,
+            submissions,
+            submission_until_millis,
+            registry,
+            until_millis,
+        })
     }
 
     fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
@@ -1943,6 +2225,49 @@ impl Executor {
             data,
         }))
     }
+    fn nested_subject(
+        &self,
+        task: &Task,
+        arguments: &serde_json::Value,
+    ) -> Option<pi_rs_core::NestedToolSubject> {
+        if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
+            return None;
+        }
+        Some(
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.tool.nested_call_subject(arguments)
+            })) {
+                Ok(Ok(None)) => return None,
+                Ok(Ok(Some(subject))) => match serde_json::to_string(&subject) {
+                    Ok(json) if json.encode_utf16().count() <= 1024 => Ok(subject),
+                    Ok(_) => Err("tool subject exceeded 1,024 UTF-16 code units".into()),
+                    Err(_) => Err("tool subject could not be encoded as JSON".into()),
+                },
+                Ok(Err(reason)) => Err(bounded_diagnostic(&reason)),
+                Err(payload) => {
+                    crate::extension::discard_panic_payload(payload);
+                    Err("tool subject callback panicked".into())
+                }
+            },
+        )
+    }
+
+    fn stage_nested_subject(
+        &self,
+        task: &Task,
+        docs: &mut crate::document::TaskDocuments<'_>,
+        arguments: &serde_json::Value,
+        admission: &AdmissionHandle<'_>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) {
+        if let Some(subject) = self.nested_subject(task, arguments) {
+            if let Err(reason) = &subject {
+                admission.report_checkpointable_subject(cancel, &self.identity.spec.name, reason);
+            }
+            docs.stage_nested_tool_subject(subject);
+        }
+    }
+
     fn after_blocks(
         &self,
         task: &Task,
@@ -1962,13 +2287,22 @@ impl Executor {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert(
             "isError".into(),
-            serde_json::json!(matches!(outcome, Outcome::Failed(_) | Outcome::Skipped(_))),
+            serde_json::json!(
+                matches!(outcome, Outcome::Failed(_) | Outcome::Skipped(_))
+                    || matches!(&outcome, Outcome::StructuredWithDetails { data, .. } if data["isError"] == true)
+            ),
         );
         match &outcome {
             Outcome::SucceededWithDetails { details, .. } => {
                 extra.insert("details".into(), details.clone());
             }
-            Outcome::Structured { data, attachments } => {
+            Outcome::Structured { data, attachments }
+            | Outcome::StructuredWithDetails {
+                data, attachments, ..
+            } => {
+                if let Outcome::StructuredWithDetails { details, .. } = &outcome {
+                    extra.insert("details".into(), details.clone());
+                }
                 extra.insert("structuredOutput".into(), data.clone());
                 extra.insert(
                     "attachments".into(),
@@ -2025,9 +2359,10 @@ impl Executor {
             .and_then(|v| v.get("output_schemas"))
             .and_then(|v| v.get(&self.identity.spec.name));
         let suppress_projection = match (&outcome, schema) {
-            (Outcome::Structured { data, .. }, Some(schema))
-                if matches!(task.owner(), crate::task::TaskOwner::Conversation(_)) =>
-            {
+            (
+                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. },
+                Some(schema),
+            ) if matches!(task.owner(), crate::task::TaskOwner::Conversation(_)) => {
                 !crate::runtime::local_schema_references(schema)
                     || jsonschema::validator_for(schema)
                         .map_or(true, |validator| !validator.is_valid(data))
@@ -2054,7 +2389,7 @@ impl Executor {
         let result = runtime.block_on(async {
             let call = crate::extension::ToolCall {
                 name: self.identity.spec.name.clone(),
-                arguments: args,
+                arguments: args.clone(),
             };
             let ctx = crate::extension::Context {
                 snapshot: &snapshot,
@@ -2095,6 +2430,9 @@ impl Executor {
         .map_err(|e| e.to_string())?;
         if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 60 * 1024 {
             return Err("rich result exceeds size limit".into());
+        }
+        if host_error.is_none() {
+            self.stage_nested_subject(task, docs, &args, admission, cancel);
         }
         Ok(Step::Succeed(value))
     }
@@ -2140,6 +2478,7 @@ impl Executor {
                     Outcome::Succeeded(_)
                         | Outcome::SucceededWithDetails { .. }
                         | Outcome::Structured { .. }
+                        | Outcome::StructuredWithDetails { .. }
                 ))
         {
             return Err("invalid after checkpoint diagnostics".into());
@@ -2164,7 +2503,7 @@ impl Executor {
             .build()
             .map_err(|e| e.to_string())?;
         let value = runtime.block_on(async {
-            let call = crate::extension::ToolCall { name: self.identity.spec.name.clone(), arguments: stored.arguments };
+            let call = crate::extension::ToolCall { name: self.identity.spec.name.clone(), arguments: stored.arguments.clone() };
             let snapshot = serde_json::Value::Null; let ctx = crate::extension::Context { snapshot: &snapshot, memo: &memo };
             let selected = self.hook_registry()?;
             let operation = async {
@@ -2218,6 +2557,9 @@ impl Executor {
         let value = serde_json::to_value(result).map_err(|e| e.to_string())?;
         if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 65536 {
             return Err("hook result too large".into());
+        }
+        if stored.host_error.is_none() {
+            self.stage_nested_subject(task, docs, &stored.arguments, admission, cancel);
         }
         Ok(Step::Succeed(value))
     }
@@ -2559,6 +2901,7 @@ impl Handler for Executor {
                                 _ => None,
                             }),
                             after_result,
+                            nested_subject: None,
                         };
                         if let Some(check) = check.as_ref() {
                             admission
@@ -2727,7 +3070,7 @@ impl Handler for Executor {
                             };
                             self.conversation_cancel_after_result(
                                 task,
-                                after_arguments,
+                                after_arguments.clone(),
                                 snapshot,
                                 &memo,
                             )
@@ -2748,6 +3091,11 @@ impl Handler for Executor {
                             durable_store::Expected::Version(v) => Some(v),
                             _ => None,
                         }),
+                        nested_subject: if after_result.is_some() {
+                            self.nested_subject(task, &after_arguments)
+                        } else {
+                            None
+                        },
                         after_result,
                     };
                     let saved = match snapshot.as_ref() {
@@ -2923,6 +3271,7 @@ impl Handler for Executor {
                         claim,
                         result: result.into(),
                         after_result,
+                        nested_subject: None,
                     };
                     if let Some(check) = snapshot_check.as_ref() {
                         if admission
@@ -3002,6 +3351,7 @@ impl Handler for Executor {
                             claim: _claim.clone(),
                             result: "test evidence only".into(),
                             after_result: None,
+                            nested_subject: None,
                         };
                         // A substituted marker must not write a receipt or remove either marker.
                         if admission
@@ -3062,6 +3412,7 @@ impl Handler for Executor {
                         claim: _claim.clone(),
                         result: "test evidence only".into(),
                         after_result: None,
+                        nested_subject: None,
                     };
                     if admission
                         .read_live_conversation_cancel_receipt(
@@ -3247,7 +3598,7 @@ impl Handler for Executor {
                         };
                         self.conversation_cancel_after_result(
                             task,
-                            after_arguments,
+                            after_arguments.clone(),
                             snapshot,
                             &memo,
                         )
@@ -3261,6 +3612,7 @@ impl Handler for Executor {
                                 claim: _claim.clone(),
                                 result: "callback returned".into(),
                                 after_result: None,
+                                nested_subject: None,
                             };
                             let saved = if nested {
                                 admission.store_nested_conversation_cancel_receipt_and_retire(
@@ -3308,6 +3660,7 @@ impl Handler for Executor {
                     version: if after_result.is_some() { 2 } else { 1 },
                     claim: _claim,
                     result: "callback returned".into(),
+                    nested_subject: self.nested_subject(task, &after_arguments),
                     after_result,
                 };
                 let saved = match (nested, snapshot_check.as_ref()) {
@@ -3370,16 +3723,10 @@ impl Handler for Executor {
                         ));
                         return Ok(Step::Succeed(serde_json::Value::Null));
                     }
-                    let known_callback = crate::task_scheduler::ConversationCancelReceipt {
-                        version: 1,
-                        claim: receipt.claim.clone(),
-                        result: "callback returned".into(),
-                        after_result: None,
-                    };
                     let known = if nested {
                         admission.store_nested_conversation_cancel_receipt_and_retire(
                             self,
-                            &known_callback,
+                            &receipt,
                             &_identity_lease,
                             expected,
                             &marker,
@@ -3387,7 +3734,7 @@ impl Handler for Executor {
                     } else {
                         admission.store_conversation_cancel_receipt_and_retire(
                             self,
-                            &known_callback,
+                            &receipt,
                             &_identity_lease,
                             expected,
                             &marker,
@@ -3744,10 +4091,7 @@ impl Handler for Executor {
                     Some(stored.arguments),
                 )
             }
-            "replay-safe-async-wait"
-                if task.ended_children().is_some()
-                    || (self.replay_safe && task.registry_wake().is_some()) =>
-            {
+            "replay-safe-async-wait" if parked_task_woke(task) => {
                 let stored: ParkCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
                     .map_err(|_| "invalid durable checkpoint")?;
                 if !matches!(stored.version, 1 | 2)
@@ -3798,7 +4142,8 @@ impl Handler for Executor {
             output_limits,
         };
         let mut pending_state = None;
-        let (result, args, no_dispatch) = runtime.block_on(async {
+        let mut failed_arguments = None;
+        let execution = runtime.block_on(async {
             let args = match saved_args {
                 Some(args) => args,
                 None => tokio::select! {
@@ -3812,6 +4157,21 @@ impl Handler for Executor {
                 },
             };
             if cancellation.is_cancelled() { return Err("tool execution cancelled".into()); }
+            if task.child_wait_timed_out() {
+                let start = admission.code_mode_start(cancellation, None)?;
+                let cutoff = task.child_wait_deadline().ok_or("missing Code Mode wake deadline")?;
+                if start.deadline_millis()?.is_some_and(|at| at <= cutoff) {
+                    let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
+                    let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
+                    return Ok((DurableToolStep::Complete(result), args, false));
+                }
+                let journal = admission.code_mode_journal(cancellation, None)?;
+                // The invocation may already have committed its timeout delivery
+                // before a crash, so validate against both pending and delivered calls.
+                if !journal.has_child_deadline(cutoff) {
+                    return Err("Code Mode wake does not match a recorded deadline".into());
+                }
+            }
             if !args.is_object()
                 || serde_json::to_vec(&args).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024
                 || !jsonschema::validator_for(&self.tool.spec().parameters)
@@ -3828,7 +4188,7 @@ impl Handler for Executor {
             };
             let result = if let Some(ordinary) = &self.stateful {
                 let (address, state) = host.load_tool_state()?;
-                let reply = ordinary
+                let result = ordinary
                     .run_ordinary(
                         args.clone(),
                         context,
@@ -3836,18 +4196,45 @@ impl Handler for Executor {
                         super::OrdinaryInvocation::Transaction(state.as_ref()),
                     )
                     .await?;
-                if let Some(replacement) = reply.state {
-                    let serde_json::Value::Object(value) = encode_tool_state(&replacement)? else {
-                        return Err("invalid tool state".into());
-                    };
-                    pending_state = Some((address, value));
+                if let Some(calls) = result.park {
+                    super::code_mode_park(calls)
+                } else {
+                    if let Some(replacement) = result.reply.state {
+                        let serde_json::Value::Object(value) = encode_tool_state(&replacement)? else {
+                            return Err("invalid tool state".into());
+                        };
+                        pending_state = Some((address, value));
+                    }
+                    DurableToolStep::Complete(result.reply.outcome)
                 }
-                DurableToolStep::Complete(reply.outcome)
             } else {
-                self.tool.execute_durable(args.clone(), context, resume, &host).await?
+                match self.tool.execute_durable(args.clone(), context, resume, &host).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if self.replay_safe
+                            && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+                            && !cancellation.is_cancelled()
+                            && self.identity.matches(self.tool.as_ref(), &self.implementation, self.version)
+                        {
+                            failed_arguments = Some(args);
+                        }
+                        return Err(error);
+                    }
+                }
             };
             Ok::<_, String>((result, args, false))
-        })?;
+        });
+        let (result, args, no_dispatch) = match execution {
+            Ok(execution) => execution,
+            Err(reason) => {
+                if let Some(arguments) = failed_arguments {
+                    let docs = host.docs.into_inner().map_err(|error| error.to_string())?;
+                    self.stage_nested_subject(task, docs, &arguments, admission, cancellation);
+                    return Ok(Step::Fail(reason));
+                }
+                return Err(reason);
+            }
+        };
         if !self.replay_safe && !no_dispatch {
             admission.capture_unsafe_durable_outcome(&intent, &result, &args)?;
             #[cfg(test)]
@@ -3878,6 +4265,7 @@ impl Handler for Executor {
                     Outcome::Succeeded(_)
                         | Outcome::SucceededWithDetails { .. }
                         | Outcome::Structured { .. }
+                        | Outcome::StructuredWithDetails { .. }
                 )
             ) {
             host.progress
@@ -3921,6 +4309,17 @@ impl Handler for Executor {
                 let condition = match wait {
                     DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
                     DurableWait::Any(calls) => WaitFor::TasksAny(host.validate_wait(calls)?),
+                    DurableWait::CodeMode(calls) => host.code_mode_wait(calls, None)?,
+                    DurableWait::CodeModeRegistry {
+                        calls,
+                        observed,
+                        until_millis,
+                    } => host.code_mode_wait(calls, Some((*observed, *until_millis)))?,
+                    DurableWait::CodeModeWork {
+                        calls,
+                        submission_until_millis,
+                        registry,
+                    } => host.code_mode_work_wait(calls, *submission_until_millis, *registry)?,
                     DurableWait::RegistryChange {
                         observed,
                         until_millis,
@@ -3968,6 +4367,9 @@ impl Handler for Executor {
             }
         };
         let docs = host.docs.into_inner().map_err(|e| e.to_string())?;
+        if matches!(step, Step::Succeed(_)) && args.is_object() {
+            self.stage_nested_subject(task, docs, &args, admission, cancellation);
+        }
         if self.hook.is_none() {
             docs.stage_checkpointable_result_diagnostics(successful_diagnostics)?;
         }

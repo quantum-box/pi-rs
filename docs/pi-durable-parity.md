@@ -524,18 +524,91 @@ by their first terminal commit, with caller-supplied call order breaking ties
 within a commit. Saving a terminal task again preserves that order. For an
 older task with no completion marker, the host uses the commit of its stored
 terminal version and preserves that value on the first rewrite.
-A replay adapter still needs to read each authenticated outcome
-and record its delivery before resuming the script. Upstream uses its harness clock
-for completion timestamps. The Rust host currently uses the SQLite commit
-sequence and does not change the ordinary wake list.
+The Code Mode adapter reads each authenticated outcome
+and records its delivery before resuming the script. Rust uses the SQLite commit
+sequence for ordering and records the logical clock when it selects a delivery.
+Upstream uses its harness clock for completion timestamps. The ordinary wake list
+keeps its wait-list order.
 
-[Native Code Mode](../crates/extensions/src/codemode.rs) runs QuickJS with a
-deadline for the current invocation. The Durable host has no built-in adapter
-that parks the VM, replays the script journal, or manages a
-`pi.codemode.deadline` task across process loss. The [Rust kill and reopen
-tests](../crates/durable/tests/task_tool_immediate_park.rs) cover explicit
-child waits. JavaScript replay and the upstream [timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
-are outside this Rust API.
+`DurableTaskHost::commit_code_mode_journal` records acknowledged call counts
+and result deliveries in a single task document commit before the VM can be
+notified. An interrupted replay-safe attempt can reload the same journal.
+Tool entries reference settled owned children, and global entries retain
+their arguments and outcome. The live journal retires with the parent task.
+The Rust journal is bounded to 1 MiB. The checkpointable host records the
+issued count and a fingerprint of each new call before admission. It verifies
+the replayed prefix before reattaching outstanding children by call ID.
+
+For settled, owned child tools, a registration may derive a JSON object from
+the validated execution arguments. The native write and edit tools provide their
+path. The object is retained with the child outcome and restored in the
+Code Mode call's `details.calls[].subject` when the journal is replayed.
+A replay-safe child that returns an execution error after input validation
+retains its subject with the failed task.
+A successful script retains that metadata separately from its model-facing
+output, within the result byte budget. Compact
+JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/38bfd276228478dde9785172f14e4322711550c9/packages/durable/docs/spec.md#L4125-L4148).
+An oversized subject or callback error produces a `subject_dropped` warning
+in the call details. When subject metadata is present, call rows that exceed
+the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
+have no subject by default. The conversation host also attempts to publish
+the warning to the extension report stream under the nested task ID. The
+report uses the live attempt's ownership and invocation checks and the stream
+deduplicates it on replay. The warning remains available in the child result
+when reporting fails.
+
+For a conversation-owned nested tool, an authenticated parked cancellation
+receipt retains the subject from the recorded execution arguments. A selected
+after hook requires verified after evidence. Interruption after wake retains the
+subject when the receipt includes that evidence, and the interrupted tool's
+outcome still requires reconciliation. A parent can read the subject after the
+terminal commit and its evidence checks, including when recovery completes the
+terminal commit from a saved receipt.
+The cancellation commits any subject warning with the terminal task. The
+extension report subscription indexes the saved warning on its next read,
+including after reopening. The terminal transaction stores the warning
+independently of the observer's index. Subject handling remains open for
+cancellation during ordinary execution, interruption without verified after
+evidence, and settlement at the restart limit.
+
+[Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
+checkpointable host for the saved startup snapshot before starting QuickJS.
+It restores the initial store, tool declarations and result schemas, output
+limit, logical start time, random seed, and absolute deadline. A fingerprint
+binds the snapshot to the script and native VM protocol. The invocation uses
+the time remaining on the first deadline, including time spent offline. The
+ordinary native host continues to use its per-invocation clock and catalogue.
+
+A replay-safe tool can park with `DurableWait::CodeMode`. The Rust scheduler
+stores the original absolute deadline alongside the parent's pending child
+wait. Either a child completion or the deadline makes the task runnable.
+The deadline takes precedence when it is due at reservation, and a recovery
+preserves a recorded timeout even if the system clock moves backwards.
+A timeout completes the tool through the usual settlement path, which also
+closes unfinished owned work. New timed wait records require a reader that
+supports this wait variant.
+
+For a replay-safe checkpointable host with registered task children, QuickJS
+drains its jobs before sending a round to the host. The adapter stops QuickJS
+when no outstanding child has a running handler. The timer-aware parent wait
+also releases the worker while children are queued, so they can acquire an
+ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
+replays the saved deliveries. Each result advances its
+logical clock before settling the corresponding promise. The journal records
+child admission failures and the host's absolute deadline for each nested
+tool call. A rejected or timed-out child rejects its own promise, so the script
+can catch the error or keep running other calls after a restart. When a
+parent resumes after a call deadline, it checks the original admission for a
+settled result before recording a timeout. A namespace lookup uses its own
+connection deadline while the catalog is pending.
+Finishing the script cancels unfinished direct task children. Ordinary hosts
+use the live invocation path.
+A macOS standalone-host exercise killed the process after the first result was
+journalled, reopened the same SQLite store, and verified the result order and
+clock in QuickJS. Conversation-host tests exercise generic task results and
+foreground submissions after a reopen. Verification with live providers is
+still pending. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
 The wait stores the publication returned by `DurableTaskHost::registry_epoch`
@@ -554,8 +627,51 @@ If a catalog is pending, the first lookup returns a one-minute deadline.
 Later waits use the absolute deadline supplied from the checkpoint. A published catalog can satisfy the next
 attempt. The keyed child transaction records both the request spelling and
 the resolved definition, so later catalog changes do not redirect the call.
-Native Code Mode still needs to route namespace declarations through this
-catalog and resume its script from a durable call journal.
+Native Code Mode saves the authorized namespace catalog in its startup
+snapshot. A script can call a declared member by its flat name or through
+its namespace object. Member lookup also handles tool names such as `name`
+and `call` that are properties of JavaScript functions. A declared tool
+that is also a namespace prefix remains callable and exposes its registered
+and pending members. Existing rounds without namespaces retain their VM
+identity and use the original call queue. An undeclared member of a connecting namespace is
+resolved through that namespace's catalog when it publishes. The journal
+keeps the first lookup deadline even across another registry update or a
+process restart. Once a call is admitted, its execution deadline is committed
+with the child. The saved key lets Code Mode recover the child and its outcome
+even when the tool has since left the catalog. The parent can wait on both registered children and the
+catalog in one durable wait. When the script's own deadline passes, it
+takes precedence over either wake. If the namespace closes with no matching
+tool, or is still connecting at the lookup deadline, the resulting script
+error is recorded before delivery. Readers need the new combined wait
+variant to open a database that has used this path.
+
+Native Code Mode can also call `foreground_subagent` when a Rust
+conversation host configures `checkpointable_tool_with_foreground_subagent`.
+The host chooses the model and allowed tools. Calls with the same explicit key
+and prompt share one owned conversation and submission. The parent releases
+its worker while it waits for the submission, and can also wait on direct task
+tools and namespace publication. The submission settles with a durable receipt.
+Task completions and submission receipts share commit ordering, with call order
+breaking ties within a commit. Each call keeps the host's foreground timeout
+across a restart. A call timeout reaches the script while the child stays
+attached to its parent. The original script deadline still bounds the whole
+script. A restarted parent restores its calls and uses the recorded receipts.
+Foreground scripts started through the earlier live-call host retain that
+execution path on resume. Readers of databases with an active combined wait
+or recorded foreground delivery need a version that supports those records.
+
+A Rust host can register the internal `pi_model_operation` as a durable
+child. In that configuration the Code Mode model APIs admit their calls through
+the same durable journal as other children. Discovery, resolution, classification
+and image generation keep their existing JavaScript interfaces. Each script
+admits up to four classifier or image requests at a time. Discovery and
+resolution remain eligible for admission while those slots are full. The
+internal tool stays out of `tools`, `ALL_TOOLS` and tool discovery. Model results use the
+registered child's replay policy and result limits. The VM restores model
+usage and generated-image accounting from the result it delivers. Existing
+live model scripts keep their original invocation path on resume. Upstream
+also translates classification and image generation into internal tool calls.
+[Upstream Code Mode adapter](https://github.com/earendil-works/pi/blob/a682bff640b56368ad0d6bde37e89824b39595f4/packages/durable/src/codemode/codemode.ts#L1280-L1286)
 
 ### Parallel parked nested calls: compatibility boundary
 

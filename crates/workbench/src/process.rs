@@ -1307,7 +1307,7 @@ fn rpc_replacement_entries<'a>(
 ) -> impl Iterator<Item = Value> + 'a {
     let is_entry = |event: &Value| event["type"] == "entry_appended";
     pending
-        .extract_if(.., is_entry)
+        .extract_if(.., |event| is_entry(event))
         .chain(shutdown.filter(is_entry))
 }
 
