@@ -1082,6 +1082,17 @@ pub trait DurableTaskHost: Send + Sync {
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String>;
 
+    /// Read which committed direct children have settled in one snapshot.
+    /// Supply calls in call-ID order to break ties within one commit. Read
+    /// their authenticated outcomes using `child_result` before delivering them.
+    /// This does not change the ordering in `DurableToolResume::ended`.
+    async fn settled_children_in_commit_order(
+        &self,
+        _calls: &[AsyncTaskCall],
+    ) -> Result<Vec<uuid::Uuid>, String> {
+        Err("ordered durable child results are unavailable".into())
+    }
+
     /// Wait for an immediately admitted child while keeping this attempt
     /// active. A timeout returns `None`; use a park to release the worker
     /// while waiting for capacity or a long-running child.
@@ -5559,6 +5570,11 @@ mod tests {
                     if let Some(child) = checkpoint["child"].as_str() {
                         assert_eq!(child, call.task_id().to_string());
                         assert_eq!(checkpoint["name"], name);
+                        assert_eq!(
+                            host.settled_children_in_commit_order(std::slice::from_ref(&call))
+                                .await?,
+                            [call.task_id()]
+                        );
                         if input["assert_alias_rejected"] == true {
                             assert!(
                                 host.start_namespaced_child_now(request("files__Search-Files"))
