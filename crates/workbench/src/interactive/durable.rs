@@ -681,7 +681,7 @@ impl Conversation {
                     Some("clear_queue" | "abort") => {
                         let data = &event["data"];
                         let deferred = dequeue.map_or_else(Vec::new, |request| {
-                            self.take_dequeued_drafts(request, &data["deferredCompaction"])
+                            self.take_dequeued_drafts(view, request, data)
                         });
                         restore_queue(view, data, deferred);
                         self.restore_deferred_drafts(view, Vec::new());
@@ -918,12 +918,22 @@ impl Conversation {
 
     fn take_dequeued_drafts(
         &mut self,
+        view: &mut View,
         request: DeferredDequeue,
         data: &Value,
     ) -> Vec<DeferredDraft> {
-        let Some(ids) = deferred_submission_ids(data).filter(|ids| {
-            data["operationId"] == json!(request.operation) && ids.is_subset(&request.submissions)
+        // Admission and recovery capabilities are also advertised by companions
+        // that ignore the scope. Only the scoped reply confirms withdrawal.
+        let Some(scope) = data.get("deferredCompaction") else {
+            view.append(
+                "This companion cannot withdraw deferred inputs. Pending inputs will still be delivered.",
+            );
+            return Vec::new();
+        };
+        let Some(ids) = deferred_submission_ids(scope).filter(|ids| {
+            scope["operationId"] == json!(request.operation) && ids.is_subset(&request.submissions)
         }) else {
+            view.append("Could not confirm deferred input withdrawal.");
             return Vec::new();
         };
         self.deferred_drafts
@@ -3148,11 +3158,16 @@ mod tests {
         let steer = submit(&mut c, &mut view, "deferred steering".into(), false, "cw==".into());
         let kept = submit(&mut c, &mut view, "kept deferred".into(), true, "aw==".into());
         view.editor.replace("unfinished draft".into());
-        let mut clear = Value::Null;
-        c.dequeue(|request| {
-            clear = request;
-            Ok(())
-        }).unwrap();
+        let dequeue = |c: &mut Conversation| {
+            let mut clear = Value::Null;
+            c.dequeue(|request| {
+                clear = request;
+                Ok(())
+            })
+            .unwrap();
+            clear
+        };
+        let clear = dequeue(&mut c);
         assert_eq!(clear["type"], "clear_queue");
         assert_eq!(clear["includeContent"], true);
         assert_eq!(clear["deferredCompaction"], json!({
@@ -3160,6 +3175,25 @@ mod tests {
         }));
         assert_eq!(view.editor.text, "unfinished draft");
 
+        c.event(&mut view, &mut args, json!({
+            "type":"response", "command":"clear_queue", "id":clear["id"], "success":false,
+            "error":"queue busy",
+            "data":{"deferredCompaction":{"operationId":operation, "submissionIds":[follow]}}
+        }));
+        assert_eq!(c.deferred_drafts.len(), 3);
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text)) if text == "queue busy"));
+
+        let clear = dequeue(&mut c);
+        c.event(&mut view, &mut args, json!({
+            "type":"response", "command":"clear_queue", "id":clear["id"], "success":true,
+            "data":{"deferredCompaction":{"operationId":Uuid::new_v4(), "submissionIds":[follow]}}
+        }));
+        assert_eq!(c.deferred_drafts.len(), 3);
+        assert_eq!(view.editor.text, "unfinished draft");
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text))
+            if text == "Could not confirm deferred input withdrawal."));
+
+        let clear = dequeue(&mut c);
         let reply = json!({
             "type":"response", "command":"clear_queue", "id":clear["id"], "success":true,
             "data":{
@@ -3170,7 +3204,9 @@ mod tests {
                 "deferredCompaction":{"operationId":operation, "submissionIds":[follow, steer]}
             }
         });
+        let line_count = view.lines.len();
         c.event(&mut view, &mut args, reply);
+        assert_eq!(view.lines.len(), line_count);
         assert_eq!(c.deferred_drafts.len(), 1);
         assert_eq!(json!(c.deferred_drafts[0].submission), kept);
         let restored = "ordinary steering\n\ndeferred steering\n\nordinary follow-up\n\ndeferred follow-up\n\nunfinished draft";

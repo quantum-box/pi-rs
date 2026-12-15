@@ -4490,9 +4490,11 @@ callers of `Agent::summarize` keep the original interface. The opted-in
 durable TUI shows deferred inputs alongside the ordinary queue in up to eight
 dimmed preview rows, with steering before follow-ups. Alt+Up, or Alt+Q on
 Windows/WSL, restores ordinary queued inputs and pending deferred inputs
-submitted through the current connection. Pending inputs retained across a
-reconnect appear as read-only until compaction settles. Once activated, deferred
-inputs stay scheduled for delivery when the ordinary queue is cleared.
+whose withdrawal the companion confirms for the current connection. Older
+companions restore the ordinary queue and leave pending deferred inputs
+scheduled for delivery. After a reconnect, companions that preview deferred
+inputs show those pending inputs as read-only. Once activated, deferred inputs stay
+scheduled for delivery when the current companion clears the ordinary queue.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
 cancelling that summary, and completing a later compaction without restoring the
