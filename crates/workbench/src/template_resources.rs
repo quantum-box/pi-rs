@@ -30,6 +30,22 @@ pub struct PromptTemplate {
     pub path: PathBuf,
 }
 
+/// Expand a slash command using the supplied prompt template snapshot.
+///
+/// The name must immediately follow the slash and match exactly, including
+/// case. The first matching template in slice order wins. Arguments use Pi's
+/// quoting and placeholder rules. A match can expand to an empty string.
+/// Other input returns `None` for host handling. Expansion only uses the
+/// supplied name and body, so it performs no file reads or command dispatch.
+pub fn expand_prompt_template(input: &str, templates: &[PromptTemplate]) -> Option<String> {
+    crate::prompt_template_arguments::expand_command(input, |name| {
+        templates
+            .iter()
+            .find(|template| template.name == name)
+            .map(|template| template.body.as_str())
+    })
+}
+
 impl TemplateReadGrants {
     /// Load explicitly granted files and then the direct `.md` files in each
     /// explicitly granted directory. Directory order follows the caller's
