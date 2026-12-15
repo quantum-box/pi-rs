@@ -34,8 +34,10 @@ fn present_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Val
 
 impl InputEntry {
     /// Check the application kind using the upstream input admission rules.
+    /// The `pi.` prefix is reserved by convention. The kind is stored as
+    /// metadata on the user occurrence.
     pub fn validate(&self) -> Result<(), InvalidInputEntry> {
-        if self.kind.is_empty() || self.kind.starts_with("pi.") {
+        if self.kind.is_empty() {
             return Err(InvalidInputEntry);
         }
         Ok(())
@@ -43,7 +45,7 @@ impl InputEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("input entry kind must be nonempty and must not start with 'pi.'")]
+#[error("input entry kind must be nonempty")]
 pub struct InvalidInputEntry;
 
 #[cfg(test)]
@@ -64,24 +66,29 @@ mod tests {
     }
 
     #[test]
-    fn input_entry_checks_the_exact_reserved_prefix() {
-        for kind in ["", "pi.", "pi.user"] {
+    fn input_entry_requires_a_nonempty_kind() {
+        assert!(
+            InputEntry {
+                kind: String::new(),
+                data: None,
+            }
+            .validate()
+            .is_err()
+        );
+        // Upstream accepts the pi. prefix and does not trim the kind.
+        for kind in [
+            "pi.",
+            "pi.user",
+            "pi.harness.input",
+            " ",
+            "Pi.user",
+            "pi",
+            " app ",
+        ] {
             assert!(
                 InputEntry {
                     kind: kind.into(),
-                    data: None
-                }
-                .validate()
-                .is_err()
-            );
-        }
-        // Upstream checks string length and a case-sensitive prefix; it does
-        // not trim the value before validating it.
-        for kind in [" ", "Pi.user", "pi", " app "] {
-            assert!(
-                InputEntry {
-                    kind: kind.into(),
-                    data: None
+                    data: None,
                 }
                 .validate()
                 .is_ok()

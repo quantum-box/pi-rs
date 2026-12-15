@@ -6013,6 +6013,66 @@ fn legacy_submission_round_trip_omits_unset_entry_metadata() {
     }
 }
 
+#[test]
+fn session_history_skips_observer_records_without_a_transcript() {
+    use durable_store::Store;
+    use pi_rs_durable::{observer::Observer, runtime::SessionEntry};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let data = json!({"note": "saved"});
+    let write_id = h
+        .submit_write(id, None, "app.note".into(), Some(data.clone()))
+        .unwrap();
+    h.submit(id, None, "old input".into()).unwrap();
+    let limit = NonZeroUsize::new(32).unwrap();
+    let messages = h
+        .session_messages(&h.session_messages_start(id).unwrap(), limit)
+        .unwrap()
+        .entries;
+    assert!(messages.iter().any(|entry| {
+        matches!(&entry.message, Message::User { content } if content == "old input")
+            && entry.input_entry.is_none()
+    }));
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert!(tree.entries.iter().any(|node| {
+        matches!(&node.entry, SessionEntry::Custom { entry, .. }
+            if entry.id == write_id && entry.data.as_ref() == Some(&data))
+    }));
+    drop(h);
+
+    let store = Store::open(&path).unwrap();
+    let observer = Observer::new(&store, id);
+    let append = observer
+        .prepare_append(&json!({"submissions": null}))
+        .unwrap();
+    store.commit(&append.checks, &append.mutations).unwrap();
+    drop(store);
+
+    let h = Harness::open_paused(&path, opts()).unwrap();
+    let reopened = h
+        .session_messages(&h.session_messages_start(id).unwrap(), limit)
+        .unwrap();
+    assert_eq!(reopened.entries, messages);
+    assert!(reopened.older.is_none());
+    assert_eq!(
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap(),
+        tree
+    );
+}
+
 #[tokio::test]
 async fn input_entry_metadata_survives_queue_reopen_and_historical_fork() {
     use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
@@ -6053,7 +6113,7 @@ async fn input_entry_metadata_survives_queue_reopen_and_historical_fork() {
             "same".into(),
             AdmissionOptions::default(),
             InputEntry {
-                kind: "pi.invalid".into(),
+                kind: String::new(),
                 data: None
             }
         )

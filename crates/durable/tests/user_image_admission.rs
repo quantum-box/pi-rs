@@ -3872,9 +3872,16 @@ async fn transaction_fitted_duplicate_preserves_notes_and_skips_processing() {
     assert_eq!(processor.0.lock().unwrap().len(), 1);
 }
 
+enum FinalImageAdmissionChange {
+    Cancel(CancellationToken),
+    ShrinkProfile,
+}
+
 struct MutableProfileAdapter {
     width: std::sync::atomic::AtomicU32,
     reads_until_change: std::sync::atomic::AtomicU32,
+    image_admissions: std::sync::atomic::AtomicUsize,
+    final_admission_change: Option<FinalImageAdmissionChange>,
 }
 
 impl MutableProfileAdapter {
@@ -3882,11 +3889,25 @@ impl MutableProfileAdapter {
         Self {
             width: width.into(),
             reads_until_change: 0.into(),
+            image_admissions: 0.into(),
+            final_admission_change: None,
         }
     }
 }
 #[async_trait]
 impl ProviderAdapter for MutableProfileAdapter {
+    fn validate_image_admission(&self, _: &ProviderResultRequest) -> Result<(), Error> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.image_admissions.fetch_add(1, SeqCst) == 1 {
+            match &self.final_admission_change {
+                Some(FinalImageAdmissionChange::Cancel(cancel)) => cancel.cancel(),
+                Some(FinalImageAdmissionChange::ShrinkProfile) => self.width.store(6, SeqCst),
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
     fn id(&self) -> &str {
         "mutable-profile/v1"
     }
@@ -3923,6 +3944,154 @@ impl ProviderAdapter for MutableProfileAdapter {
         _: Value,
     ) -> Result<ModelStream, Error> {
         panic!("unexpected dispatch")
+    }
+}
+
+#[test]
+fn task_image_cancelled_in_final_validation_rolls_back_the_step() {
+    check_final_task_image_validation(
+        FinalImageAdmissionChange::Cancel(CancellationToken::new()),
+        true,
+    );
+}
+
+#[test]
+fn task_image_profile_changed_in_final_validation_follows_replay_policy() {
+    for replay_safe in [true, false] {
+        check_final_task_image_validation(FinalImageAdmissionChange::ShrinkProfile, replay_safe);
+    }
+}
+
+fn check_final_task_image_validation(change: FinalImageAdmissionChange, replay_safe: bool) {
+    use durable_store::Store;
+    use pi_rs_durable::{
+        document::{Documents, TaskDocuments},
+        task::{
+            Checkpoint, Task, TaskOwner, TaskState,
+            scheduler::{Handler, Registry, Step},
+        },
+    };
+    use std::sync::atomic::Ordering::SeqCst;
+
+    struct SubmitImage {
+        fit: UserImageAdmission,
+        cancel: CancellationToken,
+    }
+
+    impl Handler for SubmitImage {
+        fn run(&self, _: &Task) -> Result<Step, String> {
+            unreachable!()
+        }
+
+        fn run_with_documents(
+            &self,
+            _: &Task,
+            docs: &mut TaskDocuments<'_>,
+        ) -> Result<Step, String> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(docs.submit_fitted_user_blocks(
+                    Some("final-image".into()),
+                    vec![image_block()],
+                    &self.fit,
+                    Default::default(),
+                    None,
+                    None,
+                    &self.cancel,
+                ))
+                .expect("initial image validation must succeed");
+
+            let address = tx_address();
+            docs.get(&address).unwrap();
+            docs.put(
+                &address,
+                json!({"staged":true}).as_object().unwrap().clone(),
+            )
+            .unwrap();
+            Ok(Step::Succeed(json!(null)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let mut adapter = MutableProfileAdapter::new(12);
+    let cancel = match &change {
+        FinalImageAdmissionChange::Cancel(cancel) => cancel.clone(),
+        FinalImageAdmissionChange::ShrinkProfile => CancellationToken::new(),
+    };
+    adapter.final_admission_change = Some(change);
+    let adapter = Arc::new(adapter);
+    h.install_provider_adapter(adapter.clone()).unwrap();
+    let id = h.create_conversation(config("first")).unwrap();
+    h.select_provider_adapter(id, true).unwrap();
+    let before = h.conversation(id).unwrap();
+
+    let processor = Arc::new(Processor::default());
+    let mut registry = Registry::default();
+    registry.register(
+        "final-image",
+        replay_safe,
+        SubmitImage {
+            fit: UserImageAdmission::new(processor.clone()),
+            cancel: cancel.clone(),
+        },
+    );
+    let mut tasks = h.attach_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("final-image".into(), replay_safe);
+    tasks.submit(&task).unwrap();
+    assert!(tasks.tick(0).unwrap());
+
+    assert_eq!(adapter.image_admissions.load(SeqCst), 2);
+    assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+    let after = h.conversation(id).unwrap();
+    assert!(after.submissions.is_empty());
+    assert_eq!(after.messages, before.messages);
+    assert!(after.content_blocks.is_empty());
+    let store = Store::open(&path).unwrap();
+    let documents = Documents::new(&store);
+    assert!(documents.get(&tx_address()).unwrap().is_none());
+
+    let state = tasks.get(task.id()).unwrap().unwrap();
+    if cancel.is_cancelled() {
+        assert!(
+            matches!(state.state(), TaskState::Failed(reason)
+                if reason.contains("image admission interrupted")),
+            "{:?}",
+            state.state()
+        );
+    } else if replay_safe {
+        assert!(matches!(state.state(), TaskState::Ready));
+        assert!(tasks.tick(0).unwrap());
+        assert!(matches!(
+            tasks.get(task.id()).unwrap().unwrap().state(),
+            TaskState::Succeeded(_)
+        ));
+        assert_eq!(adapter.image_admissions.load(SeqCst), 4);
+        assert_eq!(processor.0.lock().unwrap().as_slice(), &[12, 6]);
+        let committed = h.conversation(id).unwrap();
+        assert_eq!(committed.submissions.len(), 1);
+        assert!(committed.submissions[0].input_blocks.is_some());
+        assert!(documents.get(&tx_address()).unwrap().is_some());
+    } else {
+        assert!(
+            matches!(state.state(), TaskState::Failed(reason)
+                if reason.contains("execution outcome requires reconciliation")),
+            "{:?}",
+            state.state()
+        );
     }
 }
 

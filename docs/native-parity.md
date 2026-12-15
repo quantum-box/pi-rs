@@ -399,8 +399,10 @@ handling is unchanged.
 Native extensions can opt into a pre-summary compaction hook for manual,
 threshold, and supported overflow compaction. A supplied summary bypasses the summary model, carries
 optional details and usage into the journal, and emits the normal lifecycle
-notification; cancellation leaves the branch unchanged. Executable extensions
-negotiate this hook before receiving the new request. Existing post-summary
+notification; cancellation leaves the branch unchanged. The Durable Rust host
+exposes input kind and data on the selected user occurrences in
+`before_compact`. The default summary request uses the model-visible content.
+Executable extensions negotiate this hook before receiving the new request. Existing post-summary
 compaction hooks continue to run. The detailed compaction lifecycle callback and
 negotiated executable protocol carry the `overflow` trigger; legacy lifecycle
 callbacks receive `threshold` so their closed Rust enum remains source compatible.
@@ -864,6 +866,12 @@ Set `includeNative: true` for the native entries or tree and the native
 leaf ID. Newly committed entries are emitted as `entry_appended` with those
 same IDs. Full malformed-JSON preview fidelity and additional session events
 remain in progress.
+
+The experimental Durable companion RPC accepts optional `durableInputEntry`
+metadata on `prompt`, `steer` and `follow_up`. Its `kind` is a nonempty
+string and may start with `pi.`, following Pi Durable's input admission rules.
+History returns the metadata on the user message entry. The model receives
+the user content.
 
 `get_commands` identifies discovered skills and prompt templates with their
 extension source, temporary scope, resolved file path, and executable base
