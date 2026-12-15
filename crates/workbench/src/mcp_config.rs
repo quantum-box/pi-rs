@@ -5,12 +5,14 @@ use pi_rs::{
     CancellationToken, Error, ExtensionUi, Result, UiComponentAction, UiComponentSpan, UiRequest,
     UiResponse,
 };
-use pi_rs_workbench::mcp::{McpExtension, ServerConfig};
+use pi_rs_workbench::mcp::{McpExtension, McpStartupConnection, ServerConfig};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 #[derive(Clone, Subcommand)]
 pub enum McpCommand {
@@ -586,14 +588,25 @@ pub(super) struct BackgroundDiscovery {
     pub(super) reconnecting: bool,
     exposure_override: Option<String>,
     outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
+    cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl BackgroundDiscovery {
-    fn start(args: Cli, name: String, config: ServerConfig, interactive: bool) -> Self {
+    fn start(
+        args: Cli,
+        name: String,
+        config: ServerConfig,
+        interactive: bool,
+        wait_for_close: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, false, async move {
-            let result = connect(&args, &name, &task_config).await;
+        Self::spawn(config, false, |initialized| async move {
+            let result = async {
+                wait_for_close.await?;
+                connect_for_discovery(&args, &name, &task_config, None, Some(initialized)).await
+            }
+            .await;
             if let Err(error) = &result
                 && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
             {
@@ -610,26 +623,47 @@ impl BackgroundDiscovery {
         wait_for_close: impl std::future::Future<Output = Result<()>> + Send + 'static,
     ) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, true, async move {
+        Self::spawn(config, true, |initialized| async move {
             wait_for_close.await?;
-            connect(&args, &name, &task_config).await
+            connect_for_discovery(&args, &name, &task_config, None, Some(initialized)).await
         })
     }
 
-    pub(super) fn spawn(
+    pub(super) fn spawn<F>(
         config: ServerConfig,
         reconnecting: bool,
-        connect: impl std::future::Future<Output = Result<McpExtension>> + Send + 'static,
-    ) -> Self {
+        connect: impl FnOnce(oneshot::Sender<McpStartupConnection>) -> F,
+    ) -> Self
+    where
+        F: std::future::Future<Output = Result<McpExtension>> + Send + 'static,
+    {
         let (sender, outcome) = tokio::sync::watch::channel(None);
+        let (initialized, mut connection) = oneshot::channel();
+        let connect = connect(initialized);
+        let cancel = CancellationToken::new();
+        let cancelled = cancel.clone();
         let task = tokio::spawn(async move {
-            sender.send_replace(Some(connect.await.map(Arc::new).map_err(Arc::new)));
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => {
+                    // The connect future has been dropped. If HTTP initialization
+                    // finished, keep the session alive until its close completes.
+                    if let Ok(connection) = connection.try_recv() {
+                        connection.close().await;
+                    }
+                    return;
+                }
+                result = connect => result,
+            };
+            drop(connection);
+            sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
         });
         Self {
             config,
             reconnecting,
             exposure_override: None,
             outcome,
+            cancel,
             task: Some(task),
         }
     }
@@ -672,10 +706,9 @@ impl BackgroundDiscovery {
             .then(|| self.readiness())
     }
 
-    pub fn abort(&mut self) -> tokio::task::JoinHandle<()> {
-        let task = self.task.take().expect("MCP startup task");
-        task.abort();
-        task
+    pub fn cancel(&mut self) -> tokio::task::JoinHandle<()> {
+        self.cancel.cancel();
+        self.task.take().expect("MCP startup task")
     }
 }
 
@@ -790,6 +823,7 @@ pub(super) async fn discover(
             allow_background: !report && !require_complete,
             foreground_extensions,
         },
+        |_| std::future::ready(Ok(())),
     )
     .await?;
     discovery.configured_namespaces = configured_namespaces;
@@ -797,14 +831,18 @@ pub(super) async fn discover(
     Ok(discovery)
 }
 
-pub(super) async fn discover_registered(
+pub(super) async fn discover_registered<F>(
     args: &Cli,
     registered: &[pi_rs::RegisteredMcpServer],
     configured_namespaces: &BTreeSet<String>,
     interactive: bool,
     share_services: Option<&super::runtime::ShareServices<'_>>,
     allow_background: bool,
-) -> Result<Discovery> {
+    wait_for_close: impl Fn(&str) -> F,
+) -> Result<Discovery>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
     if !mcp_enabled(args)? {
         return Ok(Discovery::default());
     }
@@ -821,6 +859,7 @@ pub(super) async fn discover_registered(
             allow_background: allow_background && share_services.is_none(),
             foreground_extensions: &BTreeSet::new(),
         },
+        wait_for_close,
     )
     .await
 }
@@ -883,7 +922,7 @@ struct DiscoveryOptions<'a> {
     foreground_extensions: &'a BTreeSet<&'a str>,
 }
 
-async fn discover_servers(
+async fn discover_servers<F>(
     args: &Cli,
     servers: BTreeMap<String, Value>,
     share_services: Option<&super::runtime::ShareServices<'_>>,
@@ -895,7 +934,11 @@ async fn discover_servers(
         allow_background,
         foreground_extensions,
     }: DiscoveryOptions<'_>,
-) -> Result<Discovery> {
+    wait_for_close: impl Fn(&str) -> F,
+) -> Result<Discovery>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
     let require_complete = share_services.is_some();
     if !configuration_errors.is_empty() && require_complete {
         return Err(Error::Config(format!(
@@ -967,6 +1010,7 @@ async fn discover_servers(
             }
             continue;
         }
+        let wait_for_close = wait_for_close(&name);
         if allow_background {
             let id = format!("mcp-{normalized_name}");
             if args.disable_extension.contains(&id) {
@@ -974,15 +1018,24 @@ async fn discover_servers(
                 continue;
             }
             if !foreground_extensions.contains(id.as_str()) {
-                let attempt =
-                    BackgroundDiscovery::start(args.clone(), name.clone(), config, interactive);
+                let attempt = BackgroundDiscovery::start(
+                    args.clone(),
+                    name.clone(),
+                    config,
+                    interactive,
+                    wait_for_close,
+                );
                 discovery.background.insert(name, attempt);
                 continue;
             }
         }
         let args = args.clone();
         pending.push(async move {
-            let result = connect_for_discovery(&args, &name, &config, share_services).await;
+            let result = async {
+                wait_for_close.await?;
+                connect_for_discovery(&args, &name, &config, share_services, None).await
+            }
+            .await;
             (name, config, result)
         });
     }
@@ -1027,7 +1080,7 @@ async fn discover_servers(
 }
 
 pub(super) async fn connect(args: &Cli, name: &str, server: &ServerConfig) -> Result<McpExtension> {
-    connect_for_discovery(args, name, server, None).await
+    connect_for_discovery(args, name, server, None, None).await
 }
 
 async fn connect_for_discovery(
@@ -1035,6 +1088,7 @@ async fn connect_for_discovery(
     name: &str,
     server: &ServerConfig,
     share_services: Option<&super::runtime::ShareServices<'_>>,
+    initialized: Option<oneshot::Sender<McpStartupConnection>>,
 ) -> Result<McpExtension> {
     use pi_rs_workbench::mcp::TokenResolver;
     let resolver: Option<TokenResolver> = server.auth.as_ref().map(|auth| {
@@ -1078,13 +1132,14 @@ async fn connect_for_discovery(
             }) as futures_util::future::BoxFuture<'static, Result<Option<String>>>
         }) as TokenResolver
     });
-    McpExtension::connect_with_owned_stdio(
+    McpExtension::connect_with_startup_tracking(
         name,
         server,
         &args.workspace,
         resolver,
         Some(super::http_proxy::configured_mcp(&args.settings)?),
         share_services.map(|services| &services.processes),
+        initialized,
     )
     .await
 }

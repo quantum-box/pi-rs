@@ -549,6 +549,15 @@ impl Connection {
         replacement.close().await;
         Ok(())
     }
+
+    async fn close_transport(&self) {
+        let _ = self
+            .service
+            .lock()
+            .await
+            .close_with_timeout(Duration::from_secs(5))
+            .await;
+    }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -591,6 +600,16 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
         signal.listening.store(false, Ordering::SeqCst);
         signal.changed();
     });
+}
+
+/// An initialized HTTP connection whose first tool catalog is still being discovered.
+#[doc(hidden)]
+pub struct McpStartupConnection(Arc<Connection>);
+
+impl McpStartupConnection {
+    pub async fn close(self) {
+        self.0.close_transport().await;
+    }
 }
 
 #[derive(Clone)]
@@ -683,6 +702,28 @@ impl McpExtension {
         provider_token: Option<TokenResolver>,
         http_options: Option<HttpOptionsWithProxyHosts>,
         owned_stdio: Option<&Children>,
+    ) -> Result<Self> {
+        Self::connect_with_startup_tracking(
+            name,
+            config,
+            workspace,
+            provider_token,
+            http_options,
+            owned_stdio,
+            None,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn connect_with_startup_tracking(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &Path,
+        provider_token: Option<TokenResolver>,
+        http_options: Option<HttpOptionsWithProxyHosts>,
+        owned_stdio: Option<&Children>,
+        initialized: Option<tokio::sync::oneshot::Sender<McpStartupConnection>>,
     ) -> Result<Self> {
         if name.is_empty()
             || !name
@@ -946,6 +987,11 @@ impl McpExtension {
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
+        if config.command.is_none()
+            && let Some(initialized) = initialized
+        {
+            let _ = initialized.send(McpStartupConnection(connection.clone()));
+        }
         Self::discover(connection, config.exposure.clone()).await
     }
 
@@ -1290,13 +1336,7 @@ impl McpExtension {
 
     pub async fn close(&self) {
         self.retire();
-        let _ = self
-            .connection
-            .service
-            .lock()
-            .await
-            .close_with_timeout(Duration::from_secs(5))
-            .await;
+        self.connection.close_transport().await;
     }
     pub fn tool_count(&self) -> usize {
         self.tools.len()

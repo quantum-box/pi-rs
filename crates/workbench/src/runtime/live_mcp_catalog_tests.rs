@@ -8,6 +8,15 @@ use tokio::net::{TcpListener, TcpStream};
 struct FixtureChanges {
     hide_old: AtomicBool,
     ineligible: AtomicBool,
+    exclusive_session: Option<ExclusiveSession>,
+}
+
+#[derive(Default)]
+struct ExclusiveSession {
+    deleting: CancellationToken,
+    release_delete: CancellationToken,
+    deleted: AtomicBool,
+    reinitializing: CancellationToken,
 }
 
 async fn reply_to_mcp(
@@ -20,27 +29,68 @@ async fn reply_to_mcp(
     if socket.read_line(&mut line).await? == 0 {
         return Ok(());
     }
-    let path = line
-        .split_ascii_whitespace()
-        .nth(1)
-        .unwrap_or_default()
-        .to_owned();
+    let mut request_line = line.split_ascii_whitespace();
+    let method = request_line.next().unwrap_or_default().to_owned();
+    let path = request_line.next().unwrap_or_default().to_owned();
     let mut length = 0;
+    let mut session_id = String::new();
     loop {
         line.clear();
         if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
             break;
         }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = value.trim().parse().unwrap();
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            } else if name.eq_ignore_ascii_case("mcp-session-id") {
+                session_id = value.trim().to_owned();
+            }
+        }
+    }
+    if let Some(session) = &changes.exclusive_session {
+        if method == "DELETE" {
+            if session_id == "fixture-old" {
+                session.deleting.cancel();
+                session.release_delete.cancelled().await;
+                session.deleted.store(true, Ordering::SeqCst);
+            } else {
+                assert_eq!(session_id, "fixture-new");
+            }
+            return socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+        if method == "GET" {
+            return socket
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
         }
     }
     let mut bytes = vec![0; length];
     socket.read_exact(&mut bytes).await?;
     let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut session_header = "";
     let result = match request["method"].as_str() {
         Some("initialize") => {
-            initialized.lock().unwrap().push(path.clone());
+            let replacing = {
+                let mut initialized = initialized.lock().unwrap();
+                let replacing = !initialized.is_empty();
+                initialized.push(path.clone());
+                replacing
+            };
+            if let Some(session) = &changes.exclusive_session {
+                if replacing {
+                    session.reinitializing.cancel();
+                    if !session.deleted.load(Ordering::SeqCst) {
+                        return socket
+                            .write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    session_header = "Mcp-Session-Id: fixture-new\r\n";
+                } else {
+                    session_header = "Mcp-Session-Id: fixture-old\r\n";
+                }
+            }
             let capabilities = if path == "/image-resource" || path.starts_with("/link-") {
                 json!({"tools":{},"resources":{}})
             } else {
@@ -125,7 +175,7 @@ async fn reply_to_mcp(
         None => ("202 Accepted", String::new()),
     };
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{session_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
     socket.write_all(response.as_bytes()).await
@@ -254,6 +304,106 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         catalog.close().await;
     };
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_waits_for_session_close_before_reregistering() {
+    for allow_background in [true, false] {
+        check_reregister_waits_for_close(allow_background).await;
+    }
+}
+
+async fn check_reregister_waits_for_close(allow_background: bool) {
+    struct Owner;
+    impl pi_rs::Extension for Owner {
+        fn id(&self) -> &str {
+            "fixture-owner"
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/exclusive", listener.local_addr().unwrap());
+    let initialized = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let changes = Arc::new(FixtureChanges {
+        exclusive_session: Some(ExclusiveSession::default()),
+        ..Default::default()
+    });
+    let peer = serve_mcp_fixture(listener, initialized.clone(), changes.clone());
+    let session = changes.exclusive_session.as_ref().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let register = |registry: &mut Registry, timeout: u64| {
+        registry
+            .register_mcp_server(
+                "fixture-owner",
+                pi_rs::McpServerDeclaration {
+                    name: "sample".into(),
+                    config: json!({
+                        "url":url,"oauth":false,"exposure":"direct","timeout":timeout
+                    }),
+                },
+            )
+            .unwrap();
+    };
+
+    use pi_rs::RegistryRefresher as _;
+    let scenario = async {
+        let mut registry = Registry::default();
+        registry.register(Arc::new(Owner)).unwrap();
+        register(&mut registry, 3);
+        registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        if allow_background {
+            catalog.next_startup().await;
+            registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        }
+        assert!(registry.has_tool("mcp__sample__exclusive"));
+        let old = catalog.servers()[0].clone();
+
+        register(&mut registry, 4);
+        let (update, ()) = tokio::join!(catalog.refresh(&registry), async {
+            session.deleting.cancelled().await;
+            assert!(old.is_retired());
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(250),
+                    session.reinitializing.cancelled(),
+                )
+                .await
+                .is_err(),
+                "replacement initialized while the old DELETE response was held"
+            );
+            session.release_delete.cancel();
+        });
+        registry = update.unwrap().unwrap().registry;
+        if allow_background {
+            assert!(!registry.has_tool("mcp__sample__exclusive"));
+            catalog.next_startup().await;
+            registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        }
+        assert!(registry.has_tool("mcp__sample__exclusive"));
+        assert!(!old.shares_connection(&catalog.servers()[0]));
+        assert_eq!(*initialized.lock().unwrap(), ["/exclusive", "/exclusive"]);
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
     peer.abort();
     result.unwrap();
 }
@@ -573,7 +723,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
             refresh: tokio::sync::Mutex::new(()),
             closing: Default::default(),
         });
-        let first = BackgroundDiscovery::spawn(config.clone(), false, async {
+        let first = BackgroundDiscovery::spawn(config.clone(), false, |_| async {
             Err(Error::Config("fixture connection failure".into()))
         });
         let first_ready = first.readiness();
@@ -583,7 +733,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
             startups.pending.insert("retrying".into(), first);
             startups.pending.insert(
                 "initial".into(),
-                BackgroundDiscovery::spawn(config.clone(), false, async move {
+                BackgroundDiscovery::spawn(config.clone(), false, |_| async move {
                     initial_gate.await.unwrap();
                     Err(sign_in_required())
                 }),
@@ -598,7 +748,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
         }
 
         catalog.stop_startup("retrying");
-        let retry = BackgroundDiscovery::spawn(config.clone(), true, async move {
+        let retry = BackgroundDiscovery::spawn(config.clone(), true, |_| async move {
             Err(sign_in_required())
         });
         let retry_ready = retry.readiness();
@@ -1094,7 +1244,7 @@ async fn check_shortened_resource_projection(allow_background: bool) {
         };
         let mut registry = Registry::default();
         if allow_background {
-            let attempt = mcp_config::BackgroundDiscovery::spawn(config, false, connect);
+            let attempt = mcp_config::BackgroundDiscovery::spawn(config, false, |_| connect);
             let ready = attempt.readiness();
             catalog
                 .startups

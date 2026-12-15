@@ -972,6 +972,147 @@ def check_startup_auth_notice(cli):
                     worker.reader.join()
 
 
+def check_enable_while_closing_discovery(cli):
+    listing_started = threading.Event()
+    listing_closed = threading.Event()
+    deleting = threading.Event()
+    release_delete = threading.Event()
+    deleted = threading.Event()
+    premature_initialize = threading.Event()
+    initialize_count = 0
+
+    class Mcp(http.server.BaseHTTPRequestHandler):
+        def reply(self, status, result=None, session=None):
+            body = json.dumps(result).encode() if result is not None else b""
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if session is not None:
+                self.send_header("Mcp-Session-Id", session)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.reply(405)
+
+        def do_DELETE(self):
+            session = self.headers.get("Mcp-Session-Id")
+            assert session in ("fixture-1", "fixture-2"), session
+            if session == "fixture-1":
+                assert listing_closed.wait(2), "the initial tools/list request was still open"
+                deleting.set()
+                assert release_delete.wait(4), "session cleanup response was never released"
+                deleted.set()
+            self.reply(204)
+
+        def do_POST(self):
+            nonlocal initialize_count
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request["method"]
+            session = self.headers.get("Mcp-Session-Id")
+            if method == "initialize":
+                if initialize_count and not deleted.is_set():
+                    premature_initialize.set()
+                    self.reply(409)
+                    return
+                initialize_count += 1
+                session = f"fixture-{initialize_count}"
+                result = {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }
+                self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result}, session)
+            elif method == "tools/list":
+                if session == "fixture-1":
+                    # Withhold the first listing until the client closes the POST.
+                    self.connection.settimeout(15)
+                    listing_started.set()
+                    try:
+                        if self.connection.recv(1) == b"":
+                            listing_closed.set()
+                    except ConnectionResetError:
+                        listing_closed.set()
+                    except TimeoutError:
+                        pass
+                    return
+                assert session == "fixture-2", session
+                result = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
+                self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result})
+            else:
+                self.reply(202)
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), Mcp,
+    ) as mcp:
+        root = Path(directory)
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture": {
+            "url": f"http://127.0.0.1:{mcp.server_port}/mcp",
+            "enabled": False, "oauth": False, "timeout": 60, "exposure": "direct",
+        }}}))
+        (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
+        thread = threading.Thread(target=mcp.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with model_fixture(root) as (endpoint, _, _, _, _):
+                args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
+                with subprocess.Popen(
+                    args, cwd=root, env=env, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                ) as process:
+                    worker = Worker(process)
+                    try:
+                        worker.expect("backend_ready")
+                        worker.send(type="mcp_status", inspect=True)
+                        worker.reply(worker.dialog("MCP servers"), "fixture")
+                        title = "MCP server · fixture"
+                        detail = worker.dialog(title)
+                        assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
+                        worker.reply(detail, "toggle")
+                        detail = worker.dialog(title)
+                        assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+                        assert listing_started.wait(3), "the first session did not begin tools/list"
+
+                        worker.reply(detail, "toggle")
+                        detail = worker.dialog(title)
+                        assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
+                        assert deleting.wait(3), "disabling did not start session cleanup"
+
+                        worker.reply(detail, "toggle")
+                        detail = worker.dialog(title)
+                        assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+                        assert not premature_initialize.wait(0.5), (
+                            "initialize arrived before the previous session was deleted"
+                        )
+                        assert not deleted.is_set(), "the fixture released DELETE too early"
+                        release_delete.set()
+
+                        detail = worker.dialog(title, previous=detail)
+                        screen = json.dumps(detail, ensure_ascii=False)
+                        assert "Status · connected" in screen and "Tools · 1" in screen, detail
+                        assert deleted.is_set() and not premature_initialize.is_set()
+                        assert initialize_count == 2, initialize_count
+                        worker.reply(detail, "back")
+                        worker.reply(worker.dialog("MCP servers"), None)
+                        assert worker.expect("agent_settled")["success"]
+                        process.stdin.close()
+                        assert process.wait(timeout=5) == 0
+                    finally:
+                        release_delete.set()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                        worker.reader.join()
+        finally:
+            mcp.shutdown()
+            thread.join()
+
+
 def check_stalled_catalog_recheck(cli, scenario):
     reconnect = scenario == "stalled-recheck-reconnect"
     sign_out = scenario.startswith("stalled-recheck-sign-out")
@@ -1311,6 +1452,8 @@ if __name__ == "__main__":
             check(cli, "search")
             check(cli, "search", "deferred")
             check(cli, "failed")
+        elif scenario == "enable-while-closing-discovery":
+            check_enable_while_closing_discovery(cli)
         elif scenario.startswith("manager-enable-"):
             check_manager_enable(cli, scenario)
         elif scenario == "disable" or scenario.startswith("manager-"):

@@ -7177,8 +7177,9 @@ order. An executable negotiates this access through
 `mcp_registry_host_calls` and the duplex capability advertisement. SDK forks
 have their own snapshot of the active MCP registrations.
 Workbench reconciles these declarations at its next catalog refresh, before
-preparing the next model request. It reconnects changed definitions and
-retires the connections and tools for removed ones. A model reply keeps
+preparing the next model request. Workbench waits for the previous connection's
+cleanup before starting a replacement for a changed definition. It
+retires the connections and tools for removed declarations. A model reply keeps
 the tool identities advertised to its request. A retired endpoint cannot
 receive a queued call, and its replacement appears on the next request.
 MCP inspection shows

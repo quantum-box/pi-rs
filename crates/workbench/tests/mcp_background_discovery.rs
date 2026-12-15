@@ -102,6 +102,11 @@ fn mcp_reconnect_waits_for_the_previous_http_session_to_close() {
 }
 
 #[test]
+fn mcp_reenable_waits_for_the_http_session_stalled_in_tool_discovery_to_close() {
+    run_fixture("enable-while-closing-discovery");
+}
+
+#[test]
 fn mcp_sign_out_closes_the_session_before_removing_credentials() {
     run_fixture("stalled-recheck-sign-out");
 }
