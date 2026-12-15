@@ -608,7 +608,6 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
 pub struct McpStartupConnection {
     cancel: pi_rs::CancellationToken,
     initializing_http: AtomicBool,
-    awaiting_initialized: Arc<AtomicBool>,
     connection: Mutex<Option<Arc<Connection>>>,
 }
 
@@ -617,13 +616,8 @@ impl McpStartupConnection {
         Self {
             cancel,
             initializing_http: AtomicBool::new(false),
-            awaiting_initialized: Arc::default(),
             connection: Mutex::new(None),
         }
-    }
-
-    pub fn awaiting_initialized(&self) -> bool {
-        self.awaiting_initialized.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -921,13 +915,8 @@ impl McpExtension {
             let client = client
                 .build()
                 .map_err(|error| Error::Config(error.to_string()))?;
-            let awaiting_initialized = startup
-                .as_ref()
-                .map(|startup| startup.awaiting_initialized.clone())
-                .unwrap_or_default();
             let mut close_startup = None;
             let initialize = async {
-                let awaiting_initialized = &awaiting_initialized;
                 let close_startup = &mut close_startup;
                 let transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .custom_headers(headers);
@@ -959,7 +948,6 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
-                        Some(awaiting_initialized),
                         close_startup,
                     )
                     .await
@@ -975,7 +963,6 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
-                        Some(awaiting_initialized),
                         close_startup,
                     )
                     .await
@@ -986,7 +973,6 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
-                        Some(awaiting_initialized),
                         close_startup,
                     )
                     .await
@@ -1030,17 +1016,12 @@ impl McpExtension {
                 let mut initialize = std::pin::pin!(initialize);
                 tokio::select! {
                     biased;
-                    _ = cancel => {
-                        if awaiting_initialized.load(Ordering::Relaxed) {
-                            // Keep the existing deadline for an in-flight notification.
-                            Some(initialize.await)
-                        } else {
-                            None
-                        }
-                    }
+                    _ = cancel => None,
                     result = &mut initialize => Some(result),
                 }
             };
+            // Abort the pending HTTP exchange and wait for the tracked session's
+            // DELETE within the transport close budget, even on cancellation.
             if let Some(close) = close_startup {
                 close.await;
             }
@@ -1824,7 +1805,6 @@ async fn start_http_service<C: StreamableHttpClient + Sync>(
     config: StreamableHttpClientTransportConfig,
     protocol: Protocol,
     status: &AtomicU16,
-    awaiting_initialized: Option<&Arc<AtomicBool>>,
     close_startup: &mut Option<HttpStartupClose>,
 ) -> std::result::Result<McpService, ClientInitializeError> {
     let transport = || http_transport(&native, client.clone(), config.clone());
@@ -1841,8 +1821,7 @@ async fn start_http_service<C: StreamableHttpClient + Sync>(
                 http_transport(&native, tracked.clone(), config.clone()),
                 Arc::new(Mutex::default()),
                 observation.clone(),
-            )
-            .track_initialized(awaiting_initialized.cloned());
+            );
             match native
                 .clone()
                 .serve_with_lifecycle(first, protocol.lifecycle())
