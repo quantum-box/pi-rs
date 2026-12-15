@@ -8251,7 +8251,8 @@ fn nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes() {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let report = root.path().join("report.txt");
         std::fs::write(&report, "").unwrap();
-        std::fs::write(root.path().join("report-path"), report.to_str().unwrap()).unwrap();
+        // The delegate searches for `rep*`. Keep its path metadata out of the results.
+        std::fs::write(root.path().join("target-path"), report.to_str().unwrap()).unwrap();
         let journal = root.path().join("session.jsonl");
         let (mut master, _process) = start_ui_extension_script(
             root.path(),
@@ -8260,7 +8261,7 @@ fn nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes() {
 import json, sys
 from pathlib import Path
 
-report = Path("report-path").read_text()
+report = Path("target-path").read_text()
 request = json.loads(sys.stdin.readline())
 if "--pi-rs-extension-v1" in sys.argv:
     kind = request["type"]
