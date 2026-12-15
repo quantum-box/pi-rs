@@ -7683,9 +7683,12 @@ own scoped credentials. Live Copilot classifier requests were not verified.
 Native
 `models.json` also accepts configured entries with `type: "classifier"` or
 `type: "image"` for supported endpoints.
-Cloudflare Workers AI System One classifiers include Pi's five pinned catalog
-entries and support the `/run` request and response envelopes. The official
-endpoint uses an explicit account ID from stored credential metadata or
+Cloudflare Workers AI System One includes six bundled classifiers and supports
+the `/run` request and response envelopes. Clef 2 (`@cf/cloudflare/clef-2`)
+accepts up to 32 PNG, JPEG, or WebP images per request. The other bundled Clef
+models accept up to four. System One checks `inputLimits.images.maxPerRequest`
+before sending the request.
+The official endpoint uses an explicit account ID from stored credential metadata or
 `CLOUDFLARE_ACCOUNT_ID`; Pi does not discover accounts over the network.
 Endpoint-scoped credentials supply a stored account only when it reconstructs
 their exact official classifier endpoint.

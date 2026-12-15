@@ -4376,7 +4376,7 @@ mod tests {
             .iter()
             .filter(|entry| entry.provider == "cloudflare-workers-ai")
             .collect();
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 6);
         let entry = entries
             .iter()
             .find(|entry| entry.model.id == "typesafe/jev")
@@ -4578,7 +4578,7 @@ mod tests {
                 &keys,
             )
             .await;
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 6);
         let scoped = Keys::parse(
             &json!({"cloudflare-workers-ai":{"type":"api_key","key":"fixture-key","endpoint":"https://api.cloudflare.com/client/v4/accounts/account123/ai/run","env":{"CLOUDFLARE_ACCOUNT_ID":"account123"}}}),
         );
@@ -4593,7 +4593,7 @@ mod tests {
                 )
                 .await
                 .len(),
-            5
+            6
         );
         assert!(
             entries
@@ -4601,6 +4601,59 @@ mod tests {
                 .any(|entry| entry["id"] == "typesafe/jev" && entry["contextWindow"] == 32000)
         );
         assert!(entries.iter().any(|entry| entry["id"] == "@cf/cloudflare/clef" && entry["cost"]["input"] == 0.24));
+        let clef_2 = entries
+            .iter()
+            .find(|entry| entry["id"] == "@cf/cloudflare/clef-2")
+            .unwrap();
+        assert_eq!(clef_2["cost"]["input"], 0.24);
+        assert_eq!(clef_2["contextWindow"], 65_536);
+    }
+
+    #[test]
+    fn builtin_workers_ai_clef_enforces_per_model_image_limits() {
+        let catalogue = Catalogue::parse(&Map::new()).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let mut context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+        });
+        for (id, limit) in [
+            ("@cf/cloudflare/clef-2", 32_usize),
+            ("@cf/cloudflare/clef", 4),
+            ("@cf/cloudflare/clef-flash", 4),
+            ("@cf/cloudflare/clef-omni", 4),
+        ] {
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == "cloudflare-workers-ai" && entry.model.id == id)
+                .unwrap();
+            assert_eq!(
+                entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+                json!(limit)
+            );
+            context["images"] = json!(vec![image.clone(); limit]);
+            let (body, opt_in) = classifier_payload(entry, &context).unwrap();
+            assert_eq!(body["model"], id);
+            assert_eq!(body["input"]["state"], context["state"]);
+            assert_eq!(
+                body["input"]["images"],
+                json!(vec!["data:image/png;base64,cG5n"; limit])
+            );
+            assert!(body["input"].get("assets").is_none());
+            assert!(!opt_in);
+
+            context["images"] = json!(vec![image.clone(); limit + 1]);
+            let error = classifier_payload(entry, &context).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "{id} accepts at most {limit} images, got {}",
+                    limit + 1
+                )),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

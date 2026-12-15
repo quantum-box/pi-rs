@@ -141,6 +141,20 @@ pub(super) fn classifier_context(context: &Value) -> Result<(&Value, &Map<String
 
 pub(super) fn classifier_payload(entry: &Entry, context: &Value) -> Result<(Value, bool)> {
     let (state, questions) = classifier_context(context)?;
+    if let Some(images) = context["images"].as_array()
+        && let Some(max_images) = entry
+            .model
+            .input_limits
+            .as_ref()
+            .and_then(|limits| limits["images"]["maxPerRequest"].as_u64())
+        && images.len() as u64 > max_images
+    {
+        return Err(Error::Config(format!(
+            "classifier model {} accepts at most {max_images} images, got {}",
+            entry.model.id,
+            images.len()
+        )));
+    }
     let mut wire = questions.clone();
     for question in wire.values_mut() {
         if question["type"] == "bool" {
@@ -195,9 +209,9 @@ pub(super) fn classifier_payload(entry: &Entry, context: &Value) -> Result<(Valu
             body["state"] = json!(values);
         }
         ImageInput::Images => {
-            if images.len() > 4 || images.iter().any(|image| image.mime_type == "image/gif") {
+            if images.iter().any(|image| image.mime_type == "image/gif") {
                 return Err(Error::Config(
-                    "classifier accepts up to four PNG, JPEG or WebP images".into(),
+                    "classifier images require PNG, JPEG or WebP".into(),
                 ));
             }
             body["images"] = json!(images.iter().map(image_url).collect::<Vec<_>>());

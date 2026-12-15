@@ -3729,6 +3729,31 @@
     "models": [
       {
         "type": "classifier",
+        "id": "@cf/cloudflare/clef-2",
+        "name": "Clef 2",
+        "api": "cloudflare-workers-ai-system-one",
+        "input": [
+          "text",
+          "image"
+        ],
+        "cost": {
+          "input": 0.24,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0
+        },
+        "contextWindow": 65536,
+        "inputLimits": {
+          "images": {
+            "maxPerRequest": 32
+          }
+        },
+        "compat": {
+          "imageInput": "images"
+        }
+      },
+      {
+        "type": "classifier",
         "id": "@cf/cloudflare/clef",
         "name": "Clef",
         "api": "cloudflare-workers-ai-system-one",
@@ -3743,6 +3768,11 @@
           "cacheWrite": 0
         },
         "contextWindow": 65536,
+        "inputLimits": {
+          "images": {
+            "maxPerRequest": 4
+          }
+        },
         "compat": {
           "imageInput": "images"
         }
@@ -3763,6 +3793,11 @@
           "cacheWrite": 0
         },
         "contextWindow": 24576,
+        "inputLimits": {
+          "images": {
+            "maxPerRequest": 4
+          }
+        },
         "compat": {
           "imageInput": "images"
         }
@@ -3783,6 +3818,11 @@
           "cacheWrite": 0
         },
         "contextWindow": 64000,
+        "inputLimits": {
+          "images": {
+            "maxPerRequest": 4
+          }
+        },
         "compat": {
           "imageInput": "images"
         }
