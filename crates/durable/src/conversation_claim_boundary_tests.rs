@@ -241,8 +241,17 @@ impl Model for ModelStub {
 }
 #[tokio::test]
 async fn namespaced_generic_child_result_survives_conversation_reopen() {
+    exercise_generic_child_result_after_reopen(false).await;
+}
+
+#[tokio::test]
+async fn code_mode_replays_generic_child_result_before_resuming_pending_call() {
+    exercise_generic_child_result_after_reopen(true).await;
+}
+
+async fn exercise_generic_child_result_after_reopen(round_dispatch: bool) {
     use crate::{
-        async_task_tool::{NamespacedChild, NamespacedChildRequest},
+        async_task_tool::{NamespacedChild, NamespacedChildRequest, checkpointable_tool},
         task::{Checkpoint, Task, TaskOwner, WaitFor},
         task_scheduler::{Handler, Step},
         task_store::{Signal, TaskStore},
@@ -263,6 +272,72 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
 
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             unreachable!("the parent uses the Durable entry point")
+        }
+
+        async fn invoke_with_host(
+            &self,
+            _: Value,
+            _: ToolContext,
+            _: Option<&pi_rs_core::ExtensionState>,
+            host: Arc<dyn pi_rs_core::ToolHost>,
+        ) -> Outcome {
+            use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart};
+            host.code_mode_start(CodeModeStart {
+                fingerprint: "generic-child-result".into(),
+                started_at_millis: crate::runtime::wall_time_millis(),
+                random_seed: 1,
+                timeout_millis: None,
+                max_output_tokens: 100,
+                tools: host.tools(),
+                namespaces: vec![],
+                output_schemas: Default::default(),
+                store: json!({}),
+            })
+            .await
+            .unwrap();
+            for (delivered, park) in [(0, false), (1, true)] {
+                let mut calls = vec![CodeModeCall {
+                    name: "files__lookup".into(),
+                    arguments: json!({"park":park}),
+                }];
+                loop {
+                    match host
+                        .advance_code_mode(CodeModeRound {
+                            delivered,
+                            calls: std::mem::take(&mut calls),
+                            finished: false,
+                        })
+                        .await
+                    {
+                        Ok(CodeModeNext::Deliver { id, reply, .. }) => {
+                            assert_eq!(id as usize, delivered + 1);
+                            assert_eq!(
+                                reply.outcome,
+                                Outcome::Succeeded(r#"{"matches":2}"#.into())
+                            );
+                            break;
+                        }
+                        Ok(CodeModeNext::Parked) => return Outcome::Skipped("parked".into()),
+                        Ok(CodeModeNext::Running) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await
+                        }
+                        Ok(CodeModeNext::Finished) => {
+                            panic!("finished without both generic results")
+                        }
+                        Err(error) => return Outcome::Failed(error),
+                    }
+                }
+            }
+            assert!(matches!(
+                host.advance_code_mode(CodeModeRound {
+                    delivered: 2,
+                    calls: vec![],
+                    finished: true
+                })
+                .await,
+                Ok(CodeModeNext::Finished)
+            ));
+            Outcome::Succeeded(r#"{"matches":2}"#.into())
         }
     }
 
@@ -289,7 +364,7 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
                     namespace: "files".into(),
                     name: "files__lookup".into(),
                     key: "lookup".into(),
-                    input: json!({}),
+                    input: json!({"park":true}),
                     until_millis: None,
                 })
                 .await?
@@ -306,18 +381,20 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
     let handler: Arc<dyn Handler> = Arc::new(|task: &Task| {
-        Ok(if task.checkpoint().phase == "initial" {
-            Step::Wait {
-                checkpoint: Checkpoint {
-                    phase: "lookup".into(),
-                    data: Value::Null,
-                },
-                condition: WaitFor::Signal("finish".into()),
-                children: vec![],
-            }
-        } else {
-            Step::Succeed(json!({"matches":2}))
-        })
+        Ok(
+            if task.checkpoint().phase == "initial" && task.input()["park"] == true {
+                Step::Wait {
+                    checkpoint: Checkpoint {
+                        phase: "lookup".into(),
+                        data: Value::Null,
+                    },
+                    condition: WaitFor::Signal("finish".into()),
+                    children: vec![],
+                }
+            } else {
+                Step::Succeed(json!({"matches":2}))
+            },
+        )
     });
     let mut registry = Registry::default();
     assert!(registry.register_shared("files-lookup", true, handler.clone()));
@@ -332,18 +409,30 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
         1,
         handler,
     ));
+    let parent: Arc<dyn DurableAsyncTool> = if round_dispatch {
+        checkpointable_tool(Arc::new(Parent), Duration::from_secs(60))
+    } else {
+        Arc::new(Parent)
+    };
+    let children = if round_dispatch {
+        vec![leaf.clone()]
+    } else {
+        vec![]
+    };
     let root = register_conversation_replay_safe_durable_tool(
         &mut registry,
-        Arc::new(Parent),
-        "namespace-root",
+        parent,
+        "generic-root",
         1,
-        vec![],
+        children,
         ReplaySafeAuthorization::host_attests_replay_safe(),
     )
     .unwrap();
-    registry
-        .set_child_namespace(&root, "files", false, vec![leaf])
-        .unwrap();
+    if !round_dispatch {
+        registry
+            .set_child_namespace(&root, "files", false, vec![leaf])
+            .unwrap();
+    }
     let options = Options {
         model: Arc::new(ModelStub {
             arguments: "{}".into(),
@@ -369,7 +458,10 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
         loop {
             let rows = tasks.list().unwrap();
             if let Some((parent, child)) = rows.iter().find_map(|row| {
-                let TaskState::Waiting(WaitFor::TasksAny(ids)) = row.task.state() else {
+                let TaskState::Waiting(
+                    WaitFor::TasksAny(ids) | WaitFor::TasksAnyUntil { children: ids, .. },
+                ) = row.task.state()
+                else {
                     return None;
                 };
                 let [child] = ids.as_slice() else {
@@ -392,9 +484,11 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
     assert!(driver.shutdown_with_pending().unwrap().failure().is_none());
     scheduler.shutdown().await.unwrap();
 
-    registry
-        .set_child_namespace(&root, "files", false, vec![])
-        .unwrap();
+    if !round_dispatch {
+        registry
+            .set_child_namespace(&root, "files", false, vec![])
+            .unwrap();
+    }
     let scheduler = Scheduler::open(&path, options).unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
     driver
@@ -441,6 +535,22 @@ impl Tool for AsyncTool {
             parameters: json!({"type":"object"}),
         }
     }
+    async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
+        if self.name == "leaf" && self.child.is_some() {
+            arguments["path"] = json!("parked/normalized");
+        }
+        Ok(arguments)
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        Ok(arguments["path"]
+            .as_str()
+            .map(|path| serde_json::Map::from_iter([("path".into(), json!(path))])))
+    }
+
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         panic!("ordinary invoke")
     }
@@ -542,12 +652,13 @@ impl DurableAsyncTool for AsyncTool {
         }
     }
 }
-struct MutableSpecTool {
+struct ClaimFixtureTool {
     inner: AsyncTool,
     changed: Arc<std::sync::atomic::AtomicBool>,
+    drop_subject: bool,
 }
 #[async_trait]
-impl Tool for MutableSpecTool {
+impl Tool for ClaimFixtureTool {
     fn spec(&self) -> ToolSpec {
         let mut spec = self.inner.spec();
         if self.changed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -555,12 +666,27 @@ impl Tool for MutableSpecTool {
         }
         spec
     }
+    async fn prepare_arguments(&self, arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
+        self.inner.prepare_arguments(arguments).await
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if self.drop_subject {
+            assert_eq!(arguments["path"], "parked/normalized");
+            return Err("parked subject unavailable".into());
+        }
+        self.inner.nested_call_subject(arguments)
+    }
+
     async fn invoke(&self, args: Value, context: ToolContext) -> Outcome {
         self.inner.invoke(args, context).await
     }
 }
 #[async_trait]
-impl DurableAsyncTool for MutableSpecTool {
+impl DurableAsyncTool for ClaimFixtureTool {
     async fn execute_durable(
         &self,
         args: Value,
@@ -983,14 +1109,19 @@ async fn exercise_conversation_park_claim_with_late_publication(
         gate: if multilevel { None } else { Some(gate.clone()) },
         early: false,
     };
-    let leaf_tool: Arc<dyn DurableAsyncTool> = if case == "nested_claim_actual_busy_spec" {
-        Arc::new(MutableSpecTool {
-            inner: leaf_base,
-            changed: leaf_spec_changed.clone(),
-        })
-    } else {
-        Arc::new(leaf_base)
-    };
+    let drop_parked_subject = (case == "nested_claim_actual_selected" && late_publication)
+        || (case == "nested_claim_actual_selected_kill_parent"
+            && std::env::var_os("PI_TEST_NESTED_CANCEL_SUBJECT_WARNING").is_some());
+    let leaf_tool: Arc<dyn DurableAsyncTool> =
+        if case == "nested_claim_actual_busy_spec" || drop_parked_subject {
+            Arc::new(ClaimFixtureTool {
+                inner: leaf_base,
+                changed: leaf_spec_changed.clone(),
+                drop_subject: drop_parked_subject,
+            })
+        } else {
+            Arc::new(leaf_base)
+        };
     let leaf_identity_tool: Arc<dyn Tool> = leaf_tool.clone();
     let leaf_identity = if case.starts_with("nested_claim_") {
         Some(
@@ -1681,6 +1812,32 @@ async fn exercise_conversation_park_claim_with_late_publication(
                 );
             }
             if case == "nested_claim_actual_selected" {
+                let child = tasks.load(child_id).unwrap().unwrap();
+                let (receipt, checks) =
+                    crate::task_scheduler::parked_terminal_receipt_checks(&store, &child).unwrap();
+                let expected = if drop_parked_subject {
+                    Err("parked subject unavailable".to_owned())
+                } else {
+                    Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("parked/normalized"),
+                    )]))
+                };
+                assert_eq!(receipt.nested_subject.as_ref(), Some(&expected));
+                assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
+                store.commit(&checks, &[]).unwrap();
+                let reports = scheduler.extension_reports().unwrap();
+                if drop_parked_subject {
+                    let [report] = reports.as_slice() else {
+                        panic!("expected one parked cancellation report: {reports:?}");
+                    };
+                    assert_eq!(report.operation_id, child_id);
+                    assert_eq!(report.phase, "subject_dropped");
+                    assert_eq!(report.reports[0].extension, "leaf");
+                    assert_eq!(report.reports[0].error, "parked subject unavailable");
+                } else {
+                    assert!(reports.is_empty());
+                }
                 scheduler.schedule(conversation);
                 let result = scheduler.wait(conversation).await;
                 if late_publication {
@@ -7714,6 +7871,7 @@ async fn nested_child_receipt_survives_kill_and_reopen() {
         "snapshot",
         "unhooked",
         "unhooked_late",
+        "unhooked_warning",
     ] {
         exercise_nested_parent_receipt_recovery(mode, true).await;
     }
@@ -7722,6 +7880,16 @@ async fn nested_child_receipt_survives_kill_and_reopen() {
 #[cfg(unix)]
 async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     let unhooked = mode.starts_with("unhooked");
+    let subject_warning = mode == "unhooked_warning";
+    let clean_receipt = matches!(mode, "good" | "unhooked" | "busy" | "unhooked_warning");
+    let expected_subject = if subject_warning {
+        Err("parked subject unavailable".to_owned())
+    } else {
+        Ok(serde_json::Map::from_iter([(
+            "path".into(),
+            json!("parked/normalized"),
+        )]))
+    };
     let late = mode == "late" || mode == "unhooked_late";
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Cancel(Arc<AtomicUsize>);
@@ -7746,6 +7914,9 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     }
     if unhooked {
         command.env("PI_TEST_NESTED_UNHOOKED", "1");
+    }
+    if subject_warning {
+        command.env("PI_TEST_NESTED_CANCEL_SUBJECT_WARNING", "1");
     }
     let mut process = command.spawn().unwrap();
     let claim: crate::task_scheduler::ConversationCancelClaim =
@@ -7792,6 +7963,15 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
         assert_eq!(child.task.state(), &TaskState::Cancelled);
     }
     let child_id = child.task.id();
+    if child_cut {
+        let receipt_key =
+            format!("durable/replay-safe-async/{child_id}/conversation-park-cancel-receipt");
+        let entry = store.get(receipt_key.as_bytes()).unwrap().unwrap();
+        let receipt: crate::task_scheduler::ConversationCancelReceipt =
+            serde_json::from_slice(&entry.value).unwrap();
+        assert_eq!(receipt.nested_subject.as_ref(), Some(&expected_subject));
+        assert!(child.task.nested_cancel_subject().is_none());
+    }
     if mode == "replace" || mode == "snapshot" {
         let key = if mode == "replace" {
             format!("durable/replay-safe-async/{child_id}/conversation-park-cancel-receipt")
@@ -7925,12 +8105,21 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
         )
     }
     .unwrap();
-    let leaf_tool = Arc::new(AsyncTool {
+    let leaf_tool = AsyncTool {
         name: "leaf",
         child: Some("grandchild"),
         gate: None,
         early: false,
-    });
+    };
+    let leaf_tool: Arc<dyn DurableAsyncTool> = if subject_warning {
+        Arc::new(ClaimFixtureTool {
+            inner: leaf_tool,
+            changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            drop_subject: true,
+        })
+    } else {
+        Arc::new(leaf_tool)
+    };
     let leaf_identity_tool: Arc<dyn Tool> = leaf_tool.clone();
     let leaf_identity =
         crate::nested_identity::register(&leaf_identity_tool, Some("leaf-backend".into())).unwrap();
@@ -8004,7 +8193,7 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     .await
     .unwrap();
     let terminal = tasks.load(root_id).unwrap().unwrap();
-    if mode != "good" && mode != "unhooked" && mode != "busy" {
+    if !clean_receipt {
         assert!(
             matches!(terminal.task.state(), TaskState::Failed(reason) if reason.contains("reconciliation"))
         );
@@ -8016,8 +8205,41 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     }
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        usize::from(child_cut && (mode == "good" || mode == "unhooked" || mode == "busy"))
+        usize::from(child_cut && clean_receipt)
     );
+    if child_cut {
+        let child = tasks.load(child_id).unwrap().unwrap();
+        if clean_receipt {
+            let (receipt, checks) =
+                crate::task_scheduler::parked_terminal_receipt_checks(&store, &child).unwrap();
+            assert_eq!(child.task.nested_cancel_subject(), Some(&expected_subject));
+            assert_eq!(receipt.nested_subject.as_ref(), Some(&expected_subject));
+            assert_eq!(receipt.after_result.is_some(), !unhooked);
+            store.commit(&checks, &[]).unwrap();
+        } else {
+            assert!(child.task.nested_cancel_subject().is_none());
+        }
+        let reports: Vec<_> = scheduler
+            .subscribe_extension_reports()
+            .unwrap()
+            .read(0, 16)
+            .unwrap()
+            .into_iter()
+            .filter(|delivery| delivery.batch.phase == "subject_dropped")
+            .collect();
+        if subject_warning {
+            let [delivery] = reports.as_slice() else {
+                panic!("expected one warning at recovery: {reports:?}");
+            };
+            assert_eq!(delivery.batch.operation_id, child_id);
+            assert_eq!(
+                delivery.batch.reports[0].error,
+                "parked subject unavailable"
+            );
+        } else {
+            assert!(reports.is_empty());
+        }
+    }
     if !unhooked && mode == "good" {
         let conversation = match terminal.task.owner() {
             crate::task::TaskOwner::Conversation(id) => *id,
@@ -10308,6 +10530,7 @@ async fn exercise_woken_owned_graph_receipt(conflict: bool, graph_aba: u8) {
                     result: "callback returned".into(),
                     after_result: Some(after),
                     snapshot_version: Some(snapshot_version),
+                    nested_subject: None,
                 };
                 let receipt_key =
                     crate::task_scheduler::woken_conversation_receipt_key(root.task.id());
@@ -10830,6 +11053,25 @@ impl Tool for NestedWokenFixture {
             parameters: json!({"type":"object"}),
         }
     }
+    async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
+        if self.name != "root" && self.directory.join("observe-subject").exists() {
+            arguments["path"] = json!("nested/normalized");
+        }
+        Ok(arguments)
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if arguments["path"] == "nested/normalized" && self.name == "files__child" {
+            return Err("namespace subject unavailable".into());
+        }
+        Ok(arguments["path"]
+            .as_str()
+            .map(|path| serde_json::Map::from_iter([("path".into(), json!(path))])))
+    }
+
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         panic!("durable path only")
     }
@@ -10905,6 +11147,20 @@ impl DurableAsyncTool for NestedWokenFixture {
                     }
                     std::fs::write(self.directory.join("read-twice-ok"), b"yes")
                         .map_err(|e| e.to_string())?;
+                }
+                if self.directory.join("observe-subject").exists() {
+                    let subject = host.child_subject(&call).await?;
+                    let expected = if self.directory.join("namespace-only").exists() {
+                        Err("namespace subject unavailable".to_owned())
+                    } else {
+                        Ok(serde_json::Map::from_iter([(
+                            "path".into(),
+                            json!("nested/normalized"),
+                        )]))
+                    };
+                    if subject != Some(expected) {
+                        return Err(format!("unexpected recovered subject: {subject:?}"));
+                    }
                 }
                 let temporary = self.directory.join("observed-child.tmp");
                 std::fs::write(&temporary, format!("{result:?}")).map_err(|e| e.to_string())?;
@@ -12493,6 +12749,7 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
     }
     std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
     std::fs::write(dir.path().join("observe-child"), b"yes").unwrap();
+    std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
     std::fs::write(dir.path().join("read-child-twice"), b"yes").unwrap();
     let launch = |resume: bool| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -12547,6 +12804,14 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
                     let value: Value = serde_json::from_slice(&entry.value).unwrap();
                     assert_eq!(value["version"], 2);
                     assert!(!value["after_result"].is_null());
+                    let expected = if namespace_only {
+                        json!({"Err":"namespace subject unavailable"})
+                    } else {
+                        json!({"Ok":{"path":"nested/normalized"}})
+                    };
+                    assert_eq!(value["nested_subject"], expected);
+                    assert!(child.task.nested_cancel_subject().is_none());
+                    assert!(store.list(b"runtime/extension-report/").unwrap().is_empty());
                     break;
                 }
             }
@@ -12590,6 +12855,38 @@ async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
                 let value: Value = serde_json::from_slice(&entry.value).unwrap();
                 assert_eq!(value["version"], 2);
                 assert!(!value["after_result"].is_null());
+                let expected = if namespace_only {
+                    Err("namespace subject unavailable".to_owned())
+                } else {
+                    Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("nested/normalized"),
+                    )]))
+                };
+                assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
+                let reports = store.list(b"runtime/extension-report/").unwrap();
+                if namespace_only {
+                    let [(key, entry)] = reports.as_slice() else {
+                        panic!("expected exactly one cancellation warning: {reports:?}");
+                    };
+                    let batch: crate::runtime::ExtensionReportBatch =
+                        serde_json::from_slice(&entry.value).unwrap();
+                    assert_eq!(batch.operation_id, child.task.id());
+                    assert_eq!(batch.phase, "subject_dropped");
+                    assert_eq!(batch.reports[0].extension, "files__child");
+                    assert_eq!(batch.reports[0].error, "namespace subject unavailable");
+                    assert_eq!(
+                        store.commit_for_version(key, entry.version).unwrap(),
+                        store
+                            .commit_for_version(
+                                &crate::task_store::key(child.task.id()),
+                                child.version
+                            )
+                            .unwrap()
+                    );
+                } else {
+                    assert!(reports.is_empty());
+                }
                 let key = crate::task_scheduler::woken_conversation_terminal_key(child.task.id());
                 let terminal = store
                     .get(&key)
