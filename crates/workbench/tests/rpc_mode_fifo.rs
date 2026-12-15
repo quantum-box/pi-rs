@@ -1976,6 +1976,17 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 #[cfg(unix)]
 #[test]
 fn mode_change_does_not_delay_clear_past_queue_resume() {
+    clear_after_mode_before_queue_resume(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_state_reads_queue_before_clear_without_delaying_clear() {
+    clear_after_mode_before_queue_resume(true);
+}
+
+#[cfg(unix)]
+fn clear_after_mode_before_queue_resume(query_state: bool) {
     use pi_rs::{Event, Session};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1994,9 +2005,22 @@ fn mode_change_does_not_delay_clear_past_queue_resume() {
     }));
     wait_for_callback_file(root, "input", "follow-up-started", Duration::from_secs(20));
     rpc.send(json!({"type":"set_follow_up_mode","id":"mode","mode":"all"}));
+    if query_state {
+        rpc.send(json!({"type":"get_state","id":"state"}));
+    }
     rpc.send(json!({"type":"clear_queue","id":"clear"}));
     rpc.send(json!({"type":"abort_retry","id":"barrier"}));
-    assert_eq!(rpc.response("barrier")["success"], true);
+    loop {
+        let event = rpc.next();
+        assert!(
+            !matches!(event["id"].as_str(), Some("mode" | "state" | "clear")),
+            "{event}"
+        );
+        if event["id"] == "barrier" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
     std::fs::write(root.join("release-model"), "").unwrap();
     while rpc.next()["type"] != "agent_settled" {}
     requests.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -2037,8 +2061,8 @@ fn mode_change_does_not_delay_clear_past_queue_resume() {
     }
     drop(paused);
 
-    let (mut mode, mut late, mut clear) = (false, false, false);
-    while !(mode && late && clear) {
+    let (mut mode, mut late, mut state, mut clear) = (false, false, !query_state, false);
+    while !(mode && late && state && clear) {
         let event = rpc.next();
         assert_ne!(event["type"], "agent_start", "{event}");
         match event["id"].as_str() {
@@ -2050,13 +2074,26 @@ fn mode_change_does_not_delay_clear_past_queue_resume() {
                 assert_eq!(event["data"]["disposition"], "queued", "{event}");
                 late = true;
             }
+            Some("state") => {
+                assert!(!state && !clear, "{event}");
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["followUpMode"], "all", "{event}");
+                assert_eq!(event["data"]["pendingMessageCount"], 1, "{event}");
+                assert_eq!(event["data"]["isStreaming"], false, "{event}");
+                state = true;
+            }
             Some("clear") => {
+                assert!(state && !clear, "{event}");
                 assert_eq!(event["data"]["followUp"], json!(["follow-up"]), "{event}");
                 clear = true;
             }
             _ => {}
         }
     }
+    assert_eq!(
+        std::fs::read_to_string(root.join("follow-up-calls")).unwrap(),
+        "called\n"
+    );
 
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
     assert_eq!(rpc.response("shutdown")["success"], true);

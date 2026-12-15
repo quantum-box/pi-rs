@@ -12838,6 +12838,10 @@ pub(crate) fn queue_input(
         AgentInput::ClearQueue { reply } => {
             return reply_to_control(clear_queued_inputs(session, observer), reply);
         }
+        AgentInput::ClearQueueWithRead { read, reply } => {
+            read(session);
+            return reply_to_control(clear_queued_inputs(session, observer), reply);
+        }
         AgentInput::SetQueueMode { kind, mode, reply } => {
             let count = session.records().len();
             let result = session.set_queue_mode(kind, mode);

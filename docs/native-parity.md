@@ -881,7 +881,9 @@ the model, including when the concurrent hook finishes after the worker returns
 to idle. Clearing the inputs that scheduled a continuation cancels that
 continuation. A pending `clear_queue` applies before a later prompt can
 start a new turn, including when the preceding prompt settles while the
-clear is waiting behind an input hook or a queue mode change.
+clear is waiting behind an input hook or a queue mode change. A deferred
+`get_state` between the mode change and the clear reads the applied mode and
+the queue just before the clear, and replies before the clear response.
 Successful RPC steering and follow-up mode changes omit `data`, matching Pi.
 Native applies mode changes in order and persists their settings in the same
 order. Unlike Pi's asynchronously queued settings save, native reports a mode

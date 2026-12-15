@@ -19,7 +19,7 @@ use super::{
     ActiveModelRun, ControlState, Request, RpcPromptPreflight, RpcQueuedPrompt, RpcSelectionHooks,
     SessionSnapshot, control_response, output,
 };
-use crate::process::RpcModelRun;
+use crate::process::{RpcModelRun, RpcPhase};
 
 pub(super) struct PendingActiveInput {
     run: ActiveModelRun,
@@ -168,10 +168,40 @@ impl InputUsageBatch {
 #[derive(Default)]
 pub(super) struct ModeCoordinator(Mutex<Option<mode_coordinator::Coordinator>>);
 
+#[derive(serde::Deserialize, Default)]
+pub(super) struct ClearQueue {
+    id: Option<Value>,
+    read_before: Option<PreClearState>,
+    #[serde(skip)]
+    pub phase: Option<Arc<RpcPhase>>,
+}
+
+#[derive(serde::Deserialize)]
+struct PreClearState {
+    requests: Vec<Value>,
+    path: std::path::PathBuf,
+    state: Value,
+}
+
+impl ClearQueue {
+    fn respond(self, states: Option<Vec<Result<Value>>>, result: Result<Vec<QueuedMessage>>) {
+        if let Some(read) = self.read_before {
+            let mut states = states.into_iter().flatten();
+            for request in read.requests {
+                let state = states.next().unwrap_or_else(|| {
+                    Err(Error::Config("state read did not reach the journal owner".into()))
+                });
+                control_response("get_state", request.get("id").cloned(), state);
+            }
+        }
+        control_response("clear_queue", self.id, result.map(clear_payload));
+    }
+}
+
 enum Work {
     Request(Box<(Request, Option<PendingActiveInput>)>),
     IdleClear(oneshot::Sender<oneshot::Sender<()>>),
-    ActiveClear(Option<Value>, oneshot::Sender<()>),
+    ActiveClear(ClearQueue, oneshot::Sender<()>),
 }
 
 pub(super) struct Dispatcher {
@@ -214,25 +244,25 @@ impl Dispatcher {
     pub fn submit_clear(
         &self,
         commands: &mpsc::Sender<Request>,
-        id: Option<Value>,
+        clear: ClearQueue,
         idle: bool,
     ) {
         // Reserve both slots so a rejected clear leaves neither FIFO waiting.
         let (Ok(command), Ok(work)) = (commands.try_reserve(), self.requests.try_reserve()) else {
-            reject(Request::ClearQueue { id });
+            reject(Request::ClearQueue(clear));
             return;
         };
-        let item = if idle {
+        let item = if idle && clear.read_before.is_none() {
             let (ready, wait) = oneshot::channel();
-            command.send(Request::IdleClearQueue { id, ready: wait });
+            command.send(Request::IdleClearQueue { id: clear.id, ready: wait });
             Work::IdleClear(ready)
         } else {
-            // The active run can apply the clear through its input channel.
-            // If it settles first, the journal owner must drain that channel
-            // through the clear before it starts another operation.
+            // The input lane orders the clear with earlier queue controls.
+            // Reserve the journal owner through the clear even if the run
+            // settles before those controls reach it.
             let (ready, wait) = oneshot::channel();
             command.send(Request::WaitForQueueClear { ready: wait });
-            Work::ActiveClear(id, ready)
+            Work::ActiveClear(clear, ready)
         };
         work.send((item, self.pending.clone()));
     }
@@ -252,8 +282,8 @@ impl Processor {
                         let _ = wait.await;
                     }
                 }
-                Work::ActiveClear(id, ready) => {
-                    self.clear(id);
+                Work::ActiveClear(clear, ready) => {
+                    self.clear(clear);
                     let _ = ready.send(());
                 }
             }
@@ -307,7 +337,7 @@ impl Processor {
                 Ok(None) => control_response(&command, id, Ok(json!({"disposition":"handled"}))),
                 Err(error) => control_response(&command, id, Err(error)),
             },
-            Request::ClearQueue { id } => self.clear(id),
+            Request::ClearQueue(clear) => self.clear(clear),
             Request::SetSessionName { name, id } => self.rename(name, id),
             Request::SetSessionLabel { target, label, id } => self.set_label(target, label, id),
             Request::SetQueueMode { kind, mode, id } => self.set_mode(kind, mode, id),
@@ -807,24 +837,52 @@ impl Processor {
         });
     }
 
-    fn clear(&self, id: Option<Value>) {
+    fn clear(&self, clear: ClearQueue) {
         let (reply, receiver) = oneshot::channel();
+        let (input, states) = if let Some(read) = &clear.read_before {
+            let (send, receive) = oneshot::channel();
+            let requests = read.requests.clone();
+            let path = read.path.clone();
+            let mut state = read.state.clone();
+            let phase = clear.phase.clone();
+            let read = Box::new(move |session: &Session| {
+                if let Some(phase) = phase {
+                    let busy = phase.snapshot().1 != 0;
+                    let compacting = busy && state["isCompacting"] == true;
+                    state["isCompacting"] = json!(compacting);
+                    state["isStreaming"] = json!(busy && !compacting);
+                }
+                let states = requests
+                    .iter()
+                    .map(|request| {
+                        crate::rpc::snapshot_response(request, session, &path, None, state.clone())
+                    })
+                    .collect();
+                let _ = send.send(states);
+            });
+            (AgentInput::ClearQueueWithRead { read, reply }, Some(receive))
+        } else {
+            (AgentInput::ClearQueue { reply }, None)
+        };
         let delivery = {
             // Keep clear ordered with active command batch admission.
             let _state = self.active.lock().expect("worker control");
-            self.inputs.try_send(AgentInput::ClearQueue { reply })
+            self.inputs.try_send(input)
         };
         if delivery.is_err() {
-            control_response("clear_queue", id, Err(queue_full()));
+            clear.respond(None, Err(queue_full()));
             return;
         }
         tokio::spawn(async move {
             let result = receiver
                 .await
                 .map_err(|_| channel_closed())
-                .and_then(|result| result)
-                .map(clear_payload);
-            control_response("clear_queue", id, result);
+                .and_then(|result| result);
+            let states = match states {
+                Some(states) => states.await.ok(),
+                None => None,
+            };
+            clear.respond(states, result);
         });
     }
 
@@ -982,7 +1040,7 @@ fn reject(request: Request) {
         Request::QueueInput { command, id, .. } => {
             control_response(&command, id, Err(queue_full()))
         }
-        Request::ClearQueue { id } => control_response("clear_queue", id, Err(queue_full())),
+        Request::ClearQueue(clear) => clear.respond(None, Err(queue_full())),
         Request::SetSessionName { id, .. } => {
             control_response("set_session_name", id, Err(queue_full()))
         }
@@ -1046,7 +1104,6 @@ pub(super) fn channel_closed() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process::RpcPhase;
     use tokio::sync::Notify;
 
     #[derive(Default)]
@@ -1179,11 +1236,11 @@ mod tests {
                 session: "second.jsonl".into(),
             };
             if clear_first {
-                work.submit_clear(&commands, None, true);
+                work.submit_clear(&commands, ClearQueue::default(), true);
                 assert!(commands.try_send(configure).is_ok());
             } else {
                 assert!(commands.try_send(configure).is_ok());
-                work.submit_clear(&commands, None, true);
+                work.submit_clear(&commands, ClearQueue::default(), true);
             }
             let first = requests.try_recv().unwrap();
             let second = requests.try_recv().unwrap();
@@ -1221,12 +1278,14 @@ mod tests {
         ).unwrap();
         let (_ready, resources_ready) = tokio::sync::watch::channel(true);
         let processor = Processor {
-            commands: mpsc::channel(1).0,
             inputs: mpsc::channel(1).0,
             active: Default::default(),
             snapshot: Arc::new(Mutex::new(SessionSnapshot::from_session(&session, false))),
             resources: Arc::new(Mutex::new(resources)),
             resources_ready,
+            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            rpc_commands: Arc::default(),
+            mode_coordinator: ModeCoordinator::default(),
             registry: Registry::default(),
             lifecycle_timeout: Duration::from_secs(5),
             rpc_selection_hooks: None,
@@ -1458,7 +1517,7 @@ mod tests {
 
         let (commands, mut requests) = mpsc::channel(1);
         let (work, dispatch) = Dispatcher::start(&processor, &tokio::runtime::Handle::current());
-        work.submit_clear(&commands, None, true);
+        work.submit_clear(&commands, ClearQueue::default(), true);
         let fresh = message("after clear");
         let fresh_id = fresh.input.id;
         work.submit(

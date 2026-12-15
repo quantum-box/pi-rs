@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{Cli, interactive, process::Worker, sessions};
 
+const CLEAR_STOPPED: &str = "worker stopped before processing clear_queue";
 const SHUTDOWN_INPUT_GRACE: Duration = Duration::from_secs(5);
 
 struct PreparedTransition {
@@ -269,7 +270,7 @@ pub(super) fn run(
                     continue;
                 }
                 acknowledge(&mut pending_queries, &event);
-                acknowledge_input(&mut pending_inputs, &mut event);
+                acknowledge_input(&mut pending_inputs, &mut event, eof_clear_timed_out);
                 match event["type"].as_str() {
                     Some("agent_preparing") => live_prompt = true,
                     Some("agent_settled") => live_prompt = false,
@@ -332,7 +333,7 @@ pub(super) fn run(
                         continue;
                     }
                     acknowledge(&mut pending_queries, &event);
-                    acknowledge_input(&mut pending_inputs, &mut event);
+                    acknowledge_input(&mut pending_inputs, &mut event, eof_clear_timed_out);
                     forward_event(
                         event,
                         &mut finished.busy,
@@ -386,12 +387,12 @@ pub(super) fn run(
                     )?;
                 }
                 for pending in pending_inputs.drain(..) {
-                    response(
-                        &pending.request,
-                        Err(Error::Config(
-                            "input worker exited before acknowledging the request".into(),
-                        )),
-                    )?;
+                    let message = if eof_clear_timed_out && pending.clears_after_read {
+                        CLEAR_STOPPED
+                    } else {
+                        "input worker exited before acknowledging the request"
+                    };
+                    response(&pending.request, Err(Error::Config(message.into())))?;
                 }
                 if let Some(request) = pending_compact.take() {
                     finished.busy = false;
@@ -435,6 +436,7 @@ pub(super) fn run(
             .filter(|drain| drain.contains(received));
         let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
         let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
+        let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
         let clear_pending = pending_inputs
             .iter()
             .any(|pending| pending.request["type"] == "clear_queue")
@@ -480,16 +482,32 @@ pub(super) fn run(
         {
             deferred.push_front(pending_thinking.take().expect("pending thinking").request);
         }
-        let from_deferred = draining.is_none()
+        let can_dispatch_deferred = draining.is_none()
             && transition.is_none()
             && pending_start.is_none()
             && pending_thinking.is_none()
-            && deferred.front().is_some_and(|request| {
-                !mode_blocks_dispatch(request, mode_application_pending)
-                    && (pending_modes.is_empty() || !mode_waits_for_settings(request, &worker))
-            });
+            && !clear_with_reads_pending;
+        let state_prefix = if can_dispatch_deferred && mode_application_pending {
+            deferred
+                .iter()
+                .take_while(|request| request["type"] == "get_state")
+                .count()
+        } else {
+            0
+        };
+        let deferred_clear = state_prefix > 0
+            && deferred
+                .get(state_prefix)
+                .is_some_and(|request| request["type"] == "clear_queue");
+        let from_deferred = can_dispatch_deferred
+            && (deferred_clear
+                || deferred.front().is_some_and(|request| {
+                    !mode_blocks_dispatch(request, mode_application_pending)
+                        && (pending_modes.is_empty() || !mode_waits_for_settings(request, &worker))
+                }));
         let request = if from_deferred {
-            deferred.pop_front().expect("deferred request")
+            let index = if deferred_clear { state_prefix } else { 0 };
+            deferred.remove(index).expect("deferred request")
         } else {
             let line = match receiver.recv_timeout(Duration::from_millis(20)) {
                 Ok(line) => {
@@ -609,13 +627,19 @@ pub(super) fn run(
             )?;
             continue;
         }
+        // Hand the read-only prefix and its clear to the journal owner
+        // together. An intervening mutation still keeps its FIFO position.
+        let clear_after_reads = request["type"] == "clear_queue"
+            && state_prefix > 0
+            && (deferred_clear || state_prefix == deferred.len());
         if transition.is_none()
             && active_command.is_none()
             && (startup_blocked
                 || pending_thinking.is_some()
+                || clear_with_reads_pending
                 || mode_blocks_dispatch(&request, mode_application_pending)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
-                || (!from_deferred && !deferred.is_empty()))
+                || (!from_deferred && !deferred.is_empty() && !clear_after_reads))
             && !bypasses_deferred(&request)
         {
             let shutdown = request["type"] == "shutdown";
@@ -761,21 +785,45 @@ pub(super) fn run(
         if request["type"] == "clear_queue" {
             if eof_clear_timed_out {
                 // This request was still deferred when EOF grace expired.
-                response(
-                    &request,
-                    Err(Error::Config(
-                        "worker stopped before processing clear_queue".into(),
-                    )),
-                )?;
+                response(&request, Err(Error::Config(CLEAR_STOPPED.into())))?;
                 continue;
             }
-            let pending = PendingInput::new(request);
-            match Worker::control(
-                &mut worker,
-                &args,
-                json!({"type":"clear_queue","id":pending.worker_id}),
-            ) {
-                Ok(()) => pending_inputs.push(pending),
+            let mut pending = PendingInput::new(request);
+            let mut control = json!({"type":"clear_queue","id":pending.worker_id});
+            let reads: Vec<_> = if clear_after_reads {
+                deferred
+                    .iter()
+                    .take(state_prefix)
+                    .cloned()
+                    .map(PendingInput::new)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !reads.is_empty() {
+                let requests: Vec<_> = reads
+                    .iter()
+                    .map(|read| {
+                        json!({
+                            "type":"get_state",
+                            "id":read.worker_id,
+                            "includeNative":read.request["includeNative"],
+                        })
+                    })
+                    .collect();
+                control["read_before"] = json!({
+                    "requests":requests,
+                    "path":args.session,
+                    "state":state_flags(&args, &worker)?,
+                });
+                pending.clears_after_read = true;
+            }
+            match Worker::control(&mut worker, &args, control) {
+                Ok(()) => {
+                    drop(deferred.drain(..reads.len()));
+                    pending_inputs.extend(reads);
+                    pending_inputs.push(pending);
+                }
                 Err(error) => response(&pending.request, Err(error))?,
             }
             continue;
@@ -1575,6 +1623,7 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
 struct PendingInput {
     request: Value,
     worker_id: Value,
+    clears_after_read: bool,
 }
 
 impl PendingInput {
@@ -1582,18 +1631,26 @@ impl PendingInput {
         Self {
             request,
             worker_id: json!({"_rpc_input_token": uuid::Uuid::new_v4()}),
+            clears_after_read: false,
         }
     }
 }
 
-fn acknowledge_input(pending: &mut Vec<PendingInput>, event: &mut Value) {
+fn acknowledge_input(
+    pending: &mut Vec<PendingInput>,
+    event: &mut Value,
+    eof_clear_timed_out: bool,
+) {
     if event["type"] == "response"
         && let Some(index) = pending.iter().position(|pending| {
             pending.worker_id == event["id"] && pending.request["type"] == event["command"]
         })
     {
-        let request = pending.remove(index).request;
-        if let Some(id) = request.get("id") {
+        let pending = pending.remove(index);
+        if eof_clear_timed_out && pending.clears_after_read && event["success"] == false {
+            event["error"] = json!(CLEAR_STOPPED);
+        }
+        if let Some(id) = pending.request.get("id") {
             event["id"] = id.clone();
         } else {
             event.as_object_mut().expect("worker response").remove("id");

@@ -118,6 +118,12 @@ pub enum AgentInput {
     ClearQueue {
         reply: tokio::sync::oneshot::Sender<Result<Vec<QueuedMessage>>>,
     },
+    /// Capture state at the journal owner's clear boundary.
+    #[doc(hidden)]
+    ClearQueueWithRead {
+        read: Box<dyn FnOnce(&crate::Session) + Send + Sync>,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<QueuedMessage>>>,
+    },
     SetQueueMode {
         kind: InputKind,
         mode: QueueMode,

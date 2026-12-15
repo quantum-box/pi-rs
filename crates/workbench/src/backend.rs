@@ -223,9 +223,7 @@ enum Request {
         id: Uuid,
         value: pi_rs::UiResponse,
     },
-    ClearQueue {
-        id: Option<serde_json::Value>,
-    },
+    ClearQueue(queue::ClearQueue),
     #[serde(skip)]
     IdleClearQueue {
         id: Option<serde_json::Value>,
@@ -3241,7 +3239,10 @@ fn apply_idle_inputs(
                     replies.push((reply, result));
                 }
                 input => {
-                    if matches!(&input, AgentInput::ClearQueue { .. }) {
+                    if matches!(
+                        &input,
+                        AgentInput::ClearQueue { .. } | AgentInput::ClearQueueWithRead { .. }
+                    ) {
                         resume_inputs.acknowledge_prompts();
                     }
                     let has_reply =
@@ -4266,10 +4267,24 @@ fn read_requests(
                     output(json!({"type":"extension_ui_theme_claim","id":id,"theme":theme}));
                 }
                 Request::ExtensionUiResponse { id, value } => ui.resolve(id, value),
+                Request::ClearQueue(mut clear) => {
+                    let state = active.lock().expect("worker control");
+                    let idle = state.token.is_none() && state.queued == 0;
+                    if idle || rpc_phase.is_some() {
+                        clear.phase = rpc_phase.clone();
+                        queue_requests.submit_clear(&commands, clear, idle);
+                        continue;
+                    }
+                    drop(state);
+                    if prepare_in_background || queue_requests.has_pending() {
+                        queue_requests.submit(Request::ClearQueue(clear), None);
+                    } else {
+                        runtime.block_on(processor.handle(Request::ClearQueue(clear), None));
+                    }
+                }
                 request @ (Request::Steer { .. }
                 | Request::Followup { .. }
                 | Request::QueueInput { .. }
-                | Request::ClearQueue { .. }
                 | Request::SetSessionName { .. }
                 | Request::SetSessionLabel { .. }
                 | Request::SetQueueMode { .. }) => {
@@ -4295,14 +4310,6 @@ fn read_requests(
                                     .filter(|origin| origin.operation == *prompt_operation)
                                     .cloned()
                             });
-                    }
-                    if let Request::ClearQueue { id } = &request {
-                        let state = active.lock().expect("worker control");
-                        let idle = state.token.is_none() && state.queued == 0;
-                        if idle || rpc_phase.is_some() {
-                            queue_requests.submit_clear(&commands, id.clone(), idle);
-                            continue;
-                        }
                     }
                     if prepare_in_background || queue_requests.has_pending() {
                         let active_input = processor.admit_interactive_command(&request);
