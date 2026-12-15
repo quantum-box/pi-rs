@@ -2429,6 +2429,20 @@ impl Profiles {
         })
     }
 
+    pub(super) fn relay_override_source(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> Option<&str> {
+        let alias = self.relay_model_override.as_ref()?;
+        (alias.provider == provider.id()
+            && alias.endpoint == endpoint
+            && alias.advertised == id
+            && super::model_selection::is_unconfigured_retired_builtin_model(self, provider, id))
+        .then_some(alias.saved.as_str())
+    }
+
     fn model_with_definition(
         &self,
         provider: &Provider,
@@ -2457,17 +2471,8 @@ impl Profiles {
         }
         let overrides = profile.and_then(|profile| {
             profile.overrides.get(id).or_else(|| {
-                let alias = self.relay_model_override.as_ref()?;
-                if alias.provider != provider.id()
-                    || Some(alias.endpoint.as_str()) != endpoint
-                    || alias.advertised != id
-                    || !super::model_selection::is_unconfigured_retired_builtin_model(
-                        self, provider, id,
-                    )
-                {
-                    return None;
-                }
-                profile.overrides.get(&alias.saved)
+                let saved = self.relay_override_source(provider, id, endpoint?)?;
+                profile.overrides.get(saved)
             })
         });
         let mut model = match overrides {
@@ -4580,7 +4585,7 @@ mod tests {
         assert_eq!(model.reasoning, Some(true));
         assert_eq!(model.max_tokens, Some(32_768));
 
-        let overridden = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
+        let mut overridden = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
             "baseUrl":relay,
             "modelOverrides":{"MiniMax-M2.5":{"reasoning":false,"maxTokens":8192}}
         }}})).unwrap();
@@ -4588,6 +4593,31 @@ mod tests {
         assert_eq!(model.reasoning, Some(false));
         assert_eq!(model.max_tokens, Some(8192));
         assert_eq!(model.context_window, Some(196_608));
+
+        let advertised = "minimax-m2.5";
+        overridden.relay_model_override = Some(RelayModelOverride {
+            provider: team.id().to_owned(),
+            endpoint: relay.to_owned(),
+            advertised: advertised.to_owned(),
+            saved: model_id.to_owned(),
+        });
+        assert_eq!(
+            overridden.relay_override_source(&team, advertised, relay),
+            Some(model_id)
+        );
+        assert_eq!(
+            overridden.relay_override_source(
+                &team,
+                advertised,
+                "http://127.0.0.1:5678/v1/chat/completions",
+            ),
+            None
+        );
+        let other_team = overridden.provider("qwen-token-plan-cn").unwrap();
+        assert_eq!(
+            overridden.relay_override_source(&other_team, advertised, relay),
+            None
+        );
 
         let configured = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
             "baseUrl":relay,

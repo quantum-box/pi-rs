@@ -342,12 +342,22 @@ impl Settings {
             _ => "idle",
         }
     }
-    pub fn thinking_for_model(&self, provider: &str, model: &str) -> Option<&str> {
-        self.value
-            .get("modelThinkingLevels")
-            .and_then(|levels| levels.get(format!("{provider}/{model}")))
-            .and_then(Value::as_str)
-            .or_else(|| self.thinking_without_qualified_override(model))
+    pub fn thinking_for_model(
+        &self,
+        provider: &str,
+        model: &str,
+        saved_model: Option<&str>,
+    ) -> Option<&str> {
+        let per_model = |id: &str| {
+            let levels = self.value.get("modelThinkingLevels")?;
+            levels
+                .get(format!("{provider}/{id}"))
+                .and_then(Value::as_str)
+                .or_else(|| levels.get(id).and_then(Value::as_str))
+        };
+        per_model(model)
+            .or_else(|| saved_model.and_then(per_model))
+            .or_else(|| self.string("defaultThinkingLevel"))
     }
     pub fn thinking_without_qualified_override(&self, model: &str) -> Option<&str> {
         self.value
@@ -3286,9 +3296,17 @@ mod tests {
             value: json!({"defaultThinkingLevel":"low", "modelThinkingLevels":{"ollama/a":"high", "a":"medium", "b":"max"}}),
             ..Settings::default()
         };
-        assert_eq!(settings.thinking_for_model("ollama", "a"), Some("high"));
-        assert_eq!(settings.thinking_for_model("ollama", "b"), Some("max"));
-        assert_eq!(settings.thinking_for_model("ollama", "c"), Some("low"));
+        assert_eq!(settings.thinking_for_model("ollama", "a", None), Some("high"));
+        assert_eq!(settings.thinking_for_model("ollama", "b", None), Some("max"));
+        assert_eq!(settings.thinking_for_model("ollama", "c", None), Some("low"));
+        assert_eq!(
+            settings.thinking_for_model("ollama", "c", Some("a")),
+            Some("high")
+        );
+        assert_eq!(
+            settings.thinking_for_model("ollama", "b", Some("a")),
+            Some("max")
+        );
         validate_settings(settings.value(), Path::new("settings.json")).unwrap();
     }
 

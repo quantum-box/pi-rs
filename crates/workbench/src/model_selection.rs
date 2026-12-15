@@ -336,7 +336,7 @@ impl Catalog {
     pub async fn details(
         &self,
         models: &[String],
-        profiles: &super::model_profiles::Profiles,
+        args: &Cli,
     ) -> std::collections::BTreeMap<String, pi_rs::ollama::ModelDetails> {
         let mut details = if self.probe_details
             && let Some(client) = &self.client
@@ -353,9 +353,9 @@ impl Catalog {
                 detail.images = Some(router.images);
                 detail.reasoning = Some(router.reasoning());
             }
-            if let Some(metadata) = profiles.model(&self.provider, model) {
+            if let Some(metadata) = args.model_metadata(&self.provider, model) {
                 metadata.apply(
-                    profiles.model_adapter(&self.provider, model),
+                    args.model_profiles.model_adapter(&self.provider, model),
                     details.entry(model.clone()).or_default(),
                 );
             }

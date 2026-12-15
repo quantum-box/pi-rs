@@ -1277,17 +1277,24 @@ impl Cli {
         }
     }
 
+    fn configured_model_thinking(&self) -> Option<String> {
+        let saved = self.model_profiles.relay_override_source(
+            &self.provider,
+            &self.model,
+            self.model_endpoint_for(&self.provider, Some(&self.model)),
+        );
+        self.settings
+            .thinking_for_model(self.provider.id(), &self.model, saved)
+            .map(str::to_owned)
+    }
+
     fn apply_model_thinking_defaults(&mut self) {
         self.thinking = self
             .model_scope
             .iter()
             .find(|choice| choice.provider == self.provider && choice.model == self.model)
             .and_then(|choice| choice.thinking.clone())
-            .or_else(|| {
-                self.settings
-                    .thinking_for_model(self.provider.id(), &self.model)
-                    .map(str::to_owned)
-            })
+            .or_else(|| self.configured_model_thinking())
             .or_else(|| self.thinking.clone())
             .or_else(|| thinking::ant_ling_default(self));
     }
@@ -1373,11 +1380,7 @@ impl Cli {
                 .find(|choice| choice.provider == self.provider && choice.model == self.model)
                 .and_then(|choice| choice.thinking.clone())
                 .or_else(|| (self.model == model).then_some(thinking).flatten())
-                .or_else(|| {
-                    self.settings
-                        .thinking_for_model(self.provider.id(), &self.model)
-                        .map(str::to_owned)
-                })
+                .or_else(|| self.configured_model_thinking())
                 .or_else(|| Some(self.implicit_branch_thinking()));
         }
         true
@@ -1409,11 +1412,7 @@ impl Cli {
             .iter()
             .find(|choice| choice.provider == self.provider && choice.model == self.model)
             .and_then(|choice| choice.thinking.clone())
-            .or_else(|| {
-                self.settings
-                    .thinking_for_model(self.provider.id(), &self.model)
-                    .map(str::to_owned)
-            })
+            .or_else(|| self.configured_model_thinking())
             .unwrap_or_else(|| self.implicit_branch_thinking())
     }
 
@@ -1569,6 +1568,35 @@ impl Cli {
         Some(models)
     }
 
+    fn relay_retirement_fallbacks(
+        &self,
+        provider: &Provider,
+        catalogs: &mut Vec<model_selection::Catalog>,
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        let preferred = self.relay_fallback_models(provider, false);
+        if self.cli_selection.is_none()
+            && model_selection::is_qwen_token_plan(provider)
+            && let Some(models) = &preferred
+        {
+            // Resolve the scope against the same relay that confirmed retirement.
+            // Bundled models remain available for the unscoped fallback.
+            let confirmed =
+                model_selection::Catalog::static_models(self, provider.clone(), models.clone());
+            if let Some(catalog) = catalogs
+                .iter_mut()
+                .find(|catalog| &catalog.provider == provider)
+            {
+                *catalog = confirmed;
+            } else {
+                catalogs.push(confirmed);
+            }
+        }
+        (
+            self.relay_fallback_models(provider, true),
+            preferred.filter(|models| !models.is_empty()),
+        )
+    }
+
     fn restore_branch_selection(
         &mut self,
         mut model: String,
@@ -1639,9 +1667,7 @@ impl Cli {
             }
             if !self.thinking_explicit {
                 self.thinking = Some(if self.model_explicit {
-                    self.settings
-                        .thinking_for_model(self.provider.id(), &self.model)
-                        .map(str::to_owned)
+                    self.configured_model_thinking()
                         .unwrap_or_else(|| self.implicit_branch_thinking())
                 } else {
                     self.default_branch_thinking()
@@ -1985,19 +2011,17 @@ impl Cli {
         {
             self.include_unconfirmed_qwen_default_in_scope(&provider, model, &mut catalogs);
         }
-        self.model_scope =
-            model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
-
         let missing_retired_default = !degraded
             && configured_model
                 .is_some_and(|model| self.retired_model_is_missing(&provider, model));
-        let custom_fallback = missing_retired_default
-            .then(|| self.relay_fallback_models(&provider, true))
-            .flatten();
-        let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
-            self.relay_fallback_models(&provider, false)
-                .filter(|models| !models.is_empty())
-        });
+        let (custom_fallback, preferred_fallback) = if missing_retired_default {
+            self.relay_retirement_fallbacks(&provider, &mut catalogs)
+        } else {
+            (None, None)
+        };
+        self.model_scope =
+            model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
+
         let requested_provider = &provider;
         let eligible = |provider: &Provider, model: &str| {
             provider != requested_provider
@@ -3067,13 +3091,11 @@ async fn execute(
         .collect();
     let missing_retired_default =
         retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
-    let custom_fallback = missing_retired_default
-        .then(|| args.relay_fallback_models(&args.provider, true))
-        .flatten();
-    let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
-        args.relay_fallback_models(&args.provider, false)
-            .filter(|models| !models.is_empty())
-    });
+    let (custom_fallback, preferred_fallback) = if missing_retired_default {
+        args.relay_retirement_fallbacks(&args.provider, &mut catalogs)
+    } else {
+        (None, None)
+    };
     if missing_retired_default {
         args.model.clear();
     } else if retired_default {

@@ -11733,6 +11733,14 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             None,
             preview,
         ),
+        (
+            "qwen-token-plan",
+            "MiniMax-M2.5",
+            Some("MiniMax-M2.5"),
+            &[],
+            None,
+            "MiniMax-M2.5",
+        ),
         ("qwen-token-plan", "kimi-k2.5", None, &[], None, "kimi-k2.5"),
         ("qwen-token-plan", "glm-5", None, &[], None, "glm-5"),
         (
@@ -11753,6 +11761,14 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
         ),
     ];
     let override_cases = [
+        (
+            individual,
+            preview,
+            Some("QWEN4-MAX-PREVIEW"),
+            &[][..],
+            None,
+            "QWEN4-MAX-PREVIEW",
+        ),
         (
             individual,
             preview,
@@ -11794,6 +11810,11 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
         }
         let mut settings =
             json!({"defaultProvider":provider, "defaultModel":saved, "defaultThinkingLevel":"off"});
+        let recased_preview = expected == "QWEN4-MAX-PREVIEW";
+        if recased_preview {
+            settings["defaultThinkingLevel"] = json!("low");
+            settings["modelThinkingLevels"] = json!({(format!("{provider}/{saved}")):"xhigh"});
+        }
         if !scope.is_empty() {
             settings["enabledModels"] = json!(
                 scope
@@ -11865,7 +11886,7 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             }
             "kimi-k2.5" => Some((None, 262_144, 98_304)),
             "glm-5" => Some((Some("high"), 202_752, 16_384)),
-            "qwen4-max-preview" => {
+            "qwen4-max-preview" | "QWEN4-MAX-PREVIEW" => {
                 Some((Some("xhigh"), 1_000_000, max_override.unwrap_or(393_216)))
             }
             _ => None,
@@ -11886,17 +11907,41 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
                 assert_ne!(row["model"], saved, "{settings}: {row}");
             }
         }
+        if advertised == Some("MiniMax-M2.5") {
+            let listing = relay_fixture_cli(root.path(), false)
+                .args(connection)
+                .args(["--list-models", saved])
+                .output()
+                .unwrap();
+            assert!(
+                listing.status.success(),
+                "{}",
+                String::from_utf8_lossy(&listing.stderr)
+            );
+            let listing = String::from_utf8(listing.stdout).unwrap();
+            let row = listing.lines().nth(1).unwrap();
+            assert_eq!(
+                row.split_whitespace().collect::<Vec<_>>(),
+                [provider, saved, "196.6K", "32.8K", "yes", "no"],
+                "{listing}"
+            );
+        }
         if max_override.is_some() && expected != saved {
             let mut explicit = connection.to_vec();
             explicit.extend(["--provider", provider, "--model", expected]);
-            for model in saved_model_states(saved_model_rpc(root.path(), &explicit, &[])) {
-                assert_eq!(model["id"], expected, "{model}");
-                assert_eq!(model["maxTokens"], 32_768, "{model}");
+            let unoverridden_max = if recased_preview { 393_216 } else { 32_768 };
+            for state in saved_session_states(saved_model_rpc(root.path(), &explicit, &[])) {
+                assert_eq!(state["model"]["id"], expected, "{state}");
+                assert_eq!(state["model"]["maxTokens"], unoverridden_max, "{state}");
+                if recased_preview {
+                    assert_eq!(state["thinkingLevel"], "low", "{state}");
+                }
             }
         }
         let rpc = saved_model_rpc(root.path(), &selection, &[]);
         if provider == individual
             && saved == preview
+            && !recased_preview
             && (scope.is_empty() || max_override.is_some() || advertised == Some(current))
         {
             let mut commands = Vec::new();
@@ -11966,7 +12011,11 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             assert_eq!(body["messages"][0]["role"], "system");
             assert_eq!(body["tools"][0]["function"]["strict"], true);
         }
-        for model in saved_model_states(rpc) {
+        for state in saved_session_states(rpc) {
+            if recased_preview {
+                assert_eq!(state["thinkingLevel"], "xhigh", "{state}");
+            }
+            let model = &state["model"];
             assert_eq!(model["provider"], provider, "{settings}");
             assert_eq!(model["id"], expected, "{settings}");
             if let Some((_, context_window, max_tokens)) = legacy {
@@ -11985,15 +12034,23 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";
     let current = "qwen4-max";
-    for (rejected, advertised, expected) in [
-        (preview, current, current),
-        ("QWEN4-MAX-PREVIEW", current, preview),
-        (preview, "QWEN4-MAX-PREVIEW", preview),
+    for (rejected, advertised, expected, scoped) in [
+        (preview, current, current, false),
+        ("QWEN4-MAX-PREVIEW", current, preview, false),
+        (preview, "QWEN4-MAX-PREVIEW", preview, false),
+        (preview, "relay-next", "relay-next", true),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let settings = json!({
+        let mut settings = json!({
             "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"off"
         });
+        if scoped {
+            settings["enabledModels"] = json!([
+                format!("{provider}/{preview}"),
+                format!("{provider}/relay-next"),
+                format!("{provider}/{current}"),
+            ]);
+        }
         std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
@@ -12052,6 +12109,7 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
             preview,
             "{events:?}"
         );
+        assert_eq!(response("start")["data"]["isScoped"], scoped, "{events:?}");
         assert_eq!(response("current")["success"], true, "{events:?}");
         assert_eq!(response("rejected")["success"], false, "{events:?}");
         assert_eq!(response("new")["data"]["cancelled"], false, "{events:?}");
@@ -12060,6 +12118,7 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
             expected,
             "{events:?}"
         );
+        assert_eq!(response("after")["data"]["isScoped"], scoped, "{events:?}");
         server.join().unwrap();
     }
 }
@@ -12118,6 +12177,10 @@ fn relay_fixture_rpc(
 }
 
 fn saved_model_states(output: std::process::Output) -> [Value; 2] {
+    saved_session_states(output).map(|mut state| state["model"].take())
+}
+
+fn saved_session_states(output: std::process::Output) -> [Value; 2] {
     assert!(
         output.status.success(),
         "{}",
@@ -12133,7 +12196,7 @@ fn saved_model_states(output: std::process::Output) -> [Value; 2] {
             .any(|event| event["id"] == "new" && event["success"] == true)
     );
     ["state", "after"]
-        .map(|id| events.iter().find(|event| event["id"] == id).unwrap()["data"]["model"].clone())
+        .map(|id| events.iter().find(|event| event["id"] == id).unwrap()["data"].clone())
 }
 
 #[test]

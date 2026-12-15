@@ -2415,7 +2415,7 @@ fn command_cancellable(
                         return Ok((retained, retirement_catalog));
                     }
                     let details = catalog
-                        .details(std::slice::from_ref(&candidate), &current.model_profiles)
+                        .details(std::slice::from_ref(&candidate), &current)
                         .await;
                     let radius = catalog.discovered_radius_catalog().await;
                     let metadata = radius
@@ -3041,7 +3041,7 @@ fn available_models_at(
         let mut rows = Vec::new();
         for catalog in catalogs {
             let details = if include_details {
-                catalog.details(&catalog.models, &args.model_profiles).await
+                catalog.details(&catalog.models, &args).await
             } else {
                 Default::default()
             };

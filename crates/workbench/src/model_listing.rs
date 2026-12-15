@@ -49,7 +49,7 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
             .models
             .iter()
             .filter_map(|id| {
-                let metadata = args.model_profiles.model(&catalog.provider, id);
+                let metadata = args.model_metadata(&catalog.provider, id);
                 let label = metadata
                     .as_ref()
                     .and_then(|model| model.label.as_deref())
@@ -66,7 +66,7 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
                 .then_with(|| compare(left, right))
         });
         let ids: Vec<_> = models.iter().map(|(id, _)| (*id).clone()).collect();
-        let mut details = catalog.details(&ids, &args.model_profiles).await;
+        let mut details = catalog.details(&ids, args).await;
         let radius = if json_mode {
             catalog.discovered_radius_catalog().await
         } else {
@@ -75,8 +75,17 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
         for (model, configured) in models {
             let detail = details.remove(model);
             if json_mode {
+                let name = catalog.display_name(model);
+                let name = if name == model.as_str() {
+                    configured
+                        .as_ref()
+                        .and_then(|metadata| metadata.name.as_deref())
+                        .unwrap_or(name)
+                } else {
+                    name
+                };
                 let mut row = json!({
-                    "type":"model", "model":model, "name":catalog.display_name(model),
+                    "type":"model", "model":model, "name":name,
                     "provider":provider,
                 });
                 if let Some(metadata) = catalog.llama_model(model) {
