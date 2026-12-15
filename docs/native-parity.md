@@ -6317,6 +6317,9 @@ has no explicit provider, model, or endpoint override.
 `--models` and `enabledModels` accept ordered model patterns across providers,
 including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
+If the current model is outside the available choices, forward cycling selects
+the first choice and reverse cycling selects the last, even for a single choice.
+RPC returns `null` if the list is empty or its sole entry is already active.
 RPC `get_available_models` returns the available catalogs independently of
 the cycling scope. Account-backed routes use configured and cached catalog
 data and retain models discovered at startup. GitHub Copilot listings reread

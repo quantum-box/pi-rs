@@ -2442,7 +2442,7 @@ mod tests {
     }
     #[test]
     fn cycling_starts_at_the_first_or_last_choice_when_current_model_is_missing() {
-        use super::{Cli, Provider, ScopedChoice, next_model};
+        use super::{Cli, Provider, ScopedChoice, next_model_from};
         use clap::Parser;
         let args = Cli::try_parse_from(["pi"]).unwrap();
         let choices = ["first", "second", "third"].map(|model| ScopedChoice {

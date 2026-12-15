@@ -5906,7 +5906,8 @@ mod tests {
             source: pi_rs::ModelSelectSource::Cycle, model, previous_model: Some(previous)
         }) if model["id"] == "b" && previous["id"] == "a")
         );
-        args.model_scope.truncate(1);
+        // The only scoped model is already active.
+        let first = args.model_scope.remove(0);
         assert_eq!(
             command(&json!({"type":"cycle_model"}), &mut args, &mut worker).unwrap(),
             Some(Value::Null)
@@ -5915,6 +5916,18 @@ mod tests {
         assert_eq!(
             Session::open(&args.session).unwrap().model_selection(),
             Some(("b".into(), Some("high".into())))
+        );
+        // A scope that no longer contains the current model still has one
+        // valid destination, just as in the terminal picker.
+        args.model_scope[0] = first;
+        let result = command(&json!({"type":"cycle_model"}), &mut args, &mut worker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["model"]["id"], "a");
+        assert_eq!(result["isScoped"], true);
+        assert_eq!(
+            Session::open(&args.session).unwrap().model_selection(),
+            Some(("a".into(), Some("low".into())))
         );
         assert!(
             command(
