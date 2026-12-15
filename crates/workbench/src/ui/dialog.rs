@@ -85,6 +85,15 @@ impl Dialog {
             browser_sign_in: None,
         }
     }
+    pub(crate) fn refresh_custom_lines(&mut self, replacement: Vec<Vec<pi_rs::UiComponentSpan>>) {
+        if let UiRequest::Custom { lines, .. } = &mut self.request {
+            if self.selected >= self.scroll_max.get() {
+                self.selected = usize::MAX;
+            }
+            *lines = replacement;
+        }
+    }
+
     pub fn secret(title: String) -> Self {
         Self::masked_input(title, "Paste or enter your API key", None)
     }
