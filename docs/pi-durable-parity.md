@@ -563,16 +563,19 @@ also releases the worker while children are queued, so they can acquire an
 ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
 replays the saved deliveries. Each result advances its
 logical clock before settling the corresponding promise. The journal records
-child admission failures and the host's absolute deadline for each admitted
-call. A rejected or timed-out child rejects its own promise, so the script can
-catch the error or keep running other calls after a restart. A namespace lookup
-uses its own connection deadline while the catalog is pending. Finishing the
-script cancels unfinished owned children. Hosts with foreground conversation or native
-model-operation capabilities continue through their ordinary invocation path.
+child admission failures and the host's absolute deadline for each nested
+tool call. A rejected or timed-out child rejects its own promise, so the script
+can catch the error or keep running other calls after a restart. When a
+parent resumes after a call deadline, it checks the original admission for a
+settled result before recording a timeout. A namespace lookup uses its own
+connection deadline while the catalog is pending.
+Finishing the script cancels unfinished direct task children. Ordinary hosts
+use the live invocation path.
 A macOS standalone-host exercise killed the process after the first result was
 journalled, reopened the same SQLite store, and verified the result order and
-clock in QuickJS. The production conversation entry point still needs
-coverage. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+clock in QuickJS. Conversation-host tests exercise generic task results and
+foreground submissions after a reopen. Verification with live providers is
+still pending. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
 cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
@@ -624,6 +627,19 @@ script. A restarted parent restores its calls and uses the recorded receipts.
 Foreground scripts started through the earlier live-call host retain that
 execution path on resume. Readers of databases with an active combined wait
 or recorded foreground delivery need a version that supports those records.
+
+A Rust host can register the internal `pi_model_operation` as a durable
+child. In that configuration the Code Mode model APIs admit their calls through
+the same durable journal as other children. Discovery, resolution, classification
+and image generation keep their existing JavaScript interfaces. Each script
+admits up to four classifier or image requests at a time. Discovery and
+resolution remain eligible for admission while those slots are full. The
+internal tool stays out of `tools`, `ALL_TOOLS` and tool discovery. Model results use the
+registered child's replay policy and result limits. The VM restores model
+usage and generated-image accounting from the result it delivers. Existing
+live model scripts keep their original invocation path on resume. Upstream
+also translates classification and image generation into internal tool calls.
+[Upstream Code Mode adapter](https://github.com/earendil-works/pi/blob/a682bff640b56368ad0d6bde37e89824b39595f4/packages/durable/src/codemode/codemode.ts#L1280-L1286)
 
 ### Parallel parked nested calls: compatibility boundary
 

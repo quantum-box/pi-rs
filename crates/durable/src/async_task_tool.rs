@@ -1500,6 +1500,14 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         self.code_mode_rounds
     }
 
+    fn supports_code_mode_model_operations(&self) -> bool {
+        self.code_mode_rounds
+            && self
+                .tools
+                .iter()
+                .any(|tool| tool.name == pi_rs_core::CODE_MODE_MODEL_OPERATION)
+    }
+
     fn code_mode_namespaces(&self) -> &[pi_rs_core::CodeModeNamespace] {
         &self.code_mode_namespaces
     }

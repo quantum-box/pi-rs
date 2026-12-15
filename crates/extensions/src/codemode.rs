@@ -41,7 +41,8 @@ OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
 NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 "#;
-const MODEL_OPERATION: &str = "pi_model_operation";
+const MODEL_OPERATION: &str = pi_rs_core::CODE_MODE_MODEL_OPERATION;
+const MODEL_QUEUE_NAMESPACE: &str = "\0pi-model-operation";
 const GENERATE_IMAGES: &str = "models.generateImages";
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
@@ -549,8 +550,12 @@ impl Tool for ScriptTool {
             .map(|state| state.data.clone())
             .unwrap_or_else(|| json!({}));
         let (input, deadline) = if let Some(replay_started) = replay_started {
+            let model_tool = host
+                .tools()
+                .into_iter()
+                .find(|tool| tool.name == MODEL_OPERATION);
             let rounds = host.supports_code_mode_rounds()
-                && !host.tools().iter().any(|tool| tool.name == MODEL_OPERATION);
+                && (model_tool.is_none() || host.supports_code_mode_model_operations());
             let restored = restore_script_start(
                 code,
                 &options,
@@ -558,7 +563,7 @@ impl Tool for ScriptTool {
                 host.as_ref(),
                 store,
                 replay_started,
-                rounds,
+                (rounds, model_tool),
             )
             .await;
             let (restored, deadline, rounds) = match restored {
@@ -968,8 +973,9 @@ async fn restore_script_start(
     host: &dyn ToolHost,
     store: Value,
     started_at_millis: i64,
-    rounds: bool,
+    (rounds, model_tool): (bool, Option<ToolSpec>),
 ) -> Result<(CodeModeStart, Option<ScriptDeadline>, bool), String> {
+    let has_models = model_tool.is_some();
     let fingerprint = script_fingerprint(code, rounds);
     let random_seed = u32::from_be_bytes(context.operation_id.as_bytes()[..4].try_into().unwrap());
     let timeout_millis = options
@@ -984,7 +990,10 @@ async fn restore_script_start(
         random_seed,
         timeout_millis,
         max_output_tokens: options.max_output_tokens,
-        tools: visible_script_tools(host),
+        tools: visible_script_tools(host)
+            .into_iter()
+            .chain(model_tool.filter(|_| rounds))
+            .collect(),
         namespaces: if rounds {
             host.code_mode_namespaces().to_vec()
         } else {
@@ -1006,14 +1015,15 @@ async fn restore_script_start(
     let rounds = if saved.fingerprint == fingerprint {
         rounds
     } else if rounds
-        && saved
-            .tools
-            .iter()
-            .any(|tool| tool.name == "foreground_subagent")
+        && (has_models
+            || saved
+                .tools
+                .iter()
+                .any(|tool| tool.name == "foreground_subagent"))
         && legacy_fingerprint.as_deref() == Some(saved.fingerprint.as_str())
     {
-        // Earlier hosts configured with a foreground subagent used live calls.
-        // Keep that VM protocol, and therefore the same admissions, on resume.
+        // Older releases used live calls when a model operation or foreground
+        // subagent was configured. Reuse that protocol and its original calls.
         false
     } else {
         return Err("Code Mode cannot resume a different script or VM".into());
@@ -1033,10 +1043,43 @@ enum ScriptInput {
     },
 }
 
+#[derive(Clone)]
+struct ModelQueue {
+    namespace: String,
+    call: String,
+}
+
+impl ModelQueue {
+    fn from_start(start: &CodeModeStart) -> Self {
+        let mut namespace = MODEL_QUEUE_NAMESPACE.to_owned();
+        loop {
+            let call = format!("{namespace}__call");
+            let namespace_used = start.namespaces.iter().any(|entry| entry.name == namespace);
+            let call_used = start
+                .tools
+                .iter()
+                .chain(start.namespaces.iter().flat_map(|entry| entry.tools.iter()))
+                .any(|tool| tool.name == call);
+            if !namespace_used && !call_used {
+                return Self { namespace, call };
+            }
+            namespace.push('-');
+        }
+    }
+}
+
 struct ScriptEnvironment {
     store: Value,
     output_schemas: BTreeMap<String, Arc<Value>>,
     rounds: bool,
+    model_queue: Option<ModelQueue>,
+}
+
+struct RoundScriptContext<'a> {
+    cancellation: &'a pi_rs_core::CancellationToken,
+    deadline: Option<ScriptDeadline>,
+    output: &'a Mutex<Output>,
+    model_call: Option<&'a str>,
 }
 
 async fn evaluate(
@@ -1073,24 +1116,36 @@ async fn evaluate(
                 store,
                 output_schemas: host.script_output_schemas(),
                 rounds: false,
+                model_queue: None,
             },
             None,
             Vec::new(),
         ),
-        ScriptInput::Durable { start, rounds } => (
-            start.tools,
-            ScriptEnvironment {
-                store: start.store,
-                output_schemas: start
-                    .output_schemas
-                    .into_iter()
-                    .map(|(name, schema)| (name, Arc::new(schema)))
-                    .collect(),
-                rounds,
-            },
-            Some((start.started_at_millis, start.random_seed)),
-            start.namespaces,
-        ),
+        ScriptInput::Durable { start, rounds } => {
+            let model_queue = (rounds
+                && start.tools.iter().any(|tool| tool.name == MODEL_OPERATION))
+            .then(|| ModelQueue::from_start(&start));
+            let tools = start
+                .tools
+                .into_iter()
+                .filter(|tool| tool.name != MODEL_OPERATION)
+                .collect();
+            (
+                tools,
+                ScriptEnvironment {
+                    store: start.store,
+                    output_schemas: start
+                        .output_schemas
+                        .into_iter()
+                        .map(|(name, schema)| (name, Arc::new(schema)))
+                        .collect(),
+                    rounds,
+                    model_queue,
+                },
+                Some((start.started_at_millis, start.random_seed)),
+                start.namespaces,
+            )
+        }
     };
     let mut names: BTreeSet<_> = tools.iter().map(|tool| tool.name.clone()).collect();
     let namespaced = namespaces
@@ -1115,6 +1170,7 @@ async fn evaluate(
         .as_ref()
         .map(|progress| (progress.clone(), host.clone()));
     let rounds = environment.rounds;
+    let model_queue = environment.model_queue.clone();
     let operation = javascript.async_with(async move |ctx| {
         let result: rquickjs::Result<Option<String>> = async {
             let clock = if let Some((started_at, seed)) = clock {
@@ -1130,7 +1186,7 @@ async fn evaluate(
                 documents,
                 host.clone(),
                 environment,
-                sink,
+                sink.clone(),
                 output_cancellation.clone(),
                 progress.clone(),
             )?;
@@ -1140,11 +1196,15 @@ async fn evaluate(
                     .filter(|ns| ns.pending)
                     .map(|ns| ns.name.as_str())
                     .collect();
-                let queue: Object = if pending.is_empty() {
+                let mut dispatch_prefixes = pending.clone();
+                if let Some(queue) = &model_queue {
+                    dispatch_prefixes.push(queue.namespace.as_str());
+                }
+                let queue: Object = if dispatch_prefixes.is_empty() {
                     ctx.eval(REPLAY_CALLS)?
                 } else {
                     let install_queue = ctx.eval::<Function, _>(REPLAY_NAMESPACE_CALLS)?;
-                    install_queue.call((serde_json::to_string(&pending).unwrap(),))?
+                    install_queue.call((serde_json::to_string(&dispatch_prefixes).unwrap(),))?
                 };
                 if !namespaces.is_empty() {
                     let install_namespaces = ctx.eval::<Function, _>(REPLAY_NAMESPACES)?;
@@ -1159,8 +1219,12 @@ async fn evaluate(
                     promise,
                     host.as_ref(),
                     progress,
-                    &output_cancellation,
-                    deadline,
+                    RoundScriptContext {
+                        cancellation: &output_cancellation,
+                        deadline,
+                        output: sink.as_ref(),
+                        model_call: model_queue.as_ref().map(|queue| queue.call.as_str()),
+                    },
                 )
                 .await
             } else {
@@ -1248,9 +1312,14 @@ async fn advance_script<'js>(
     promise: Promise<'js>,
     host: &dyn ToolHost,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
-    cancellation: &pi_rs_core::CancellationToken,
-    deadline: Option<ScriptDeadline>,
+    context: RoundScriptContext<'_>,
 ) -> rquickjs::Result<Option<String>> {
+    let RoundScriptContext {
+        cancellation,
+        deadline,
+        output,
+        model_call,
+    } = context;
     let clock: Function = queue.get("clock")?;
     let take: Function = queue.get("take")?;
     let deliver: Function = queue.get("deliver")?;
@@ -1271,14 +1340,30 @@ async fn advance_script<'js>(
             let pair = pair?;
             let name: String = pair.get(0)?;
             let arguments: String = pair.get(1)?;
-            let input = serde_json::from_str(&arguments)
+            let input: Value = serde_json::from_str(&arguments)
                 .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
-            let progress_id = if let Some(progress) = &progress {
-                progress.lock().await.start(host, &name, &arguments).await
-            } else {
-                None
+            let model_operation = model_call == Some(name.as_str());
+            let generates_images = model_operation && input["action"] == "generateImages";
+            let progress_id = match &progress {
+                Some(progress) if generates_images => {
+                    let subject = model_image_subject(&input);
+                    progress
+                        .lock()
+                        .await
+                        .start(host, GENERATE_IMAGES, &subject)
+                        .await
+                }
+                Some(progress) if !model_operation => {
+                    progress.lock().await.start(host, &name, &arguments).await
+                }
+                _ => None,
             };
-            calls.push((name.clone(), progress_id, Instant::now()));
+            let name = if model_operation {
+                MODEL_OPERATION.to_owned()
+            } else {
+                name
+            };
+            calls.push((name.clone(), progress_id, Instant::now(), generates_images));
             new_calls.push(CodeModeCall {
                 name,
                 arguments: input,
@@ -1308,7 +1393,7 @@ async fn advance_script<'js>(
                 let call = id
                     .checked_sub(1)
                     .and_then(|index| calls.get(index as usize));
-                let Some((name, progress_id, started)) = call else {
+                let Some((name, progress_id, started, generates_images)) = call else {
                     return Err(Exception::throw_message(
                         ctx,
                         "Code Mode delivered an unknown call",
@@ -1321,8 +1406,14 @@ async fn advance_script<'js>(
                         .complete(host, index, *started, &outcome, cancellation.is_cancelled())
                         .await;
                 }
+                let value = if name == MODEL_OPERATION {
+                    record_model_output(output, &outcome, *generates_images);
+                    tool_value(outcome)
+                } else {
+                    nested_tool_value(name, outcome)
+                };
                 clock.call::<_, ()>((at_millis as f64,))?;
-                deliver.call::<_, ()>((id, nested_tool_value(name, outcome).to_string()))?;
+                deliver.call::<_, ()>((id, value.to_string()))?;
                 delivered += 1;
             }
         }
@@ -1342,6 +1433,7 @@ fn install_globals(
         store,
         output_schemas,
         rounds,
+        model_queue,
     } = environment;
     let output_schemas = Arc::new(output_schemas);
     let globals = ctx.globals();
@@ -1375,7 +1467,9 @@ fn install_globals(
         .tools()
         .iter()
         .any(|tool| tool.name == MODEL_OPERATION);
-    let model_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let model_slots = Arc::new(tokio::sync::Semaphore::new(
+        pi_rs_core::CODE_MODE_INFERENCE_LIMIT,
+    ));
     globals.set(
         "__call_model_operation",
         Func::from(Async(move |arguments: String| {
@@ -1392,16 +1486,11 @@ fn install_globals(
                         // while slow classifier or image requests are in flight.
                         let generates_images = args["action"] == "generateImages";
                         let index = if generates_images && let Some(progress) = &progress {
-                            let provider = args["provider"].as_str().unwrap_or_default();
-                            let model = args["id"].as_str().unwrap_or_default();
+                            let subject = model_image_subject(&args);
                             progress
                                 .lock()
                                 .await
-                                .start(
-                                    model_host.as_ref(),
-                                    GENERATE_IMAGES,
-                                    &format!("{provider}/{model}"),
-                                )
+                                .start(model_host.as_ref(), GENERATE_IMAGES, &subject)
                                 .await
                         } else {
                             None
@@ -1424,29 +1513,7 @@ fn install_globals(
                         let outcome = model_host
                             .call_with_cancellation(MODEL_OPERATION, args, cancellation.clone())
                             .await;
-                        let usage = ModelUsage::from_outcome(&outcome);
-                        let generated_images = match &outcome {
-                            Outcome::Structured { data, .. }
-                            | Outcome::StructuredWithDetails { data, .. }
-                                if generates_images && !outcome.is_error() =>
-                            {
-                                data["output"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|block| block["type"] == "image")
-                                    .count()
-                            }
-                            _ => 0,
-                        };
-                        if usage.is_some() || generated_images != 0 {
-                            let mut output = model_output.lock().expect("codemode output");
-                            output.generated_images =
-                                output.generated_images.saturating_add(generated_images);
-                            if let Some(usage) = usage {
-                                ModelUsage::accumulate(&mut output.model_usage, usage);
-                            }
-                        }
+                        record_model_output(&model_output, &outcome, generates_images);
                         if let Some((progress, index)) = progress.as_ref().zip(index) {
                             progress
                                 .lock()
@@ -1572,8 +1639,13 @@ fn install_globals(
             }
         }),
     )?;
-    if rounds {
-        // No model-operation capability is registered on this replay host.
+    if let Some(queue) = model_queue {
+        let install_model_call =
+            ctx.eval::<Function, _>("(name => args => __call_tool(name, args))")?;
+        let call: Function = install_model_call.call((queue.call,))?;
+        globals.set("__call_model_operation", call)?;
+    } else if rounds {
+        // The startup snapshot has no journalled model capability.
         // Its deterministic fallback must not introduce a Rust-backed Promise
         // into the VM's drain, which only handles QuickJS jobs.
         globals.set(
@@ -1591,6 +1663,36 @@ fn install_globals(
     ctx.eval::<(), _>(BOOTSTRAP)?;
     Ok(())
 }
+fn model_image_subject(arguments: &Value) -> String {
+    let provider = arguments["provider"].as_str().unwrap_or_default();
+    let model = arguments["id"].as_str().unwrap_or_default();
+    format!("{provider}/{model}")
+}
+
+fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_images: bool) {
+    let usage = ModelUsage::from_outcome(outcome);
+    let generated_images = match outcome {
+        Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
+            if generates_images && !outcome.is_error() =>
+        {
+            data["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "image")
+                .count()
+        }
+        _ => 0,
+    };
+    if usage.is_some() || generated_images != 0 {
+        let mut output = output.lock().expect("codemode output");
+        output.generated_images = output.generated_images.saturating_add(generated_images);
+        if let Some(usage) = usage {
+            ModelUsage::accumulate(&mut output.model_usage, usage);
+        }
+    }
+}
+
 fn nested_tool_value(name: &str, outcome: Outcome) -> Value {
     // MCP call errors can carry recovery data. Transport errors and native
     // tool errors still reject their promises through the standard path.
@@ -4088,6 +4190,137 @@ mod tests {
                 "initial": "original",
                 "finished": {"final": "third", "time": start + 20}
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_journals_hidden_model_calls_and_restores_image_accounting() {
+        #[derive(Default)]
+        struct ModelRounds {
+            state: Mutex<(Option<CodeModeStart>, usize)>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for ModelRounds {
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    MODEL_OPERATION.to_owned(),
+                    format!("{MODEL_QUEUE_NAMESPACE}__call"),
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name,
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_model_operations(&self) -> bool {
+                true
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                let mut state = self.state.lock().unwrap();
+                state.1 += 1;
+                Ok(state.0.get_or_insert(candidate).clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("durable model calls must use the journalled host");
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                let state = self.state.lock().unwrap();
+                let start = state.0.as_ref().unwrap();
+                assert!(start.tools.iter().any(|tool| tool.name == MODEL_OPERATION));
+                if round.finished {
+                    assert_eq!(round.delivered, 2);
+                    assert!(round.calls.is_empty());
+                    return Ok(CodeModeNext::Finished);
+                }
+                let [call] = round.calls.as_slice() else {
+                    panic!("one model call per round")
+                };
+                assert_eq!(call.name, MODEL_OPERATION);
+                let data = match round.delivered {
+                    0 => {
+                        assert_eq!(
+                            call.arguments,
+                            json!({"action":"resolve","type":"image","provider":"fixture","id":"fixture"})
+                        );
+                        json!(true)
+                    }
+                    1 => {
+                        assert_eq!(call.arguments["action"], "generateImages");
+                        assert_eq!(call.arguments["context"]["input"][0]["text"], "draw one");
+                        if state.1 == 1 {
+                            return Ok(CodeModeNext::Parked);
+                        }
+                        json!({"stopReason":"stop", "output":[
+                            {"type":"text","text":"journalled image"},
+                            {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
+                        ]})
+                    }
+                    _ => panic!("unexpected model round"),
+                };
+                Ok(CodeModeNext::Deliver {
+                    id: round.delivered as u32 + 1,
+                    at_millis: start.started_at_millis + (round.delivered as i64 + 1),
+                    outcome: Outcome::Structured {
+                        data,
+                        attachments: vec![],
+                    },
+                })
+            }
+        }
+
+        let host = Arc::new(ModelRounds::default());
+        let tool = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let arguments = json!({"code": r#"
+            if (tools.pi_model_operation !== undefined || ALL_TOOLS.some(tool => tool.name === "pi_model_operation"))
+                throw new Error("internal operation is visible");
+            if ((await searchTools("pi_model_operation")).some(tool => tool.name === "pi_model_operation") || await describeTool("pi_model_operation"))
+                throw new Error("internal operation is discoverable");
+            const result = await models.generateImages({provider:"fixture", id:"fixture"},
+                {input:[{type:"text",text:"draw one"}]});
+            text(result.output[0].text);
+        "#});
+        let context = || ToolContext {
+            operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            cancellation: Default::default(),
+        };
+        let parked = tool
+            .invoke_with_host(arguments.clone(), context(), None, host.clone())
+            .await;
+        assert_eq!(parked, Outcome::Skipped("Code Mode VM parked".into()));
+        let outcome = tool
+            .invoke_with_host(arguments, context(), None, host)
+            .await;
+        let Outcome::Structured { data, .. } = outcome else {
+            panic!("expected completed script, got {outcome:?}");
+        };
+        let text = data["content"].to_string();
+        assert!(text.contains("journalled image"), "{data}");
+        assert!(
+            text.contains("returned 1 image that the script did not show"),
+            "{data}"
         );
     }
 

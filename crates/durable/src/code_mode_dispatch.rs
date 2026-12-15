@@ -8,7 +8,10 @@ use crate::code_mode_journal::{
     CodeModeAcknowledgement, CodeModeDelivery, CodeModeDeliveryResult, CodeModeJournal,
     CodeModeJournalBatch,
 };
-use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart, Outcome};
+use pi_rs_core::{
+    CODE_MODE_INFERENCE_LIMIT, CODE_MODE_MODEL_OPERATION, CodeModeCall, CodeModeNext,
+    CodeModeRound, CodeModeStart, Outcome,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,6 +27,7 @@ pub(crate) struct CodeModeDispatch {
     fingerprints: Vec<String>,
     delivered: HashSet<u32>,
     active: BTreeMap<u32, CodeModeChild>,
+    model_inference: HashSet<u32>,
     expired_foreground: HashSet<u32>,
     child_timeout: i64,
     expired_children: HashSet<u32>,
@@ -66,6 +70,7 @@ impl CodeModeDispatch {
             fingerprints: Vec::new(),
             delivered: HashSet::new(),
             active: BTreeMap::new(),
+            model_inference: HashSet::new(),
             expired_foreground,
             child_timeout: i64::try_from(child_timeout.as_millis()).unwrap_or(i64::MAX),
             expired_children,
@@ -236,6 +241,12 @@ impl CodeModeDispatch {
             let key = format!("code-mode-{id}");
             let now = crate::runtime::wall_time_millis().max(self.last_clock);
             let new_deadline = now.saturating_add(self.child_timeout);
+            let model_operation = call.name == CODE_MODE_MODEL_OPERATION;
+            let inference = model_operation
+                && matches!(
+                    call.arguments["action"].as_str(),
+                    Some("classify" | "generateImages")
+                );
             let namespace = self.namespace_for(&call.name);
             if let Some((child, deadline)) = host.admitted_code_mode_child(
                 &key,
@@ -243,9 +254,14 @@ impl CodeModeDispatch {
                 &call.name,
                 &call.arguments,
             )? {
-                self.record_child_deadline(host, id, deadline.unwrap_or(new_deadline))
-                    .await?;
+                if !model_operation {
+                    self.record_child_deadline(host, id, deadline.unwrap_or(new_deadline))
+                        .await?;
+                }
                 self.active.insert(id, CodeModeChild::Task(child));
+                if inference {
+                    self.model_inference.insert(id);
+                }
                 continue;
             }
             if self
@@ -258,10 +274,20 @@ impl CodeModeDispatch {
                 continue;
             }
             let Some(namespace) = namespace else {
-                self.record_child_deadline(host, id, new_deadline).await?;
+                if inference && self.model_inference.len() >= CODE_MODE_INFERENCE_LIMIT {
+                    self.staged.insert(id, call);
+                    continue;
+                }
+                // Native model globals retain the script's deadline.
+                if !model_operation {
+                    self.record_child_deadline(host, id, new_deadline).await?;
+                }
                 match host.start_child_now(&key, &call.name, call.arguments).await {
                     Ok(child) => {
                         self.active.insert(id, CodeModeChild::Task(child));
+                        if inference {
+                            self.model_inference.insert(id);
+                        }
                     }
                     Err(reason) => {
                         self.rejected
@@ -502,6 +528,7 @@ impl CodeModeDispatch {
         self.delivered.insert(id);
         self.staged.remove(&id);
         self.active.remove(&id);
+        self.model_inference.remove(&id);
         self.last_clock = delivery.at_millis;
         Ok(DispatchNext::Vm(CodeModeNext::Deliver {
             id,
