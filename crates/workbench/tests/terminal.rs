@@ -8207,12 +8207,22 @@ fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes
 }
 
 fn slash_path_refresh_blocks_quit_in_both_modes() {
-    for (scenario, path) in [
-        ("slash-file-refresh", "/quit"),
-        ("slash-catalog-refresh", "/quit notes.txt"),
+    for (scenario, path, custom_confirm) in [
+        ("slash-file-refresh", "/quit", false),
+        ("slash-catalog-refresh", "/quit notes.txt", false),
+        ("slash-file-refresh", "/quit", true),
     ] {
         for mode in ["regular", "fullscreen"] {
             let root = tempfile::tempdir().unwrap();
+            if custom_confirm {
+                let home = root.path().join("home");
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(
+                    home.join("keybindings.json"),
+                    br#"{"tui.select.confirm":"f8"}"#,
+                )
+                .unwrap();
+            }
             let (mut master, _process, gate) =
                 start_gated_autocomplete_fixture(root.path(), mode, scenario, "success");
             master.write_all(b"\x1b[200~/qu\x1b[201~i").unwrap();
@@ -8225,7 +8235,11 @@ fn slash_path_refresh_blocks_quit_in_both_modes() {
             let mut latest = wait_for_autocomplete_callback(&gate, mode, &mut master);
             latest.write_all(b"R").unwrap();
             wait_for_fixture_frame(&mut master, root.path(), mode, "Refreshed quit path");
-            master.write_all(b"\rX").unwrap();
+            if custom_confirm {
+                master.write_all(b"\x1b[19~X").unwrap();
+            } else {
+                master.write_all(b"\rX").unwrap();
+            }
             wait_for_fixture_frame(&mut master, root.path(), mode, &format!("{path}X"));
         }
     }
