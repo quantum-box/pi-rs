@@ -2251,6 +2251,9 @@ mod tests {
             const docs = tools.mcp.docs;
             const key = "mcp__docs__toString";
             if (Object.hasOwn(docs, "toString")) throw Error("unexpected startup member");
+            const pending = docs.toString;
+            if (await docs.toString({via: "before discovery"}) !== "arrived")
+                throw Error("pending namespace used an inherited method");
             if (!(await api("mcp__docs")).includes("tools." + key + "("))
                 throw Error("missing published tool");
             const tool = docs.toString;
@@ -2265,6 +2268,7 @@ mod tests {
                 tool.bind !== Function.prototype.bind ||
                 (await tool) !== tool || JSON.stringify({tool}) !== "{}")
                 throw Error("tool function properties");
+            await pending({via: "saved pending member"});
             await docs.toString({via: "cached namespace"});
             await tools[key]({via: "flat"});
             "#,
@@ -2284,9 +2288,73 @@ mod tests {
         .await;
         assert_eq!(
             *host.calls.lock().unwrap(),
-            ["cached namespace", "flat", "startup"].map(|via| (
+            [
+                "before discovery",
+                "saved pending member",
+                "cached namespace",
+                "flat",
+                "startup",
+            ]
+            .map(|via| ("mcp__docs".into(), "toString".into(), json!({ "via": via })))
+        );
+    }
+
+    #[tokio::test]
+    async fn published_child_member_shadows_inherited_method_in_the_same_script() {
+        let mut host = Late::with_servers(&["docs"]);
+        Arc::get_mut(&mut host).unwrap().extra_tool =
+            Some(("mcp__docs", "mcp__docs__lookup__toString"));
+        host.run(
+            r#"
+            const docs = tools.mcp.docs;
+            const cached = docs.lookup;
+            const cachedFlat = tools.mcp__docs__lookup;
+            const key = "mcp__docs__lookup__toString";
+            if (cached.toString !== Function.prototype.toString ||
+                cachedFlat.toString !== Function.prototype.toString)
+                throw Error("missing inherited method before publication");
+            if (!(await api("mcp__docs")).includes("tools." + key + "("))
+                throw Error("missing child declaration");
+            if (Object.hasOwn(cached, "toString") || Object.hasOwn(docs, "lookup") ||
+                key in tools || ALL_TOOLS.some(tool => tool.name === key))
+                throw Error("changed startup membership");
+            if ((await cached) !== cached || cached.toJSON !== undefined)
+                throw Error("pending path probes");
+            const member = cached.toString;
+            if (member.toString !== Function.prototype.toString ||
+                member.apply !== Function.prototype.apply)
+                throw Error("child tool lost its function properties");
+            await member.apply(undefined, [{via: "saved child namespace"}]);
+            await cachedFlat.toString({via: "saved flat prefix"});
+            await tools.mcp.docs.lookup.toString({via: "fresh dotted path"});
+            await tools[key]({via: "exact name"});
+            "#,
+        )
+        .await;
+        host.run(
+            r#"
+            const docs = tools.mcp.docs;
+            const lookup = docs.lookup;
+            if (!Object.hasOwn(lookup, "toString"))
+                throw Error("missing startup child member");
+            if (docs.toString !== Function.prototype.toString)
+                throw Error("namespace with startup members lost its inherited method");
+            await lookup.toString({via: "next script"});
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                "saved child namespace",
+                "saved flat prefix",
+                "fresh dotted path",
+                "exact name",
+                "next script",
+            ]
+            .map(|via| (
                 "mcp__docs".into(),
-                "toString".into(),
+                "lookup__toString".into(),
                 json!({ "via": via })
             ))
         );
@@ -2300,12 +2368,17 @@ mod tests {
         host.run(
             r#"
             const cached = tools.mcp__slow_docs__lookup;
+            const cachedDotted = tools.mcp.slow_docs.lookup;
             const applyKey = "mcp__slow_docs__lookup__apply";
-            if (cached.apply !== Function.prototype.apply)
+            if (cached.apply !== Function.prototype.apply ||
+                cachedDotted.apply !== Function.prototype.apply)
                 throw Error("missing inherited apply before publication");
             if (!(await api("mcp__slow_docs")).includes("tools." + applyKey + "("))
                 throw Error("missing tool named lookup__apply");
             const published = tools.mcp__slow_docs__lookup;
+            if (cachedDotted.apply !== Function.prototype.apply ||
+                tools.mcp.slow_docs.lookup.apply !== Function.prototype.apply)
+                throw Error("published child shadowed a tool's inherited apply");
             await published.apply(undefined, [{via:"apply"}]);
             await cached.call(undefined, {via:"call"});
             await published.bind(undefined, {via:"bind"})();

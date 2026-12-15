@@ -1930,7 +1930,10 @@ name in its captured owner's callable catalog.
 The exact name takes precedence over generated and loose aliases in flat
 lookups and within the selected owner in dotted lookups. For example, a
 published `toString` tool is callable as `tools.mcp.docs.toString()` even
-through a namespace saved before discovery. Tool functions retain inherited
+through a namespace saved before discovery. This call can also wait for the
+server during initialization. Discovery exposes exact child members such as
+`tools.mcp.docs.lookup.toString()` in the current script, including through a
+saved reference to the `lookup` namespace. Tool functions retain inherited
 methods such as `.apply()`, `.call()`, and `.bind()`. A loose dotted member
 also prefers a unique discovered tool from that owner over a loose startup
 alias, including through a namespace obtained before discovery. A loose alias

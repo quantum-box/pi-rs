@@ -68,12 +68,13 @@
         return result.value;
     };
     const pendingOwner = key => pendingByLength.find(name => key.startsWith(name + "__") && key.length > name.length + 2);
-    const memberPath = (call, getMember) => {
+    const memberPath = (call, getMember, shadowsInherited) => {
         delete call.name;
         delete call.length;
         return new Proxy(Object.freeze(call), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || key in object || key === "then" || key === "toJSON") {
+                if (typeof key !== "string" || key === "then" || key === "toJSON" ||
+                    Object.hasOwn(object, key) || (key in object && !shadowsInherited?.(key))) {
                     return Reflect.get(object, key, receiver);
                 }
                 return getMember(key);
@@ -87,6 +88,13 @@
         if (selectedOwner !== undefined && owner !== selectedOwner) return undefined;
         return owner !== undefined && (flat || name.startsWith(owner + "__")) ? owner : undefined;
     };
+    const hasPublishedChild = (path, selectedOwner) => {
+        for (const [name, owner] of livePublishedOwners) {
+            if ((selectedOwner === undefined || owner === selectedOwner) &&
+                (name === path || name.startsWith(path + "__"))) return true;
+        }
+        return false;
+    };
     const routedTool = (name, owner, flat, boundOwner) => memberPath((args = {}) => {
         // Discovery can bind a cached path. Keep that owner once bound.
         boundOwner ??= publishedOwner(name, flat, flat ? undefined : owner);
@@ -96,6 +104,12 @@
         if (flat) return flatMember(name, key);
         if (namespaces.has(name)) return namespace(name)[key];
         return pendingTool(name + "__" + key, owner);
+    }, key => {
+        // A saved pending path can become a namespace when a child is published.
+        // An exact tool at that path keeps its normal function properties.
+        const selectedOwner = flat ? undefined : owner;
+        return boundOwner === undefined && publishedOwner(name, flat, selectedOwner) === undefined &&
+            hasPublishedChild(name + "__" + key, selectedOwner);
     });
     const publishedTool = (name, flat, selectedOwner) => {
         const owner = publishedOwner(name, flat, selectedOwner);
@@ -165,6 +179,8 @@
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
     const members = (target, names, label, prefix, selectedOwner) => {
+        const namespaceOwner = prefix?.slice(0, -2);
+        const connectingNamespace = pending.has(namespaceOwner);
         // Only registered members contribute fixed alias candidates. Startup
         // arrivals are still exported, but their loose aliases use the live set.
         const candidates = names.filter(name => prefix === undefined || aliases.has(prefix + name))
@@ -191,7 +207,10 @@
                         if (owner) return pendingTool(name, owner, true);
                     }
                 }
-                if (key in Object.prototype) return Reflect.get(object, key, receiver);
+                // A namespace with no startup members can still receive a tool with an inherited name.
+                if ((!connectingNamespace || names.length > 0) && key in Object.prototype) {
+                    return Reflect.get(object, key, receiver);
+                }
                 if (prefix === "") checkMemberPath(prefix, key, label + "." + key);
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
@@ -282,9 +301,7 @@
                     const group = namespace(prefix + key);
                     if (group) return group;
                 }
-                if (prefix && pending.has(prefix.slice(0, -2))) {
-                    return pendingTool(prefix + key, prefix.slice(0, -2));
-                }
+                if (connectingNamespace) return pendingTool(prefix + key, namespaceOwner);
                 if (key in object) return Reflect.get(object, key, receiver);
                 const suggestions = matches.length ? matches : candidates.filter(item =>
                     wanted && (item.key.includes(wanted) || wanted.includes(item.key)));
