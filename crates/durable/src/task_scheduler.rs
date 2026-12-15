@@ -18669,10 +18669,10 @@ impl Scheduler {
                     .store(false, std::sync::atomic::Ordering::Release);
                 return Ok(true);
             }
-            Err(TaskInputPreparationError::ProviderRejected(error)) => {
+            Err(TaskInputPreparationError::Rejected(reason)) => {
                 return self.finish_running_failure(
                     &running,
-                    crate::runtime::Error::Model(error).to_string(),
+                    reason,
                     &owner,
                     _gate,
                     nonblocking_abort,

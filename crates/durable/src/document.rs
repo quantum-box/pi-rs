@@ -2322,6 +2322,7 @@ pub(crate) enum TaskSubmissionDraft {
         profile: Option<crate::images::ModelImageProfile>,
         options: crate::state::AdmissionOptions,
         entry: Option<crate::input_entry::InputEntry>,
+        cancel: pi_rs_core::CancellationToken,
     },
     ExistingInput,
     Write {

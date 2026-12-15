@@ -5101,7 +5101,7 @@ pub(crate) struct StagedTaskInput {
 #[derive(Debug)]
 pub(crate) enum TaskInputPreparationError {
     Document(crate::document::Error),
-    ProviderRejected(pi_rs_core::Error),
+    Rejected(String),
 }
 
 impl From<crate::document::Error> for TaskInputPreparationError {
@@ -6273,6 +6273,7 @@ fn admit_task_draft(
             profile,
             options,
             entry,
+            ..
         } => Ok(tx
             .admit_prepared_user_blocks(
                 request_id.map(str::to_owned),
@@ -6577,6 +6578,7 @@ impl Harness {
             profile,
             options,
             entry,
+            cancel: cancel.clone(),
         })
     }
 
@@ -6720,9 +6722,27 @@ impl Harness {
                 Self::queued_provider_inputs(&state),
             )
             .map_err(|error| match error {
-                Error::Model(error) => TaskInputPreparationError::ProviderRejected(error),
+                error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
                 other => task_input_admission_error(other).into(),
             })?;
+
+            // The adapter may change the profile or cancel an admission while
+            // validating the final candidate. Duplicate inputs have no token.
+            let profile_changed = adapter.image_profile(&state.config.model) != profile;
+            if intent.admissions.iter().any(|item| {
+                matches!(
+                    &item.draft,
+                    crate::document::TaskSubmissionDraft::PreparedInput { cancel, .. }
+                        if cancel.is_cancelled()
+                )
+            }) {
+                return Err(TaskInputPreparationError::Rejected(
+                    "image admission interrupted".into(),
+                ));
+            }
+            if profile_changed {
+                return Err(durable_store::Error::Conflict { key }.into());
+            }
         }
         let prepared = match self.prepare_save(&state, Expected::Version(version)) {
             Ok(prepared) => prepared,
