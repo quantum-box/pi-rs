@@ -806,7 +806,9 @@ impl Runtime {
             ready = catalog.wait_for_close(name) => ready?,
         }
         check_config()?;
-        let result = mcp_config::connect(args, name, config, cancel).await;
+        let result = McpSignInConnection::start(&catalog, args, name, config, cancel)
+            .finish()
+            .await;
         let mut tool_name_owners = catalog.tool_name_owners();
         let replacement = match result {
             Ok(server) => assign_mcp_tool_names(&self.registry, &tool_name_owners, Arc::new(server)),
@@ -1393,6 +1395,66 @@ struct McpCloseTask {
     name: String,
     task: tokio::task::JoinHandle<()>,
     finished: CancellationToken,
+}
+
+struct McpSignInConnection<'a> {
+    catalog: &'a LiveMcpCatalog,
+    name: &'a str,
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<Result<McpExtension>>>,
+}
+
+impl<'a> McpSignInConnection<'a> {
+    fn start(
+        catalog: &'a LiveMcpCatalog,
+        args: &Cli,
+        name: &'a str,
+        config: &pi_rs_workbench::mcp::ServerConfig,
+        cancel: &CancellationToken,
+    ) -> Self {
+        let args = args.clone();
+        let server_name = name.to_owned();
+        let config = config.clone();
+        let cancel = cancel.child_token();
+        let connection_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            mcp_config::connect(&args, &server_name, &config, &connection_cancel).await
+        });
+        Self {
+            catalog,
+            name,
+            cancel,
+            task: Some(task),
+        }
+    }
+
+    async fn finish(mut self) -> Result<McpExtension> {
+        let result = self
+            .task
+            .as_mut()
+            .expect("MCP sign-in connection task")
+            .await;
+        self.task = None;
+        result.map_err(|error| {
+            pi_rs::Error::Config(format!("MCP sign-in connection task failed: {error}"))
+        })?
+    }
+}
+
+impl Drop for McpSignInConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.cancel.cancel();
+            // Preflight can stop waiting while discovery is closing an HTTP session.
+            // Join it in the catalog and close any connection that won the cancellation race.
+            self.catalog
+                .spawn_close_task(self.name.to_owned(), async move {
+                    if let Ok(Ok(server)) = task.await {
+                        server.close().await;
+                    }
+                });
+        }
+    }
 }
 
 #[derive(Default)]
