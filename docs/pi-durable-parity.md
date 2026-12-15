@@ -495,8 +495,11 @@ parent sees `[B, A]`. Restarting the reserved attempt preserves that list.
 Using its first ID as the winner of a JavaScript `Promise.race` would give
 the wrong answer. For replay adapters, `DurableTaskHost::settled_children_in_commit_order`
 now reads the eligible direct children at one storage boundary. It orders them
-by the commit of their terminal state, with caller-supplied call order breaking
-ties within a commit. A replay adapter still needs to read each authenticated outcome
+by their first terminal commit, with caller-supplied call order breaking ties
+within a commit. Saving a terminal task again preserves that order. For an
+older task with no completion marker, the host uses the commit of its stored
+terminal version and preserves that value on the first rewrite.
+A replay adapter still needs to read each authenticated outcome
 and record its delivery before resuming the script. Upstream uses its harness clock
 for completion timestamps. The Rust host currently uses the SQLite commit
 sequence and does not change the ordinary wake list.
