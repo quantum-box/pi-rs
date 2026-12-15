@@ -4099,8 +4099,10 @@ for line in sys.stdin:
         receipts.append(r['submissionId'])
         data = {'disposition':'deferred','submissionId':r['submissionId']}
     elif t == 'clear_queue' and dequeue:
-        assert r['includeContent'] and r['deferredCompaction'] == {'operationId':operation, 'submissionIds':receipts}
-        data = {'inputs':[], 'deferredCompaction':r['deferredCompaction']}
+        scope = r['deferredCompaction']
+        assert r['includeContent'] and scope['operationId'] == operation and scope['submissionIds'] == receipts
+        assert scope['draftRequestSize']['hasText'] and not scope['draftRequestSize']['hasImages']
+        data = {'inputs':[], 'deferredCompaction':{'operationId':operation, 'submissionIds':receipts}}
         receipts = []
     elif t == 'durable_cancel_compaction':
         data = {'cancelled':True}
@@ -4240,11 +4242,20 @@ for line in sys.stdin:
             .iter()
             .find(|request| request["type"] == "clear_queue")
             .unwrap();
+        // Rebuild the follow-up as it would appear on the wire, including the delimiter.
+        let mut draft = (*staged[1]).clone();
+        draft["message"] =
+            serde_json::json!("deferred draft\n\ndeferred follow-up\n\nunsent draft");
         assert_eq!(
             clear["deferredCompaction"],
             serde_json::json!({
                 "operationId":staged[0]["operationId"],
-                "submissionIds":[staged[0]["submissionId"], staged[1]["submissionId"]]
+                "submissionIds":[staged[0]["submissionId"], staged[1]["submissionId"]],
+                "draftRequestSize":{
+                    "bytes":serde_json::to_vec(&draft).unwrap().len() + 1,
+                    "hasText":true,
+                    "hasImages":false
+                }
             })
         );
         let commands: Vec<_> = requests
