@@ -403,7 +403,11 @@ impl Worker {
         command.env_remove(SESSION_TRANSITION_ENV);
         command.env(
             SELECTION_PROVENANCE_ENV,
-            serde_json::to_string(&(args.model_explicit, args.thinking_explicit))?,
+            serde_json::to_string(&(
+                args.model_explicit,
+                args.thinking_explicit,
+                &args.model_profiles.relay_model_override,
+            ))?,
         );
         command.env(
             LIVE_CONTROLS_ENV,

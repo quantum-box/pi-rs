@@ -556,9 +556,14 @@ endpoint. On a custom relay, retirement requires a model list that omits the
 saved ID. If the catalog lookup fails, either `--models` or `enabledModels`
 can still match the saved ID, including when `modelOverrides` supplies metadata.
 Startup and RPC `new_session` prefer the saved model when it matches the scope
-and use the relay's spelling for a case-insensitive catalog match. A scope that
-excludes it can select another model. When discovery remains unavailable, RPC
-`set_model` can return to a retired relay model retained at startup or in the scope.
+and use the relay's spelling for a case-insensitive catalog match. If the
+advertised ID has no override, that match carries over the saved ID's
+model override on the same route. A scope that excludes it can select another
+model. If RPC `set_model` rejects the retained default because the relay
+catalog has no case-insensitive match, RPC `new_session` uses that catalog
+for default selection in the same workspace and on the same route. When discovery
+remains unavailable, RPC `set_model` can return to a retired relay model
+retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
 settings. The bundled compatibility metadata adds no entries to model listings.
 An explicit model argument or an entry in the user catalog keeps its configured

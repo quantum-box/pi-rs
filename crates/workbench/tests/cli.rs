@@ -11769,6 +11769,14 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             Some("qwen-token-plan-individual/qwen4-max*"),
             preview,
         ),
+        (
+            "qwen-token-plan",
+            "MiniMax-M2.5",
+            Some("minimax-m2.5"),
+            &[current, "MiniMax-M2.5"],
+            None,
+            "minimax-m2.5",
+        ),
     ];
     for ((provider, saved, advertised, scope, cli_scope, expected), max_override) in
         cases.into_iter().map(|case| (case, None)).chain(
@@ -11852,7 +11860,9 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
         }
 
         let legacy = match expected {
-            "MiniMax-M2.5" | "minimax-m2.5" => Some((None, 196_608_u64, 32_768_u64)),
+            "MiniMax-M2.5" | "minimax-m2.5" => {
+                Some((None, 196_608_u64, max_override.unwrap_or(32_768)))
+            }
             "kimi-k2.5" => Some((None, 262_144, 98_304)),
             "glm-5" => Some((Some("high"), 202_752, 16_384)),
             "qwen4-max-preview" => {
@@ -11874,6 +11884,14 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             for line in String::from_utf8(listing.stdout).unwrap().lines() {
                 let row: Value = serde_json::from_str(line).unwrap();
                 assert_ne!(row["model"], saved, "{settings}: {row}");
+            }
+        }
+        if max_override.is_some() && expected != saved {
+            let mut explicit = connection.to_vec();
+            explicit.extend(["--provider", provider, "--model", expected]);
+            for model in saved_model_states(saved_model_rpc(root.path(), &explicit, &[])) {
+                assert_eq!(model["id"], expected, "{model}");
+                assert_eq!(model["maxTokens"], 32_768, "{model}");
             }
         }
         let rpc = saved_model_rpc(root.path(), &selection, &[]);
@@ -11959,6 +11977,90 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             }
         }
         assert_eq!(std::fs::read_to_string(path).unwrap(), saved_settings);
+    }
+}
+
+#[test]
+fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let current = "qwen4-max";
+    for (rejected, advertised, expected) in [
+        (preview, current, current),
+        ("QWEN4-MAX-PREVIEW", current, preview),
+        (preview, "QWEN4-MAX-PREVIEW", preview),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let settings = json!({
+            "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"off"
+        });
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.is_empty() || line == "\r\n" {
+                        break;
+                    }
+                }
+                assert!(first.starts_with("GET /v1/models "), "{first}");
+                if !listed {
+                    listed = true;
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return None;
+                }
+                let body = json!({"data":[{"id":advertised}]}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                Some(())
+            })
+        });
+        let mut commands = Vec::new();
+        for command in [
+            json!({"id":"start", "type":"get_state"}),
+            json!({"id":"current", "type":"set_model", "provider":provider, "modelId":current}),
+            json!({"id":"rejected", "type":"set_model", "provider":provider, "modelId":rejected}),
+            json!({"id":"new", "type":"new_session"}),
+            json!({"id":"after", "type":"get_state"}),
+        ] {
+            writeln!(commands, "{command}").unwrap();
+        }
+        let output = relay_fixture_rpc(
+            root.path(),
+            &["--endpoint", &endpoint, "--api-key", "fixture"],
+            &[],
+            &commands,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+        assert_eq!(
+            response("start")["data"]["model"]["id"],
+            preview,
+            "{events:?}"
+        );
+        assert_eq!(response("current")["success"], true, "{events:?}");
+        assert_eq!(response("rejected")["success"], false, "{events:?}");
+        assert_eq!(response("new")["data"]["cancelled"], false, "{events:?}");
+        assert_eq!(
+            response("after")["data"]["model"]["id"],
+            expected,
+            "{events:?}"
+        );
+        server.join().unwrap();
     }
 }
 

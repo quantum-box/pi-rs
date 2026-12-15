@@ -2380,11 +2380,19 @@ fn command_cancellable(
                             && initial.model == model
                             && initial.endpoint == args.endpoint_for(&provider)
                     }));
+                let remember_retirement = retained
+                    && args.cli_selection.is_none()
+                    && args.initial_selection.as_ref().is_some_and(|initial| {
+                        initial.provider == provider
+                            && initial.model == model
+                            && initial.endpoint == args.endpoint_for(&provider)
+                            && initial.endpoint == args.model_endpoint_for(&provider, Some(model))
+                    });
                 let generation = next_model_generation(args);
                 let current = args.clone();
                 let selected = provider.clone();
                 let candidate = model.to_owned();
-                super::model_selection::discover_models(move || async move {
+                let discovered = super::model_selection::discover_models(move || async move {
                     let probe = current.allow_endpoint_probes(current.endpoint_for(&selected));
                     let generated_router = selected.id() == "llama.cpp"
                         && current
@@ -2394,12 +2402,17 @@ fn command_cancellable(
                     let retained = retained
                         .then(|| (model_value(&current, &selected, &candidate), None));
                     if !probe && !generated_router {
-                        return Ok(retained);
+                        return Ok((retained, None));
                     }
                     let catalog =
                         super::model_selection::catalog(&current, selected, probe).await?;
                     if !catalog.models.contains(&candidate) {
-                        return Ok(retained.filter(|_| catalog.advertised_models.is_none()));
+                        let retained = retained.filter(|_| catalog.advertised_models.is_none());
+                        let retirement_catalog = catalog.advertised_models.filter(|ids| {
+                            remember_retirement
+                                && !ids.iter().any(|id| id.eq_ignore_ascii_case(&candidate))
+                        });
+                        return Ok((retained, retirement_catalog));
                     }
                     let details = catalog
                         .details(std::slice::from_ref(&candidate), &current.model_profiles)
@@ -2425,12 +2438,20 @@ fn command_cancellable(
                         metadata,
                         &mut model,
                     );
-                    Ok(Some((
-                        model_with_input_details(model, details.get(&candidate)),
-                        catalog.llama_chat,
-                    )))
-                })?
-                .ok_or_else(not_found)?
+                    Ok((
+                        Some((
+                            model_with_input_details(model, details.get(&candidate)),
+                            catalog.llama_chat,
+                        )),
+                        None,
+                    ))
+                });
+                let (selection, retirement_catalog) = discovered?;
+                // Keep the relay's confirmation for the existing default-selection path.
+                if let Some(models) = retirement_catalog {
+                    args.remember_advertised_models(&provider, models);
+                }
+                selection.ok_or_else(not_found)?
             };
             let mode = if let Some(catalog) = llama_chat {
                 args.llama_chat_catalog = Some(catalog);

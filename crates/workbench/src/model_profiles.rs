@@ -23,6 +23,7 @@ use super::{
 #[derive(Clone, Default)]
 pub(super) struct Profiles {
     entries: BTreeMap<String, Profile>,
+    pub(super) relay_model_override: Option<RelayModelOverride>,
     warning: Option<String>,
     revision: String,
     cloudflare_saved_account: Option<String>,
@@ -34,6 +35,14 @@ pub(super) struct Profiles {
     azure_api_version: Option<String>,
     azure_deployments: BTreeMap<String, String>,
     operations: super::operation_models::Catalogue,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct RelayModelOverride {
+    pub(super) provider: String,
+    pub(super) endpoint: String,
+    pub(super) advertised: String,
+    pub(super) saved: String,
 }
 
 #[derive(Clone)]
@@ -1418,6 +1427,7 @@ impl Profiles {
         let revision = format!("{:x}", revision.finalize());
         Ok(Self {
             entries,
+            relay_model_override: None,
             warning: None,
             revision,
             cloudflare_saved_account: None,
@@ -1636,7 +1646,14 @@ impl Profiles {
             BTreeMap::new()
         };
         if matches_model_route(profile)
-            && let Some(metadata) = model.and_then(|id| self.model(provider, id))
+            && let Some(metadata) = model.and_then(|id| {
+                self.model_with_definition(
+                    provider,
+                    id,
+                    self.definition(provider, id),
+                    Some(endpoint),
+                )
+            })
         {
             configured.extend(metadata.headers);
         }
@@ -2367,7 +2384,7 @@ impl Profiles {
     }
 
     pub fn model(&self, provider: &Provider, id: &str) -> Option<ModelMetadata> {
-        self.model_with_definition(provider, id, self.definition(provider, id))
+        self.model_with_definition(provider, id, self.definition(provider, id), None)
     }
 
     pub(super) fn model_for_endpoint(
@@ -2380,6 +2397,7 @@ impl Profiles {
             provider,
             id,
             self.definition_for_endpoint(provider, id, endpoint),
+            Some(endpoint),
         )
     }
 
@@ -2416,6 +2434,7 @@ impl Profiles {
         provider: &Provider,
         id: &str,
         definition: Option<&ConfiguredModel>,
+        endpoint: Option<&str>,
     ) -> Option<ModelMetadata> {
         let profile = self.entries.get(provider.id());
         let adapter = self.model_adapter(provider, id);
@@ -2436,7 +2455,22 @@ impl Profiles {
         {
             model.compat = model.compat.clone().overlay(profile.compat.clone());
         }
-        let mut model = match profile.and_then(|profile| profile.overrides.get(id)) {
+        let overrides = profile.and_then(|profile| {
+            profile.overrides.get(id).or_else(|| {
+                let alias = self.relay_model_override.as_ref()?;
+                if alias.provider != provider.id()
+                    || Some(alias.endpoint.as_str()) != endpoint
+                    || alias.advertised != id
+                    || !super::model_selection::is_unconfigured_retired_builtin_model(
+                        self, provider, id,
+                    )
+                {
+                    return None;
+                }
+                profile.overrides.get(&alias.saved)
+            })
+        });
+        let mut model = match overrides {
             Some(overrides) => model.unwrap_or_default().overlay(overrides),
             None => model?,
         };

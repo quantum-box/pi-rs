@@ -1111,7 +1111,8 @@ impl Cli {
         self.apply_model_profiles(model_profiles::Profiles::load_for_cli(&self.model_keys)?)
     }
 
-    fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
+    fn apply_model_profiles(&mut self, mut profiles: model_profiles::Profiles) -> Result<()> {
+        profiles.relay_model_override = self.model_profiles.relay_model_override.clone();
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
                 "model provider {} is no longer configured",
@@ -1451,6 +1452,22 @@ impl Cli {
             .map(String::as_str)
     }
 
+    fn relay_model_override(
+        &self,
+        provider: &Provider,
+        saved: &str,
+        advertised: &str,
+    ) -> Option<model_profiles::RelayModelOverride> {
+        let endpoint = self.model_endpoint_for(provider, Some(saved));
+        (saved != advertised && self.model_endpoint_for(provider, Some(advertised)) == endpoint)
+            .then(|| model_profiles::RelayModelOverride {
+                provider: provider.id().to_owned(),
+                endpoint: endpoint.to_owned(),
+                advertised: advertised.to_owned(),
+                saved: saved.to_owned(),
+            })
+    }
+
     fn include_unconfirmed_qwen_default_in_scope(
         &self,
         provider: &Provider,
@@ -1478,6 +1495,14 @@ impl Cli {
             .find_map(|(id, address, models)| {
                 (id == provider.id() && address == endpoint).then_some(models.as_slice())
             })
+    }
+
+    fn remember_advertised_models(&mut self, provider: &Provider, models: Vec<String>) {
+        let endpoint = self.endpoint_for(provider).to_owned();
+        self.complete_catalogs
+            .retain(|(id, address, _)| id != provider.id() || address != &endpoint);
+        self.complete_catalogs
+            .push((provider.id().to_owned(), endpoint, models));
     }
 
     fn retired_model_is_missing(&self, provider: &Provider, model: &str) -> bool {
@@ -1870,15 +1895,7 @@ impl Cli {
                     .filter_map(|result| result.ok().and_then(Result::ok))
                 {
                     if let Some(advertised) = &catalog.advertised_models {
-                        let endpoint = self.endpoint_for(&catalog.provider).to_owned();
-                        self.complete_catalogs.retain(|(id, address, _)| {
-                            id != catalog.provider.id() || address != &endpoint
-                        });
-                        self.complete_catalogs.push((
-                            catalog.provider.id().to_owned(),
-                            endpoint,
-                            advertised.clone(),
-                        ));
+                        self.remember_advertised_models(&catalog.provider, advertised.clone());
                         catalogs.retain(|cached| cached.provider != catalog.provider);
                     } else if catalogs
                         .iter()
@@ -2018,16 +2035,17 @@ impl Cli {
                     || self.explicit_endpoint_for(&provider).is_some())
                 && self.saved_model_route_available(&provider, model)
         });
+        let advertised_model = verified_model
+            .and_then(|saved| self.advertised_retired_qwen_model(&provider, saved));
+        let relay_model_override = verified_model
+            .zip(advertised_model)
+            .and_then(|(saved, advertised)| self.relay_model_override(&provider, saved, advertised));
         let unverified_default = degraded && configured_model.is_some() && verified_model.is_none();
         let model = if unverified_default {
             None
         } else {
             verified_model
-                .map(|model| {
-                    self.advertised_retired_qwen_model(&provider, model)
-                        .unwrap_or(model)
-                        .to_owned()
-                })
+                .map(|model| advertised_model.unwrap_or(model).to_owned())
                 .or_else(|| keep_fallback.then(|| fallback.model.clone()))
                 .or_else(|| {
                     let models = preferred_fallback
@@ -2086,6 +2104,12 @@ impl Cli {
             model,
             endpoint,
         };
+        self.model_profiles.relay_model_override = relay_model_override.filter(|alias| {
+            self.cli_selection.is_none()
+                && alias.provider == initial.provider.id()
+                && alias.endpoint == initial.endpoint
+                && alias.advertised == initial.model
+        });
         self.initial_selection = Some(initial.clone());
         let effective = self.cli_selection.as_ref().unwrap_or(&initial);
         self.provider = effective.provider.clone();
@@ -3054,7 +3078,10 @@ async fn execute(
         args.model.clear();
     } else if retired_default {
         if let Some(id) = args.advertised_retired_qwen_model(&args.provider, &saved_model) {
-            args.model = id.to_owned();
+            let id = id.to_owned();
+            args.model_profiles.relay_model_override =
+                args.relay_model_override(&args.provider, &saved_model, &id);
+            args.model = id;
             args.model_is_literal = true;
         } else if has_patterns {
             args.include_unconfirmed_qwen_default_in_scope(
@@ -3179,11 +3206,12 @@ async fn execute(
     }
     if matches!(args.command, Some(Command::Serve)) {
         if let Ok(provenance) = std::env::var(process::SELECTION_PROVENANCE_ENV) {
-            let (model_explicit, thinking_explicit): (bool, bool) =
+            let (model_explicit, thinking_explicit, relay_model_override) =
                 serde_json::from_str(&provenance)
                     .map_err(|_| Error::Config("invalid worker selection provenance".into()))?;
             args.model_explicit = model_explicit;
             args.thinking_explicit = thinking_explicit;
+            args.model_profiles.relay_model_override = relay_model_override;
         }
         args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
             .await;
