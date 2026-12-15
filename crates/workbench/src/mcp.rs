@@ -1360,7 +1360,8 @@ impl Extension for McpExtension {
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tools
             .iter()
-            .map(|tool| -> Arc<dyn Tool> { tool.clone() })
+            .cloned()
+            .map(|tool| -> Arc<dyn Tool> { tool })
             .collect()
     }
     async fn shutdown(&self) -> pi_rs::ExtensionResult<()> {
