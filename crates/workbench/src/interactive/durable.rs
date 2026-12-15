@@ -774,12 +774,19 @@ impl Conversation {
                             || (Vec::new(), None),
                             |request| self.take_dequeued_drafts(view, request, id, data),
                         );
-                        restore_queue(view, data, deferred);
-                        self.restore_deferred_drafts(view, Vec::new());
-                        if let Some(acknowledgement) = acknowledgement {
-                            self.restored_withdrawal = Some(acknowledgement);
-                            self.withdrawal_ack_pending = true;
+                        let draft = queue_draft(data, deferred);
+                        if acknowledgement.is_some() && !self.withdrawal_fits(view, &draft) {
+                            view.append(
+                                "The restored draft would exceed the 4 MiB RPC limit. Use /recover-withdrawn to recover the saved inputs after sending the current draft.",
+                            );
+                        } else {
+                            restore_draft(view, draft);
+                            if let Some(acknowledgement) = acknowledgement {
+                                self.restored_withdrawal = Some(acknowledgement);
+                                self.withdrawal_ack_pending = true;
+                            }
                         }
+                        self.restore_deferred_drafts(view, Vec::new());
                     }
                     _ => {}
                 }
@@ -994,16 +1001,27 @@ impl Conversation {
         let mut request = json!({"type":"clear_queue","includeContent":true});
         if let Some(operation) = self.deferred_compaction_operation {
             let id = Uuid::new_v4();
-            let submissions: Vec<_> = self
+            let drafts = self
                 .deferred_drafts
                 .iter()
-                .filter(|draft| draft.operation == operation)
-                .map(|draft| draft.submission)
-                .collect();
+                .filter(|draft| draft.operation == operation);
+            let submissions: Vec<_> = drafts.clone().map(|draft| draft.submission).collect();
             request["id"] = json!(id);
             request["deferredCompaction"] =
                 json!({"operationId":operation,"submissionIds":submissions});
             let retain_for_recovery = self.withdrawal_recovery_capability && !submissions.is_empty();
+            if !submissions.is_empty() {
+                let (bytes, has_text, has_images) =
+                    self.withdrawal_request_size(view, drafts.map(|draft| &draft.message))?;
+                if bytes > MAX_RPC_REQUEST_BYTES {
+                    view.append(
+                        "Restoring queued inputs would exceed the 4 MiB RPC limit. The queue and draft were preserved.",
+                    );
+                    return Ok(());
+                }
+                request["deferredCompaction"]["draftRequestSize"] =
+                    json!({"bytes":bytes,"hasText":has_text,"hasImages":has_images});
+            }
             if retain_for_recovery {
                 request["deferredCompaction"]["retainForRecovery"] = json!(1);
             }
@@ -1020,6 +1038,33 @@ impl Conversation {
         } else {
             send(request)
         }
+    }
+
+    fn withdrawal_request_size<'a>(
+        &self,
+        view: &'a View,
+        restored: impl Iterator<Item = &'a pi_rs::QueuedMessage> + Clone,
+    ) -> serde_json::Result<(usize, bool, bool)> {
+        let text = restored
+            .clone()
+            .map(|draft| draft.input.content.as_str())
+            .chain(std::iter::once(view.editor.text.as_str()))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(DRAFT_SEPARATOR);
+        let mut images = restored
+            .flat_map(|draft| &draft.images)
+            .chain(&view.draft_images)
+            .peekable();
+        let has_images = images.peek().is_some();
+        // Follow-up has the longer streamingBehavior field. Include the wire newline.
+        let encoded = self.encode_draft_request(&text, images, Uuid::nil(), true)?;
+        Ok((encoded.len() + 1, !text.is_empty(), has_images))
+    }
+
+    fn withdrawal_fits(&self, view: &View, draft: &pi_rs::QueuedMessage) -> bool {
+        self.withdrawal_request_size(view, std::iter::once(draft))
+            .is_ok_and(|(bytes, ..)| bytes <= MAX_RPC_REQUEST_BYTES)
     }
 
     fn take_dequeued_drafts(
@@ -1116,6 +1161,12 @@ impl Conversation {
                 view.append("Invalid withdrawn draft. The saved draft was preserved.");
                 return;
             };
+            if !self.withdrawal_fits(view, &draft) {
+                view.append(
+                    "The recovered draft would exceed the 4 MiB RPC limit. The saved inputs were preserved.",
+                );
+                return;
+            }
             restore_draft(view, draft);
             self.restored_withdrawal = Some(identity);
             view.append("Restored withdrawn inputs to the draft.");
@@ -2223,9 +2274,15 @@ fn decode_withdrawal_draft(view: &View, data: &Value) -> Option<pi_rs::QueuedMes
     Some(draft)
 }
 
-fn restore_queue(view: &mut View, data: &Value, deferred: Vec<DeferredDraft>) {
-    let mut draft = view.draft_message("");
-    draft.images.clear();
+fn queue_draft(data: &Value, deferred: Vec<DeferredDraft>) -> pi_rs::QueuedMessage {
+    let mut draft = pi_rs::QueuedMessage {
+        input: pi_rs::QueuedInput {
+            id: Uuid::nil(),
+            kind: pi_rs::InputKind::FollowUp,
+            content: String::new(),
+        },
+        images: Vec::new(),
+    };
     let mut parts = if let Some(inputs) = data["inputs"].as_array() {
         let inputs = legacy_queue_order(data, inputs).unwrap_or_else(|| {
             let mut inputs: Vec<_> = inputs.iter().collect();
@@ -2275,7 +2332,7 @@ fn restore_queue(view: &mut View, data: &Value, deferred: Vec<DeferredDraft>) {
         }
     }
     draft.input.content = text.join(DRAFT_SEPARATOR);
-    restore_draft(view, draft);
+    draft
 }
 
 fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
@@ -3975,6 +4032,15 @@ for line in sys.stdin:
 
         reply["data"]["conversationId"] = json!(conversation);
         reply["id"] = start(&mut c, &mut view);
+        let oversized = "\\".repeat(MAX_RPC_REQUEST_BYTES / 2);
+        view.editor.replace(oversized.clone());
+        c.event(&mut view, &mut args, reply.clone());
+        assert_eq!(view.editor.text, oversized);
+        assert!(view.draft_images.is_empty());
+        c.acknowledge_withdrawal_draft(|_| panic!("oversized recovery must remain saved"))
+            .unwrap();
+
+        reply["id"] = start(&mut c, &mut view);
         view.editor.replace("new unsent draft".into());
         c.event(&mut view, &mut args, reply.clone());
         let restored =
@@ -4164,9 +4230,24 @@ for line in sys.stdin:
         let clear = dequeue(&mut c, &mut view);
         assert_eq!(clear["type"], "clear_queue");
         assert_eq!(clear["includeContent"], true);
-        assert_eq!(clear["deferredCompaction"], json!({
-            "operationId":operation, "submissionIds":[follow, steer, kept]
-        }));
+        assert_eq!(clear["deferredCompaction"]["operationId"], json!(operation));
+        assert_eq!(
+            clear["deferredCompaction"]["submissionIds"],
+            json!([follow, steer, kept])
+        );
+        let combined = "deferred follow-up\n\ndeferred steering\n\nkept deferred\n\nunfinished draft";
+        let encoded = c
+            .encode_draft_request(
+                combined,
+                c.deferred_drafts.iter().flat_map(|draft| &draft.message.images),
+                Uuid::nil(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            clear["deferredCompaction"]["draftRequestSize"],
+            json!({"bytes":encoded.len() + 1,"hasText":true,"hasImages":true})
+        );
         assert_eq!(view.editor.text, "unfinished draft");
 
         c.event(&mut view, &mut args, json!({
@@ -4226,6 +4307,86 @@ for line in sys.stdin:
         assert!(c.deferred_drafts.is_empty());
         assert_eq!(view.editor.text, restored);
         assert_eq!(view.draft_images.len(), 2);
+    }
+
+    #[test]
+    fn oversized_deferred_image_withdrawal_keeps_the_queue_and_editor() {
+        use base64::Engine as _;
+
+        let mut view = View::default();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let operation = Uuid::new_v4();
+        let mut c = Conversation {
+            compaction_operation: Some(operation),
+            deferred_compaction_operation: Some(operation),
+            withdrawal_recovery_capability: true,
+            ..Conversation::default()
+        };
+        let mut images = Vec::new();
+        for (index, mut random) in [1_u32, 2].into_iter().enumerate() {
+            // Incompressible pixels keep both valid PNGs individually below
+            // the RPC limit while their encoded data alone exceeds it together.
+            let pixels = std::iter::repeat_with(|| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .take(900 * 640 * 3)
+            .collect();
+            let pixels = image::RgbImage::from_raw(900, 640, pixels).unwrap();
+            let png = pi_rs_workbench::coding::prepare_image_with_resize(
+                image::DynamicImage::ImageRgb8(pixels),
+                false,
+            )
+            .unwrap();
+            let image = pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: base64::engine::general_purpose::STANDARD.encode(png.png),
+            };
+            view.editor.replace(format!("deferred {index}"));
+            view.draft_images.push(image.clone());
+            let mut request = Value::Null;
+            c.submit(&mut view, index == 1, |bytes| {
+                assert!(bytes.len() < MAX_RPC_REQUEST_BYTES);
+                request = serde_json::from_slice(bytes)?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(request["type"], "durable_defer_compaction_input");
+            c.event(&mut view, &mut args, json!({
+                "type":"response", "command":"durable_defer_compaction_input",
+                "id":request["id"], "success":true,
+                "data":{"submissionId":request["submissionId"],"disposition":"deferred"}
+            }));
+            images.push(image);
+        }
+        assert!(images.iter().map(|image| image.data.len()).sum::<usize>() > MAX_RPC_REQUEST_BYTES);
+
+        view.editor.replace("unfinished draft".into());
+        view.editor.cursor = 3;
+        let draft_attachment = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "YQ==".into(),
+        };
+        view.draft_images.push(draft_attachment.clone());
+        c.dequeue(&mut view, |_| {
+            panic!("oversized withdrawal must leave ordinary and deferred inputs queued")
+        })
+        .unwrap();
+
+        assert_eq!(view.editor.text, "unfinished draft");
+        assert_eq!(view.editor.cursor, 3);
+        assert_eq!(view.draft_images, [draft_attachment]);
+        assert!(c.deferred_dequeues.is_empty());
+        assert_eq!(c.deferred_drafts.len(), 2);
+        for (draft, original) in c.deferred_drafts.iter().zip(images) {
+            assert!(draft.acknowledged);
+            assert_eq!(draft.message.images, [original]);
+        }
+        c.acknowledge_withdrawal_draft(|_| panic!("nothing was withdrawn"))
+            .unwrap();
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text)) if text.contains("4 MiB")));
     }
 
     #[test]
@@ -4326,7 +4487,7 @@ for line in sys.stdin:
                 input("same","NA=="), input("same","NQ==")
             ]
         });
-        restore_queue(&mut view, &data, Vec::new());
+        restore_draft(&mut view, queue_draft(&data, Vec::new()));
         assert_eq!(view.editor.text, "first\n\nsame\n\nlater\n\nsame\n\ndraft");
         let images = |v: &View| {
             v.draft_images
@@ -4339,7 +4500,7 @@ for line in sys.stdin:
         // An incomplete match must not discard any original payload.
         data["steering"][2] = json!("unknown");
         let mut view = View::default();
-        restore_queue(&mut view, &data, Vec::new());
+        restore_draft(&mut view, queue_draft(&data, Vec::new()));
         assert_eq!(view.editor.text, "later\n\nfirst\n\nsame\n\nsame");
         assert_eq!(images(&view), ["MQ==", "Mg==", "Mw==", "NA==", "NQ=="]);
     }
@@ -5351,8 +5512,7 @@ for line in sys.stdin:
         let draft_image = image("ZHJhZnQ=");
         view.draft_images
             .push(serde_json::from_value(draft_image).unwrap());
-        restore_queue(
-            &mut view,
+        let draft = queue_draft(
             &json!({"inputs":[
                 {"inputMode":"followUp", "content":[{"type":"text","text":"follow-up"}, image("Zm9sbG93")]},
                 {"inputMode":"steer", "content":[image("aW1hZ2U=")]},
@@ -5360,6 +5520,7 @@ for line in sys.stdin:
             ]}),
             Vec::new(),
         );
+        restore_draft(&mut view, draft);
         assert_eq!(view.editor.text, "steer\n\nfollow-up\n\ndraft");
         let images: Vec<_> = view
             .draft_images
