@@ -4696,6 +4696,21 @@ elicitation regressions, workspace tests and all-target Clippy also passed.
 
 ### MCP OAuth checkpoint
 
+Embedding hosts can pass the same `mcp::HttpClients` to
+`mcp_auth::login_configured_with_http_clients` and
+`mcp::McpExtension::connect_with_http_clients`. The optional factory creates
+separate reqwest builders for the resource, redirect-checked OAuth discovery,
+and OAuth requests that must stop at redirects. It covers explicit metadata,
+registration, code exchange and refresh, and survives reconnects and scope
+upgrades. MCP applies its own redirect and timeout settings, OAuth resolver
+and configured proxies after the host supplies each builder. The existing
+options-only APIs keep their default builders.
+
+Pi's JavaScript embedding API accepts a fetch function. The Rust hook
+customizes reqwest builders and does not replace individual responses or
+the interactive sign-in flow. Loopback tests exercise both paths. Hosted
+sign-in still requires a test account.
+
 Native HTTP MCP connections now support public-client OAuth authorization.
 `pi mcp add NAME --url URL --oauth` configures a server, and `pi mcp login NAME`
 starts discovery, dynamic client registration and a browser-based PKCE flow
