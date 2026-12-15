@@ -1361,6 +1361,18 @@ impl DurableTaskHost for Host<'_, '_> {
         self.record_immediate_child(id)
     }
 
+    async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        self.admission.code_mode_journal(self.cancellation, None)
+    }
+
+    async fn commit_code_mode_journal(
+        &self,
+        batch: crate::code_mode_journal::CodeModeJournalBatch,
+    ) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        self.admission
+            .code_mode_journal(self.cancellation, Some(&batch))
+    }
+
     async fn settled_children_in_commit_order(
         &self,
         calls: &[AsyncTaskCall],

@@ -554,6 +554,10 @@ pub enum AsyncTaskResult {
     Cancelled,
 }
 impl AsyncTaskCall {
+    pub(crate) fn belongs_to(&self, parent: uuid::Uuid) -> bool {
+        self.0.belongs_to(parent)
+    }
+
     pub fn task_id(&self) -> uuid::Uuid {
         self.0.task_id()
     }
@@ -1078,6 +1082,20 @@ pub trait DurableTaskHost: Send + Sync {
         _input: serde_json::Value,
     ) -> Result<AsyncTaskCall, String> {
         Err("immediate checkpointable child admission is unavailable".into())
+    }
+
+    /// Read the Code Mode journal under this replay-safe execution reservation.
+    async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        Err("durable Code Mode journal is unavailable".into())
+    }
+
+    /// Persist the acknowledgement and delivery batch before the VM may observe
+    /// these results or launch newly acknowledged calls.
+    async fn commit_code_mode_journal(
+        &self,
+        _batch: crate::code_mode_journal::CodeModeJournalBatch,
+    ) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        Err("durable Code Mode journal is unavailable".into())
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String>;

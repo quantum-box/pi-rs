@@ -1417,6 +1417,10 @@ impl Transaction {
             }],
         })
     }
+    pub(crate) fn task_document_acquisitions(&self) -> &[durable_store::TaskDocumentAcquisition] {
+        &self.acquisitions
+    }
+
     /// Explicitly acquire an absent address for a task. Acquisition and any
     /// document write are committed atomically. Existing host documents cannot
     /// be silently converted; ownership is permanent for this address.

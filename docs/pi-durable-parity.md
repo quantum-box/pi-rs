@@ -529,6 +529,14 @@ and record its delivery before resuming the script. Upstream uses its harness cl
 for completion timestamps. The Rust host currently uses the SQLite commit
 sequence and does not change the ordinary wake list.
 
+`DurableTaskHost::commit_code_mode_journal` records acknowledged call counts
+and result deliveries in a single task document commit before the VM can be
+notified. An interrupted replay-safe attempt can reload the same journal.
+Tool entries reference settled owned children, and global entries retain
+their arguments and outcome. The live journal retires with the parent task.
+The Rust journal is bounded to 1 MiB. The QuickJS adapter still needs to
+drive these operations.
+
 [Native Code Mode](../crates/extensions/src/codemode.rs) runs QuickJS with a
 deadline for the current invocation. The Durable host has no built-in adapter
 that parks the VM, replays the script journal, or manages a

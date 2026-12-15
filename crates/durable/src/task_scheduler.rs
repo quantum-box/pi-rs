@@ -175,6 +175,7 @@ enum CheckpointableFence<'a> {
     Undispatched,
     Hook,
     Progress(&'a crate::async_task_tool::DurableToolProgress),
+    ScriptJournal(&'a [durable_store::TaskDocumentAcquisition]),
 }
 
 impl From<String> for HookFenceError {
@@ -8177,6 +8178,67 @@ impl AdmissionHandle<'_> {
             .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn code_mode_journal(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        update: Option<&crate::code_mode_journal::CodeModeJournalBatch>,
+    ) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        use crate::code_mode_journal::{CodeModeDeliveryResult, KEY, definition};
+        let task = &self.running.task;
+        if !task.replay_safe() || cancellation.is_cancelled() {
+            return Err("Code Mode journal requires a live replay-safe task".into());
+        }
+        let store = self.lease.attachment.owner.store();
+        let definition = definition();
+        for _ in 0..8 {
+            let mut docs = crate::document::TaskDocuments::new(store, task)
+                .map_err(|error| error.to_string())?;
+            let saved = docs
+                .defined_document(&definition, KEY)
+                .map_err(|error| error.to_string())?
+                .map(|doc| doc.value)
+                .unwrap_or_default();
+            let next = match update {
+                Some(batch) => {
+                    let next = saved.updated(batch)?;
+                    for delivery in &batch.deliveries {
+                        if let CodeModeDeliveryResult::Tool(call) = &delivery.result
+                            && (!call.belongs_to(task.id())
+                                || !docs.get_owned_child(call.task_id())?.is_terminal())
+                        {
+                            return Err("Code Mode delivery requires a settled direct child".into());
+                        }
+                    }
+                    next
+                }
+                None => saved.clone(),
+            };
+            if saved != next {
+                docs.edit_defined_document(&definition, KEY, |document| {
+                    *document = next.clone();
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+            }
+            let mut transaction = crate::document::Transaction::new();
+            docs.stage_acquisitions(&mut transaction)
+                .map_err(|error| error.to_string())?;
+            let batch = docs.into_batch().map_err(|error| error.to_string())?;
+            match self.replay_safe_durable_fence(
+                false,
+                true,
+                Some(cancellation),
+                CheckpointableFence::ScriptJournal(transaction.task_document_acquisitions()),
+                (&batch.checks, &batch.mutations),
+            ) {
+                Ok(_) => return Ok(next),
+                Err(HookFenceError::Conflict) => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err("Code Mode journal conflicted with concurrent changes".into())
+    }
+
     fn replay_safe_durable_fence(
         &self,
         test_namespace: bool,
@@ -8193,6 +8255,12 @@ impl AdmissionHandle<'_> {
             None
         };
         let progress = reported.is_some();
+        let acquired = if let CheckpointableFence::ScriptJournal(acquired) = phase {
+            acquired
+        } else {
+            &[]
+        };
+        let dispatched = progress || matches!(phase, CheckpointableFence::ScriptJournal(_));
         let attempt = self.running.task.attempt_id().ok_or("missing attempt")?;
         if (!self.standalone && (test_namespace || self.validator.is_none()))
             || self.abort
@@ -8268,7 +8336,7 @@ impl AdmissionHandle<'_> {
             Uuid::nil(),
         )
         .map_err(|e| e.to_string())?;
-        if progress {
+        if dispatched {
             let task_key = task_store::key(current.task.id());
             if !checks.iter().any(|check| {
                 check.key == task_key
@@ -8399,18 +8467,17 @@ impl AdmissionHandle<'_> {
                 }
             }
         }
-        // A report can only follow dispatch of this exact reservation. Do not
-        // rerun the pre-dispatch absence checks against the committed intent.
-        let expected = if progress {
+        // Live handler writes follow dispatch of this exact reservation.
+        let expected = if dispatched {
             let entry = owner
                 .store()
                 .get(&key)
                 .map_err(|error| error.to_string())?
-                .ok_or("missing checkpointable progress intent")?;
+                .ok_or("missing checkpointable execution intent")?;
             let intent: Task = serde_json::from_slice(&entry.value)
-                .map_err(|_| "invalid checkpointable progress intent")?;
+                .map_err(|_| "invalid checkpointable execution intent")?;
             if intent != current.task {
-                return Err("checkpointable progress intent changed".into());
+                return Err("checkpointable execution intent changed".into());
             }
             durable_store::Expected::Version(entry.version)
         } else {
@@ -8435,7 +8502,7 @@ impl AdmissionHandle<'_> {
             mutations.extend(history.mutations);
         }
         #[cfg(test)]
-        if !progress {
+        if !dispatched {
             let hook = INTENT_COMMIT_HOOK
                 .lock()
                 .unwrap()
@@ -8475,7 +8542,7 @@ impl AdmissionHandle<'_> {
         hook_fence_test_hook::run(current.task.id(), test_phase);
         owner
             .store()
-            .commit(&checks, &mutations)
+            .commit_with_task_documents(&checks, &mutations, acquired)
             .map_err(|error| match error {
                 durable_store::Error::Conflict { .. } => HookFenceError::Conflict,
                 durable_store::Error::WriteLockBusy(_) => {
