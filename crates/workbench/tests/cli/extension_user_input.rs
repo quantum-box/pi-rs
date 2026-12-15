@@ -251,30 +251,39 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         json!({"images":{"autoResize":true}}).to_string(),
     )
     .unwrap();
+    // The four requests span twelve individually bounded prompts. Keep the
+    // listener alive between them, including during the cancelled prompts.
+    // Dropping the client guard also releases the server if a prompt fails.
+    let client_guard = std::sync::Arc::new(());
+    let client = std::sync::Arc::downgrade(&client_guard);
     let server = std::thread::spawn(move || {
         let mut requests = Vec::<Value>::new();
-        handle_proxy_requests(listener, |mut socket, mut reader, first| {
-            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
-            let mut length = 0;
-            for line in (&mut reader).lines() {
-                let line = line.unwrap();
-                if line.is_empty() {
-                    break;
+        handle_proxy_requests_while(
+            listener,
+            || client.upgrade().is_some(),
+            |mut socket, mut reader, first| {
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut length = 0;
+                for line in (&mut reader).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
                 }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut payload = vec![0; length];
-            reader.read_exact(&mut payload).unwrap();
-            requests.push(serde_json::from_slice(&payload).unwrap());
-            let body = concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n",
-            );
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            (requests.len() == 4).then(|| std::mem::take(&mut requests))
-        })
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).unwrap();
+                requests.push(serde_json::from_slice(&payload).unwrap());
+                let body = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                (requests.len() == 4).then(|| std::mem::take(&mut requests))
+            },
+        )
     });
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
@@ -515,6 +524,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             .success()
     );
     group.disarm();
+    drop(client_guard);
     let requests = server.join().unwrap();
     let after_cancel = &requests[0];
     assert_eq!(after_cancel["model"], "vision");

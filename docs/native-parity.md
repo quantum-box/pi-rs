@@ -7013,7 +7013,9 @@ during `agent_start` can change the model used for the first request while the
 request and transcript keep the prepared images. When a run is cancelled during
 replay of a prior `turn_end`, automatic pre-start compaction, or
 `before_agent_start`, Workbench prepares the admitted images for the selected
-model and records the result. Cancelling during image preparation takes effect
+model and records the result. A run-wide abort during pre-start compaction
+still records the admitted input when a hard summary budget error takes
+precedence and the run fails. Cancelling during image preparation takes effect
 after the prepared input is saved and before the first turn request. Cancelling
 during `agent_start` records the prepared input or retains the direct RPC
 attachment already in the transcript. For these cancelled image prompts, RPC emits

@@ -1164,17 +1164,25 @@ fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStrea
 // Keep the same receiver across all requests handled by the fixture.
 fn handle_proxy_requests<T>(
     listener: TcpListener,
+    handle: impl FnMut(TcpStream, BufReader<TcpStream>, String) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    handle_proxy_requests_while(listener, || Instant::now() < deadline, handle)
+}
+
+fn handle_proxy_requests_while<T>(
+    listener: TcpListener,
+    keep_waiting: impl Fn() -> bool,
     mut handle: impl FnMut(TcpStream, BufReader<TcpStream>, String) -> Option<T>,
 ) -> T {
     // Windows duplicates may not retain the original listener’s nonblocking mode.
     // Without this, accept can block after a reader has received the request.
     listener.set_nonblocking(true).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
-    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         assert!(
-            Instant::now() < deadline,
-            "proxy request not received before deadline"
+            keep_waiting(),
+            "proxy fixture stopped before receiving the expected request"
         );
         if let Ok((socket, reader, first)) = receiver.try_recv() {
             if let Some(result) = handle(socket, reader, first) {
