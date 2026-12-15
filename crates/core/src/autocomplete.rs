@@ -281,7 +281,6 @@ struct SuggestionLookup {
     items: Vec<UiAutocompleteItem>,
     forced_slash_rows: BTreeSet<usize>,
     slash_commands: bool,
-    delegated_with_state: bool,
 }
 
 fn forced_slash_rows(
@@ -293,75 +292,47 @@ fn forced_slash_rows(
         return BTreeSet::new();
     };
     let force = matches!(call, AutocompleteCall::GetSuggestions { force: true, .. });
-    if !force
-        && lookups
-            .iter()
-            .all(|lookup| lookup.forced_slash_rows.is_empty())
-    {
-        return BTreeSet::new();
-    }
-
-    let mut origins = vec![None; items.len()];
-    let mut relabeled_paths = BTreeSet::new();
-    for lookup in lookups.iter().rev() {
-        // Match once per lookup. A later lookup takes precedence where it
-        // supplies a matching row, except when a retained file cannot be
-        // distinguished from a command in the returned menu.
+    let mut retained_paths = BTreeSet::new();
+    let mut ordinary_rows = vec![false; items.len()];
+    for lookup in lookups {
         let mut claimed = vec![false; items.len()];
         for (index, source) in lookup.items.iter().enumerate() {
-            let forced = lookup.forced_slash_rows.contains(&index);
-            // A callback can relabel either the saved file or a later
-            // command. Once their slash-prefixed values coincide the wire
-            // format has no row identity. A bare name still denotes a command.
-            if forced && lookup.delegated_with_state {
-                for (index, row) in items.iter().enumerate() {
-                    if row.value == source.value {
-                        claimed[index] = true;
-                        origins[index] = Some(true);
-                    }
-                }
+            if lookup.forced_slash_rows.contains(&index) {
+                retained_paths.insert(source.value.as_str());
                 continue;
             }
+            if !force {
+                continue;
+            }
+            // A forced request can pass through rows from an ordinary lookup.
+            // Match each source row once, including commands with a restored slash.
             let restores_slash = lookup.slash_commands
                 && !source.value.starts_with('/')
                 && !items.iter().any(|item| item.value == source.value);
-            let matches = |&(index, item): &(usize, &UiAutocompleteItem)| {
+            let matched = items.iter().enumerate().rfind(|&(index, item)| {
                 !claimed[index]
                     && (item == source
                         || (restores_slash
                             && item.value.strip_prefix('/') == Some(source.value.as_str())
                             && item.label == source.label
                             && item.description == source.description))
-            };
-            let mut candidates = items.iter().enumerate();
-            let matched = if forced {
-                candidates.find(matches)
-            } else {
-                candidates.rfind(matches)
-            };
+            });
             if let Some((index, _)) = matched {
                 claimed[index] = true;
-                if *origins[index].get_or_insert(forced) == forced {
-                    continue;
-                }
-            }
-            if forced {
-                relabeled_paths.insert(source.value.as_str());
+                ordinary_rows[index] = true;
             }
         }
     }
-    // A relabeling can hide a path's metadata. Keep unmatched rows with
-    // that value editable once the exact and slash-restored rows are claimed.
+
+    // Callbacks can relabel and reorder rows, and the protocol has no row ID.
+    // A retained slash path makes every row with its value editable.
     items
         .iter()
-        .zip(origins)
+        .zip(ordinary_rows)
         .enumerate()
-        .filter_map(|(index, (item, origin))| {
-            origin
-                .unwrap_or_else(|| {
-                    item.value.starts_with('/')
-                        && (force || relabeled_paths.contains(item.value.as_str()))
-                })
+        .filter_map(|(index, (item, ordinary))| {
+            (item.value.starts_with('/')
+                && (retained_paths.contains(item.value.as_str()) || force && !ordinary))
                 .then_some(index)
         })
         .collect()
@@ -424,9 +395,10 @@ where
                 loop {
                     let (forwarded, state) = match reply {
                         AutocompleteReply::Next => {
-                            // AfterNext carries no state from an earlier delegation.
-                            // Its result starts a fresh set of candidate origins.
+                            // Discard this callback's earlier lookups before
+                            // collecting origins from the next provider.
                             lookups.clear();
+                            provenance.sources.clear();
                             (call.clone(), None)
                         }
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
@@ -481,10 +453,6 @@ where
                                 lookups.push(SuggestionLookup {
                                     items,
                                     forced_slash_rows: source.forced_slash_rows,
-                                    delegated_with_state: matches!(
-                                        &next,
-                                        AutocompleteReply::Delegate { state, .. } if !state.is_null()
-                                    ),
                                     slash_commands: prefix.starts_with('/')
                                         && matches!(
                                             forwarded,

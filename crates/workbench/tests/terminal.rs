@@ -7899,6 +7899,60 @@ def autocomplete(request):
     }
 }
 
+fn next_replaces_discarded_file_origins_with_fresh_nested_origins_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.txt"), "").unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'outer'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('File lookup restart ready')
+"#,
+            r#"
+def autocomplete(request):
+    key = request['key']
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions' and call['draft']['text'] in ('@re', 'use @re'):
+        if key == 'outer':
+            assert not call['force']
+            return {'type':'delegate', 'call':dict(call, force=True)}
+        if call['force'] or call['draft']['text'] == 'use @re':
+            return {'type':'next'}
+        return {'type':'suggestions', 'prefix':'@re', 'items':[
+            {'value':'@report.txt', 'label':'Literal report mention'},
+        ]}
+    if method == 'afterDelegate':
+        assert key == 'outer' and call['delegatedCall']['force']
+        assert call['result']['prefix'] == '@re'
+        assert call['result']['items'][0]['value'] == '@report.txt'
+        return {'type':'next'}
+    if method == 'afterNext':
+        result = call['result']
+        if key == 'inner' and not call['call']['force']:
+            assert result['items'][0]['value'] == '@report.txt'
+            result['items'][0]['label'] = 'Fresh native report'
+        return result
+    return None
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "File lookup restart ready");
+        master.write_all(b"\x1b[200~@r\x1b[201~e").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Literal report mention");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "@report.txt X");
+
+        master.write_all(b"\x15\x1b[200~use @r\x1b[201~e").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Fresh native report");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "use report.txt X");
+    }
+}
+
 fn delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -8416,12 +8470,19 @@ fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
                 (mode, "command-renamed", 0, false),
                 (mode, "command-renamed", 1, false),
                 (mode, "identical-extra", 1, false),
+                (mode, "normal-first:identical", 0, false),
+                (mode, "normal-first:identical", 1, false),
+                (mode, "normal-first:identical-reversed", 0, false),
+                (mode, "normal-first:identical-reversed", 1, false),
+                (mode, "normal-first:command-renamed", 1, false),
+                (mode, "normal-first:bare", 1, true),
                 (mode, "next-after-state", 0, true),
                 (mode, "command-first", 0, false),
                 (mode, "command-first", 1, false),
             ]
         })
     {
+        let (order, variant) = variant.split_once(':').unwrap_or(("force-first", variant));
         let root = tempfile::tempdir().unwrap();
         let (mut master, mut process) = start_ui_extension(
             root.path(),
@@ -8436,34 +8497,28 @@ if event['type'] == 'session_start':
     notify('Retained path ready')
 "#,
             &format!(
-                "variant = {variant:?}\n{}",
+                "order = {order:?}\nvariant = {variant:?}\n{}",
                 r#"
 def autocomplete(request):
     call = request['call']
     if call['method'] == 'getSuggestions' and call['draft']['text'] in ('/qu', '/qui'):
         assert not call['force']
-        return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+        return {'type':'delegate', 'call':dict(call, force=order == 'force-first'), 'state':None}
     if call['method'] == 'afterDelegate':
-        if call['delegatedCall']['force']:
-            prefix = call['call']['draft']['text']
-            assert call['result'] == {'type':'suggestions', 'prefix':prefix, 'items':[
+        prefix = call['call']['draft']['text']
+        force = call['delegatedCall']['force']
+        result = call['result']
+        if force:
+            assert result == {'type':'suggestions', 'prefix':prefix, 'items':[
                 {'value':'/quit', 'label':'Catalog quit path'},
             ]}
-            if prefix == '/qui' and variant != 'next-after-state':
-                return {'type':'delegate', 'call':call['call'], 'state':call['result']}
-            return {
-                'type':'delegate',
-                'call':dict(call['call'], draft={'text':'/he', 'cursor':3}),
-                'state':call['result'],
-            }
-        if variant == 'next-after-state':
-            assert call['result']['items'][0]['value'] == 'help'
-            return {'type':'next'}
-        if call['call']['draft']['text'] == '/qui':
-            command = call['result']['items'][0]
-            assert command['value'] == 'quit'
-            saved = call['state']
+        if prefix == '/qui' and variant != 'next-after-state':
+            if call['state'] is None:
+                return {'type':'delegate', 'call':dict(call['call'], force=not force), 'state':result}
+            saved, commands = (result, call['state']) if force else (call['state'], result)
             path = saved['items'][0]
+            command = commands['items'][0]
+            assert command['value'] == 'quit'
             assert path['label'] == command['label'] == 'Catalog quit path'
             if variant == 'saved-alone':
                 return saved
@@ -8481,9 +8536,17 @@ def autocomplete(request):
             if variant == 'identical-extra':
                 saved['items'].append(dict(command, label='Extra row'))
             return saved
-        assert call['result'] == {'type':'suggestions', 'prefix':'/he', 'items':[
+        if force:
+            return {
+                'type':'delegate',
+                'call':dict(call['call'], draft={'text':'/he', 'cursor':3}),
+                'state':result,
+            }
+        assert result == {'type':'suggestions', 'prefix':'/he', 'items':[
             {'value':'help', 'label':'Catalog help command'},
         ]}
+        if variant == 'next-after-state':
+            return {'type':'next'}
         saved = call['state']
         saved['items'][0]['label'] = 'Retained quit path'
         return saved
@@ -8526,12 +8589,15 @@ def autocomplete(request):
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if let Some(status) = process.0.try_wait().unwrap() {
-                    assert!(status.success(), "{mode} {variant} quit failed: {status}");
+                    assert!(
+                        status.success(),
+                        "{mode} {order} {variant} quit failed: {status}"
+                    );
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "{mode} {variant} did not execute row {selected_row}"
+                    "{mode} {order} {variant} did not execute row {selected_row}"
                 );
                 let _ = master.read(&mut [0; 8192]);
                 std::thread::sleep(Duration::from_millis(5));
@@ -15795,6 +15861,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_modes,
         repeated_delegate_keeps_the_original_native_file_row_in_both_modes,
         nested_delegates_restore_native_file_completion_in_both_modes,
+        next_replaces_discarded_file_origins_with_fresh_nested_origins_in_both_modes,
         delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes,
         native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
