@@ -5949,6 +5949,13 @@ fn interior_entry_fork_requires_proven_stable_state_and_valid_context() {
     let call = entries[2].history.as_ref().unwrap().id;
     let result = entries[1].history.as_ref().unwrap().id;
     let before = h.conversation(id).unwrap();
+    let cursor = h.session_entries_start(id).unwrap();
+    // No configuration change masks the unfinished call at this cut.
+    assert!(matches!(
+        h.checkout_session_entry(id, call),
+        Err(Error::Fork(crate::fork::Error::InvalidTranscript))
+    ));
+    assert_eq!(h.session_entries_start(id).unwrap(), cursor);
     assert!(h.fork_by_entry_id(id, call).is_err());
     assert_eq!(
         serde_json::to_value(&before).unwrap(),
