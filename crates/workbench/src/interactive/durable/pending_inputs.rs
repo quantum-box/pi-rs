@@ -10,6 +10,7 @@ pub(crate) struct InputQueue {
     retry_after: Option<Instant>,
     total: usize,
     editable: usize,
+    pub(super) dequeue_blocked: bool,
     rows: Vec<String>,
 }
 
@@ -59,7 +60,10 @@ impl InputQueue {
             }
             Some("response") if event["success"] == true => match event["command"].as_str() {
                 Some("get_state") => {
-                    *self = Self::default();
+                    *self = Self {
+                        dequeue_blocked: self.dequeue_blocked,
+                        ..Self::default()
+                    };
                     if data["durablePendingInputs"] == 1 {
                         self.session = uuid(&data["sessionId"]);
                         if data["pendingMessageCount"].as_u64().unwrap_or(0) > 0
@@ -155,7 +159,7 @@ impl InputQueue {
     }
 
     pub(crate) fn dequeue_binding(&self, view: &View, args: &Cli, keys: &Keys) -> Option<KeyEvent> {
-        if self.editable == 0 {
+        if self.dequeue_blocked || self.editable == 0 {
             return None;
         }
         let empty = view.editor.text.is_empty() && view.draft_images.is_empty();

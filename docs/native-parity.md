@@ -4490,11 +4490,19 @@ callers of `Agent::summarize` keep the original interface. The opted-in
 durable TUI shows deferred inputs alongside the ordinary queue in up to eight
 dimmed preview rows, with steering before follow-ups. Alt+Up, or Alt+Q on
 Windows/WSL, restores ordinary queued inputs and pending deferred inputs
-whose withdrawal the companion confirms for the current connection. Older
-companions restore the ordinary queue and leave pending deferred inputs
-scheduled for delivery. After a reconnect, companions that preview deferred
-inputs show those pending inputs as read-only. Once activated, deferred inputs stay
-scheduled for delivery when the current companion clears the ordinary queue.
+whose withdrawal the companion confirms for the current connection. With
+deferred inputs enabled, queue editing requires a companion that advertises
+protection for activated deferred inputs. After a reconnect, companions that
+preview deferred inputs show those pending inputs as read-only. The current
+companion preserves activated deferred inputs when clearing the queue.
+`/recover-deferred` is a TUI command when launched with
+`--resume-deferred-compaction-inputs`.
+When both sides support withdrawal recovery, the opted-in TUI requests that the
+companion save one unconfirmed withdrawal per conversation, up to 16 MiB, in
+the same database transaction as the withdrawal. If the reply is interrupted,
+`/recover-withdrawn` restores the original text and images for editing in that
+conversation. The companion deletes the saved draft after the TUI confirms
+receipt. A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
 cancelling that summary, and completing a later compaction without restoring the

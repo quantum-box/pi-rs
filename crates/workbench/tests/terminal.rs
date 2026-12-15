@@ -3382,8 +3382,11 @@ fn durable_compaction_dequeue_and_recovery_use_late_capability() {
     durable_compaction_terminal_case(true, true);
 }
 
-fn durable_legacy_dequeue_preserves_pending_input_across_reconnect() {
+fn durable_legacy_dequeue_preserves_activated_follow_ups_across_reconnect() {
     use std::os::unix::fs::PermissionsExt;
+
+    const BLOCKED: &str =
+        "This companion cannot safely edit the queue with deferred inputs enabled.";
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -3406,11 +3409,15 @@ session = '00000000-0000-0000-0000-000000000001'
 operation = '00000000-0000-0000-0000-000000000042'
 receipt = Path('receipt')
 reopened = receipt.exists()
-pending = json.loads(receipt.read_text()) if reopened else None
-ordinary = [] if reopened else ['ORDINARY-QUEUED']
+pending = json.loads(receipt.read_text()) if reopened else []
+queued = [] if reopened else [dict(message='ORDINARY-QUEUED', inputMode='steer')]
+running = None
 
 def emit(**frame):
     print(json.dumps(frame), flush=True)
+
+def message(item):
+    return dict(role='user', content=[dict(type='text', text=item['message'])])
 
 for line in sys.stdin:
     request = json.loads(line)
@@ -3420,33 +3427,37 @@ for line in sys.stdin:
     if command == 'get_state':
         active = operation if reopened else None
         data = dict(sessionId=session, isStreaming=False, durablePendingInputs=1,
-                    pendingMessageCount=len(ordinary),
+                    pendingMessageCount=len(queued),
                     durableCompaction=dict(version=1, operationId=active, cancelWaiting=True),
                     durableDeferredCompactionInputs=dict(version=1, operationId=active,
                         terminalStatus=True, statusQuery=True, detachedRecovery=True))
     elif command == 'get_messages':
         data = dict(messages=[])
     elif command == 'durable_get_pending_inputs':
-        data = dict(sessionId=session, total=len(ordinary), inputs=[
-            dict(inputMode='steer', text=text, imageCount=0) for text in ordinary])
+        data = dict(sessionId=session, total=len(queued), inputs=[
+            dict(inputMode=item['inputMode'], text=item['message'], imageCount=0)
+            for item in queued])
     elif command == 'durable_compact_with_retry':
         assert not reopened
         data = dict(operationId=operation, deferredInputAdmission=True)
     elif command == 'durable_defer_compaction_input':
-        assert pending is None and request['operationId'] == operation
-        pending = request
+        assert not reopened and request['operationId'] == operation
+        assert request['streamingBehavior'] == 'followUp'
+        pending.append(dict(request, inputMode='followUp'))
         receipt.write_text(json.dumps(pending))
-        data = dict(disposition='deferred', submissionId=pending['submissionId'])
+        data = dict(disposition='deferred', submissionId=request['submissionId'])
     elif command == 'clear_queue':
-        assert pending and request['includeContent']
-        # The old handler clears its ordinary queue and ignores the scope.
-        data = dict(steering=ordinary, followUp=[], inputs=[
-            dict(role='user', inputMode='steer', content=[dict(type='text', text=text)])
-            for text in ordinary])
-        ordinary = []
+        # The old handler ignores the scope and withdraws the waiting follow-up.
+        assert request['includeContent']
+        data = dict(inputs=[dict(message(item), inputMode=item['inputMode']) for item in queued])
+        queued = []
+    elif command == 'get_last_assistant_text':
+        assert reopened and running is not None
+        data = dict(text=None)
     elif command == 'prompt':
-        assert reopened and pending is None and request['message'] == 'REOPENED-DRAFT'
-        data = dict(disposition='started')
+        assert reopened and running is not None and request['message'] == 'REOPENED-DRAFT'
+        assert [item['message'] for item in queued] == ['DEFERRED-SECOND']
+        data = dict(disposition='queued')
     else:
         raise AssertionError(command)
     emit(type='response', command=command, success=True, id=request.get('id'), data=data)
@@ -3454,13 +3465,18 @@ for line in sys.stdin:
         now = int(time.time() * 1000)
         emit(type='durable_compaction_retry', operationId=operation,
              window={'from':now, 'at':now + 60000})
-    if command == 'clear_queue' and reopened:
+    if command == 'get_messages' and reopened:
+        # Apply after the startup state snapshot. Hold the events until after
+        # the first Alt+Up so the TUI still sees an in-progress compaction.
+        running, waiting = pending
+        queued.append(waiting)
+    if command == 'get_last_assistant_text':
         emit(type='durable_compaction_end', operationId=operation, status='Applied',
              deferredInputs=dict(operationId=operation, disposition='activated',
-                                 submissionIds=[pending['submissionId']]))
-        emit(type='message_start', durableSubmissionId=pending['submissionId'],
-             message=dict(role='user', content=[dict(type='text', text=pending['message'])]))
-        pending = None
+                                 submissionIds=[item['submissionId'] for item in pending]))
+        emit(type='agent_start')
+        emit(type='message_start', durableSubmissionId=running['submissionId'],
+             message=message(running))
     if command == 'prompt':
         emit(type='message_end', message=dict(role='assistant',
              content=[dict(type='text', text='DRAFT-VERIFIED')]))
@@ -3482,24 +3498,24 @@ for line in sys.stdin:
     output_until(&mut master, |text| text.contains("Durable session ID"));
     master.write_all(b"/compact\r").unwrap();
     output_until(&mut master, |text| text.contains("再試行待ち"));
-    master.write_all(b"DEFERRED-DELIVERY\r").unwrap();
-    output_until(&mut master, |text| {
-        text.contains("Input deferred until compaction completes")
-    });
+    for input in ["DEFERRED-FIRST", "DEFERRED-SECOND"] {
+        master
+            .write_all(format!("{input}\x1b\r").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
     master.write_all(b"UNSENT-DRAFT").unwrap();
     output_until(&mut master, |text| text.contains("UNSENT-DRAFT"));
     master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up
     output_until(&mut master, |text| {
-        text.contains("Pending inputs will still be delivered.")
+        text.contains(BLOCKED)
             && completed_frame(text, |frame| {
                 let frame = completion_terminal_text(frame);
-                frame
-                    .split_once("ORDINARY-QUEUED")
-                    .is_some_and(|(_, tail)| {
-                        tail.contains("UNSENT-DRAFT")
-                            && !frame.contains("Steering: ORDINARY-QUEUED")
-                            && !frame.contains("DEFERRED-DELIVERY")
-                    })
+                frame.contains("Steering: ORDINARY-QUEUED")
+                    && frame.contains("UNSENT-DRAFT")
+                    && !frame.contains("to edit all queued messages")
             })
     });
     drop(process);
@@ -3509,12 +3525,19 @@ for line in sys.stdin:
     output_until(&mut master, |text| text.contains("Durable session ID"));
     master.write_all(b"REOPENED-DRAFT").unwrap();
     output_until(&mut master, |text| text.contains("REOPENED-DRAFT"));
-    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up before the compaction event
+    output_until(&mut master, |text| text.contains(BLOCKED));
+    master.write_all(b"\x18").unwrap(); // Ctrl+X releases the fixture's events
     output_until(&mut master, |text| {
-        text.contains("Pending inputs will still be delivered.")
-            && text.contains("Compaction completed")
-            && text.contains("DEFERRED-DELIVERY")
+        text.contains("Compaction completed")
+            && text.contains("DEFERRED-FIRST")
+            && completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Follow-up: DEFERRED-SECOND") && frame.contains("REOPENED-DRAFT")
+            })
     });
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up after the compaction event
+    output_until(&mut master, |text| text.contains(BLOCKED));
     master.write_all(b"\r").unwrap();
     output_until(&mut master, |text| text.contains("DRAFT-VERIFIED"));
 
@@ -3527,24 +3550,10 @@ for line in sys.stdin:
         .iter()
         .filter(|r| r["type"] == "durable_defer_compaction_input")
         .collect();
-    assert_eq!(staged.len(), 1);
-    let clears: Vec<_> = requests
-        .iter()
-        .filter(|r| r["type"] == "clear_queue")
-        .collect();
-    assert_eq!(clears.len(), 2);
-    assert_eq!(
-        clears[0]["deferredCompaction"],
-        serde_json::json!({
-            "operationId":staged[0]["operationId"], "submissionIds":[staged[0]["submissionId"]],
-        })
-    );
-    assert_eq!(
-        clears[1]["deferredCompaction"],
-        serde_json::json!({
-            "operationId":staged[0]["operationId"], "submissionIds":[],
-        })
-    );
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[0]["message"], "DEFERRED-FIRST");
+    assert_eq!(staged[1]["message"], "DEFERRED-SECOND");
+    assert!(!requests.iter().any(|r| r["type"] == "clear_queue"));
 }
 
 fn durable_compaction_terminal_case(deferred: bool, dequeue: bool) {
@@ -3576,7 +3585,9 @@ for line in sys.stdin:
         f.write(json.dumps(r) + '\n')
     t = r['type']
     if t == 'get_state':
-        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':dequeue and not run_settled,'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True}}
+        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':dequeue and not run_settled,
+                'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True},
+                'durableClearQueuePreservesActivated':1}
         if deferred and (not dequeue or run_settled):
             data['durableDeferredCompactionInputs'] = {'version':1,'operationId':None,'terminalStatus':True,'statusQuery':True,'detachedRecovery':True}
     elif t == 'get_messages':
@@ -3592,6 +3603,9 @@ for line in sys.stdin:
         receipts = []
     elif t == 'durable_cancel_compaction':
         data = {'cancelled':True}
+    elif t == 'prompt':
+        assert not deferred and r['message'] == '/recover-deferred'
+        data = {'disposition':'started'}
     elif t == 'durable_list_detached_compaction_batches':
         assert deferred and run_settled
         data = {'operationIds':[detached_operation],'nextCursor':None}
@@ -3620,6 +3634,10 @@ for line in sys.stdin:
     if t == 'durable_compact_with_retry':
         now = int(time.time() * 1000)
         print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+    if t == 'prompt':
+        print(json.dumps({'type':'agent_end','success':True}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant',
+            'content':[{'type':'text','text':'RECOVERY_LITERAL_RECEIVED'}]}}), flush=True)
     if t == 'durable_cancel_compaction':
         end = {'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}
         print(json.dumps(end), flush=True)
@@ -3650,6 +3668,11 @@ for line in sys.stdin:
                 })
         });
         master.write_all(b"\x03").unwrap();
+    } else if !deferred {
+        master.write_all(b"/recover-deferred\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("RECOVERY_LITERAL_RECEIVED")
+        });
     }
     master.write_all(b"/compact instructions\r").unwrap();
     output_until(&mut master, |text| text.contains("再試行待ち"));
@@ -3774,6 +3797,21 @@ for line in sys.stdin:
                 .all(|query| query["operationId"] == staged["operationId"])
         );
         assert_ne!(queries[0]["id"], queries[1]["id"]);
+    } else {
+        let commands: Vec<_> = requests
+            .iter()
+            .map(|request| request["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "get_state",
+                "get_messages",
+                "prompt",
+                "durable_compact_with_retry",
+                "durable_cancel_compaction",
+            ]
+        );
     }
     let cancel = requests
         .iter()
@@ -14506,7 +14544,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_empty_snapshot_keeps_overtaking_events,
         durable_compaction_command_and_cancel_preserve_draft,
         durable_compaction_dequeue_and_recovery_use_late_capability,
-        durable_legacy_dequeue_preserves_pending_input_across_reconnect,
+        durable_legacy_dequeue_preserves_activated_follow_ups_across_reconnect,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         package_config_picker_saves_only_the_selected_scope,

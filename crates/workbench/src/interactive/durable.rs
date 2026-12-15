@@ -161,6 +161,13 @@ struct DeferredDraft {
 struct DeferredDequeue {
     operation: Uuid,
     submissions: HashSet<Uuid>,
+    retain_for_recovery: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WithdrawalDraftId {
+    operation: Uuid,
+    withdrawal: Uuid,
 }
 
 const DRAFT_SEPARATOR: &str = "\n\n";
@@ -303,7 +310,12 @@ struct Conversation {
     compaction_capability: Option<bool>,
     compaction_cancel_waiting: bool,
     deferred_compaction_capability: bool,
+    deferred_compaction_opt_in: bool,
     detached_recovery_capability: bool,
+    withdrawal_recovery_capability: bool,
+    withdrawal_recovery_request: Option<(Uuid, Instant)>,
+    restored_withdrawal: Option<WithdrawalDraftId>,
+    withdrawal_ack_pending: bool,
     recovery: Option<Recovery>,
     recovered_operations: HashSet<Uuid>,
     recovered_submissions: HashSet<Uuid>,
@@ -506,6 +518,10 @@ impl Conversation {
                     self.receive_recovery(view, &event);
                     return;
                 }
+                if event["command"] == "durable_get_withdrawn_compaction_draft" {
+                    self.receive_withdrawal_recovery(view, &event);
+                    return;
+                }
                 if event["command"] == "durable_defer_compaction_input" {
                     self.deferred_acknowledgement(view, &event);
                     return;
@@ -550,6 +566,8 @@ impl Conversation {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
                         self.abort_restores_queue = event["data"]["durableAbortRestore"] == 1;
+                        view.durable_queue.dequeue_blocked = self.deferred_compaction_opt_in
+                            && event["data"]["durableClearQueuePreservesActivated"] != 1;
                         self.compaction_capability =
                             Some(event["data"]["durableCompaction"]["version"] == 1);
                         self.compaction_cancel_waiting = self.compaction_capability == Some(true)
@@ -563,6 +581,14 @@ impl Conversation {
                             && deferred["terminalStatus"] == true
                             && deferred["statusQuery"] == true;
                         self.detached_recovery_capability = supports_detached_recovery(deferred);
+                        self.withdrawal_recovery_capability =
+                            deferred["version"] == 1 && deferred["withdrawalRecovery"] == 1;
+                        if self.deferred_compaction_opt_in
+                            && self.withdrawal_recovery_capability
+                            && deferred["withdrawalDraftPending"] == true
+                        {
+                            view.append("Use /recover-withdrawn to edit the unconfirmed withdrawn draft.");
+                        }
                         self.deferred_compaction_operation = None;
                         if self.deferred_compaction_capability {
                             self.deferred_compaction_operation = deferred["operationId"]
@@ -671,6 +697,8 @@ impl Conversation {
                         });
                         self.deferred_compaction_capability |=
                             self.deferred_compaction_operation.is_some();
+                        self.withdrawal_recovery_capability |= self.deferred_compaction_operation.is_some()
+                            && event["data"]["withdrawalRecovery"] == 1;
                         if self.compaction_operation.is_none() {
                             view.append("Nothing to compact.");
                         }
@@ -680,11 +708,16 @@ impl Conversation {
                     }
                     Some("clear_queue" | "abort") => {
                         let data = &event["data"];
-                        let deferred = dequeue.map_or_else(Vec::new, |request| {
-                            self.take_dequeued_drafts(view, request, data)
-                        });
+                        let (deferred, acknowledgement) = dequeue.map_or_else(
+                            || (Vec::new(), None),
+                            |request| self.take_dequeued_drafts(view, request, id, data),
+                        );
                         restore_queue(view, data, deferred);
                         self.restore_deferred_drafts(view, Vec::new());
+                        if let Some(acknowledgement) = acknowledgement {
+                            self.restored_withdrawal = Some(acknowledgement);
+                            self.withdrawal_ack_pending = true;
+                        }
                     }
                     _ => {}
                 }
@@ -889,7 +922,12 @@ impl Conversation {
         send(json!({"type":"abort","restoreQueue":true}))
     }
 
-    fn dequeue(&mut self, send: impl FnOnce(Value) -> Result<()>) -> Result<()> {
+    fn dequeue(&mut self, view: &mut View, send: impl FnOnce(Value) -> Result<()>) -> Result<()> {
+        if view.durable_queue.dequeue_blocked {
+            // Legacy clear_queue can withdraw activated inputs, including after reconnect.
+            view.append("This companion cannot safely edit the queue with deferred inputs enabled.");
+            return Ok(());
+        }
         let mut request = json!({"type":"clear_queue","includeContent":true});
         if let Some(operation) = self.deferred_compaction_operation {
             let id = Uuid::new_v4();
@@ -902,12 +940,17 @@ impl Conversation {
             request["id"] = json!(id);
             request["deferredCompaction"] =
                 json!({"operationId":operation,"submissionIds":submissions});
+            let retain_for_recovery = self.withdrawal_recovery_capability && !submissions.is_empty();
+            if retain_for_recovery {
+                request["deferredCompaction"]["retainForRecovery"] = json!(1);
+            }
             send(request)?;
             self.deferred_dequeues.insert(
                 id,
                 DeferredDequeue {
                     operation,
                     submissions: submissions.into_iter().collect(),
+                    retain_for_recovery,
                 },
             );
             Ok(())
@@ -920,27 +963,109 @@ impl Conversation {
         &mut self,
         view: &mut View,
         request: DeferredDequeue,
+        id: Option<Uuid>,
         data: &Value,
-    ) -> Vec<DeferredDraft> {
-        // Admission and recovery capabilities are also advertised by companions
-        // that ignore the scope. Only the scoped reply confirms withdrawal.
-        let Some(scope) = data.get("deferredCompaction") else {
-            view.append(
-                "This companion cannot withdraw deferred inputs. Pending inputs will still be delivered.",
-            );
-            return Vec::new();
-        };
+    ) -> (Vec<DeferredDraft>, Option<WithdrawalDraftId>) {
+        // Only the scoped reply confirms which pending submissions were withdrawn.
+        let scope = &data["deferredCompaction"];
         let Some(ids) = deferred_submission_ids(scope).filter(|ids| {
             scope["operationId"] == json!(request.operation) && ids.is_subset(&request.submissions)
         }) else {
             view.append("Could not confirm deferred input withdrawal.");
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        self.deferred_drafts
+        let drafts: Vec<_> = self.deferred_drafts
             .extract_if(.., |draft| {
                 draft.operation == request.operation && ids.contains(&draft.submission)
             })
-            .collect()
+            .collect();
+        let acknowledgement = id
+            .filter(|id| request.retain_for_recovery && scope["withdrawalId"] == json!(id))
+            .filter(|_| !drafts.is_empty() && drafts.len() == ids.len())
+            .map(|withdrawal| WithdrawalDraftId {
+                operation: request.operation,
+                withdrawal,
+            });
+        (drafts, acknowledgement)
+    }
+
+    fn start_withdrawal_recovery(
+        &mut self,
+        view: &mut View,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<bool> {
+        if !self.withdrawal_recovery_capability
+            || view.editor.text.trim() != "/recover-withdrawn"
+            || !view.draft_images.is_empty()
+        {
+            return Ok(false);
+        }
+        if self.withdrawal_recovery_request.is_some() {
+            view.append("Withdrawn draft recovery is already in progress.");
+        } else {
+            let id = Uuid::new_v4();
+            send(json!({"type":"durable_get_withdrawn_compaction_draft","id":id}))?;
+            self.withdrawal_recovery_request =
+                Some((id, Instant::now() + Duration::from_secs(30)));
+        }
+        view.editor.take();
+        view.history_index = None;
+        Ok(true)
+    }
+
+    fn receive_withdrawal_recovery(&mut self, view: &mut View, response: &Value) {
+        if !self.withdrawal_recovery_request
+            .is_some_and(|(id, _)| response["id"] == json!(id))
+        {
+            return;
+        }
+        self.withdrawal_recovery_request = None;
+        if response["success"] != true {
+            view.append(response["error"].as_str().unwrap_or("Withdrawn draft recovery failed."));
+            return;
+        }
+        let data = &response["data"];
+        if data.is_null() {
+            view.append("There is no unconfirmed withdrawn draft in this conversation.");
+            return;
+        }
+        let parse_id = |key: &str| {
+            data[key].as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .filter(|id| !id.is_nil())
+        };
+        let identity = parse_id("operationId").zip(parse_id("withdrawalId"))
+            .filter(|_| data["conversationId"].as_str() == view.session_name.as_deref()
+                && parse_id("conversationId").is_some())
+            .map(|(operation, withdrawal)| WithdrawalDraftId { operation, withdrawal });
+        let Some(identity) = identity else {
+            view.append("Withdrawn draft identity mismatch.");
+            return;
+        };
+        if self.restored_withdrawal != Some(identity) {
+            let Some(draft) = decode_withdrawal_draft(view, data) else {
+                view.append("Invalid withdrawn draft. The saved draft was preserved.");
+                return;
+            };
+            restore_draft(view, draft);
+            self.restored_withdrawal = Some(identity);
+            view.append("Restored withdrawn inputs to the draft.");
+        }
+        self.withdrawal_ack_pending = true;
+    }
+
+    fn acknowledge_withdrawal_draft(
+        &mut self,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<()> {
+        if self.withdrawal_ack_pending
+            && let Some(identity) = self.restored_withdrawal
+        {
+            send(json!({"type":"durable_ack_withdrawn_compaction_draft",
+                "operationId":identity.operation,"withdrawalId":identity.withdrawal}))?;
+            self.withdrawal_ack_pending = false;
+        }
+        Ok(())
     }
 
     fn deferred_acknowledgement(&mut self, view: &mut View, response: &Value) {
@@ -1116,6 +1241,12 @@ impl Conversation {
     }
 
     fn expire_recovery(&mut self, view: &mut View, now: Instant) -> bool {
+        let withdrawal_expired = self.withdrawal_recovery_request
+            .is_some_and(|(_, deadline)| now >= deadline);
+        if withdrawal_expired {
+            self.withdrawal_recovery_request = None;
+            view.append("Withdrawn draft recovery timed out. Try /recover-withdrawn again.");
+        }
         if self
             .recovery
             .as_ref()
@@ -1128,7 +1259,7 @@ impl Conversation {
             );
             return true;
         }
-        false
+        withdrawal_expired
     }
 
     fn receive_recovery(&mut self, view: &mut View, response: &Value) {
@@ -1700,6 +1831,46 @@ fn legacy_queue_order<'a>(data: &Value, inputs: &'a [Value]) -> Option<Vec<&'a V
         .collect()
 }
 
+fn decode_withdrawal_draft(view: &View, data: &Value) -> Option<pi_rs::QueuedMessage> {
+    let inputs = data["inputs"].as_array().filter(|inputs| (1..=128).contains(&inputs.len()))?;
+    let mut ids = HashSet::new();
+    let mut parts = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let id = Uuid::parse_str(input["submissionId"].as_str()?).ok()?;
+        if id.is_nil() || !ids.insert(id) {
+            return None;
+        }
+        let mut images = Vec::new();
+        let mut texts = Vec::new();
+        for block in input["content"].as_array()? {
+            match block["type"].as_str()? {
+                "text" => texts.push(block["text"].as_str()?),
+                "image" => images.push(serde_json::from_value::<pi_rs::ImageContent>(block.clone()).ok()?),
+                _ => return None,
+            }
+        }
+        let text = texts.join("\n");
+        if text.trim().is_empty() && images.is_empty()
+            || images.iter().any(|image| image.validate().is_err())
+        {
+            return None;
+        }
+        parts.push((input["followUp"].as_bool()?, text, images));
+    }
+    parts.sort_by_key(|(follow_up, _)| *follow_up);
+    let mut draft = view.draft_message("");
+    draft.images.clear();
+    let mut texts = Vec::new();
+    for (_, text, images) in parts {
+        if !text.is_empty() {
+            texts.push(text);
+        }
+        draft.images.extend(images);
+    }
+    draft.input.content = texts.join(DRAFT_SEPARATOR);
+    Some(draft)
+}
+
 fn restore_queue(view: &mut View, data: &Value, deferred: Vec<DeferredDraft>) {
     let mut draft = view.draft_message("");
     draft.images.clear();
@@ -1902,8 +2073,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     worker.send(json!({"type":"get_state"}))?;
     worker.send(json!({"type":"get_messages"}))?;
     let mut view = prepare_view(&mut args)?;
+    let deferred_compaction_opt_in = options
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--resume-deferred-compaction-inputs");
+    view.durable_queue.dequeue_blocked = deferred_compaction_opt_in;
     let mut conversation = Conversation {
         awaiting_history: true,
+        deferred_compaction_opt_in,
         ..Default::default()
     };
     #[cfg(any(unix, windows))]
@@ -1994,6 +2171,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
             {
                 view.draw(&args, &theme, conversation.busy(), &keys)?;
             }
+            if !waiting_for_first_frame {
+                conversation.acknowledge_withdrawal_draft(|request| worker.send(request))?;
+            }
             let event = if !waiting_for_first_frame && !deferred_input.is_empty() {
                 deferred_input.pop_front()
             } else {
@@ -2038,7 +2218,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         "app.tools.expand" => view.set_expand_tools(!view.expand_tools),
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
-                            conversation.dequeue(|request| worker.send(request))?;
+                            conversation.dequeue(&mut view, |request| worker.send(request))?;
                         }
                         "app.interrupt" if conversation.busy() => {
                             conversation.interrupt(&mut view, |request| worker.send(request))?;
@@ -2053,7 +2233,10 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         }
                         "tui.input.submit" | "app.message.followUp" => {
                             if action == "tui.input.submit"
-                                && conversation.start_recovery(&mut view)
+                                && deferred_compaction_opt_in
+                                && (conversation.start_withdrawal_recovery(&mut view, |request| {
+                                    worker.send(request)
+                                })? || conversation.start_recovery(&mut view))
                             {
                                 continue;
                             }
@@ -3112,6 +3295,72 @@ mod tests {
     }
 
     #[test]
+    fn reconnected_withdrawal_requires_user_action_and_acknowledges_after_restoring() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut c = Conversation::default();
+        let conversation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let withdrawal = Uuid::new_v4();
+        let mut request = Value::Null;
+        c.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_state","success":true,
+            "data":{"sessionId":conversation,"durableDeferredCompactionInputs":{
+                "version":1,"withdrawalRecovery":1,"withdrawalDraftPending":true
+            }}
+        }));
+        assert!(view.editor.text.is_empty());
+        c.acknowledge_withdrawal_draft(|_| panic!("startup must not acknowledge"))
+            .unwrap();
+
+        let mut start = |c: &mut Conversation, view: &mut View| {
+            view.editor.replace("/recover-withdrawn".into());
+            assert!(c.start_withdrawal_recovery(view, |value| {
+                request = value;
+                Ok(())
+            }).unwrap());
+            assert_eq!(request["type"], "durable_get_withdrawn_compaction_draft");
+            request["id"].clone()
+        };
+        let id = start(&mut c, &mut view);
+        view.editor.replace("new unsent draft".into());
+        let mut reply = json!({
+            "type":"response","command":"durable_get_withdrawn_compaction_draft",
+            "success":true,"id":id,
+            "data":{"conversationId":Uuid::new_v4(),"operationId":operation,"withdrawalId":withdrawal,
+                "inputs":[{"submissionId":Uuid::new_v4(),"followUp":false,"content":[
+                    {"type":"text","text":"original text"},
+                    {"type":"image","mimeType":"image/jpeg","data":"YWJj"}
+                ]}]
+            }
+        });
+        c.event(&mut view, &mut args, reply.clone());
+        assert_eq!(view.editor.text, "new unsent draft");
+        c.acknowledge_withdrawal_draft(|_| panic!("foreign draft must not be acknowledged"))
+            .unwrap();
+
+        reply["data"]["conversationId"] = json!(conversation);
+        reply["id"] = start(&mut c, &mut view);
+        view.editor.replace("new unsent draft".into());
+        c.event(&mut view, &mut args, reply.clone());
+        let restored = "original text\n\nnew unsent draft";
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(view.draft_images[0].data, "YWJj");
+        assert_eq!(view.draft_images[0].mime_type, "image/jpeg");
+        c.acknowledge_withdrawal_draft(|ack| {
+            assert_eq!(ack, json!({"type":"durable_ack_withdrawn_compaction_draft",
+                "operationId":operation,"withdrawalId":withdrawal}));
+            Ok(())
+        }).unwrap();
+
+        c.event(&mut view, &mut args, reply);
+        assert_eq!(view.editor.text, restored);
+        assert_eq!(view.draft_images.len(), 1);
+        c.acknowledge_withdrawal_draft(|_| panic!("duplicate reply must not acknowledge"))
+            .unwrap();
+    }
+
+    #[test]
     fn dequeue_restores_only_confirmed_originals_in_queue_order() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View::default();
@@ -3158,16 +3407,16 @@ mod tests {
         let steer = submit(&mut c, &mut view, "deferred steering".into(), false, "cw==".into());
         let kept = submit(&mut c, &mut view, "kept deferred".into(), true, "aw==".into());
         view.editor.replace("unfinished draft".into());
-        let dequeue = |c: &mut Conversation| {
+        let dequeue = |c: &mut Conversation, view: &mut View| {
             let mut clear = Value::Null;
-            c.dequeue(|request| {
+            c.dequeue(view, |request| {
                 clear = request;
                 Ok(())
             })
             .unwrap();
             clear
         };
-        let clear = dequeue(&mut c);
+        let clear = dequeue(&mut c, &mut view);
         assert_eq!(clear["type"], "clear_queue");
         assert_eq!(clear["includeContent"], true);
         assert_eq!(clear["deferredCompaction"], json!({
@@ -3183,7 +3432,7 @@ mod tests {
         assert_eq!(c.deferred_drafts.len(), 3);
         assert!(matches!(view.lines.last(), Some(Entry::Notice(text)) if text == "queue busy"));
 
-        let clear = dequeue(&mut c);
+        let clear = dequeue(&mut c, &mut view);
         c.event(&mut view, &mut args, json!({
             "type":"response", "command":"clear_queue", "id":clear["id"], "success":true,
             "data":{"deferredCompaction":{"operationId":Uuid::new_v4(), "submissionIds":[follow]}}
@@ -3193,7 +3442,9 @@ mod tests {
         assert!(matches!(view.lines.last(), Some(Entry::Notice(text))
             if text == "Could not confirm deferred input withdrawal."));
 
-        let clear = dequeue(&mut c);
+        c.withdrawal_recovery_capability = true;
+        let clear = dequeue(&mut c, &mut view);
+        assert_eq!(clear["deferredCompaction"]["retainForRecovery"], 1);
         let reply = json!({
             "type":"response", "command":"clear_queue", "id":clear["id"], "success":true,
             "data":{
@@ -3201,7 +3452,8 @@ mod tests {
                     {"inputMode":"followUp", "content":[{"type":"text","text":"ordinary follow-up"}]},
                     {"inputMode":"steer", "content":[{"type":"text","text":"ordinary steering"}]}
                 ],
-                "deferredCompaction":{"operationId":operation, "submissionIds":[follow, steer]}
+                "deferredCompaction":{"operationId":operation, "submissionIds":[follow, steer],
+                    "withdrawalId":clear["id"]}
             }
         });
         let line_count = view.lines.len();
@@ -3215,6 +3467,12 @@ mod tests {
             view.draft_images.iter().map(|image| image.data.as_str()).collect::<Vec<_>>(),
             ["cw==", "Zg=="]
         );
+
+        c.acknowledge_withdrawal_draft(|ack| {
+            assert_eq!(ack["operationId"], json!(operation));
+            assert_eq!(ack["withdrawalId"], clear["id"]);
+            Ok(())
+        }).unwrap();
 
         c.event(&mut view, &mut args, json!({
             "type":"durable_compaction_end", "operationId":operation, "status":"Applied",

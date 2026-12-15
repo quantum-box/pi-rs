@@ -888,6 +888,29 @@ impl StoredDeferredCompactionInput {
         }
     }
 
+    fn into_original_payload(self) -> Result<DetachedCompactionPayload, Error> {
+        Ok(match self {
+            Self::Text(input) => DetachedCompactionPayload::Text(input.content),
+            Self::Fitted(input) => match input.original_v1 {
+                Some(DeferredOriginalBlocks::SameAsFitted) => {
+                    DetachedCompactionPayload::Blocks(input.fitted_v1)
+                }
+                Some(DeferredOriginalBlocks::Different(blocks)) => {
+                    if crate::content::UserContent::from_yield(
+                        serde_json::Value::Array(blocks.clone()),
+                        true,
+                    )
+                    .is_none()
+                    {
+                        return Err(Error::Invalid("invalid original deferred input".into()));
+                    }
+                    DetachedCompactionPayload::Blocks(blocks)
+                }
+                None => DetachedCompactionPayload::OriginalUnavailable,
+            },
+        })
+    }
+
     fn into_submission(self, run: Uuid, operation: Uuid) -> Submission {
         let (input, image_notes, input_blocks) = match self {
             Self::Text(input) => (input, Vec::new(), None),
@@ -964,6 +987,35 @@ const MAX_DEFERRED_FITTED_BATCH_BYTES: usize = 16 * 1024 * 1024;
 // Reserve withdrawn submission IDs without keeping their input payload.
 #[cfg(feature = "experimental-compaction-deferred")]
 const WITHDRAWN_DEFERRED_RECEIPT: &[u8] = br#"{"withdrawn":true}"#;
+
+#[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn deferred_withdrawal_draft_key(conversation: Uuid) -> Vec<u8> {
+    format!("runtime/deferred-withdrawal-draft/v1/{conversation}").into_bytes()
+}
+
+/// One unacknowledged edit handoff. This record is outside the input inventory
+/// and is never eligible for placement or dispatch.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeferredWithdrawalDraft {
+    conversation_id: Uuid,
+    operation_id: Uuid,
+    withdrawal_id: Uuid,
+    inputs: Vec<DeferredWithdrawalInput>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeferredWithdrawalInput {
+    submission_id: Uuid,
+    follow_up: bool,
+    content: Vec<serde_json::Value>,
+}
 
 #[cfg(feature = "experimental-compaction-deferred")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -18653,6 +18705,7 @@ impl Harness {
         authority: &DeferredCompactionAuthority,
         operation: Uuid,
         submissions: &HashSet<Uuid>,
+        withdrawal_id: Option<Uuid>,
     ) -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error> {
         if !self.owns_compaction_authority(authority)
             || state.id != authority.conversation
@@ -18680,6 +18733,13 @@ impl Harness {
             let mut checks = Vec::new();
             let mut mutations = Vec::new();
             let mut fitted_bytes = index.fitted_bytes.unwrap_or(0);
+            let mut draft = withdrawal_id.map(|withdrawal_id| DeferredWithdrawalDraft {
+                conversation_id: state.id,
+                operation_id: operation,
+                withdrawal_id,
+                inputs: Vec::new(),
+            });
+            let mut draft_bytes = 0;
             for &id in index.ids.iter().filter(|id| submissions.contains(*id)) {
                 if index.withdrawal_grants.get(&id) != Some(&authority.grant_id) {
                     continue;
@@ -18707,6 +18767,28 @@ impl Harness {
                                 Error::Invalid("deferred fitted input index mismatch".into())
                             })?;
                 }
+                if let Some(draft) = &mut draft {
+                    let follow_up = input.mode == InputMode::FollowUp;
+                    let content = match record.into_original_payload()? {
+                        DetachedCompactionPayload::Text(text) => {
+                            vec![serde_json::json!({"type":"text", "text":text})]
+                        }
+                        DetachedCompactionPayload::Blocks(blocks) => blocks,
+                        DetachedCompactionPayload::OriginalUnavailable => {
+                            return Err(Error::Invalid("original deferred input is unavailable".into()));
+                        }
+                    };
+                    let input = DeferredWithdrawalInput {
+                        submission_id: id,
+                        follow_up,
+                        content,
+                    };
+                    draft_bytes += serde_json::to_vec(&input)?.len();
+                    if draft_bytes > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
+                        return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+                    }
+                    draft.inputs.push(input);
+                }
                 withdrawn.push(id);
                 checks.push(Check {
                     key: key.clone(),
@@ -18719,6 +18801,23 @@ impl Harness {
             }
             if withdrawn.is_empty() {
                 return Ok((withdrawn, None));
+            }
+            if let Some(draft) = draft {
+                let key = deferred_withdrawal_draft_key(state.id);
+                if snapshot.key_version(&key)?.is_some() {
+                    return Err(Error::Invalid(
+                        "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more deferred inputs.".into(),
+                    ));
+                }
+                let value = serde_json::to_vec(&draft)?;
+                if value.len() > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
+                    return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+                }
+                checks.push(Check {
+                    key: key.clone(),
+                    expected: Expected::Missing,
+                });
+                mutations.push(Mutation::Put { key, value });
             }
             index.ids.retain(|id| !withdrawn.contains(id));
             for id in &withdrawn {
@@ -19278,6 +19377,38 @@ impl Harness {
         Ok((state, pending))
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn read_deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+    ) -> Result<Option<(DeferredWithdrawalDraft, u64, u64)>, Error> {
+        let (state, version) = self.validated_foreground_read_state(authority)?;
+        self.owner.store().with_read_snapshot(|snapshot| {
+            if snapshot.key_version(&Self::key(state.id))? != Some(version) {
+                return Err(Error::Invalid(
+                    "conversation changed during withdrawal draft read".into(),
+                ));
+            }
+            let key = deferred_withdrawal_draft_key(state.id);
+            let Some(entry) = snapshot.get_bounded(&key, MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES)?
+            else {
+                return Ok(None);
+            };
+            let draft: DeferredWithdrawalDraft = serde_json::from_slice(&entry.value)?;
+            if draft.conversation_id != state.id
+                || draft.withdrawal_id.is_nil()
+                || !state.manual_compactions.iter().any(|operation| {
+                    operation.id == draft.operation_id && operation.status.has_deferred_fence()
+                })
+                || draft.inputs.is_empty()
+                || draft.inputs.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            {
+                return Err(Error::Invalid("invalid deferred withdrawal draft".into()));
+            }
+            Ok(Some((draft, entry.version, version)))
+        })
+    }
+
     /// Read exactly one original detached payload using a foreground capability.
     /// `None` includes pending, activated, unknown evidence, and non-member IDs.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -19331,28 +19462,7 @@ impl Harness {
             {
                 return Err(Error::Invalid("detached receipt identity mismatch".into()));
             }
-            Ok(Some(match record {
-                StoredDeferredCompactionInput::Text(input) => {
-                    DetachedCompactionPayload::Text(input.content)
-                }
-                StoredDeferredCompactionInput::Fitted(input) => match input.original_v1 {
-                    Some(DeferredOriginalBlocks::SameAsFitted) => {
-                        DetachedCompactionPayload::Blocks(input.fitted_v1)
-                    }
-                    Some(DeferredOriginalBlocks::Different(blocks)) => {
-                        if crate::content::UserContent::from_yield(
-                            serde_json::Value::Array(blocks.clone()),
-                            true,
-                        )
-                        .is_none()
-                        {
-                            return Err(Error::Invalid("invalid original detached input".into()));
-                        }
-                        DetachedCompactionPayload::Blocks(blocks)
-                    }
-                    None => DetachedCompactionPayload::OriginalUnavailable,
-                },
-            }))
+            Ok(Some(record.into_original_payload()?))
         })
     }
 
@@ -29892,6 +30002,26 @@ impl Scheduler {
         operation: Uuid,
         submissions: &HashSet<Uuid>,
     ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        self.clear_input_queue_with_pending_compaction_recovery(
+            authority,
+            operation,
+            submissions,
+            None,
+        )
+    }
+
+    /// With a withdrawal ID, atomically retain one draft until the editor confirms receipt.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_pending_compaction_recovery(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+        withdrawal_id: Option<Uuid>,
+    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        if withdrawal_id.is_some_and(|id| id.is_nil()) {
+            return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
+        }
         self.harness
             .clear_input_queue_with(authority.conversation, false, |harness, state| {
                 harness.prepare_deferred_compaction_withdrawal(
@@ -29899,8 +30029,74 @@ impl Scheduler {
                     authority,
                     operation,
                     submissions,
+                    withdrawal_id,
                 )
             })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn has_deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+    ) -> Result<bool, Error> {
+        self.harness.validated_foreground_read_state(authority)?;
+        let key = deferred_withdrawal_draft_key(authority.conversation);
+        self.harness
+            .owner
+            .store()
+            .with_read_snapshot(|snapshot| Ok(snapshot.key_version(&key)?.is_some()))
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+    ) -> Result<Option<DeferredWithdrawalDraft>, Error> {
+        Ok(self
+            .harness
+            .read_deferred_withdrawal_draft(authority)?
+            .map(|(draft, _, _)| draft))
+    }
+
+    /// Delete only the draft for this acknowledged operation and withdrawal.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn acknowledge_deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        withdrawal: Uuid,
+    ) -> Result<(), Error> {
+        let key = deferred_withdrawal_draft_key(authority.conversation);
+        loop {
+            let Some((draft, version, conversation_version)) =
+                self.harness.read_deferred_withdrawal_draft(authority)?
+            else {
+                return Ok(());
+            };
+            if draft.operation_id != operation || draft.withdrawal_id != withdrawal {
+                return Ok(());
+            }
+            let checks = [
+                Check {
+                    key: Harness::key(authority.conversation),
+                    expected: Expected::Version(conversation_version),
+                },
+                Check {
+                    key: key.clone(),
+                    expected: Expected::Version(version),
+                },
+            ];
+            match self
+                .harness
+                .owner
+                .store()
+                .commit(&checks, &[Mutation::Delete { key: key.clone() }])
+            {
+                Ok(()) => return Ok(()),
+                Err(durable_store::Error::Conflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub fn blocked(&self, id: Uuid) -> Result<Option<(Uuid, String)>, Error> {
