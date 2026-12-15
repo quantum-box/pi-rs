@@ -6,6 +6,21 @@ fn is_prompt_space(character: char) -> bool {
     (character.is_whitespace() && character != '\u{0085}') || character == '\u{feff}'
 }
 
+// Shared by the SDK snapshot and the CLI's resolved resource map.
+#[doc(hidden)]
+pub fn expand_command<'a>(
+    input: &str,
+    lookup_body: impl FnOnce(&str) -> Option<&'a str>,
+) -> Option<String> {
+    let command = input.strip_prefix('/')?;
+    let (name, arguments) = command.split_once(is_prompt_space).unwrap_or((command, ""));
+    if name.is_empty() {
+        return None;
+    }
+    let body = lookup_body(name)?;
+    Some(expand_arguments(body, arguments))
+}
+
 fn parse_arguments(arguments: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = None;
