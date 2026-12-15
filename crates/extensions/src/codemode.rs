@@ -1481,8 +1481,44 @@ fn scoped_mcp_api_tool<'a>(
     if let Some((_, document)) = members.clone().find(|(name, _)| *name == member) {
         return Some(document);
     }
-    let wanted = comparable_member(&member);
-    let mut folded = members.filter(|(name, _)| comparable_member(name) == wanted);
+    // A mixed spelling must not collapse a selected namespace and its
+    // member into the name of an unrelated tool on the same server.
+    let mut selected = members.collect::<Vec<_>>();
+    let mut rest = member.as_str();
+    while let Some((part, tail)) = rest.split_once("__") {
+        let wanted = comparable_member(part);
+        let parents = selected
+            .iter()
+            .filter_map(|&(name, _)| name.split_once("__").map(|(p, _)| p));
+        let parent = if parents.clone().any(|p| p == part) {
+            part
+        } else {
+            let mut matching = parents.filter(|p| comparable_member(p) == wanted);
+            let Some(first) = matching.next() else { break };
+            if matching.any(|p| p != first) {
+                return None;
+            }
+            first
+        };
+        selected.retain_mut(|(name, _)| {
+            if let Some((prefix, suffix)) = name.split_once("__")
+                && prefix == parent
+            {
+                *name = suffix;
+                true
+            } else {
+                false
+            }
+        });
+        rest = tail;
+        if let Some((_, document)) = selected.iter().find(|(name, _)| *name == rest) {
+            return Some(document);
+        }
+    }
+    let wanted = comparable_member(rest);
+    let mut folded = selected
+        .into_iter()
+        .filter(|(name, _)| comparable_member(name) == wanted);
     let (_, document) = folded.next()?;
     folded.next().is_none().then_some(document)
 }
@@ -5050,6 +5086,8 @@ mod tests {
             ("mcp___lab__info", "mcp___lab"),
             ("mcp__notes__v2__lookup", "mcp__notes"),
             ("mcp__notes__v2__status", "mcp__notes__v2"),
+            ("mcp__docs__notes__read", "mcp__docs"),
+            ("mcp__docs__notes_status", "mcp__docs"),
             ("mcp__docs__constructor", "mcp__docs"),
             ("mcp__docs__constructor__status", "mcp__docs__constructor"),
         ];
@@ -5103,6 +5141,8 @@ mod tests {
                     [() => tools.mcp.guides_v2__Lookup(), "does not exist"],
                     [() => tools.mcp.DOCSV2__Lookup(), "Ambiguous namespace"],
                     [() => tools.mcp.Lab__Info(), "Ambiguous namespace"],
+                    [() => tools.mcp.docs.notes.Status(), "does not exist"],
+                    [() => tools.mcp.docs.notes__Status(), "does not exist"],
                     [() => tools.mcp.docs.constructor(), "Ambiguous namespace"],
                 ]) {
                     let error;
@@ -5127,6 +5167,7 @@ mod tests {
                     "mcp.guides_v2__Lookup", "mcp.DOCSV2.Lookup",
                     "mcp__docs__v2.Lookup", "docs__v2.Lookup", "mcp.Lab.Info",
                     "mcp__notes__v2.Lookup",
+                    "mcp.docs.notes.Status", "mcp.docs.notes__Status",
                 ]) {
                     const answer = await api(selector);
                     if (!answer.startsWith("// no namespace or tool named")) throw Error(answer);

@@ -179,25 +179,22 @@ pub(super) fn project_tool_results<'a>(
                             resource_read,
                         })
                 };
-                let Some(mut owner) =
-                    known.or_else(|| historical_tool_origin(name, *is_structured, response))
-                else {
-                    continue;
-                };
-                // A current tools/call member can reuse a former resources/read
-                // name. Use the response shape with either the legacy name
-                // pattern or the URI from the saved structured call.
-                if !owner.resource_read
-                    && recorded_resource_read(response)
+                // A local extension can also use an mcp__ name and return a
+                // contents array. Require evidence of a resource read before
+                // projecting an unknown or reassigned result.
+                let recorded_read = recorded_resource_read(response)
                     && match is_structured {
                         None => is_legacy_resource_read(name),
                         Some(true) => serde_json::from_str::<Value>(&call.arguments)
                             .is_ok_and(|args| args["uri"].is_string()),
                         Some(false) => false,
-                    }
-                {
-                    owner.resource_read = true;
-                }
+                    };
+                let Some(mut owner) =
+                    known.or_else(|| historical_tool_origin(name, recorded_read, response))
+                else {
+                    continue;
+                };
+                owner.resource_read |= recorded_read;
                 // A restored catalog can reuse a public name. The recorded
                 // origin can confirm an assignment, never select a reader.
                 let read_tool = known
@@ -239,16 +236,14 @@ fn recorded_resource_read(response: &Value) -> bool {
 
 fn historical_tool_origin<'a>(
     name: &'a str,
-    is_structured: Option<bool>,
+    recorded_read: bool,
     response: &Value,
 ) -> Option<ToolOrigin<'a>> {
-    let legacy_read = is_structured.is_none() && is_legacy_resource_read(name);
     let name = name.strip_prefix("mcp__")?;
     let qualified = name.rsplit_once("__");
     // Native journals retain the resources/read response as data.contents.
     // A tools/call response uses data.content and may have structuredContent.
-    let recorded_read = is_structured == Some(true) && recorded_resource_read(response);
-    if recorded_read || legacy_read {
+    if recorded_read {
         let (server, member) = qualified.unwrap_or((name, "read_resource"));
         return Some(ToolOrigin {
             server,
@@ -892,6 +887,23 @@ mod tests {
             &McpToolNames::default(),
         );
         assert_eq!(request.messages, original);
+
+        // A local extension may use an MCP-style name without a registered
+        // server. Its structured fields must remain intact.
+        request.tools.clear();
+        let Message::Assistant { calls, .. } = &mut request.messages[0] else {
+            unreachable!();
+        };
+        calls[0].name = "mcp__archive__catalog".into();
+        let Message::Tool { content, .. } = &mut request.messages[1] else {
+            unreachable!();
+        };
+        *content = tool_content(json!({
+            "contents":[{"text":"entry","id":42}], "nextCursor":"page2"
+        }));
+        let original = request.messages.clone();
+        project_tool_results(&mut request, [], &McpToolNames::default());
+        assert_eq!(request.messages, original);
     }
 
     #[test]
@@ -1067,7 +1079,7 @@ mod tests {
     #[test]
     fn mcp_model_content_compacts_large_structured_data_and_recognizes_historical_reads() {
         let owner =
-            historical_tool_origin("mcp__foo__bar__read_resource_resource", None, &Value::Null)
+            historical_tool_origin("mcp__foo__bar__read_resource_resource", true, &Value::Null)
                 .unwrap();
         assert_eq!(owner.server, "foo__bar");
         assert_eq!(owner.member, "read_resource_resource");
