@@ -683,12 +683,13 @@ mod tests {
             Parked,
         }
 
-        for (child, poll_at, reserve_at, timed_out) in [
-            (Child::None, None, 100, true),
-            (Child::Settled, Some(50), 99, false),
-            (Child::Settled, Some(50), 100, true),
-            (Child::Settled, Some(100), 49, true),
-            (Child::Parked, None, 100, true),
+        for (child, poll_at, first_reservation, reserve_at, timed_out) in [
+            (Child::None, None, None, 100, true),
+            (Child::Settled, Some(50), None, 99, false),
+            (Child::Settled, Some(50), None, 100, true),
+            (Child::Settled, Some(50), Some(99), 100, false),
+            (Child::Settled, Some(100), Some(100), 49, true),
+            (Child::Parked, None, None, 100, true),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("tasks.sqlite");
@@ -775,11 +776,11 @@ mod tests {
                         .child_wait_timed_out(),
                     poll_at == 100
                 );
-                if poll_at == 100 {
+                if let Some(first_reservation) = first_reservation {
                     let TickReservation::Invocation(invocation) =
-                        scheduler.reserve_tick(100).unwrap()
+                        scheduler.reserve_tick(first_reservation).unwrap()
                     else {
-                        panic!("expected a timed-out invocation");
+                        panic!("expected the wake to have a reserved invocation");
                     };
                     drop(invocation);
                 }
