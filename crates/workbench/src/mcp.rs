@@ -646,6 +646,9 @@ pub type HttpClientFactory =
 /// Use the factory for transport defaults such as a user agent or extra root
 /// certificates. Do not attach credentials or per-host DNS overrides to these
 /// builders. Discovery can contact origins other than the configured server.
+/// Supply proxies and their host names in [HttpClients::options], never in
+/// the factory. A builder does not expose its proxy host names to the OAuth
+/// resolver. With no options, the resolver uses the environment proxy names.
 /// MCP applies its redirect, timeout, OAuth resolver and explicit proxy settings
 /// after invoking the factory. Without a factory it uses the standard builder.
 #[derive(Clone, Default)]

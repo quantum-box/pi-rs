@@ -2894,15 +2894,20 @@ mod tests {
     #[tokio::test]
     async fn no_proxy_routes_oauth_discovery_metadata_registration_code_exchange_and_refresh_directly()
      {
-        check_oauth_clients(false).await;
+        check_oauth_clients(false, true).await;
     }
 
     #[tokio::test]
     async fn host_http_builders_reach_oauth_discovery_metadata_registration_exchange_and_refresh() {
-        check_oauth_clients(true).await;
+        check_oauth_clients(true, true).await;
     }
 
-    async fn check_oauth_clients(custom: bool) {
+    #[tokio::test]
+    async fn host_http_builders_work_without_explicit_proxy_options() {
+        check_oauth_clients(true, false).await;
+    }
+
+    async fn check_oauth_clients(custom: bool, explicit_options: bool) {
         use std::time::Duration;
         use tokio::io::{AsyncWriteExt, BufReader};
 
@@ -2924,7 +2929,7 @@ mod tests {
             },
             proxy_hosts: vec!["localhost".into()],
         };
-        let mut clients = HttpClients::from_options(Some(&options));
+        let mut clients = HttpClients::from_options(explicit_options.then_some(&options));
         if custom {
             clients.factory = Some(Arc::new(|kind| {
                 let name = match kind {
@@ -2932,7 +2937,8 @@ mod tests {
                     HttpClientKind::OAuthDiscovery => "fixture-discovery",
                     HttpClientKind::OAuthNoRedirect => "fixture-direct",
                 };
-                reqwest_mcp::Client::builder().user_agent(name)
+                // Keep the local fixture independent of ambient proxy settings.
+                reqwest_mcp::Client::builder().no_proxy().user_agent(name)
             }));
         }
         let server_base = base.clone();

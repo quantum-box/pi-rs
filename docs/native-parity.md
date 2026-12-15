@@ -4703,7 +4703,10 @@ separate reqwest builders for the resource, redirect-checked OAuth discovery,
 and OAuth requests that must stop at redirects. It covers explicit metadata,
 registration, code exchange and refresh, and survives reconnects and scope
 upgrades. MCP applies its own redirect and timeout settings, OAuth resolver
-and configured proxies after the host supplies each builder. The existing
+and configured proxies after the host supplies each builder. Hosts should
+pass proxies and their host names in `HttpClients.options`. The OAuth
+resolver cannot infer proxy host names from a builder. A factory without
+explicit options uses the existing environment proxy rules. The previous
 options-only APIs keep their default builders.
 
 Pi's JavaScript embedding API accepts a fetch function. The Rust hook
