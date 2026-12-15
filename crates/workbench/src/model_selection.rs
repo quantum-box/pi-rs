@@ -789,7 +789,16 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         .is_ok())
                 .then(|| Catalog::static_models(args, provider, models));
             }
-            if include_workspace_models {
+            if include_workspace_models
+                && is_qwen_token_plan(&provider)
+                && let Some(advertised) = args.advertised_models(&provider)
+            {
+                for model in advertised {
+                    if !models.contains(model) {
+                        models.push(model.clone());
+                    }
+                }
+            } else if include_workspace_models {
                 for model in args
                     .discovered_models
                     .iter()
@@ -1229,14 +1238,22 @@ fn resolve_cli_catalog_model(
                 models
                     .iter()
                     .find(|model| model.eq_ignore_ascii_case(id))
-                    .map(String::as_str)
-                    .or_else(|| retired_builtin_model_id(provider, id))
+                    .cloned()
+                    .or_else(|| {
+                        retired_builtin_model_id(provider, id).map(|canonical| {
+                            if args.is_retired_qwen_relay_model(provider, id) {
+                                id.to_owned()
+                            } else {
+                                canonical.to_owned()
+                            }
+                        })
+                    })
             };
             let known = explicit
                 .and_then(|(_, id)| exact_id(id))
                 .or_else(|| exact_id(reference));
             let qualified_fuzzy = known.is_none() && explicit.is_some();
-            let id = known.map(str::to_owned).or_else(|| {
+            let id = known.or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
                 provider_fuzzy_match(

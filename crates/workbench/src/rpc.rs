@@ -2380,14 +2380,9 @@ fn command_cancellable(
                             && initial.model == model
                             && initial.endpoint == args.endpoint_for(&provider)
                     }));
-                let remember_retirement = retained
-                    && args.cli_selection.is_none()
-                    && args.initial_selection.as_ref().is_some_and(|initial| {
-                        initial.provider == provider
-                            && initial.model == model
-                            && initial.endpoint == args.endpoint_for(&provider)
-                            && initial.endpoint == args.model_endpoint_for(&provider, Some(model))
-                    });
+                let remember_relay = args.model_profiles.warning().is_none()
+                    && super::model_selection::is_qwen_token_plan(&provider)
+                    && args.retirement_requires_relay_catalog(&provider);
                 let generation = next_model_generation(args);
                 let current = args.clone();
                 let selected = provider.clone();
@@ -2404,15 +2399,16 @@ fn command_cancellable(
                     if !probe && !generated_router {
                         return Ok((retained, None));
                     }
-                    let catalog =
+                    let mut catalog =
                         super::model_selection::catalog(&current, selected, probe).await?;
+                    let retained = retained.filter(|_| catalog.advertised_models.is_none());
+                    let relay_catalog = if remember_relay {
+                        catalog.advertised_models.take()
+                    } else {
+                        None
+                    };
                     if !catalog.models.contains(&candidate) {
-                        let retained = retained.filter(|_| catalog.advertised_models.is_none());
-                        let retirement_catalog = catalog.advertised_models.filter(|ids| {
-                            remember_retirement
-                                && !ids.iter().any(|id| id.eq_ignore_ascii_case(&candidate))
-                        });
-                        return Ok((retained, retirement_catalog));
+                        return Ok((retained, relay_catalog));
                     }
                     let details = catalog
                         .details(std::slice::from_ref(&candidate), &current)
@@ -2443,12 +2439,12 @@ fn command_cancellable(
                             model_with_input_details(model, details.get(&candidate)),
                             catalog.llama_chat,
                         )),
-                        None,
+                        relay_catalog,
                     ))
                 });
-                let (selection, retirement_catalog) = discovered?;
-                // Keep the relay's confirmation for the existing default-selection path.
-                if let Some(models) = retirement_catalog {
+                let (selection, relay_catalog) = discovered?;
+                // Exact RPC selection and saved-default recovery both use this relay's list.
+                if let Some(models) = relay_catalog {
                     args.remember_advertised_models(&provider, models);
                 }
                 selection.ok_or_else(not_found)?

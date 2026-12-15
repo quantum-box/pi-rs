@@ -11802,12 +11802,6 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
         )
     {
         let root = tempfile::tempdir().unwrap();
-        if let Some(max_tokens) = max_override {
-            let profiles = json!({"providers":{(provider):{
-                "modelOverrides":{(saved):{"maxTokens":max_tokens}}
-            }}});
-            std::fs::write(root.path().join("models.json"), profiles.to_string()).unwrap();
-        }
         let mut settings =
             json!({"defaultProvider":provider, "defaultModel":saved, "defaultThinkingLevel":"off"});
         let recased_preview = expected == "QWEN4-MAX-PREVIEW";
@@ -11831,6 +11825,14 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
+        if let Some(max_tokens) = max_override {
+            let mut profile = json!({"modelOverrides":{(saved):{"maxTokens":max_tokens}}});
+            if recased_preview {
+                profile["baseUrl"] = json!(endpoint);
+            }
+            let profiles = json!({"providers":{(provider):profile}});
+            std::fs::write(root.path().join("models.json"), profiles.to_string()).unwrap();
+        }
         let server = std::thread::spawn(move || {
             let mut listed = false;
             handle_proxy_requests(listener, |mut socket, mut reader, first| {
@@ -11937,6 +11939,15 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
                     assert_eq!(state["thinkingLevel"], "low", "{state}");
                 }
             }
+            if recased_preview {
+                let qualified = format!("{provider}/{expected}");
+                let explicit = ["--model", &qualified, "--api-key", "fixture"];
+                for state in saved_session_states(saved_model_rpc(root.path(), &explicit, &[])) {
+                    assert_eq!(state["model"]["id"], expected, "{state}");
+                    assert_eq!(state["model"]["maxTokens"], unoverridden_max, "{state}");
+                    assert_eq!(state["thinkingLevel"], "low", "{state}");
+                }
+            }
         }
         let rpc = saved_model_rpc(root.path(), &selection, &[]);
         if provider == individual
@@ -12030,26 +12041,62 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
 }
 
 #[test]
-fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
+fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";
+    let uppercase = "QWEN4-MAX-PREVIEW";
     let current = "qwen4-max";
-    for (rejected, advertised, expected, scoped) in [
-        (preview, current, current, false),
-        ("QWEN4-MAX-PREVIEW", current, preview, false),
-        (preview, "QWEN4-MAX-PREVIEW", preview, false),
-        (preview, "relay-next", "relay-next", true),
+    for (requested, advertised, scope, expected, level, switch_workspace) in [
+        (preview, &[current][..], &[][..], current, "off", false),
+        (uppercase, &[current], &[], current, "off", false),
+        (preview, &[uppercase], &[], uppercase, "xhigh", false),
+        (
+            uppercase,
+            &[uppercase],
+            &[current, preview],
+            uppercase,
+            "xhigh",
+            true,
+        ),
+        (
+            preview,
+            &["relay-next"],
+            &[preview, "relay-next", current],
+            "relay-next",
+            "off",
+            false,
+        ),
+        (
+            preview,
+            &["qwen3.8-max", current],
+            &[preview, "qwen4-max:low", "qwen3.8-max:xhigh"],
+            current,
+            "low",
+            false,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut settings = json!({
             "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"off"
         });
-        if scoped {
-            settings["enabledModels"] = json!([
-                format!("{provider}/{preview}"),
-                format!("{provider}/relay-next"),
-                format!("{provider}/{current}"),
-            ]);
+        if !scope.is_empty() {
+            settings["enabledModels"] = json!(
+                scope
+                    .iter()
+                    .map(|id| format!("{provider}/{id}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if expected == uppercase {
+            settings["modelThinkingLevels"] = json!({(format!("{provider}/{preview}")):"xhigh"});
+            std::fs::write(
+                root.path().join("models.json"),
+                json!({"providers":{(provider):{
+                    "modelOverrides":{(preview):{"maxTokens":8192}}
+                }}})
+                .to_string(),
+            )
+            .unwrap();
         }
         std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12057,8 +12104,12 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
+        let listed = advertised.contains(&requested);
+        let advertised = advertised.to_vec();
         let server = std::thread::spawn(move || {
-            let mut listed = false;
+            let mut catalogs = [None, Some(advertised), None, None]
+                .into_iter()
+                .take(if switch_workspace { 4 } else { 2 });
             handle_proxy_requests(listener, |mut socket, mut reader, first| {
                 loop {
                     let mut line = String::new();
@@ -12067,26 +12118,48 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
                         break;
                     }
                 }
-                assert!(first.starts_with("GET /v1/models "), "{first}");
-                if !listed {
-                    listed = true;
+                if first.starts_with("GET /api/ps ") {
                     socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     return None;
                 }
-                let body = json!({"data":[{"id":advertised}]}).to_string();
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                Some(())
+                assert!(first.starts_with("GET /v1/models "), "{first}");
+                if let Some(ids) = catalogs.next().unwrap() {
+                    let body =
+                        json!({"data":ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()})
+                            .to_string();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                } else {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+                (catalogs.len() == 0).then_some(())
             })
         });
         let mut commands = Vec::new();
         for command in [
             json!({"id":"start", "type":"get_state"}),
             json!({"id":"current", "type":"set_model", "provider":provider, "modelId":current}),
-            json!({"id":"rejected", "type":"set_model", "provider":provider, "modelId":rejected}),
+            json!({"id":"requested", "type":"set_model", "provider":provider, "modelId":requested}),
             json!({"id":"new", "type":"new_session"}),
             json!({"id":"after", "type":"get_state"}),
         ] {
             writeln!(commands, "{command}").unwrap();
+        }
+        if switch_workspace {
+            let target = root.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            let target_session = root.path().join("target.jsonl");
+            Session::open(&target_session)
+                .unwrap()
+                .set_working_directory(&target)
+                .unwrap();
+            for command in [
+                json!({"id":"switch", "type":"switch_session", "sessionPath":target_session}),
+                json!({"id":"switched", "type":"get_state"}),
+                json!({"id":"new-in-target", "type":"new_session"}),
+                json!({"id":"after-switch", "type":"get_state"}),
+            ] {
+                writeln!(commands, "{command}").unwrap();
+            }
         }
         let output = relay_fixture_rpc(
             root.path(),
@@ -12109,16 +12182,44 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_retirement() {
             preview,
             "{events:?}"
         );
-        assert_eq!(response("start")["data"]["isScoped"], scoped, "{events:?}");
-        assert_eq!(response("current")["success"], true, "{events:?}");
-        assert_eq!(response("rejected")["success"], false, "{events:?}");
-        assert_eq!(response("new")["data"]["cancelled"], false, "{events:?}");
         assert_eq!(
-            response("after")["data"]["model"]["id"],
-            expected,
+            response("start")["data"]["isScoped"],
+            !scope.is_empty(),
             "{events:?}"
         );
-        assert_eq!(response("after")["data"]["isScoped"], scoped, "{events:?}");
+        assert_eq!(response("current")["success"], true, "{events:?}");
+        assert_eq!(response("requested")["success"], listed, "{events:?}");
+        if listed {
+            assert_eq!(response("requested")["data"]["id"], requested, "{events:?}");
+            assert_eq!(
+                response("requested")["data"]["maxTokens"],
+                393_216,
+                "{events:?}"
+            );
+        }
+        assert_eq!(response("new")["data"]["cancelled"], false, "{events:?}");
+        let after = &response("after")["data"];
+        assert_eq!(after["model"]["id"], expected, "{events:?}");
+        assert_eq!(after["thinkingLevel"], level, "{events:?}");
+        assert_eq!(after["isScoped"], !scope.is_empty(), "{events:?}");
+        if expected == uppercase {
+            assert_eq!(after["model"]["maxTokens"], 8192, "{events:?}");
+        }
+        if switch_workspace {
+            assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
+            assert_eq!(
+                response("new-in-target")["data"]["cancelled"],
+                false,
+                "{events:?}"
+            );
+            for id in ["switched", "after-switch"] {
+                let state = &response(id)["data"];
+                assert_eq!(state["model"]["id"], preview, "{events:?}");
+                assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
+                assert_eq!(state["thinkingLevel"], "xhigh", "{events:?}");
+                assert_eq!(state["isScoped"], true, "{events:?}");
+            }
+        }
         server.join().unwrap();
     }
 }

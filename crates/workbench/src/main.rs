@@ -1767,6 +1767,18 @@ impl Cli {
         let explicit_scope = degraded
             && self.models.is_some()
             && patterns.iter().any(|pattern| !pattern.trim().is_empty());
+        let workspace_changed = self.selection_workspace.as_ref().is_some_and(|cwd| {
+            cwd != &self.workspace
+                && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
+                    (Ok(previous), Ok(current)) if previous == current)
+        });
+        if degraded || workspace_changed {
+            self.complete_catalogs.clear();
+        }
+        if workspace_changed {
+            self.discovered_models.clear();
+            self.model_scope.clear();
+        }
         let mut catalogs = if degraded {
             Vec::new()
         } else {
@@ -1842,14 +1854,6 @@ impl Cli {
                     model,
                 )
             });
-        let workspace_changed = self.selection_workspace.as_ref().is_some_and(|cwd| {
-            cwd != &self.workspace
-                && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
-                    (Ok(previous), Ok(current)) if previous == current)
-        });
-        if degraded || workspace_changed {
-            self.complete_catalogs.clear();
-        }
         if !degraded && (self.selection_discovery_pending || workspace_changed) {
             let args = self.clone();
             let patterns = patterns.clone();
@@ -2093,7 +2097,10 @@ impl Cli {
             .model_scope
             .iter()
             .filter(|choice| eligible(&choice.provider, &choice.model));
-        let chosen = if explicit_scope {
+        let chosen = if explicit_scope
+            || (preferred_fallback.is_some()
+                && model_selection::is_qwen_token_plan(requested_provider))
+        {
             choices
                 .clone()
                 .find(|choice| !self.connection_explicit || choice.provider == provider)
@@ -3122,12 +3129,19 @@ async fn execute(
         && !args.model_is_literal
         && !matches!(args.command, Some(Command::Serve))
     {
-        let selected = model_selection::split_with_profiles(
-            &args.model,
-            available,
-            &args.provider,
-            &args.model_profiles,
-        )?;
+        let named = model_selection::unqualified(&args.model, args.provider.id());
+        let id = model_selection::thinking_suffix(named).map_or(named, |(id, _)| id);
+        let selected = if args.model_explicit && args.is_retired_qwen_relay_model(&args.provider, id)
+        {
+            model_selection::literal_choice(named, true)?
+        } else {
+            model_selection::split_with_profiles(
+                &args.model,
+                available,
+                &args.provider,
+                &args.model_profiles,
+            )?
+        };
         args.model = selected.model;
         if !args.thinking_explicit && selected.thinking.is_some() {
             args.thinking = selected.thinking;

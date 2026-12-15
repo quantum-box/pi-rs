@@ -559,17 +559,19 @@ Startup and RPC `new_session` prefer the saved model when it matches the scope
 and use the relay's spelling for a case-insensitive catalog match. If the
 advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
-A scope that excludes it can select another model. If RPC `set_model`
-rejects the retained default because the relay catalog has no case-insensitive
-match, RPC `new_session` uses that catalog for scope resolution and default
-selection in the same workspace and on the same route. When discovery remains
+A scope that excludes it can select another model. RPC `new_session` uses
+the catalog discovered by `set_model` within the same workspace and route.
+If the relay confirms retirement, the first available scoped model takes
+precedence over the provider fallback. When discovery remains
 unavailable, RPC `set_model` can return to a retired relay model retained at
 startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
 settings. Model listings show the relay compatibility metadata for advertised
 retired IDs without adding entries.
-An explicit model argument or an entry in the user catalog keeps its configured
-ID. The international providers default to QwenCloud, and the China providers default
+An explicit retired model ID on a custom relay keeps the spelling supplied
+on the command line when there is no matching entry in the user catalog.
+User catalog entries keep their configured IDs. The international providers
+default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
 when explicitly configured. An API key saved with an endpoint stays scoped to
 that endpoint. A Pi auth entry without an endpoint follows the named provider's official
