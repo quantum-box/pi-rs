@@ -2615,7 +2615,8 @@ impl<'a> TaskDocuments<'a> {
     pub(crate) fn read_nested_woken_after(
         &mut self,
         task: &crate::task::Task,
-        adapter: &crate::task_tool::TaskTool,
+        identity: &crate::task_tool::Identity,
+        handler: Option<&dyn crate::task_scheduler::Handler>,
     ) -> Result<Option<crate::extension::ToolBlockResult>, crate::runtime::Error> {
         use crate::runtime::Error;
         let key = crate::task_scheduler::woken_conversation_terminal_key(task.id());
@@ -2626,17 +2627,15 @@ impl<'a> TaskDocuments<'a> {
             });
             return Ok(None);
         }
-        let identity = adapter
-            .identity()
-            .ok_or_else(|| Error::Invalid("child identity unavailable".into()))?;
+        let handler = handler
+            .filter(|handler| handler.conversation_woken_cancel_enabled())
+            .ok_or_else(|| Error::Invalid("child woken registration unavailable".into()))?;
         if task.kind() != Some(identity.kind.as_str())
             || task.definition_version() != identity.definition_version
-            || !adapter.handler().conversation_woken_cancel_enabled()
         {
             return Err(Error::Invalid("child woken identity changed".into()));
         }
-        let lease = adapter
-            .handler()
+        let lease = handler
             .conversation_cleanup_identity_lease()
             .map_err(|e| match e {
                 crate::nested_identity::LeaseFailure::Busy => Error::TaskPublicationBusy,
@@ -3769,6 +3768,15 @@ impl<'a> TaskDocuments<'a> {
         Ok(child.task.clone())
     }
 
+    pub(crate) fn code_mode_child_identity(
+        &self,
+        key: &str,
+        child: uuid::Uuid,
+    ) -> Result<crate::task_tool::Identity, String> {
+        crate::keyed_child::tool_identity_for_child(self.store, self.task.id(), key, child)
+            .map_err(|error| error.to_string())
+    }
+
     /// Probe an immediately admitted child while it can still change. The
     /// caller must pin a terminal result with `get_owned_child` before using it.
     pub(crate) fn owned_child_has_settled(&self, id: uuid::Uuid) -> Result<bool, String> {
@@ -4097,6 +4105,60 @@ impl<'a> TaskDocuments<'a> {
         self.append_entry_inner(Some(expected), kind, data)
     }
 
+    fn active_conversation(&self) -> Result<(uuid::Uuid, Vec<Check>), Error> {
+        let mut owner = self.task.owner().clone();
+        let mut seen = HashSet::from([self.task.id()]);
+        let mut checks = Vec::new();
+        let conversation = loop {
+            match owner {
+                crate::task::TaskOwner::Conversation(id) => break id,
+                crate::task::TaskOwner::Task(id) => {
+                    if !seen.insert(id) {
+                        return Err(Error::InvalidApplicationEntry);
+                    }
+                    let key = crate::task_store::key(id);
+                    let record = self
+                        .store
+                        .get(&key)?
+                        .ok_or(Error::InvalidApplicationEntry)?;
+                    let ancestor: crate::task::Task = serde_json::from_slice(&record.value)?;
+                    if ancestor.id() != id || ancestor.is_terminal() || ancestor.abort_requested() {
+                        return Err(Error::InvalidApplicationEntry);
+                    }
+                    checks.push(Check {
+                        key,
+                        expected: Expected::Version(record.version),
+                    });
+                    owner = ancestor.owner().clone();
+                }
+            }
+        };
+        let key = format!("runtime/conversation/{conversation}").into_bytes();
+        let root = self
+            .store
+            .get(&key)?
+            .ok_or(Error::InvalidApplicationEntry)?;
+        let state: crate::runtime::Conversation = serde_json::from_slice(&root.value)?;
+        if state.id != conversation || state.abort_requested {
+            return Err(Error::InvalidApplicationEntry);
+        }
+        checks.push(Check {
+            key,
+            expected: Expected::Version(root.version),
+        });
+        Ok((conversation, checks))
+    }
+
+    pub(crate) fn active_tool_conversation(&mut self) -> Result<uuid::Uuid, String> {
+        let (conversation, checks) = self
+            .active_conversation()
+            .map_err(|_| "missing active tool conversation")?;
+        for check in checks {
+            self.stage_hook_signal_check(check)?;
+        }
+        Ok(conversation)
+    }
+
     fn append_entry_inner(
         &mut self,
         expected: Option<Option<uuid::Uuid>>,
@@ -4107,49 +4169,7 @@ impl<'a> TaskDocuments<'a> {
             return Err(Error::InvalidApplicationEntry);
         }
         if self.entries.is_none() {
-            let mut owner = self.task.owner().clone();
-            let mut seen = HashSet::from([self.task.id()]);
-            let mut checks = Vec::new();
-            let conversation = loop {
-                match owner {
-                    crate::task::TaskOwner::Conversation(id) => break id,
-                    crate::task::TaskOwner::Task(id) => {
-                        if !seen.insert(id) {
-                            return Err(Error::InvalidApplicationEntry);
-                        }
-                        let key = crate::task_store::key(id);
-                        let record = self
-                            .store
-                            .get(&key)?
-                            .ok_or(Error::InvalidApplicationEntry)?;
-                        let ancestor: crate::task::Task = serde_json::from_slice(&record.value)?;
-                        if ancestor.id() != id
-                            || ancestor.is_terminal()
-                            || ancestor.abort_requested()
-                        {
-                            return Err(Error::InvalidApplicationEntry);
-                        }
-                        checks.push(Check {
-                            key,
-                            expected: Expected::Version(record.version),
-                        });
-                        owner = ancestor.owner().clone();
-                    }
-                }
-            };
-            let key = format!("runtime/conversation/{conversation}").into_bytes();
-            let root = self
-                .store
-                .get(&key)?
-                .ok_or(Error::InvalidApplicationEntry)?;
-            let state: crate::runtime::Conversation = serde_json::from_slice(&root.value)?;
-            if state.id != conversation || state.abort_requested {
-                return Err(Error::InvalidApplicationEntry);
-            }
-            checks.push(Check {
-                key,
-                expected: Expected::Version(root.version),
-            });
+            let (conversation, checks) = self.active_conversation()?;
             let record = self
                 .store
                 .get(&crate::application_entry::key(conversation))?;

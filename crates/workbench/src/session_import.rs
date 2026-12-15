@@ -521,6 +521,978 @@ mod tests {
     use pi_rs::{Message, Outcome};
     use serde_json::json;
 
+    struct SummaryModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for SummaryModel {
+        async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            assert!(request.tools.is_empty());
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(pi_rs::ModelEvent::Text("summary".into())),
+                Ok(pi_rs::ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    async fn summarize_import(session: &mut Session) -> Result<()> {
+        let registry = pi_rs::Registry::default();
+        let agent = pi_rs::Agent {
+            model: &SummaryModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Default::default(),
+        };
+        agent
+            .summarize(session, 1, &pi_rs::CancellationToken::new(), &mut |_| {})
+            .await
+    }
+
+    fn write_jsonl(path: &Path, entries: &[Value]) {
+        let jsonl = entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, jsonl + "\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn compaction_tracks_imported_nested_file_calls_in_visible_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pi.jsonl");
+        let nested_calls = json!({
+            "complete":false,
+            "calls":[
+                {"id":"codemode-1/1","name":"read","arguments":{"path":"a.ts"},"status":"ok"},
+                {"id":"codemode-1/2","name":"read","arguments":{"path":"a.ts"},"status":"ok"},
+                {"id":"codemode-1/3","name":"read","arguments":{"path":"b.ts"},"status":"ok"},
+                {"id":"codemode-1/4","name":"edit","arguments":{"path":"b.ts","edits":[]},"status":"error"},
+                {"id":"codemode-1/5","name":"write","arguments":{"path":"c.ts"},"status":"ok"},
+                {"id":"codemode-1/6","name":"write","argumentsBytes":40000,"status":"ok"},
+                {"id":"codemode-1/7","name":"read","arguments":{"path":42},"status":"ok"},
+                {"id":"codemode-1/8","name":"read","arguments":{"path":""},"status":"ok"},
+                {"id":"codemode-1/9","name":"other","arguments":{"path":"ignored.ts"},"status":"ok"},
+            ]
+        });
+        let entries = [
+            json!({"type":"session","version":3,"id":"fixture","timestamp":"2026-12-13T00:00:00.000Z","cwd":"/tmp"}),
+            json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
+            json!({"type":"message","id":"script","parentId":"old","message":{"role":"assistant","content":[{"type":"toolCall","id":"codemode-1","name":"codemode","arguments":{}}]}}),
+            json!({"type":"message","id":"sibling","parentId":"script","message":{"role":"toolResult","toolName":"codemode","toolCallId":"codemode-1","content":[],"isError":false,"nestedCalls":{"complete":true,"calls":[{"id":"codemode-1/1","name":"write","arguments":{"path":"sibling.ts"},"status":"ok"}]}}}),
+            json!({"type":"message","id":"result","parentId":"script","message":{"role":"toolResult","toolName":"codemode","toolCallId":"codemode-1","content":[],"isError":false,"usage":{"input":2,"output":1},"nestedCalls":nested_calls}}),
+            json!({"type":"message","id":"new","parentId":"result","message":{"role":"user","content":"retained turn"}}),
+            json!({"type":"message","id":"new-script","parentId":"new","message":{"role":"assistant","content":[{"type":"toolCall","id":"codemode-2","name":"codemode","arguments":{}}]}}),
+            json!({"type":"message","id":"new-result","parentId":"new-script","message":{"role":"toolResult","toolName":"codemode","toolCallId":"codemode-2","content":[],"isError":false,"nestedCalls":{"complete":true,"calls":[{"id":"codemode-2/1","name":"read","arguments":{"path":"retained.ts"},"status":"ok"}]}}}),
+        ];
+        write_jsonl(&path, &entries);
+        let mut session = read(&path).unwrap();
+        assert!(
+            !session
+                .records()
+                .iter()
+                .any(|record| matches!(record.event, Event::ToolPlanned { .. }))
+        );
+        for (next_turn, read_paths) in [
+            (None, &["a.ts"][..]),
+            (Some("latest turn"), &["a.ts", "retained.ts"][..]),
+        ] {
+            if let Some(content) = next_turn {
+                session
+                    .append_user_with_images(content.into(), Vec::new(), None)
+                    .unwrap();
+            }
+            summarize_import(&mut session).await.unwrap();
+            let record = session
+                .records()
+                .iter()
+                .rev()
+                .find(|record| matches!(record.event, Event::Compacted { .. }))
+                .unwrap();
+            let Event::Compacted { summary, .. } = &record.event else {
+                unreachable!();
+            };
+            let read_list = read_paths.join("\n");
+            assert_eq!(
+                summary,
+                &format!(
+                    "summary\n\n<read-files>\n{read_list}\n</read-files>\n\n<modified-files>\nb.ts\nc.ts\n</modified-files>"
+                )
+            );
+            assert_eq!(
+                session.record_metadata(record.id).unwrap()["details"],
+                json!({"readFiles": read_paths, "modifiedFiles": ["b.ts", "c.ts"]})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recompaction_tracks_nested_files_from_a_retained_tool_result() {
+        for omit_target in [None, Some("script"), Some("kept-result")] {
+            let mut entries = vec![
+                json!({"type":"session","version":3,"id":"fixture"}),
+                json!({"type":"message","id":"script","parentId":null,"message":{"role":"assistant","content":[
+                    {"type":"toolCall","id":"old","name":"codemode","arguments":{}},
+                    {"type":"toolCall","id":"kept","name":"codemode","arguments":{}}
+                ]}}),
+                json!({"type":"message","id":"old-result","parentId":"script","message":{
+                    "role":"toolResult","toolCallId":"old","toolName":"codemode","content":[],
+                    "nestedCalls":{"calls":[{"name":"write","arguments":{"path":"already-discarded.ts"}}]}
+                }}),
+                json!({"type":"message","id":"kept-result","parentId":"old-result","message":{
+                    "role":"toolResult","toolCallId":"kept","toolName":"codemode","content":[],
+                    "nestedCalls":{"calls":[
+                        {"name":"write","arguments":{"path":"kept.ts"}},
+                        {"name":"edit","arguments":{"path":42}},
+                        {"name":"write","argumentsBytes":40000}
+                    ]}
+                }}),
+                json!({"type":"compaction","id":"previous","parentId":"kept-result",
+                    "firstKeptEntryId":"kept-result","summary":"earlier summary"}),
+            ];
+            if let Some(target) = omit_target {
+                entries.push(
+                    json!({"type":"context_edit","id":"omit","parentId":"previous",
+                    "targetId":target,"replacement":null}),
+                );
+            }
+            let parent = if omit_target.is_some() {
+                "omit"
+            } else {
+                "previous"
+            };
+            entries.extend([
+                json!({"type":"message","id":"summarized","parentId":parent,
+                    "message":{"role":"user","content":"summarized turn"}}),
+                json!({"type":"message","id":"answer","parentId":"summarized",
+                    "message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}),
+                json!({"type":"message","id":"latest","parentId":"answer",
+                    "message":{"role":"user","content":"retained turn"}}),
+            ]);
+            let imported = import_pi(entries).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("import.jsonl");
+            imported.export_jsonl(&path).unwrap();
+            for mut session in [imported, read(&path).unwrap()] {
+                summarize_import(&mut session).await.unwrap();
+                let record = session
+                    .records()
+                    .iter()
+                    .rev()
+                    .find(|record| matches!(record.event, Event::Compacted { .. }))
+                    .unwrap();
+                let omit_result = omit_target == Some("kept-result");
+                let expected_summary = if omit_result {
+                    "summary"
+                } else {
+                    "summary\n\n<modified-files>\nkept.ts\n</modified-files>"
+                };
+                let modified: &[&str] = if omit_result { &[] } else { &["kept.ts"] };
+                assert!(matches!(&record.event, Event::Compacted { summary, .. }
+                if summary == expected_summary));
+                assert_eq!(
+                    session.record_metadata(record.id).unwrap()["details"],
+                    json!({"readFiles": [], "modifiedFiles": modified})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_tracks_nested_files_from_unattributed_imported_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pi.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({"type":"session","version":3,"id":"fixture"}),
+                json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
+                json!({"type":"message","id":"a","parentId":"old","message":{"role":"assistant","content":[{"type":"toolCall","id":"reused","name":"codemode","arguments":{}}]}}),
+                json!({"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"toolCall","id":"reused","name":"codemode","arguments":{}}]}}),
+                json!({"type":"message","id":"result","parentId":"b","message":{
+                    "role":"toolResult","toolCallId":"reused","toolName":"codemode",
+                    "content":[{"type":"text","text":"unattributed output"}],
+                    "usage":{"input":2,"output":1},
+                    "nestedCalls":{"complete":true,"calls":[
+                        {"id":"reused/1","name":"write","arguments":{"path":"lost.ts"},"status":"ok"}
+                    ]}
+                }}),
+                json!({"type":"message","id":"new","parentId":"result","message":{"role":"user","content":"retained turn"}}),
+            ],
+        );
+        let mut session = read(&path).unwrap();
+        let operations = session.operations();
+        assert_eq!(operations.len(), 2);
+        for (invocation, _) in operations {
+            session
+                .reconcile(
+                    invocation.operation_id,
+                    Outcome::Succeeded("confirmed separately".into()),
+                )
+                .unwrap();
+        }
+        assert!(session.current_messages().iter().any(|message| matches!(
+            message,
+            Message::User { content }
+                if content.starts_with("Historical unattributed tool result")
+                    && content.contains("unattributed output")
+        )));
+
+        let before = session.records().len();
+        summarize_import(&mut session).await.unwrap();
+        let mut appended = session.records()[before..]
+            .iter()
+            .filter(|record| matches!(record.event, Event::Compacted { .. }));
+        let record = appended.next().expect("a summary was committed");
+        assert!(appended.next().is_none());
+        assert!(!session.records()[before..].iter().any(|record| matches!(
+            record.event,
+            Event::ToolPlanned { .. } | Event::ToolStarted { .. }
+        )));
+        assert!(matches!(&record.event, Event::Compacted { summary, .. }
+            if summary.ends_with("<modified-files>\nlost.ts\n</modified-files>")));
+        assert_eq!(
+            session.record_metadata(record.id).unwrap()["details"],
+            json!({"readFiles":[], "modifiedFiles":["lost.ts"]})
+        );
+    }
+
+    fn imported_nested_history(path: &Path) -> Vec<Value> {
+        let session = import_pi(vec![
+            json!({"type":"session","version":3,"id":"fixture"}),
+            json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
+            json!({"type":"message","id":"script","parentId":"old","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"first","name":"codemode","arguments":{}},
+                {"type":"toolCall","id":"second","name":"codemode","arguments":{}}
+            ]}}),
+            json!({"type":"message","id":"first-result","parentId":"script","message":{
+                "role":"toolResult","toolCallId":"first","toolName":"codemode","content":[],
+                "usage":{"input":2,"output":1,"reasoning":1},
+                "nestedCalls":{"complete":true,"calls":[{"id":"first/1","name":"write","arguments":{"path":"first.ts"},"status":"ok"}]}
+            }}),
+            json!({"type":"message","id":"second-result","parentId":"first-result","message":{
+                "role":"toolResult","toolCallId":"second","toolName":"codemode","content":[],
+                "nestedCalls":{"complete":true,"calls":[{"id":"second/1","name":"write","arguments":{"path":"second.ts"},"status":"ok"}]}
+            }}),
+            json!({"type":"message","id":"new","parentId":"second-result","message":{"role":"user","content":"retained turn"}}),
+        ]).unwrap();
+        session.export_jsonl(path).unwrap();
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn usage_index(entries: &[Value]) -> usize {
+        let source = entries
+            .iter()
+            .position(|record| record["event"]["entry"]["id"] == "first-result")
+            .unwrap();
+        assert_eq!(entries[source + 1]["event"]["type"], "model_finished");
+        source + 1
+    }
+
+    async fn rejects_before_summary(path: &Path, entries: &[Value]) {
+        write_jsonl(path, entries);
+        let mut session = read(path).unwrap();
+        let before = session.records().len();
+        let error = summarize_import(&mut session).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Session(ref message)
+            if message.starts_with("invalid imported Pi conversion provenance")),
+            "{error:?}"
+        );
+        assert_eq!(session.records().len(), before);
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_files_with_legacy_or_current_usage() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let mut entries = imported_nested_history(&path);
+        let usage = usage_index(&entries);
+        let field = "reasoning_output_tokens";
+        assert_eq!(entries[usage]["event"]["metadata"][field], 1);
+        for legacy in [false, true] {
+            if legacy {
+                entries[usage]["event"]["metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+                write_jsonl(&path, &entries);
+            }
+            let mut valid = read(&path).unwrap();
+            summarize_import(&mut valid).await.unwrap();
+            assert_eq!(
+                valid.record_metadata(valid.head()).unwrap()["details"],
+                json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
+            );
+        }
+        entries[usage]["event"]["metadata"][field] = json!(9);
+        rejects_before_summary(&path, &entries).await;
+    }
+
+    fn insert_after(entries: &mut Vec<Value>, index: usize, mut extra: Value) {
+        // This fixture is linear, so every following parent moves by one.
+        let parent = entries[index]["id"].as_u64().unwrap();
+        extra["id"] = json!(parent + 1);
+        extra["parent"] = json!(parent);
+        for following in &mut entries[index + 1..] {
+            following["id"] = json!(following["id"].as_u64().unwrap() + 1);
+            following["parent"] = json!(following["parent"].as_u64().unwrap() + 1);
+        }
+        entries.insert(index + 1, extra);
+    }
+
+    #[tokio::test]
+    async fn compaction_checks_the_entire_imported_result_conversion() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let entries = imported_nested_history(&path);
+        let usage = usage_index(&entries);
+        let mut swapped = entries.clone();
+        swapped[usage]["event"] = serde_json::to_value(Event::SessionInfo {
+            name: Some("replacement".into()),
+            cwd: None,
+        })
+        .unwrap();
+        rejects_before_summary(&path, &swapped).await;
+
+        // The duplicates carry fresh request IDs and valid journal links.
+        assert_eq!(entries[usage + 1]["event"]["type"], "tool_finished");
+        for (before, after) in [(1, 0), (0, 1), (1, 1), (3, 4)] {
+            let mut duplicate = entries.clone();
+            for index in
+                std::iter::repeat_n(usage + 1, after).chain(std::iter::repeat_n(usage, before))
+            {
+                let mut extra = entries[usage].clone();
+                extra["event"]["request_id"] = json!(Uuid::new_v4());
+                insert_after(&mut duplicate, index, extra);
+            }
+            rejects_before_summary(&path, &duplicate).await;
+            let session = read(&path).unwrap();
+            assert!(session.validated_pi_conversion_counts().is_err());
+            assert_eq!(session.statistics().tokens.total, 3);
+            assert_eq!(session.branch_statistics().tokens.total, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_request_usage_between_imported_results_is_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let mut entries = imported_nested_history(&path);
+        let usage = usage_index(&entries);
+        let request_id = Uuid::new_v4();
+        let mut completion = entries[usage].clone();
+        completion["event"]["request_id"] = json!(request_id);
+        let mut request = completion.clone();
+        request["event"] = serde_json::to_value(Event::ModelRequested {
+            model: "fixture".into(),
+            messages: 1,
+            tools: 0,
+            max_output_tokens: 16,
+            request_id: Some(request_id),
+            context_head: None,
+            context_sha256: None,
+            context_transformed: None,
+            context_configuration_sha256: None,
+            tool_decision: None,
+        })
+        .unwrap();
+        insert_after(&mut entries, usage + 1, request);
+        insert_after(&mut entries, usage + 2, completion);
+        write_jsonl(&path, &entries);
+
+        let mut session = read(&path).unwrap();
+        session.validated_pi_conversion_counts().unwrap();
+        assert_eq!(session.statistics().tokens.total, 6);
+        assert_eq!(session.branch_statistics().tokens.total, 6);
+        summarize_import(&mut session).await.unwrap();
+        assert_eq!(
+            session.record_metadata(session.head()).unwrap()["details"],
+            json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
+        );
+    }
+
+    fn corrupt_conversion_count() -> Session {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        let mut entries = imported_nested_history(&path);
+        let second = entries
+            .iter_mut()
+            .find(|entry| entry["event"]["entry"]["id"] == "second-result")
+            .unwrap();
+        let count = &mut second["piRsRecordMetadata"]["pi_rs_import_conversion_count_v1"];
+        assert_eq!(*count, json!(1));
+        *count = json!(0);
+        write_jsonl(&path, &entries);
+        read(&path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn compaction_rejects_corrupt_nested_call_provenance_before_commit() {
+        let mut corrupted = corrupt_conversion_count();
+        let head = corrupted.head();
+        let records = corrupted.records().len();
+        let mut registry = pi_rs::Registry::default();
+        registry
+            .register(std::sync::Arc::new(RejectMigration))
+            .unwrap();
+        let agent = pi_rs::Agent {
+            model: &SummaryModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Default::default(),
+        };
+        let cancel = pi_rs::CancellationToken::new();
+        let supplied = || pi_rs::Compaction {
+            summary: "supplied".into(),
+            keep_turns: 1,
+        };
+        let (_tx, mut inputs) = tokio::sync::mpsc::channel(1);
+        let results = [
+            (
+                "generated",
+                agent
+                    .summarize(&mut corrupted, 1, &cancel, &mut |_| {})
+                    .await,
+            ),
+            (
+                "sync",
+                agent.compact(&mut corrupted, supplied(), &mut |_| {}),
+            ),
+            (
+                "sync configured",
+                agent.compact_configured(&mut corrupted, "supplied".into(), &mut |_| {}),
+            ),
+            (
+                "host",
+                agent
+                    .compact_with_host(&mut corrupted, supplied(), &cancel, &mut |_| {})
+                    .await,
+            ),
+            (
+                "host with inputs",
+                agent
+                    .compact_with_host_and_inputs(
+                        &mut corrupted,
+                        supplied(),
+                        &cancel,
+                        &mut |_| {},
+                        &mut inputs,
+                    )
+                    .await,
+            ),
+            (
+                "host configured",
+                agent
+                    .compact_configured_with_host(
+                        &mut corrupted,
+                        "supplied".into(),
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .await,
+            ),
+        ];
+        for (mode, result) in results {
+            assert!(
+                matches!(result, Err(Error::Session(ref message))
+                if message == "invalid imported Pi conversion provenance"),
+                "{mode}: {result:?}"
+            );
+        }
+        assert_eq!(corrupted.head(), head);
+        assert_eq!(corrupted.records().len(), records);
+    }
+
+    #[tokio::test]
+    async fn sdk_supplied_compaction_keeps_text_and_imported_file_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native.jsonl");
+        imported_nested_history(&path);
+        let summary = "  supplied\nsummary  ";
+        for asynchronous in [false, true] {
+            let journal = read(&path).unwrap();
+            let mut sdk = pi_rs::SessionBuilder::new(std::sync::Arc::new(SummaryModel), "fixture")
+                .build(journal)
+                .unwrap();
+            sdk.start().await.unwrap();
+            let before = sdk.journal().unwrap().records().len();
+            let compaction = pi_rs::Compaction {
+                summary: summary.into(),
+                keep_turns: 1,
+            };
+            if asynchronous {
+                sdk.compact_with_hooks(compaction).await.unwrap();
+            } else {
+                sdk.compact(compaction).unwrap();
+            }
+            let journal = sdk.journal().unwrap();
+            let [record] = &journal.records()[before..] else {
+                panic!("supplied compaction must append only its compacted record");
+            };
+            assert!(
+                matches!(&record.event, Event::Compacted { summary: text, .. } if text == summary)
+            );
+            assert_eq!(
+                journal.record_metadata(record.id).unwrap()["details"],
+                json!({"readFiles":[], "modifiedFiles":["first.ts", "second.ts"]})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_overflow_never_skips_corrupt_imports() {
+        let mut corrupted = corrupt_conversion_count();
+        let records = corrupted.records().len();
+        // A normal answer can reveal the overflow. The error must not be
+        // converted into a durable "skipped" result or a second model call.
+        let registry = pi_rs::Registry::default();
+        let agent = pi_rs::Agent {
+            model: &OverflowModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: pi_rs::Limits {
+                context_window: Some(100_000),
+                model_requests: 2,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(pi_rs::CompactionTokens {
+                    reserve_tokens: Some(0),
+                    keep_recent_tokens: None,
+                }),
+                ..Default::default()
+            },
+        };
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let error = agent
+            .run(
+                &mut corrupted,
+                Some("next".into()),
+                &mut rx,
+                &pi_rs::CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Session(ref message)
+            if message == "invalid imported Pi conversion provenance"),
+            "{error:?}"
+        );
+        let appended = &corrupted.records()[records..];
+        assert_eq!(
+            appended
+                .iter()
+                .filter(|entry| matches!(entry.event, Event::ModelRequested { .. }))
+                .count(),
+            1
+        );
+        assert!(!appended.iter().any(|entry| matches!(&entry.event,
+            Event::SourceEntry { format, .. } if format.starts_with("pi-rs:silent-overflow"))));
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_revalidates_corrupt_import_after_length_stop() {
+        assert_sdk_length_recovery_of_corrupt_import(false, false, None).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_retries_failed_length_reply_settlement() {
+        assert_sdk_length_recovery_of_corrupt_import(true, false, None).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_preserves_length_reply_without_a_model_retry_slot() {
+        for fail_first_settlement in [false, true] {
+            assert_sdk_length_recovery_of_corrupt_import(fail_first_settlement, false, Some((1, 64)))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_preserves_length_reply_at_the_run_output_limit() {
+        for fail_first_settlement in [false, true] {
+            assert_sdk_length_recovery_of_corrupt_import(fail_first_settlement, false, Some((2, 1)))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_resume_preserves_length_reply_when_prior_tool_turn_used_the_request_limit() {
+        assert_sdk_length_recovery_of_corrupt_import(false, true, Some((1, 64))).await;
+    }
+
+    async fn assert_sdk_length_recovery_of_corrupt_import(
+        fail_first_settlement: bool,
+        prior_tool_call: bool,
+        replay_limits: Option<(usize, u32)>,
+    ) {
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FixtureTool;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Tool for FixtureTool {
+            fn spec(&self) -> pi_rs::ToolSpec {
+                pi_rs::ToolSpec {
+                    name: "length_fixture".into(),
+                    description: "Return a fixture result".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+
+            async fn invoke(&self, _: Value, _: pi_rs::ToolContext) -> pi_rs::Outcome {
+                pi_rs::Outcome::Succeeded("fixture result".into())
+            }
+        }
+
+        struct LengthModel {
+            fail_first_settlement: bool,
+            prior_tool_call: bool,
+            requests: AtomicUsize,
+            settlements: Mutex<Vec<Uuid>>,
+        }
+
+        #[async_trait::async_trait]
+        impl pi_rs::Model for LengthModel {
+            async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+                assert_eq!(request.max_output_tokens, 16);
+                let request_index = self.requests.fetch_add(1, Ordering::SeqCst);
+                if self.prior_tool_call && request_index == 0 {
+                    return Ok(Box::pin(futures_util::stream::iter([Ok(
+                        pi_rs::ModelEvent::Complete {
+                            calls: vec![pi_rs::ToolCall {
+                                id: "fixture-call".into(),
+                                name: "length_fixture".into(),
+                                arguments: "{}".into(),
+                            }],
+                            usage: Some(pi_rs::Usage {
+                                input_tokens: 4,
+                                output_tokens: 1,
+                            }),
+                        },
+                    )])));
+                }
+                assert_eq!(request_index, usize::from(self.prior_tool_call));
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(pi_rs::ModelEvent::Text("partial".into())),
+                    Ok(pi_rs::ModelEvent::Metadata(pi_rs::ModelMetadata {
+                        finish_reason: Some("length".into()),
+                        ..Default::default()
+                    })),
+                    Ok(pi_rs::ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(pi_rs::Usage {
+                            input_tokens: 4,
+                            output_tokens: 1,
+                        }),
+                    }),
+                ])))
+            }
+
+            async fn record_usage_with_metadata(
+                &self,
+                request: Uuid,
+                usage: &pi_rs::UsageReport,
+                metadata: &pi_rs::ModelMetadata,
+            ) -> Result<()> {
+                let mut settlements = self.settlements.lock().unwrap();
+                let is_prior = self.prior_tool_call && settlements.is_empty();
+                assert_eq!(
+                    metadata.finish_reason.as_deref(),
+                    (!is_prior).then_some("length")
+                );
+                assert_eq!(
+                    *usage,
+                    pi_rs::UsageReport::Measured {
+                        usage: pi_rs::Usage {
+                            input_tokens: 4,
+                            output_tokens: 1,
+                        },
+                    }
+                );
+                settlements.push(request);
+                if self.fail_first_settlement
+                    && settlements.len() == 1 + usize::from(self.prior_tool_call)
+                {
+                    return Err(Error::RetryableModel("fixture settlement failed".into()));
+                }
+                Ok(())
+            }
+        }
+
+        struct RecoveryHooks {
+            settled: Arc<AtomicUsize>,
+            prior_tool_call: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl pi_rs::Extension for RecoveryHooks {
+            fn id(&self) -> &str {
+                "length-recovery-hooks"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn pi_rs::Tool>> {
+                if self.prior_tool_call {
+                    vec![Arc::new(FixtureTool)]
+                } else {
+                    vec![]
+                }
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                event: &pi_rs::LifecycleEvent,
+                _: Option<&pi_rs::ExtensionState>,
+                _: Arc<dyn pi_rs::ToolHost>,
+            ) -> pi_rs::ExtensionResult<()> {
+                if matches!(event, pi_rs::LifecycleEvent::AgentSettled { .. }) {
+                    self.settled.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+
+            fn handles_before_summary_compaction(&self) -> bool {
+                true
+            }
+
+            async fn before_summary_compaction(
+                &self,
+                _: &pi_rs::CompactionPreparation,
+                _: Option<&pi_rs::ExtensionState>,
+                _: Arc<dyn pi_rs::ToolHost>,
+            ) -> pi_rs::ExtensionResult<Option<pi_rs::BeforeSummaryCompactionResult>> {
+                panic!("compaction hook ran before imported history validation");
+            }
+        }
+
+        let model = Arc::new(LengthModel {
+            fail_first_settlement,
+            prior_tool_call,
+            requests: AtomicUsize::new(0),
+            settlements: Mutex::new(Vec::new()),
+        });
+        let settled_hooks = Arc::new(AtomicUsize::new(0));
+        let build = |journal, model_requests, output_tokens_per_run| {
+            pi_rs::SessionBuilder::new(model.clone(), "fixture")
+                .extension(Arc::new(RecoveryHooks {
+                    settled: settled_hooks.clone(),
+                    prior_tool_call,
+                }))
+                .unwrap()
+                .limits(pi_rs::Limits {
+                    context_window: Some(100_000),
+                    model_requests,
+                    output_tokens_per_request: 16,
+                    output_tokens_per_run,
+                    compaction_tokens: Some(pi_rs::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Default::default()
+                })
+                .build(journal)
+                .unwrap()
+        };
+        let assert_prefix_error = |error| {
+            assert!(
+                matches!(error, Error::Session(ref message)
+                    if message == "invalid imported Pi conversion provenance"),
+                "{error:?}"
+            );
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("after-length.jsonl");
+        let expected_requests = 1 + usize::from(prior_tool_call);
+        let initial_limits = (expected_requests + 1, 64);
+        let mut sdk = build(
+            corrupt_conversion_count(),
+            initial_limits.0,
+            initial_limits.1,
+        );
+        let mut settlements = sdk.subscribe_run_settlement();
+        let initial_error = sdk.prompt("next").await.unwrap_err();
+        if fail_first_settlement {
+            assert!(
+                matches!(initial_error, Error::RetryableModel(ref message)
+                    if message == "fixture settlement failed"),
+                "{initial_error:?}"
+            );
+        } else {
+            assert_prefix_error(initial_error);
+        }
+        let (run_id, request_id, before_resume, mut expected_settlements) = {
+            let journal = sdk.journal().unwrap();
+            let (run_id, request_id) = journal
+                .records()
+                .iter()
+                .find_map(|record| match &record.event {
+                    Event::ModelFinished {
+                        request_id,
+                        metadata,
+                        reply: Some(_),
+                        ..
+                    } if metadata.finish_reason.as_deref() == Some("length") => {
+                        Some((record.run_id.unwrap(), *request_id))
+                    }
+                    _ => None,
+                })
+                .expect("the length reply was recorded");
+            assert!(journal.records().iter().any(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(record.event, Event::Run { state: pi_rs::RunState::Failed, .. })
+            }));
+            let requests: Vec<_> = journal
+                .records()
+                .iter()
+                .filter(|record| record.run_id == Some(run_id))
+                .filter_map(|record| match &record.event {
+                    Event::ModelRequested { request_id, .. } => *request_id,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(requests.len(), expected_requests);
+            assert_eq!(requests.last(), Some(&request_id));
+            journal.export_jsonl(&path).unwrap();
+            (run_id, request_id, journal.records().len(), requests)
+        };
+        assert_eq!(*model.settlements.lock().unwrap(), expected_settlements);
+        let settlement = settlements.try_recv().unwrap();
+        assert_eq!(settlement.run_id, run_id);
+        assert!(!settlement.aborted);
+        assert_eq!(settled_hooks.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            settlements.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        drop(sdk);
+
+        let (model_requests, output_tokens_per_run) = replay_limits.unwrap_or(initial_limits);
+        let mut reopened = build(read(&path).unwrap(), model_requests, output_tokens_per_run);
+        let mut settlements = reopened.subscribe_run_settlement();
+        let resume = reopened.resume().await;
+        if replay_limits.is_some() {
+            assert_eq!(resume.unwrap(), "partial");
+        } else {
+            assert_prefix_error(resume.unwrap_err());
+            let (records_after_retry, hooks_after_retry) = if fail_first_settlement {
+                assert_eq!(settlements.try_recv().unwrap().run_id, run_id);
+                let journal = reopened.journal().unwrap();
+                (journal.records().len(), 2)
+            } else {
+                (before_resume, 1)
+            };
+            assert_prefix_error(reopened.resume().await.unwrap_err());
+            assert_eq!(settled_hooks.load(Ordering::SeqCst), hooks_after_retry);
+            assert!(matches!(
+                settlements.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            assert_eq!(
+                reopened.journal().unwrap().records().len(),
+                records_after_retry
+            );
+        }
+        if fail_first_settlement {
+            expected_settlements.push(request_id);
+        }
+        assert_eq!(*model.settlements.lock().unwrap(), expected_settlements);
+        let journal = reopened.journal().unwrap();
+        let records = journal.records();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
+                .count(),
+            expected_requests
+        );
+        let tool_results: Vec<_> = records
+            .iter()
+            .filter(|record| record.run_id == Some(run_id))
+            .filter_map(|record| match &record.event {
+                Event::ToolFinished { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        if prior_tool_call {
+            assert_eq!(
+                tool_results,
+                [&pi_rs::Outcome::Succeeded("fixture result".into())]
+            );
+        } else {
+            assert!(tool_results.is_empty());
+        }
+        assert!(!records.iter().any(|record| {
+            record.run_id == Some(run_id)
+                && (matches!(&record.event,
+                    Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery")
+                    || matches!(record.event, Event::Compacted { .. }))
+        }));
+        let replies: Vec<_> = records
+            .iter()
+            .filter(|record| record.run_id == Some(run_id))
+            .filter_map(|record| match &record.event {
+                Event::Assistant {
+                    content,
+                    request_id: id,
+                    ..
+                } if *id == Some(request_id) => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        if replay_limits.is_some() {
+            assert_eq!(replies, ["partial"]);
+        } else {
+            assert!(replies.is_empty());
+        }
+    }
+
+    struct RejectMigration;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Extension for RejectMigration {
+        fn id(&self) -> &str {
+            "unexpected-migration"
+        }
+        fn migrate(
+            &self,
+            _: Option<&pi_rs::ExtensionState>,
+        ) -> pi_rs::ExtensionResult<Option<pi_rs::ExtensionState>> {
+            Err("migration ran before journal verification".into())
+        }
+    }
+
+    struct OverflowModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for OverflowModel {
+        async fn stream(&self, _: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(pi_rs::ModelEvent::Text("answer".into())),
+                Ok(pi_rs::ModelEvent::Complete {
+                    calls: vec![],
+                    usage: Some(pi_rs::Usage {
+                        input_tokens: 100_001,
+                        output_tokens: 2,
+                    }),
+                }),
+            ])))
+        }
+    }
+
     #[test]
     fn shared_import_google_tool_id_rule_matches_provider() {
         // The core importer cannot depend on the Google adapter. Keep this
@@ -708,6 +1680,109 @@ mod tests {
             ));
             session.set_label(source, None).unwrap();
             assert!(session.fork_session(target).unwrap().labels().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_model_change_source_selects_the_same_model_for_checkout_and_fork() {
+        use pi_rs::{
+            Extension, ForkPosition, Model, ModelRequest, ModelRoute, ModelRouteRequest,
+            ModelStream, SessionBuilder, TreeNavigationOptions, VirtualModel, VirtualModelInfo,
+            VirtualModelRouter,
+        };
+        use std::sync::Arc;
+
+        struct Fixture;
+
+        #[async_trait::async_trait]
+        impl Model for Fixture {
+            async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+                panic!("branch selection must not request a model")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl VirtualModelRouter for Fixture {
+            async fn route(&self, _: ModelRouteRequest<'_>) -> Result<ModelRoute> {
+                panic!("branch selection must not route a model request")
+            }
+        }
+
+        impl Extension for Fixture {
+            fn id(&self) -> &str {
+                "fixture-router"
+            }
+
+            fn virtual_models(&self) -> Vec<VirtualModel> {
+                ["a", "b"]
+                    .into_iter()
+                    .map(|id| VirtualModel {
+                        info: VirtualModelInfo {
+                            provider: "fixture-router".into(),
+                            id: id.into(),
+                            name: id.into(),
+                            thinking_levels: vec![],
+                            context_window: None,
+                        },
+                        router: Arc::new(Fixture),
+                    })
+                    .collect()
+            }
+        }
+
+        let imported = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"model_change","id":"p","parentId":null,"provider":"fixture","modelId":"p"}),
+            json!({"type":"model_change","id":"a","parentId":"p","provider":"fixture-router","modelId":"a"}),
+            json!({"type":"model_change","id":"b","parentId":"p","provider":"fixture-router","modelId":"b"}),
+        ])
+        .unwrap();
+        let source_id = |id: &str| {
+            imported
+                .records()
+                .iter()
+                .find(|record| {
+                    matches!(&record.event, Event::SourceEntry { format, entry }
+                        if format == "pi" && entry["id"] == id)
+                })
+                .unwrap()
+                .id
+        };
+        let (a, b) = (source_id("a"), source_id("b"));
+        let legacy = Session::from_records(imported.records().to_vec()).unwrap();
+        for journal in [imported, legacy] {
+            let mut session = SessionBuilder::new(Arc::new(Fixture), "p")
+                .provider("fixture")
+                .unwrap()
+                .extension(Arc::new(Fixture))
+                .unwrap()
+                .build(journal)
+                .unwrap();
+            assert_eq!(session.model_name(), "b");
+
+            let fork = session.fork_at(a).unwrap();
+            assert_eq!(fork.model_name(), "a");
+            assert_eq!(fork.model_provider().unwrap(), Some("fixture-router"));
+            drop(fork);
+
+            let before = session
+                .fork_with_hooks(a, ForkPosition::Before, None)
+                .await
+                .unwrap();
+            assert_eq!(before.model_name(), "p");
+            drop(before);
+
+            session.checkout(a).unwrap();
+            assert_eq!(session.model_name(), "a");
+            assert_eq!(session.model_provider().unwrap(), Some("fixture-router"));
+            assert_eq!(session.journal().unwrap().head(), a + 1);
+
+            session
+                .navigate_tree(b, TreeNavigationOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(session.model_name(), "b");
+            assert_eq!(session.journal().unwrap().head(), b + 1);
         }
     }
 
@@ -3666,6 +4741,10 @@ mod tests {
             Event::ModelFinished { metadata, usage: pi_rs::UsageReport::Measured { usage }, .. }
                 if usage.input_tokens == 10 && metadata.cost_usd.is_none())));
         assert_eq!(reopened.statistics().cost, Some(0.5));
+        let summary = super::super::sessions::summary(&path, &reopened);
+        assert_eq!(summary.cost, 0.5);
+        let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"/","cost":0.5,"tokens":11}]));
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: $0.500"));
         drop(reopened);
 
@@ -3677,6 +4756,140 @@ mod tests {
         let reopened = Session::open(&path).unwrap();
         assert!(reopened.validated_pi_conversion_counts().is_err());
         assert!(pi_rs_workbench::session_html::render(&reopened).contains("Cost: Unknown"));
+    }
+
+    #[test]
+    fn equal_usage_from_distinct_pi_sources_is_counted_on_each_branch() {
+        let usage = json!({"input":2,"output":1,"cost":{"total":0.25}});
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"a","parentId":null,"message":{
+                "role":"assistant","provider":"fixture","model":"model",
+                "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}],
+                "usage":{"input":1,"output":1,"cost":{"total":0}}
+            }}),
+            json!({"type":"message","id":"left","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"left",
+                "usage":usage
+            }}),
+            json!({"type":"message","id":"right","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"right",
+                "usage":usage
+            }}),
+            json!({"type":"usage","id":"reported","parentId":"right","usage":usage}),
+            json!({"type":"usage","id":"components","parentId":"reported",
+                "usage":{"input":4,"cost":{"input":0.5}}
+            }),
+        ])
+        .unwrap();
+
+        let all = session.statistics();
+        assert_eq!(all.tokens.total, 15);
+        assert_eq!(all.cost, Some(1.25));
+        let selected = session.branch_statistics();
+        assert_eq!(selected.tokens.total, 12);
+        assert_eq!(selected.cost, Some(1.0));
+    }
+
+    #[test]
+    fn duplicate_tool_usage_preserves_later_legacy_costs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("imported.jsonl");
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"a","parentId":null,"message":{
+                "role":"assistant","provider":"fixture","model":"model",
+                "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}],
+                "usage":{"input":1,"output":1,"cost":{"total":0}}
+            }}),
+            json!({"type":"message","id":"first-result","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"done",
+                "usage":{"input":2,"output":1,"cost":{"input":1,"total":0}}
+            }}),
+            json!({"type":"usage","id":"standalone","parentId":"first-result",
+                "provider":"fixture","model":"model","usage":{
+                    "input":10,"output":2,"cacheRead":1,"cacheWrite":1,
+                    "cost":{"input":0.25,"output":0.125,"cacheRead":0.0625,"cacheWrite":0.0625}
+                }
+            }),
+        ])
+        .unwrap();
+        session.export_jsonl(&path).unwrap();
+        let entries: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let usage = usage_index(&entries);
+        assert_eq!(entries[usage + 1]["event"]["type"], "tool_finished");
+        for (before, after) in [(1, 0), (0, 1), (1, 1), (3, 4)] {
+            let mut rows = entries.clone();
+            for index in
+                std::iter::repeat_n(usage + 1, after).chain(std::iter::repeat_n(usage, before))
+            {
+                let mut duplicate = entries[usage].clone();
+                duplicate["event"]["request_id"] = json!(Uuid::new_v4());
+                insert_after(&mut rows, index, duplicate);
+            }
+            write_jsonl(&path, &rows);
+
+            let reopened = read(&path).unwrap();
+            let error = reopened.validated_pi_conversion_counts().unwrap_err();
+            assert!(
+                matches!(error, Error::Session(ref message)
+                    if message.starts_with("invalid imported Pi conversion provenance")),
+                "{error:?}"
+            );
+            assert_eq!(reopened.statistics().cost, Some(0.5));
+            assert_eq!(reopened.branch_statistics().cost, Some(0.5));
+            let summary = super::super::sessions::summary(&path, &reopened);
+            assert_eq!(summary.cost, 0.5);
+            assert_eq!(summary.total_tokens, 19);
+            let breakdown = super::super::sessions::usage_breakdown(&reopened, &summary);
+            assert_eq!(
+                serde_json::to_value(breakdown).unwrap(),
+                json!([
+                    {"key":"fixture/model","cost":0.5,"tokens":16},
+                    {"key":"Tools/summaries","cost":0.0,"tokens":3}
+                ])
+            );
+
+            let mut missing_result = rows.clone();
+            missing_result[usage + before + 1]["event"] =
+                serde_json::to_value(Event::SessionInfo { name: None, cwd: None }).unwrap();
+            write_jsonl(&path, &missing_result);
+            assert_eq!(read(&path).unwrap().statistics().cost, None);
+
+            let standalone = rows
+                .iter_mut()
+                .find(|row| row["event"]["entry"]["id"] == "standalone")
+                .unwrap();
+            standalone["event"]["entry"]["usage"]["cost"]["input"] = json!(0.5);
+            write_jsonl(&path, &rows);
+            let reopened = read(&path).unwrap();
+            assert_eq!(reopened.statistics().cost, None);
+            let summary = super::super::sessions::summary(&path, &reopened);
+            assert_eq!(summary.cost, 0.0);
+        }
+    }
+
+    #[test]
+    fn imported_codemode_breakdown_uses_pi_token_components() {
+        let session = import_pi(vec![
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"question"}}),
+            json!({"type":"message","id":"a","parentId":"u","message":{"role":"assistant",
+                   "content":[{"type":"toolCall","id":"call","name":"codemode","arguments":{}}]}}),
+            json!({"type":"message","id":"t","parentId":"a","message":{
+                "role":"toolResult","toolCallId":"call","toolName":"codemode","content":"done",
+                "usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,"cost":{"total":-0.125}}
+            }}),
+        ]).unwrap();
+        let summary = super::super::sessions::summary(std::path::Path::new("fixture.jsonl"), &session);
+        assert_eq!(summary.total_tokens, 5);
+        assert_eq!(summary.cost, 0.0);
+        let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":5,"cost":0.0}]));
     }
 
     #[test]

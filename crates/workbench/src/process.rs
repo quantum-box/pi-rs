@@ -16,6 +16,13 @@ pub(super) const SELECTION_PROVENANCE_ENV: &str = "PI_RS_WORKER_SELECTION_PROVEN
 pub(super) const MODEL_PROFILE_REVISION_ENV: &str = "PI_RS_WORKER_MODEL_PROFILE_REVISION";
 const MAX_SETTINGS_BOOTSTRAP: usize = 16 * 1024 * 1024;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct WorkerSessionTransition {
+    pub(super) reason: SessionStartReason,
+    pub(super) previous_session_file: Option<std::path::PathBuf>,
+    pub(super) expected_session_id: Option<Uuid>,
+}
+
 pub(super) fn read_settings_bootstrap() -> Result<super::config::Settings> {
     read_settings_frame(&mut std::io::stdin().lock())
 }
@@ -266,7 +273,6 @@ impl RpcPhase {
 
 pub(super) struct Worker {
     pub(super) compacting: bool,
-    pub(super) retrying: bool,
     pub(super) bashing: bool,
     pub(super) steering_mode: pi_rs::QueueMode,
     pub(super) follow_up_mode: pi_rs::QueueMode,
@@ -329,7 +335,7 @@ impl Worker {
     fn start_with_transition(
         args: &Cli,
         operation: &[&str],
-        transition: Option<(SessionStartReason, Option<std::path::PathBuf>)>,
+        transition: Option<WorkerSessionTransition>,
         fallback: Option<&super::config::Settings>,
     ) -> Result<Self> {
         if args.trusted && super::program_resume::needs_fresh_approval(args) {
@@ -403,6 +409,7 @@ impl Worker {
             LIVE_CONTROLS_ENV,
             serde_json::to_string(&args.settings.live_controls())?,
         );
+        let rpc_replacement = rpc_phase.is_some() && transition.is_some();
         if let Some(transition) = transition {
             command.env(SESSION_TRANSITION_ENV, serde_json::to_string(&transition)?);
         }
@@ -581,10 +588,32 @@ impl Worker {
         let errors = sender.clone();
         let readers = vec![
             std::thread::spawn(move || {
+                // These events describe the destination journal. Publish them
+                // only after the replacement finishes starting. Keep UI and
+                // diagnostics live so startup callbacks can still progress.
+                let mut startup_events = rpc_replacement.then(Vec::new);
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
-                    if let Ok(event) = serde_json::from_str(&line) {
-                        let _ = sender.send(event);
+                    let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if event["type"] == "worker_session_started" {
+                        for pending in startup_events.take().into_iter().flatten() {
+                            if sender.send(pending).is_err() {
+                                return;
+                            }
+                        }
+                    } else if let Some(pending) = &mut startup_events
+                        && matches!(
+                            event["type"].as_str(),
+                            Some("record" | "entry_appended" | "session_info_changed")
+                        )
+                    {
+                        pending.push(event);
+                        continue;
+                    }
+                    if sender.send(event).is_err() {
+                        break;
                     }
                 }
             }),
@@ -602,7 +631,6 @@ impl Worker {
         }
         Ok(Self {
             compacting: operation.first() == Some(&"compact"),
-            retrying: false,
             bashing: false,
             steering_mode,
             follow_up_mode,
@@ -854,24 +882,47 @@ impl Worker {
             active.pending_events.push(event);
         }
     }
-    fn extension_worker<'a>(
+    pub(super) fn extension_worker<'a>(
         slot: &'a mut Option<Self>,
         args: &Cli,
     ) -> Result<Option<&'a mut Self>> {
-        if slot.is_none() {
-            let explicit = args
-                .extensions
-                .iter()
-                .any(|extension| !super::resource_paths::named_extension(extension));
-            if explicit
-                || !super::resources::Resources::load(args)?
-                    .extensions
-                    .is_empty()
-            {
-                *slot = Some(Self::start(args, &["serve"])?);
-            }
+        if slot.is_none() && Self::has_extensions(args)? {
+            *slot = Some(Self::start(args, &["serve"])?);
         }
         Ok(slot.as_mut())
+    }
+
+    fn has_extensions(args: &Cli) -> Result<bool> {
+        let explicit = args
+            .extensions
+            .iter()
+            .any(|extension| !super::resource_paths::named_extension(extension));
+        Ok(explicit || !super::resources::Resources::load(args)?.extensions.is_empty())
+    }
+
+    pub(super) fn transition_rpc(
+        slot: &mut Option<Self>,
+        previous: &Cli,
+        next: &Cli,
+        reason: SessionStartReason,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<bool> {
+        // A switch can enter a workspace with its own extensions even though
+        // no worker was needed in the source workspace.
+        if slot.is_none() && previous.session != next.session && Self::has_extensions(next)? {
+            *slot = Some(Self::start_with_transition(
+                next,
+                &["serve"],
+                Some(WorkerSessionTransition {
+                    reason,
+                    previous_session_file: Some(previous.session.clone()),
+                    expected_session_id,
+                }),
+                None,
+            )?);
+            return Ok(true);
+        }
+        Self::transition_worker(slot, next, reason, expected_session_id)
     }
 
     pub(super) fn request_share_context(slot: &mut Option<Self>, args: &Cli) -> Result<uuid::Uuid> {
@@ -1012,16 +1063,26 @@ impl Worker {
             }
         }
     }
+    /// Returns true if a replacement worker was started.
     pub(super) fn transition(
         slot: &mut Option<Self>,
         args: &Cli,
         reason: SessionStartReason,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        Self::transition_worker(slot, args, reason, None)
+    }
+
+    fn transition_worker(
+        slot: &mut Option<Self>,
+        args: &Cli,
+        reason: SessionStartReason,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<bool> {
         let Some(active) = slot.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         if active.session == args.session && !matches!(reason, SessionStartReason::Reload) {
-            return Ok(());
+            return Ok(false);
         }
         if active.operation_busy() || active.bashing {
             return Err(Error::Config(
@@ -1041,7 +1102,11 @@ impl Worker {
         let mut next = Self::start_with_transition(
             args,
             &["serve"],
-            Some((reason, previous)),
+            Some(WorkerSessionTransition {
+                reason,
+                previous_session_file: previous,
+                expected_session_id,
+            }),
             fallback.as_ref(),
         )
         .map_err(|error| retain_warning_on_start_error(error, &pending_events))?;
@@ -1049,7 +1114,7 @@ impl Worker {
         next.pending_events = pending_events;
         next.extension_sources = extension_sources;
         *slot = Some(next);
-        Ok(())
+        Ok(true)
     }
 
     fn take_events_for_replacement(&mut self) -> Vec<Value> {
@@ -1209,8 +1274,18 @@ fn configuration(args: &Cli) -> Value {
     })
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Worker {
+    pub(super) fn shutdown_responses(mut self, command: &str) -> Vec<Value> {
+        let mut responses = Vec::new();
+        self.finish(|event| {
+            if event["type"] == "response" && event["command"] == command {
+                responses.push(event);
+            }
+        });
+        responses
+    }
+
+    fn finish(&mut self, mut observe: impl FnMut(Value)) {
         if self.child.try_wait().ok().flatten().is_none() {
             let force = self.prompt_shutdown
                 || TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
@@ -1238,13 +1313,21 @@ impl Drop for Worker {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
-        for event in self.events.try_iter().chain(self.pending_events.drain(..)) {
+        for event in self.pending_events.drain(..).chain(self.events.try_iter()) {
             if event["type"] == "selection_shutdown_warning"
                 && let Some(message) = event["message"].as_str()
             {
                 eprintln!("Extension selection notifications: {message}");
+            } else {
+                observe(event);
             }
         }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.finish(drop);
     }
 }
 
@@ -1346,30 +1429,16 @@ mod tests {
         );
     }
     use clap::Parser;
+
     #[cfg(unix)]
-    #[test]
-    fn rpc_transition_wait_and_worker_shutdown_respond_to_cancellation() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-        use std::time::{Duration, Instant};
-        let root = tempfile::tempdir().unwrap();
-        let mut args = super::Cli::parse_from(["pi"]);
-        args.session = root.path().join("session.jsonl");
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+    fn test_worker(
+        args: &super::Cli,
+        mut child: super::Child,
+        events: super::Receiver<super::Value>,
+    ) -> super::Worker {
         let stdin = child.stdin.take();
-        let (sender, events) = mpsc::channel();
-        let mut worker = super::Worker {
+        super::Worker {
             compacting: false,
-            retrying: false,
             bashing: false,
             steering_mode: pi_rs::QueueMode::All,
             follow_up_mode: pi_rs::QueueMode::All,
@@ -1402,7 +1471,73 @@ mod tests {
             trusted: args.trusted,
             readers: Vec::new(),
             refresh_barrier: tempfile::NamedTempFile::new().unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_shutdown_collects_late_retry_response_once() {
+        use super::{BufRead, BufReader, Command, Stdio, Value, json, mpsc};
+
+        let args = super::Cli::parse_from(["pi", "--offline"]);
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                r#"read -r abort && read -r shutdown || exit 1
+case "$abort" in *'"type":"abort_retry"'*) ;; *) exit 1 ;; esac
+case "$shutdown" in *'"type":"shutdown"'*) ;; *) exit 1 ;; esac
+printf '%s\n' '{"type":"agent_settled","aborted":true}' \
+    '{"type":"response","command":"abort_retry","id":"late","success":true}'
+"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let (sender, events) = mpsc::channel();
+        let early = json!({"type":"response","command":"abort_retry","id":"early","success":true});
+        sender.send(early.clone()).unwrap();
+        let mut worker = test_worker(&args, child, events);
+        worker.readers.push(std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let event = serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+                sender.send(event).unwrap();
+            }
+        }));
+
+        assert_eq!(worker.drain_events(), [early]);
+        worker
+            .send(json!({"type":"abort_retry","id":"late"}))
+            .unwrap();
+        // The fixture produces the late reply only after reading shutdown.
+        assert_eq!(
+            worker.shutdown_responses("abort_retry"),
+            [json!({"type":"response","command":"abort_retry","id":"late","success":true})]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_transition_wait_and_worker_shutdown_respond_to_cancellation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
         };
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi"]);
+        args.session = root.path().join("session.jsonl");
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (sender, events) = mpsc::channel();
+        let mut worker = test_worker(&args, child, events);
         worker.rpc_pending_submission = Some(1);
         worker.observe_rpc_settlement(2);
         assert!(worker.operation_busy());

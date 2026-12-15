@@ -382,8 +382,8 @@ impl ScanFailure {
             if raw.error == YAML_SCANNER_ERROR
                 && !raw.context.is_null()
                 && !raw.problem.is_null()
-                && CStr::from_ptr(raw.context).to_bytes() == b"while scanning a block scalar"
-                && CStr::from_ptr(raw.problem).to_bytes()
+                && CStr::from_ptr(raw.context.cast()).to_bytes() == b"while scanning a block scalar"
+                && CStr::from_ptr(raw.problem.cast()).to_bytes()
                     == b"found a tab character where an indentation space is expected"
             {
                 Self::BlockTab(BlockTab {
