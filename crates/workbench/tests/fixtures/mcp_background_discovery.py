@@ -492,7 +492,15 @@ const names = docs?.tools.map(tool => tool.name).sort();
 if (JSON.stringify(names) !== JSON.stringify([firstKey, caseKey].sort())) throw Error(JSON.stringify(docs));
 if ((await describeTool(firstKey))?.name !== firstKey) throw Error("missing docs declaration");
 const callFirst = tools[firstKey];
-if ((await callFirst({{}})).content[0].text !== "late MCP greeting") throw Error("wrong docs result");
+const boundFirst = callFirst.bind(undefined, {{}});
+const firstCalls = [
+    () => callFirst.apply(undefined, [{{}}]),
+    () => callFirst.call(undefined, {{}}),
+    boundFirst,
+];
+for (const call of firstCalls) {{
+    if ((await call()).content[0].text !== "late MCP greeting") throw Error("wrong docs result");
+}}
 
 await tools.write({{path: "docs__v2/release", content: "release docs__v2"}});
 const late = await describeNamespace("mcp__docs__v2");
@@ -505,11 +513,17 @@ const rejection = async call => {{
     return "";
 }};
 const lateError = await rejection(() => tools[lateKey]({{}}));
-const cachedError = await rejection(() => callFirst({{}}));
-if (!lateError.includes("no callable tool named " + lateKey) ||
-    !cachedError.includes("no callable tool named " + firstKey))
-    throw Error(JSON.stringify({{lateError, cachedError}}));
-if ((await tools[caseKey]({{}})).content[0].text !== "late MCP greeting") throw Error("wrong case variant result");
+if (!lateError.includes("no callable tool named " + lateKey)) throw Error(lateError);
+for (const call of [() => callFirst({{}}), ...firstCalls]) {{
+    const error = await rejection(call);
+    if (!error.includes("no callable tool named " + firstKey)) throw Error(error);
+}}
+const mcp = tools.mcp;
+const alias = caseKey.slice("mcp__".length).replace(/_/g, "");
+for (const call of [tools[caseKey], tools["Mcp" + alias], mcp[alias]]) {{
+    if ((await call({{}})).content[0].text !== "late MCP greeting")
+        throw Error("wrong case variant result");
+}}
 if ((await describeTool("write"))?.name !== "write") throw Error("missing write declaration");
 return "withdrawn calls rejected and case variant callable";
 """}),
@@ -543,7 +557,7 @@ return "only the case variant in the startup catalog";
                     "only the case variant in the startup catalog",
                 ])
                 assert (root / "called").read_text().splitlines() == [
-                    DOCS_LONG_MEMBER, DOCS_CASE_VARIANT,
+                    *([DOCS_LONG_MEMBER] * 3), *([DOCS_CASE_VARIANT] * 3),
                 ]
                 assert (later / "listed").exists()
                 assert not (later / "called").exists()

@@ -1928,7 +1928,10 @@ Later discovery replies omit late-arriving tools that a new publication makes
 unavailable. A callable bound to a published name still requires that exact
 name in its captured owner's callable catalog.
 The exact name takes precedence over generated and loose aliases in flat
-lookups and within the selected owner in dotted lookups. A loose dotted member
+lookups and within the selected owner in dotted lookups. For example, a
+published `toString` tool is callable as `tools.mcp.docs.toString()` even
+through a namespace saved before discovery. Tool functions retain inherited
+methods such as `.apply()`, `.call()`, and `.bind()`. A loose dotted member
 also prefers a unique discovered tool from that owner over a loose startup
 alias, including through a namespace obtained before discovery. A loose alias
 that matches tools from multiple servers is ambiguous at either `tools` or

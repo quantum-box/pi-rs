@@ -179,9 +179,9 @@
                 }
                 // Only a full flat key identifies a tool across a server boundary.
                 if (prefix) checkMemberPath(prefix, key, label + "." + key);
-                if (own || key in Object.prototype) {
-                    return Reflect.get(object, key, receiver);
-                }
+                // A frozen own member must keep its exported value. Namespace
+                // lookups can still prefer a newly published tool to an inherited method.
+                if (own) return Reflect.get(object, key, receiver);
                 if (prefix !== undefined) {
                     const name = prefix + key;
                     const published = publishedTool(name, prefix === "", selectedOwner);
@@ -191,6 +191,7 @@
                         if (owner) return pendingTool(name, owner, true);
                     }
                 }
+                if (key in Object.prototype) return Reflect.get(object, key, receiver);
                 if (prefix === "") checkMemberPath(prefix, key, label + "." + key);
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);

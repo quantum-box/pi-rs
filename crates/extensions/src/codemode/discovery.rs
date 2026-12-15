@@ -2243,6 +2243,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn published_member_shadows_inherited_method_on_a_namespace() {
+        let mut host = Late::with_servers(&["docs"]);
+        Arc::get_mut(&mut host).unwrap().extra_tool = Some(("mcp__docs", "mcp__docs__toString"));
+        host.run(
+            r#"
+            const docs = tools.mcp.docs;
+            const key = "mcp__docs__toString";
+            if (Object.hasOwn(docs, "toString")) throw Error("unexpected startup member");
+            if (!(await api("mcp__docs")).includes("tools." + key + "("))
+                throw Error("missing published tool");
+            const tool = docs.toString;
+            if (Object.hasOwn(docs, "toString") || !Object.isFrozen(docs))
+                throw Error("changed the startup namespace");
+            if ((await docs) !== docs || docs.then !== undefined ||
+                docs.toJSON !== undefined || JSON.stringify({docs}) !== "{}")
+                throw Error("namespace probes");
+            if (tool.toString !== Function.prototype.toString ||
+                tool.apply !== Function.prototype.apply ||
+                tool.call !== Function.prototype.call ||
+                tool.bind !== Function.prototype.bind ||
+                (await tool) !== tool || JSON.stringify({tool}) !== "{}")
+                throw Error("tool function properties");
+            await docs.toString({via: "cached namespace"});
+            await tools[key]({via: "flat"});
+            "#,
+        )
+        .await;
+        host.run(
+            r#"
+            const docs = tools.mcp.docs;
+            const tool = docs.toString;
+            const member = Object.getOwnPropertyDescriptor(docs, "toString");
+            if (member?.value !== tool || !Object.isFrozen(docs) ||
+                tool.toString !== Function.prototype.toString)
+                throw Error("startup tool did not keep its own binding");
+            await tool.apply(undefined, [{via: "startup"}]);
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            ["cached namespace", "flat", "startup"].map(|via| (
+                "mcp__docs".into(),
+                "toString".into(),
+                json!({ "via": via })
+            ))
+        );
+    }
+
+    #[tokio::test]
     async fn cached_and_published_tool_functions_keep_inherited_methods() {
         let mut host = Late::with_servers(&["slow_docs"]);
         Arc::get_mut(&mut host).unwrap().extra_tool =
