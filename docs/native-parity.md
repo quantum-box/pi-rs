@@ -4027,12 +4027,14 @@ transcript rows for the authorized heading together with the diff, diagnostic,
 or omission notice. When a custom call renderer supplies the heading, the
 live frame skips leading spacers if needed to show the heading and makes
 room for both change markers
-when three or more rows fit. Settled calls use the full custom rendering.
-In a short frame the standard heading can show just the end of the
+when three or more rows fit. A live fullscreen frame uses the standard heading
+when the custom call renders only blank rows. Settled calls use the full custom
+rendering. In a short frame the standard heading can show just the end of the
 authorized path, and the diagnostic or notice can be clipped to the rows below
-it. The frontend acknowledges the frame when at least one heading or preview
-row remains visible. A one- or two-row fullscreen frame reserves its rows for
-input and leaves the edit waiting for a larger frame, timeout, or cancellation.
+it. The frontend acknowledges the frame when at least one nonblank heading or
+preview row remains visible. A one- or two-row fullscreen frame reserves its
+rows for input and leaves the edit waiting for a larger frame, timeout, or
+cancellation.
 If the diff exceeds the space beneath its heading, the live frame shows a
 numbered excerpt including both additions and deletions when present. The 50 KiB preview limit also retains both kinds of changes when
 present. The user's scroll position is preserved. A picker,

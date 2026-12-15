@@ -1016,31 +1016,30 @@ impl Entry {
                     .unwrap_or("");
                 let mut title = Span::themed(format!("{name} {detail}"), theme, "toolTitle");
                 title.bold = true;
+                let has_text = |row: &Line| {
+                    row.spans
+                        .iter()
+                        .any(|span| text_width(span.text.trim()) > 0)
+                };
                 let custom_call = rendered
                     .as_ref()
-                    .and_then(|rendered| rendered.call.as_ref());
-                let mut lines = match custom_call {
-                    Some(call) => {
-                        // Reserve space for both change markers in the live frame.
-                        // Ordinary scrollback and settled calls retain all custom rows.
+                    .and_then(|rendered| rendered.call.as_ref())
+                    .and_then(|call| {
                         let mut rows = extension_rows(call, theme, inner);
                         if let Some(height) = preview_height {
+                            // Fall back to the standard heading when the custom rows are blank.
+                            let start = rows.iter().position(has_text)?;
                             let limit = height.saturating_sub(2).max(1).min(height);
                             if rows.len() > limit {
-                                // A spacer is not a heading. Keep the first nonblank
-                                // rendered row even when the extension added padding.
-                                let skip = rows
-                                    .iter()
-                                    .take_while(|row| {
-                                        row.spans.iter().all(|span| span.text.trim().is_empty())
-                                    })
-                                    .count();
-                                rows.drain(..skip);
+                                rows.drain(..start);
                                 rows.truncate(limit);
                             }
                         }
-                        rows
-                    }
+                        Some(rows)
+                    });
+                let has_custom_call = custom_call.is_some();
+                let mut lines = match custom_call {
+                    Some(rows) => rows,
                     None if *numbered_diff || preview.is_some() => {
                         let mut tool = Span::themed(name, theme, "toolTitle");
                         tool.bold = true;
@@ -1089,7 +1088,7 @@ impl Entry {
                     });
                     let mut first = lines.len();
                     let body_height = if let Some(height) = preview_height
-                        && custom_call.is_some()
+                        && has_custom_call
                     {
                         // The custom call has no standard panel spacers to skip.
                         first = 0;
@@ -1120,7 +1119,7 @@ impl Entry {
                         lines.extend(super::diff::render_numbered(text, theme, inner));
                     }
                     if !*finished && awaiting_frame.is_some() {
-                        for line in &mut lines[first..] {
+                        for line in lines[first..].iter_mut().filter(|line| has_text(line)) {
                             line.edit_preview_frame = awaiting_frame;
                         }
                     }

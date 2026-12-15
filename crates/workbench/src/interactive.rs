@@ -5571,8 +5571,8 @@ render_call_id: None,
         let preview_rows = lines[first..]
             .iter()
             .take(height)
-            .take_while(|line| line.edit_preview_frame == operation)
-            .count();
+            .rposition(|line| line.edit_preview_frame == operation)
+            .map_or(0, |last| last + 1);
         if preview_rows == 0 || (first >= top && first + preview_rows <= top + height) {
             return top;
         }
@@ -18955,6 +18955,74 @@ exit {exit}
                 .map(|span| span.text.as_str())
                 .collect();
             assert_eq!(row, heading);
+            assert_eq!(
+                View::take_ready_edit_previews(&mut view.lines, &lines[top..top + 1], false),
+                BTreeSet::from([operation])
+            );
+        }
+    }
+
+    #[test]
+    fn fullscreen_edit_preview_acks_the_standard_heading_when_the_custom_call_is_blank() {
+        use super::*;
+
+        let theme = Theme::system();
+        for call in [
+            json!({"lines":[]}),
+            json!({"lines":[[]]}),
+            json!({"lines":[[{"text":" \t\u{3000}"}]]}),
+        ] {
+            let operation = uuid::Uuid::new_v4();
+            let mut view = View::default();
+            view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+            ]}}}));
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":operation,
+                "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
+                "text":"-1 before\n+1 after"
+            }));
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                panic!("expected an edit tool entry");
+            };
+            *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                call: Some(serde_json::from_value(call).unwrap()),
+                ..Default::default()
+            }));
+            let render = |height| {
+                view.lines[0].render(
+                    &theme,
+                    80,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        edit_preview_height: Some(height),
+                        ..Default::default()
+                    },
+                )
+            };
+
+            let lines = render(4);
+            let first = lines
+                .iter()
+                .position(|line| line.edit_preview_frame == Some(operation))
+                .unwrap();
+            // The spacer between the heading and the diff carries no frame ID.
+            assert_eq!(lines[first + 1].edit_preview_frame, None);
+            assert_eq!(lines[first + 3].edit_preview_frame, Some(operation));
+            assert_eq!(
+                View::fullscreen_edit_preview_top(&lines, first - 1, 4),
+                first
+            );
+
+            let lines = render(1);
+            let top = View::fullscreen_edit_preview_top(&lines, lines.len() - 1, 1);
+            let row: String = lines[top]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(row, "edit sample.txt");
             assert_eq!(
                 View::take_ready_edit_previews(&mut view.lines, &lines[top..top + 1], false),
                 BTreeSet::from([operation])
