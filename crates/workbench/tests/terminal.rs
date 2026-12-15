@@ -8407,13 +8407,17 @@ fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
                 (mode, "bare", 0, false),
                 (mode, "bare", 1, true),
                 (mode, "distinct", 0, false),
-                (mode, "distinct", 1, true),
+                (mode, "distinct", 1, false),
                 (mode, "identical", 0, false),
                 (mode, "identical", 1, false),
                 (mode, "identical-reversed", 0, false),
                 (mode, "identical-reversed", 1, false),
                 (mode, "saved-alone", 0, false),
-                (mode, "command-first", 0, true),
+                (mode, "command-renamed", 0, false),
+                (mode, "command-renamed", 1, false),
+                (mode, "identical-extra", 1, false),
+                (mode, "next-after-state", 0, true),
+                (mode, "command-first", 0, false),
                 (mode, "command-first", 1, false),
             ]
         })
@@ -8445,13 +8449,16 @@ def autocomplete(request):
             assert call['result'] == {'type':'suggestions', 'prefix':prefix, 'items':[
                 {'value':'/quit', 'label':'Catalog quit path'},
             ]}
-            if prefix == '/qui':
+            if prefix == '/qui' and variant != 'next-after-state':
                 return {'type':'delegate', 'call':call['call'], 'state':call['result']}
             return {
                 'type':'delegate',
                 'call':dict(call['call'], draft={'text':'/he', 'cursor':3}),
                 'state':call['result'],
             }
+        if variant == 'next-after-state':
+            assert call['result']['items'][0]['value'] == 'help'
+            return {'type':'next'}
         if call['call']['draft']['text'] == '/qui':
             command = call['result']['items'][0]
             assert command['value'] == 'quit'
@@ -8465,10 +8472,14 @@ def autocomplete(request):
                 assert path['value'] == command['value'] == '/quit'
             if variant in ('distinct', 'command-first'):
                 path['label'] = 'Retained quit path'
-            if variant in ('command-first', 'identical-reversed'):
+            if variant == 'command-renamed':
+                command['label'] = 'Renamed command'
+            if variant in ('command-first', 'identical-reversed', 'identical-extra'):
                 saved['items'].insert(0, command)
             else:
                 saved['items'].append(command)
+            if variant == 'identical-extra':
+                saved['items'].append(dict(command, label='Extra row'))
             return saved
         assert call['result'] == {'type':'suggestions', 'prefix':'/he', 'items':[
             {'value':'help', 'label':'Catalog help command'},
@@ -8476,6 +8487,11 @@ def autocomplete(request):
         saved = call['state']
         saved['items'][0]['label'] = 'Retained quit path'
         return saved
+    if call['method'] == 'afterNext' and variant == 'next-after-state':
+        command = call['result']['items'][0]
+        assert command['value'] == 'quit'
+        command['value'] = '/quit'
+        return call['result']
     return None
 "#,
             ),
@@ -8489,7 +8505,13 @@ def autocomplete(request):
         master.write_all(draft).unwrap();
         let label = if matches!(
             variant,
-            "bare" | "identical" | "identical-reversed" | "saved-alone"
+            "bare"
+                | "identical"
+                | "identical-reversed"
+                | "saved-alone"
+                | "next-after-state"
+                | "command-renamed"
+                | "identical-extra"
         ) {
             "Catalog quit path"
         } else {
@@ -9298,6 +9320,19 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         assert_eq!(image_width(&image.data), first_width);
         let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_request_image(&first, first_model, caption, first_width);
+
+        if !switch_model {
+            // Only ops/followup opts into active execution. A padded
+            // ops/show must not enter the queue via either submission key.
+            master
+                .write_all(b"\x1b[200~ /ops/show test \x1b[201~\r")
+                .unwrap();
+            write!(
+                master,
+                "\x1b[200~\u{feff}\u{a0}/ops/show\u{feff}\x1b[201~\x1b\r"
+            )
+            .unwrap();
+        }
 
         let path = "  /tmp/a  b.txt  ";
         let prose = "  indented  text  ";
