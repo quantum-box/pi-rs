@@ -487,7 +487,7 @@ fn publish_compaction_end(
     state: &Conversation,
     worker_stopped: bool,
     failure: Option<&str>,
-    output: impl FnOnce(&Value) -> io::Result<()>,
+    mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<()> {
     let Some(tracked) = compaction else {
         return Ok(());
@@ -527,6 +527,8 @@ fn publish_compaction_end(
         }
         event
     };
+    // Cancellation or settlement can skip the poll that clears the wait.
+    tracked.publish_retry(None, &mut output)?;
     output(&event)?;
     *compaction = None;
     Ok(())
@@ -2386,18 +2388,31 @@ mod compaction_publication_tests {
 
     #[tokio::test]
     async fn rpc_clears_compaction_retry_seen_only_in_get_state() {
-        assert_clears_snapshotted_retry(true).await;
+        assert_clears_snapshotted_retry(RetryTransition::CompactionResumed).await;
     }
 
     #[tokio::test]
     async fn rpc_clears_model_retry_seen_only_in_get_state() {
-        assert_clears_snapshotted_retry(false).await;
+        assert_clears_snapshotted_retry(RetryTransition::ModelResumed).await;
     }
 
-    async fn assert_clears_snapshotted_retry(compacting: bool) {
+    #[tokio::test]
+    async fn rpc_clears_snapshotted_compaction_retry_before_cancelled_end() {
+        assert_clears_snapshotted_retry(RetryTransition::CompactionCancelled).await;
+    }
+
+    enum RetryTransition {
+        ModelResumed,
+        CompactionResumed,
+        CompactionCancelled,
+    }
+
+    async fn assert_clears_snapshotted_retry(transition: RetryTransition) {
         use durable_store::{Check, Expected, Mutation, Store};
         use pi_rs_durable::runtime::Harness;
 
+        let compacting = !matches!(transition, RetryTransition::ModelResumed);
+        let cancelled = matches!(transition, RetryTransition::CompactionCancelled);
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db");
         let options = || Options {
@@ -2472,7 +2487,10 @@ mod compaction_publication_tests {
                 )
                 .unwrap();
         };
-        let retry = json!({"retries_scheduled": 1, "started_at_ms": 100, "deadline_ms": 2100});
+        const DEADLINE: u64 = 4_102_444_800_000;
+        let retry = json!({
+            "retries_scheduled": 1, "started_at_ms": DEADLINE - 2_000, "deadline_ms": DEADLINE
+        });
         update(&|state| {
             if compacting {
                 let preparation = &state["phase"]["CompactionHook"]["preparation"];
@@ -2522,23 +2540,53 @@ mod compaction_publication_tests {
         assert_eq!(frames[0]["data"]["isStreaming"], !compacting);
         assert_eq!(
             frames[0]["data"][field],
-            json!({"from": 100, "at": 2100, "attempt": 1, "maxAttempts": 3})
+            json!({"from": DEADLINE - 2_000, "at": DEADLINE, "attempt": 1, "maxAttempts": 3})
         );
         frames.clear();
 
-        // Advance the persisted phase before the first poll. Keep the
-        // operation running so only the retry event can clear the wait.
-        update(&|state| {
-            if compacting {
-                let preparation = &state["phase"]["CompactionRetryWait"]["preparation"];
-                state["phase"] = json!({"CompactionReady": {
-                    "preparation": preparation, "restarts": 0, "retry": {"retries_scheduled": 1},
-                }});
-            } else {
-                state["retry_state"] = json!({"retries_scheduled": 1});
-                state["phase"] = json!({"ModelReady": {"turns": 0}});
-            }
-        });
+        let queued = if cancelled {
+            let queued = scheduler
+                .stage_input(id, "queued during retry".into(), InputMode::FollowUp)
+                .unwrap();
+            respond(
+                &mut scheduler,
+                id,
+                "fixture",
+                &inputs,
+                &mut active,
+                &mut seen,
+                &mut tools,
+                &mut retries,
+                Ok(json!({
+                    "type": "durable_cancel_compaction", "operationId": operation.unwrap()
+                })),
+                |frame| {
+                    frames.push(frame.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["success"], true);
+            assert_eq!(frames[0]["data"]["cancelled"], true);
+            frames.clear();
+            Some(queued)
+        } else {
+            // Advance before the first poll without settling the operation.
+            update(&|state| {
+                if compacting {
+                    let preparation = &state["phase"]["CompactionRetryWait"]["preparation"];
+                    state["phase"] = json!({"CompactionReady": {
+                        "preparation": preparation, "restarts": 0, "retry": {"retries_scheduled": 1},
+                    }});
+                } else {
+                    state["retry_state"] = json!({"retries_scheduled": 1});
+                    state["phase"] = json!({"ModelReady": {"turns": 0}});
+                }
+            });
+            None
+        };
         let view = scheduler.view_status(id).unwrap();
         for _ in 0..2 {
             publish_compaction_and_turns(
@@ -2567,13 +2615,32 @@ mod compaction_publication_tests {
             [&clear],
             "{frames:?}"
         );
-        assert!(
-            frames
-                .iter()
-                .all(|frame| frame["type"] != "agent_end"
+        if let Some(queued) = queued {
+            assert_eq!(
+                frames,
+                [
+                    clear,
+                    json!({
+                        "type": "durable_compaction_end", "operationId": operation.unwrap(),
+                        "status": "Aborted", "error": null
+                    }),
+                ]
+            );
+            let state = scheduler.conversation(id).unwrap();
+            assert_eq!(
+                state
+                    .queued_inputs()
+                    .map(|(_, input)| input.id)
+                    .collect::<Vec<_>>(),
+                [queued]
+            );
+        } else {
+            assert!(
+                frames.iter().all(|frame| frame["type"] != "agent_end"
                     && frame["type"] != "durable_compaction_end"),
-            "{frames:?}"
-        );
+                "{frames:?}"
+            );
+        }
         scheduler.shutdown().await.unwrap();
     }
 
@@ -2994,6 +3061,7 @@ mod compaction_publication_tests {
         );
         assert!(!scheduler.has_deferred_withdrawal_draft(authority).unwrap());
 
+        let mut retries = RetryEvents::default();
         let error = respond(
             &mut scheduler,
             id,
@@ -3002,7 +3070,7 @@ mod compaction_publication_tests {
             &mut None,
             &mut seen,
             &mut None,
-            &mut None,
+            &mut retries,
             Ok(request.clone()),
             |reply| {
                 assert_eq!(reply["success"], true);
@@ -3110,7 +3178,7 @@ mod compaction_publication_tests {
                 &mut None,
                 &mut seen,
                 &mut None,
-                &mut None,
+                &mut retries,
                 Ok(recover),
                 |event| {
                     reply = event.clone();
@@ -3164,7 +3232,7 @@ mod compaction_publication_tests {
                 &mut None,
                 &mut seen,
                 &mut None,
-                &mut None,
+                &mut retries,
                 Ok(ack_one.clone()),
                 |reply| {
                     assert_eq!(reply["success"], true);
