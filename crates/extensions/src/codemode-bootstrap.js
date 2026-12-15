@@ -167,10 +167,14 @@
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
                 if (typeof key !== "string") return Reflect.get(object, key, receiver);
+                const own = Object.hasOwn(object, key);
+                // Promise and JSON probes must not look up a missing member.
+                if (!own && (key === "then" || key === "toJSON")) {
+                    return Reflect.get(object, key, receiver);
+                }
                 // Only a full flat key identifies a tool across a server boundary.
                 if (prefix) checkMemberPath(prefix, key, label + "." + key);
-                if (Object.hasOwn(object, key) || key in Object.prototype ||
-                    key === "then" || key === "toJSON") {
+                if (own || key in Object.prototype) {
                     return Reflect.get(object, key, receiver);
                 }
                 if (prefix !== undefined) {
@@ -215,6 +219,20 @@
                 }
                 if (prefix !== undefined && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                if (selectedOwner !== undefined && !key.includes("___")) {
+                    // Discoveries can add loose matches without changing the startup members.
+                    const published = [...publishedOwners].filter(([name, owner]) =>
+                        owner === selectedOwner && name.startsWith(prefix) &&
+                        comparable(name.slice(prefix.length)) === wanted);
+                    if (published.length > 1) {
+                        throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                    }
+                    if (published.length === 1) {
+                        const [[name]] = published;
+                        checkMemberPath("", name, label + "." + key);
+                        return routedTool(name, selectedOwner, false);
+                    }
                 }
                 if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {

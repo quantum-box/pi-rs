@@ -1,8 +1,8 @@
 //! Script-local discovery. Pending handles are immutable for the lifetime of
 //! one invocation. Never consult a newer registration with the same name.
 use super::{
-    BTreeMap, BTreeSet, SearchDocument, Value, api_name, describe_tool, json, rank, render_api,
-    script_tool_by_name,
+    BTreeMap, BTreeSet, McpToolPath, SearchDocument, Value, api_name, describe_tool, json,
+    mcp_tool_path, rank, render_api, script_tool_by_name,
 };
 use futures_util::future::join_all;
 use pi_rs_core::{
@@ -229,25 +229,31 @@ impl Discovery {
         &'a self,
         selector: &str,
         documents: &'a [SearchDocument],
+        scoped_server: Option<&str>,
     ) -> BTreeSet<&'a str> {
         let path = selector.trim().replace(['.', '/'], "__");
         let bare = match path.split_at_checked("mcp__".len()) {
             Some((prefix, rest)) if prefix.eq_ignore_ascii_case("mcp__") => rest,
             _ => &path,
         };
-        let wanted = target_name(selector);
+        let wanted = target_name(scoped_server.unwrap_or(selector));
         let mut matches = BTreeMap::<_, (u8, BTreeSet<&str>)>::new();
         let mut consider = |spelling: &str, owner: &'a str, exact_rank| {
             let normalized = target_name(spelling);
-            if tool_member(&wanted, &normalized).is_none() {
-                return;
-            }
             let spelling = spelling.strip_prefix("mcp__").unwrap_or(spelling);
-            let rank = if tool_member(bare, spelling).is_some() {
-                exact_rank
+            let exact = if let Some(server) = scoped_server {
+                // The separator in search._lookup fixes the owner boundary.
+                if normalized != wanted {
+                    return;
+                }
+                server == spelling
             } else {
-                1
+                if tool_member(&wanted, &normalized).is_none() {
+                    return;
+                }
+                tool_member(bare, spelling).is_some()
             };
+            let rank = if exact { exact_rank } else { 1 };
             // Rank matches at each possible server/member boundary. A name
             // can have several owners when either side includes "__".
             let (best, owners) = matches.entry(normalized).or_default();
@@ -301,7 +307,11 @@ impl Discovery {
                     Some(target.to_owned())
                 }
                 Namespace::Unknown if allow_tool => {
-                    let owners = self.tool_owners(name, documents);
+                    let scoped_server = match (op, mcp_tool_path(documents, name)) {
+                        ("api", Some(McpToolPath::Scoped { server, .. })) => Some(server),
+                        _ => None,
+                    };
+                    let owners = self.tool_owners(name, documents, scoped_server);
                     named.namespaces.extend(owners.iter().copied());
                     if op == "api" && !owners.is_empty() {
                         named.api_tool_owners.insert(name, owners);
@@ -1258,6 +1268,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_waits_only_for_the_explicit_owner_of_an_underscore_prefixed_member() {
+        let mut host = Late::with_servers(&["search", "search_"]);
+        let fixture = Arc::get_mut(&mut host).unwrap();
+        fixture
+            .renames
+            .insert("mcp__search", ("_lookup", "mcp__search___lookup"));
+        fixture.gate = Some(("mcp__search_", tokio::sync::Semaphore::new(0)));
+
+        host.run(
+            r#"
+            for (const selector of ["search._lookup", "mcp__search/_lookup"]) {
+                const answer = await api(selector);
+                if (!answer.includes("// mcp__search\n") ||
+                    !answer.includes("tools.mcp__search___lookup(")) {
+                    throw Error(answer);
+                }
+            }
+            if (await tools.mcp.search._lookup() !== "arrived") throw Error("wrong owner");
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.waits.lock().unwrap(),
+            ["mcp__search", "mcp__search", "mcp__search"]
+        );
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [("mcp__search".into(), "_lookup".into(), json!({}))]
+        );
+    }
+
+    #[tokio::test]
     async fn discovery_keeps_dotted_mcp_members_bound_to_the_selected_server() {
         for (sibling, member, flat) in [
             ("search_", "_lookup", "mcp__search___lookup"),
@@ -1801,6 +1843,56 @@ mod tests {
             *host.calls.lock().unwrap(),
             vec![("mcp__docs".into(), "v2__up_date".into(), json!({})); 5]
         );
+    }
+
+    #[tokio::test]
+    async fn a_published_member_beats_a_loose_extension_alias_in_a_cached_namespace() {
+        let host =
+            Late::with_ready_tool(&["slow_docs"], Some(("mcp--slow_docs--LOOK_UP", "builtin")));
+        host.run(
+            r#"
+            const docs = tools.mcp.slow_docs;
+            const key = "mcp__slow_docs__lookup";
+            if (await docs.LookUp() !== "static") throw Error("missing startup alias");
+            const answer = await api("mcp.slow_docs.LookUp");
+            if (!answer.includes("tools." + key + "(")) throw Error(answer);
+            if (await docs.LookUp() !== "arrived") throw Error("loose alias shadowed discovery");
+            if (await docs.LOOK_UP() !== "static" ||
+                await tools["mcp--slow_docs--LOOK_UP"]() !== "static") {
+                throw Error("lost an exact extension spelling");
+            }
+            if ("lookup" in docs || Object.keys(docs).includes("lookup")) {
+                throw Error("changed startup members");
+            }
+        "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [("mcp__slow_docs".into(), "lookup".into(), json!({}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn implicit_probes_do_not_traverse_an_embedded_server_boundary() {
+        let host = Late::with_servers(&["docs", "docs__then", "docs__toJSON", "docs__constructor"]);
+        host.run(
+            r#"
+            const docs = tools.mcp.docs;
+            if ((await docs) !== docs || docs.then !== undefined ||
+                docs.toJSON !== undefined || JSON.stringify({docs}) !== "{}") {
+                throw Error("namespace probes did not behave like ordinary property reads");
+            }
+            let error;
+            try { docs.constructor; } catch (caught) { error = caught; }
+            if (!(error instanceof TypeError) || !error.message.includes("Ambiguous namespace")) {
+                throw Error("constructor bypassed the server boundary");
+            }
+        "#,
+        )
+        .await;
+        assert!(host.waits.lock().unwrap().is_empty());
+        assert!(host.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

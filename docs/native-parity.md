@@ -1923,9 +1923,11 @@ An exact tool name listed in `ALL_TOOLS` or returned by discovery calls its
 registered owner without waiting for other possible owners. `describeTool` and
 `api` can also look up that exact name without waiting for another server.
 The exact name takes precedence over generated and loose aliases in flat
-lookups and within the selected owner in dotted lookups, including through a
-namespace obtained before discovery. An unresolved flat callable uses the
-published owner if that exact name has been discovered by the time it is called.
+lookups and within the selected owner in dotted lookups. A loose dotted member
+also prefers a unique discovered tool from that owner over a loose startup
+alias, including through a namespace obtained before discovery. An unresolved
+flat callable uses the published owner if that exact name has been discovered
+by the time it is called.
 For an unresolved flat name such as
 `mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
 checks the nested-call limits before waiting for either catalog, then compares
@@ -1937,6 +1939,8 @@ Native rejects incomplete or ambiguous matches. Unresolved dotted
 members appended to a flat tool prefix use the same comparison. Crossing an
 embedded `__` in a server name this way requires its exact spelling.
 Selecting a server namespace explicitly keeps that server for nested members.
+An `api()` selector such as `search._lookup` waits only for the named server,
+even when the flattened name could also belong to `search_`.
 Exact namespace names take precedence over aliases, including when the selected
 server's connection has already failed. Native accepts a case-insensitive
 namespace only when it identifies one server. Calls use normal
