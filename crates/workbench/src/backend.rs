@@ -5399,6 +5399,337 @@ mod message_host_tests {
         }
     }
 
+    #[tokio::test]
+    async fn tool_user_images_are_prepared_at_queue_delivery() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use pi_rs::{
+            ContentBlock, ContextContent, Event, Extension, ExtensionState, ExtensionUserMessage,
+            ImageContent, Message, Model, ModelEvent, ModelRequest, ModelStream, Outcome, Tool,
+            ToolCall, ToolContext, ToolHost, ToolSpec, UserMessageDelivery, with_queue_image_preparer,
+        };
+        use std::sync::atomic::AtomicU32;
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<ModelRequest>>);
+
+        #[async_trait::async_trait]
+        impl Model for Capture {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let events = if request.model == "initial" {
+                    vec![Ok(ModelEvent::Complete {
+                        calls: vec![ToolCall {
+                            id: "image-input".into(),
+                            name: "send_image".into(),
+                            arguments: "{}".into(),
+                        }],
+                        usage: None,
+                    })]
+                } else {
+                    vec![
+                        Ok(ModelEvent::Text("done".into())),
+                        Ok(ModelEvent::Complete {
+                            calls: vec![],
+                            usage: None,
+                        }),
+                    ]
+                };
+                self.0.lock().unwrap().push(request);
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        struct SendImages {
+            original: ImageContent,
+            queued: Notify,
+            release: Notify,
+        }
+
+        struct ImageExtension(Arc<SendImages>);
+
+        impl Extension for ImageExtension {
+            fn id(&self) -> &str {
+                "image-input"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn Tool>> {
+                vec![self.0.clone()]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for SendImages {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "send_image".into(),
+                    description: "queue a fixture image".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("the fixture needs the tool host")
+            }
+
+            async fn invoke_with_host(
+                &self,
+                _: serde_json::Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> Outcome {
+                for (content, delivery) in [
+                    ("tool steer", UserMessageDelivery::Steer),
+                    ("tool follow-up", UserMessageDelivery::FollowUp),
+                ] {
+                    host.send_user_message(ExtensionUserMessage {
+                        content: ContextContent::Blocks(vec![
+                            ContentBlock::Text {
+                                text: content.into(),
+                                text_signature: None,
+                            },
+                            ContentBlock::Image {
+                                data: self.original.data.clone(),
+                                mime_type: self.original.mime_type.clone(),
+                            },
+                        ]),
+                        deliver_as: Some(delivery),
+                    })
+                    .await
+                    .unwrap();
+                    self.queued.notify_one();
+                    self.release.notified().await;
+                }
+                Outcome::Succeeded("queued".into())
+            }
+        }
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(40, 20)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let original = ImageContent {
+            data: STANDARD.encode(png.into_inner()),
+            mime_type: "image/png".into(),
+        };
+        let assert_image = |images: &[ImageContent], auto_resize: bool| {
+            let [image] = images else {
+                panic!("expected one attachment");
+            };
+            let bytes = STANDARD.decode(&image.data).unwrap();
+            assert_eq!(
+                image::load_from_memory(&bytes).unwrap().width(),
+                if auto_resize { 24 } else { 40 },
+            );
+            if !auto_resize {
+                assert_eq!(image, &original);
+            }
+        };
+
+        for (auto_resize, interrupt) in [(true, false), (false, false), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("session.jsonl");
+            let mut session = Session::open(&path).unwrap();
+            let control = pi_rs::LiveModelControl::default();
+            session.set_live_model_control(control.clone());
+            let model = Arc::new(Capture::default());
+            let tool = Arc::new(SendImages {
+                original: original.clone(),
+                queued: Notify::new(),
+                release: Notify::new(),
+            });
+            let mut registry = pi_rs::Registry::default();
+            registry
+                .register(Arc::new(ImageExtension(tool.clone())))
+                .unwrap();
+            let agent = pi_rs::Agent {
+                model: model.as_ref(),
+                model_name: "initial",
+                registry: &registry,
+                system_prompt: "",
+                limits: Default::default(),
+            };
+            let (sender, mut inputs) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let width = Arc::new(AtomicU32::new(16));
+            let image_width = width.clone();
+            let abort = cancel.clone();
+            let prepare = move |mut text, mut images| {
+                let profile = ImageResizeProfile {
+                    max_width: Some(image_width.load(Ordering::SeqCst)),
+                    ..Default::default()
+                };
+                let abort = abort.clone();
+                async move {
+                    if interrupt {
+                        abort.cancel();
+                        return std::future::pending().await;
+                    }
+                    resize_extension_images(&mut text, &mut images, Some(profile), auto_resize)
+                        .await?;
+                    Ok((text, images))
+                }
+            };
+            let submit_and_select_model = async {
+                tool.queued.notified().await;
+                let (reply, queued) = oneshot::channel();
+                assert!(
+                    sender
+                        .send(AgentInput::Enqueue {
+                            message: pi_rs::QueuedInput {
+                                id: Uuid::new_v4(),
+                                kind: InputKind::FollowUp,
+                                content: "normal input".into(),
+                            }
+                            .into(),
+                            reply,
+                        })
+                        .await
+                        .is_ok()
+                );
+                queued.await.unwrap().unwrap();
+                tool.release.notify_one();
+
+                tool.queued.notified().await;
+                control.select(Arc::new(pi_rs::LiveModelSelection {
+                    adapter: model.clone(),
+                    provider: None,
+                    request_provider: "fixture".into(),
+                    model: "delivery".into(),
+                    thinking: None,
+                    limits: Default::default(),
+                }));
+                width.store(24, Ordering::SeqCst);
+                tool.release.notify_one();
+            };
+            let mut observer = |_: pi_rs::Notification<'_>| {};
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(
+                    with_queue_image_preparer(
+                        prepare,
+                        Box::pin(agent.run_correlated(
+                            &mut session,
+                            Uuid::new_v4(),
+                            Some("start".into()),
+                            &mut inputs,
+                            &cancel,
+                            &mut observer,
+                        )),
+                    ),
+                    submit_and_select_model,
+                )
+            })
+            .await
+            .expect("tool input and model switch should settle");
+
+            let queued = session
+                .records()
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::InputQueued { input } => Some((input.content.as_str(), input.kind)),
+                    Event::InputQueuedWithImages { input } => {
+                        assert_eq!(input.images.as_slice(), std::slice::from_ref(&original));
+                        Some((input.input.content.as_str(), input.input.kind))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                queued,
+                [
+                    ("tool steer", InputKind::Steer),
+                    ("normal input", InputKind::FollowUp),
+                    ("tool follow-up", InputKind::FollowUp),
+                ]
+            );
+
+            if interrupt {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(
+                    session
+                        .records()
+                        .iter()
+                        .all(|record| !matches!(record.event, Event::UserWithImages { .. }))
+                );
+                drop(session);
+                session = Session::open(&path).unwrap();
+                assert_eq!(session.queued_inputs().len(), 3);
+                let resumed = CancellationToken::new();
+                assert!(
+                    with_queue_image_preparer(
+                        |mut text, mut images| async move {
+                            let profile = ImageResizeProfile {
+                                max_width: Some(24),
+                                ..Default::default()
+                            };
+                            resize_extension_images(&mut text, &mut images, Some(profile), true)
+                                .await?;
+                            Ok((text, images))
+                        },
+                        agent.apply_queued_inputs_with_lifecycle(
+                            &mut session,
+                            &resumed,
+                            &mut observer,
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                );
+            } else {
+                assert_eq!(result.unwrap(), "done");
+                let requests = model.0.lock().unwrap();
+                assert_eq!(requests.len(), 3);
+                assert_eq!(requests[0].model, "initial");
+                let steering = requests[1].messages.iter().filter_map(|message| match message {
+                    Message::UserWithImages { content, .. } => Some(content.as_str()),
+                    _ => None,
+                });
+                assert!(steering.eq(["tool steer"]));
+                assert!(
+                    requests[1..]
+                        .iter()
+                        .all(|request| request.model == "delivery")
+                );
+                let deliveries = requests
+                    .last()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::UserWithImages { content, images } => {
+                            assert_image(images, auto_resize);
+                            Some(content.as_str())
+                        }
+                        Message::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    deliveries,
+                    ["start", "tool steer", "normal input", "tool follow-up"]
+                );
+            }
+
+            let delivered = session
+                .records()
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id: Some(_),
+                    } => {
+                        assert_image(images, auto_resize);
+                        Some(content.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(delivered, ["tool steer", "tool follow-up"]);
+            assert!(session.queued_inputs().is_empty());
+        }
+    }
+
     #[test]
     fn active_extension_input_scope_expires_when_the_agent_settles() {
         let operation = CancellationToken::new();

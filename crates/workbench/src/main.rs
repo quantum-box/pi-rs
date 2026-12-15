@@ -3891,21 +3891,8 @@ async fn execute(
         } else {
             &mut receiver
         };
-        let image_profile = args.model_image_resize();
-        let auto_resize = args.settings.resize_model_images();
-        let answer = pi_rs::with_user_image_preparer(
-            move |mut text, mut images, delivery| async move {
-                if matches!(delivery, pi_rs::UserImagePreparation::Initial(_)) {
-                    backend::resize_extension_images(
-                        &mut text,
-                        &mut images,
-                        image_profile,
-                        auto_resize,
-                    )
-                    .await?;
-                }
-                Ok((text, images))
-            },
+        let answer = with_cli_user_image_preparer(
+            &args,
             Box::pin(agent.run_correlated_with_start_and_images(
                 &mut session,
                 run_id,
@@ -4127,6 +4114,23 @@ fn pending_cli_trigger(args: &Cli, session: &Session) -> Option<Uuid> {
         .filter(|id| args.run_id != Some(*id))
 }
 
+async fn with_cli_user_image_preparer<F: std::future::Future>(
+    args: &Cli,
+    operation: F,
+) -> F::Output {
+    let image_profile = args.model_image_resize();
+    let auto_resize = args.settings.resize_model_images();
+    pi_rs::with_user_image_preparer(
+        move |mut text, mut images, _| async move {
+            backend::resize_extension_images(&mut text, &mut images, image_profile, auto_resize)
+                .await?;
+            Ok((text, images))
+        },
+        operation,
+    )
+    .await
+}
+
 async fn run_pending_custom_trigger(
     args: &Cli,
     runtime: &runtime::Runtime,
@@ -4138,16 +4142,18 @@ async fn run_pending_custom_trigger(
     };
     let agent = runtime.agent(args, session);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
-    let answer = agent
-        .run_correlated(
+    let answer = with_cli_user_image_preparer(
+        args,
+        Box::pin(agent.run_correlated(
             session,
             run_id,
             None,
             &mut inputs,
             &CancellationToken::new(),
             observer,
-        )
-        .await?;
+        )),
+    )
+    .await?;
     output(json!({"type":"answer", "content":answer}));
     Ok(())
 }
