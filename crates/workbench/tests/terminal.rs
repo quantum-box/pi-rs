@@ -9980,6 +9980,144 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
 }
 
+fn review_keeps_child_prompt_out_of_parent_transcript_in_both_modes() {
+    const PARENT_INPUT: &str = "Ordinary input after hook";
+    const PARENT_ANSWER: &str = "Ordinary model answer";
+    const REVIEW_ANSWER: &str = "Independent model answer";
+    const SNAPSHOT_HEADER: &str = "Parent conversation as data:";
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            for (review, answer) in [(false, PARENT_ANSWER), (true, REVIEW_ANSWER)] {
+                loop {
+                    let (mut socket, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("waiting for {mode} model request: {error}"),
+                    };
+                    prepare_gate(&socket);
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if !line.starts_with("POST /v1/chat/completions ") {
+                        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    let mut length = None;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = Some(value.trim().parse().unwrap());
+                        }
+                    }
+                    let mut body = vec![0; length.unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                    let body = String::from_utf8(body).unwrap();
+                    assert!(body.contains(PARENT_INPUT), "{mode}: {body}");
+                    assert_eq!(body.contains(SNAPSHOT_HEADER), review, "{mode}: {body}");
+                    if review {
+                        assert!(body.contains("Check this change"), "{mode}: {body}");
+                        assert!(body.contains(PARENT_ANSWER), "{mode}: {body}");
+                    }
+
+                    let chunk = serde_json::json!({
+                        "choices":[{"index":0,"delta":{"content":answer},"finish_reason":null}]
+                    });
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n",
+                    )
+                    .unwrap();
+                    socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").unwrap();
+                    break;
+                }
+            }
+        });
+
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &[
+                "--tui-mode",
+                mode,
+                "--provider",
+                "ollama",
+                "--endpoint",
+                &endpoint,
+                "--no-tools",
+                "--session",
+                journal.to_str().unwrap(),
+            ],
+            r#"#!/usr/bin/env python3
+import json, sys
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"review-input-fixture","dependencies":[],"commands":[],"tools":[],"input_hook":True}
+elif request["type"] == "input":
+    if request["event"]["text"] == "ordinary input draft":
+        result = {"action":"transform","text":"Ordinary input after hook"}
+    else:
+        result = {"action":"continue"}
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        );
+
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+        master
+            .write_all(b"\x1b[200~ordinary input draft\x1b[201~\r")
+            .unwrap();
+        let mut output = Vec::new();
+        let mut input_visible = false;
+        let mut parent_answer_visible = false;
+        wait_for_synchronized_frame(
+            &mut master,
+            &mut output,
+            "completed parent turn with the transformed user input",
+            |frame| {
+                let frame = completion_terminal_text(frame);
+                input_visible |= frame.contains(PARENT_INPUT);
+                parent_answer_visible |= frame.contains(PARENT_ANSWER);
+                input_visible && parent_answer_visible && !frame.contains("Escで取消")
+            },
+        );
+
+        master
+            .write_all(b"\x1b[200~/review Check this change\x1b[201~\r")
+            .unwrap();
+        wait_for_synchronized_frame(&mut master, &mut output, "review answer", |frame| {
+            let frame = completion_terminal_text(frame);
+            assert!(
+                !frame.contains("Review task:") && !frame.contains(SNAPSHOT_HEADER),
+                "{mode} displayed the child review prompt: {frame}",
+            );
+            frame.contains(REVIEW_ANSWER)
+        });
+        server.join().unwrap();
+    }
+}
+
 fn padded_slash_prompt_submission_in_both_terminal_modes() {
     const SKILL: &str = "/skill:fixture  keep  two spaces";
     const TEMPLATE: &str = r#"/fixture-template "two words" '' tail"#;
@@ -16434,6 +16572,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_user_input_renders_and_preserves_active_drafts_in_both_modes,
         extension_initial_images_use_the_model_selected_during_preflight_in_both_modes,
         extension_followup_resizes_for_the_live_model_in_both_modes,
+        review_keeps_child_prompt_out_of_parent_transcript_in_both_modes,
         padded_slash_prompt_submission_in_both_terminal_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
