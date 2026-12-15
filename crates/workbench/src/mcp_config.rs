@@ -603,9 +603,15 @@ impl BackgroundDiscovery {
         })
     }
 
-    pub(super) fn reconnect(args: Cli, name: String, config: ServerConfig) -> Self {
+    pub(super) fn reconnect(
+        args: Cli,
+        name: String,
+        config: ServerConfig,
+        wait_for_close: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    ) -> Self {
         let task_config = config.clone();
         Self::spawn(config, true, async move {
+            wait_for_close.await?;
             connect(&args, &name, &task_config).await
         })
     }
@@ -697,7 +703,9 @@ pub(super) fn startup_diagnostic(name: &str, error: &Error) -> &'static str {
         Error::Config(message) => {
             let prefix = format!("MCP {name} ");
             let stage = message.strip_prefix(&prefix).unwrap_or(message);
-            if stage.starts_with("initialization timed out") {
+            if stage == "Previous MCP connection did not close in time." {
+                "Previous MCP connection did not close in time."
+            } else if stage.starts_with("initialization timed out") {
                 "MCP initialization timed out."
             } else if stage.starts_with("initialization failed") {
                 "The MCP server could not complete initialization."
