@@ -1370,7 +1370,7 @@ impl DurableTaskHost for Host<'_, '_> {
         candidate: pi_rs_core::CodeModeStart,
     ) -> Result<pi_rs_core::CodeModeStart, String> {
         self.admission
-            .code_mode_start(self.cancellation, &candidate)
+            .code_mode_start(self.cancellation, Some(&candidate))
     }
 
     async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
@@ -1620,6 +1620,23 @@ impl Host<'_, '_> {
             self.task.id(),
             id,
         )))
+    }
+
+    fn code_mode_wait(&self, calls: &[AsyncTaskCall]) -> Result<WaitFor, String> {
+        let start = self.admission.code_mode_start(self.cancellation, None)?;
+        if let Some(until_millis) = start.deadline_millis()? {
+            let children = if calls.is_empty() {
+                Vec::new()
+            } else {
+                self.validate_wait(calls)?
+            };
+            Ok(WaitFor::TasksAnyUntil {
+                children,
+                until_millis,
+            })
+        } else {
+            Ok(WaitFor::TasksAny(self.validate_wait(calls)?))
+        }
     }
 
     fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
@@ -3836,6 +3853,15 @@ impl Handler for Executor {
                 },
             };
             if cancellation.is_cancelled() { return Err("tool execution cancelled".into()); }
+            if task.child_wait_timed_out() {
+                let start = admission.code_mode_start(cancellation, None)?;
+                if start.deadline_millis()? != task.child_wait_deadline() {
+                    return Err("Code Mode wake does not match its original deadline".into());
+                }
+                let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
+                let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
+                return Ok((DurableToolStep::Complete(result), args, false));
+            }
             if !args.is_object()
                 || serde_json::to_vec(&args).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024
                 || !jsonschema::validator_for(&self.tool.spec().parameters)
@@ -3945,6 +3971,7 @@ impl Handler for Executor {
                 let condition = match wait {
                     DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
                     DurableWait::Any(calls) => WaitFor::TasksAny(host.validate_wait(calls)?),
+                    DurableWait::CodeMode(calls) => host.code_mode_wait(calls)?,
                     DurableWait::RegistryChange {
                         observed,
                         until_millis,

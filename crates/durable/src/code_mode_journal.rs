@@ -435,6 +435,220 @@ mod tests {
         }
     }
 
+    struct DeadlineFixture {
+        name: &'static str,
+        child: Option<&'static str>,
+        timeout_millis: u64,
+        invocations: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for DeadlineFixture {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the deadline fixture uses the checkpointable host")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for DeadlineFixture {
+        async fn execute_durable(
+            &self,
+            _: Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            self.invocations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(checkpoint) = resume.checkpoint {
+                let saved: Vec<AsyncTaskCall> = serde_json::from_value(checkpoint).unwrap();
+                assert_eq!(resume.ended, [saved[0].task_id()]);
+                return Ok(DurableToolStep::Complete(Outcome::Succeeded(
+                    "child result".into(),
+                )));
+            }
+            host.code_mode_start(pi_rs_core::CodeModeStart {
+                fingerprint: self.name.into(),
+                started_at_millis: 0,
+                random_seed: 1,
+                timeout_millis: Some(self.timeout_millis),
+                max_output_tokens: 100,
+                tools: vec![],
+                output_schemas: Default::default(),
+                store: json!({}),
+            })
+            .await?;
+            let children = if let Some(name) = self.child {
+                vec![host.start_child_now("first-call", name, json!({})).await?]
+            } else {
+                vec![]
+            };
+            Ok(DurableToolStep::Park {
+                checkpoint: serde_json::to_value(&children).unwrap(),
+                wait: DurableWait::CodeMode(children),
+            })
+        }
+    }
+
+    #[test]
+    fn parked_code_mode_deadline_wins_at_reservation_and_survives_recovery() {
+        use crate::{task::WaitFor, task_store::TaskStore};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Child {
+            None,
+            Settled,
+            Parked,
+        }
+
+        for (child, poll_at, first_reservation, reserve_at, timed_out) in [
+            (Child::None, None, None, 100, true),
+            (Child::Settled, Some(50), None, 99, false),
+            (Child::Settled, Some(50), None, 100, true),
+            (Child::Settled, Some(50), Some(99), 100, false),
+            (Child::Settled, Some(100), Some(100), 49, true),
+            (Child::Parked, None, None, 100, true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("tasks.sqlite");
+            let mut host = StandaloneNoHooksHost::open(
+                &path,
+                Registry::default(),
+                UnhookedAuthorization::standalone_only(),
+            )
+            .unwrap();
+            let (child_name, children) = match child {
+                Child::None => (None, vec![]),
+                Child::Settled => (
+                    Some("journal_leaf"),
+                    vec![
+                        host.register_replay_safe_durable_tool(
+                            checkpointable_leaf(Arc::new(JournalLeaf)),
+                            "deadline-leaf-v1",
+                            1,
+                            vec![],
+                            ReplaySafeAuthorization::host_attests_replay_safe(),
+                        )
+                        .unwrap(),
+                    ],
+                ),
+                Child::Parked => (
+                    Some("parked_child"),
+                    vec![
+                        host.register_replay_safe_durable_tool(
+                            Arc::new(DeadlineFixture {
+                                name: "parked_child",
+                                child: None,
+                                timeout_millis: 1000,
+                                invocations: Arc::new(AtomicUsize::new(0)),
+                            }),
+                            "long-deadline-child-v1",
+                            1,
+                            vec![],
+                            ReplaySafeAuthorization::host_attests_replay_safe(),
+                        )
+                        .unwrap(),
+                    ],
+                ),
+            };
+            let invocations = Arc::new(AtomicUsize::new(0));
+            let parent = host
+                .register_replay_safe_durable_tool(
+                    Arc::new(DeadlineFixture {
+                        name: "deadline_fixture",
+                        child: child_name,
+                        timeout_millis: 100,
+                        invocations: invocations.clone(),
+                    }),
+                    "deadline-fixture-v1",
+                    1,
+                    children,
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let parent_id = host.start_replay_safe_root(&parent, json!({}), 4).unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+            assert!(scheduler.tick(0).unwrap());
+            let waiting = scheduler.get(parent_id).unwrap().unwrap();
+            let TaskState::Waiting(WaitFor::TasksAnyUntil {
+                children,
+                until_millis: 100,
+            }) = waiting.state()
+            else {
+                panic!("expected parked script: {:?}", waiting.state());
+            };
+
+            if let Some(poll_at) = poll_at {
+                assert!(scheduler.tick(0).unwrap());
+                assert!(scheduler.get(children[0]).unwrap().unwrap().is_terminal());
+                let owner = scheduler.owner();
+                let tasks = TaskStore::new(owner.store());
+                let stored = tasks.load(parent_id).unwrap().unwrap();
+                tasks.poll_wait(&stored, poll_at).unwrap();
+                assert_eq!(
+                    tasks
+                        .load(parent_id)
+                        .unwrap()
+                        .unwrap()
+                        .task
+                        .child_wait_timed_out(),
+                    poll_at == 100
+                );
+                if let Some(first_reservation) = first_reservation {
+                    let TickReservation::Invocation(invocation) =
+                        scheduler.reserve_tick(first_reservation).unwrap()
+                    else {
+                        panic!("expected the wake to have a reserved invocation");
+                    };
+                    drop(invocation);
+                }
+            } else {
+                if child == Child::Parked {
+                    assert!(scheduler.tick(0).unwrap());
+                }
+                let wake = scheduler.wake_snapshot(99).unwrap();
+                assert!(!wake.active);
+                assert_eq!(wake.at, Some(100));
+            }
+            let registry = scheduler.registry_snapshot();
+            drop(scheduler);
+            let mut scheduler = Scheduler::open(&path, registry).unwrap();
+            for _ in 0..10 {
+                if !scheduler.tick(reserve_at).unwrap() {
+                    break;
+                }
+            }
+            let result = if timed_out {
+                Outcome::Failed("Script timed out: Execution timed out after 100 ms".into())
+            } else {
+                Outcome::Succeeded("child result".into())
+            };
+            assert_eq!(
+                scheduler.get(parent_id).unwrap().unwrap().state(),
+                &TaskState::Succeeded(serde_json::to_value(result).unwrap())
+            );
+            assert_eq!(
+                invocations.load(Ordering::SeqCst),
+                if timed_out { 1 } else { 2 }
+            );
+            if child == Child::Parked {
+                assert_eq!(
+                    scheduler.get(children[0]).unwrap().unwrap().state(),
+                    &TaskState::Cancelled
+                );
+            }
+        }
+    }
+
     struct StartupBridgeTool;
 
     #[async_trait::async_trait]

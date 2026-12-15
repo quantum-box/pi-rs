@@ -1740,7 +1740,16 @@ impl<'a> TaskStore<'a> {
                     return Ok(WakeResult::Pending);
                 }
             }
-            WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids) => {
+            WaitFor::Tasks(ids)
+            | WaitFor::TasksAny(ids)
+            | WaitFor::TasksAnyUntil { children: ids, .. }
+            | WaitFor::TasksFailFast(ids) => {
+                let timed = if let WaitFor::TasksAnyUntil { until_millis, .. } = condition {
+                    Some(*until_millis)
+                } else {
+                    None
+                };
+                let timed_out = timed.is_some_and(|until| now_millis >= until);
                 let mut seen = std::collections::HashSet::new();
                 let mut pending = false;
                 let mut ended = Vec::new();
@@ -1749,7 +1758,7 @@ impl<'a> TaskStore<'a> {
                         return Err(Error::InvalidChild);
                     }
                     let child = self.load(*id)?.ok_or(Error::InvalidChild)?;
-                    if matches!(condition, WaitFor::TasksFailFast(_))
+                    if (timed.is_some() || matches!(condition, WaitFor::TasksFailFast(_)))
                         && child.task.owner() != &TaskOwner::Task(snapshot.task.id())
                     {
                         return Err(Error::InvalidChild);
@@ -1759,19 +1768,26 @@ impl<'a> TaskStore<'a> {
                     } else {
                         ended.push(*id);
                     }
-                    checks.push(Check {
-                        key: key(*id),
-                        expected: Expected::Version(child.version),
-                    });
+                    if !timed_out {
+                        checks.push(Check {
+                            key: key(*id),
+                            expected: Expected::Version(child.version),
+                        });
+                    }
                 }
-                if if matches!(condition, WaitFor::TasksAny(_)) {
-                    !ids.is_empty() && ended.is_empty()
-                } else {
-                    pending
-                } {
+                let remains_pending = match condition {
+                    WaitFor::TasksAnyUntil { .. } => !timed_out && ended.is_empty(),
+                    WaitFor::TasksAny(_) => !ids.is_empty() && ended.is_empty(),
+                    _ => pending,
+                };
+                if remains_pending {
                     return Ok(WakeResult::Pending);
                 }
-                ended_children = Some((ids.clone(), ended));
+                ended_children = Some(if timed_out {
+                    (Vec::new(), Vec::new())
+                } else {
+                    (ids.clone(), ended)
+                });
             }
         }
         if !commit {
@@ -1785,6 +1801,9 @@ impl<'a> TaskStore<'a> {
         .map_err(Error::Transition)?;
         if let Some((on, ended)) = ended_children {
             next.set_child_wake(on, ended);
+        }
+        if let WaitFor::TasksAnyUntil { until_millis, .. } = condition {
+            next.set_child_wait_deadline(*until_millis);
         }
         if let Some(wake) = registry_wake {
             next.set_registry_wake(wake);
@@ -1824,7 +1843,7 @@ impl<'a> TaskStore<'a> {
     /// this CAS may execute. Reload before any subsequent update.
     pub fn reserve(&self, snapshot: &StoredTask) -> Result<(), Error> {
         let mut next = snapshot.clone();
-        let checks = self.refresh_child_wake(&mut next.task)?;
+        let checks = self.refresh_child_wake(&mut next.task, crate::runtime::wall_time_millis())?;
         next.task.start().map_err(Error::Transition)?;
         let mut batch = self.prepare_save(&[Save::Update(&next)])?;
         batch.checks.extend(checks);
@@ -1834,10 +1853,22 @@ impl<'a> TaskStore<'a> {
 
     /// Refresh child wake information immediately before reservation; the
     /// returned checks must commit with the task's Running transition.
-    pub(crate) fn refresh_child_wake(&self, task: &mut Task) -> Result<Vec<Check>, Error> {
+    pub(crate) fn refresh_child_wake(
+        &self,
+        task: &mut Task,
+        now_millis: i64,
+    ) -> Result<Vec<Check>, Error> {
+        // Recovery reuses the wake frozen by the first reservation.
         let Some(ids) = task.wake_children().map(<[Uuid]>::to_vec) else {
             return Ok(Vec::new());
         };
+        if task
+            .child_wait_deadline()
+            .is_some_and(|until| now_millis >= until)
+        {
+            task.refresh_ended_children(Vec::new());
+            return Ok(Vec::new());
+        }
         let mut seen = std::collections::HashSet::new();
         let mut checks = Vec::with_capacity(ids.len());
         let mut ended = Vec::new();
@@ -3907,7 +3938,7 @@ mod tests {
         ts.poll_wait(&waiting, 0).unwrap();
         let ready = ts.load(parent.id()).unwrap().unwrap();
         let mut next = ready.clone();
-        let checks = ts.refresh_child_wake(&mut next.task).unwrap();
+        let checks = ts.refresh_child_wake(&mut next.task, 0).unwrap();
         next.task.start().unwrap();
         let mut batch = ts.prepare_save(&[Save::Update(&next)]).unwrap();
         batch.checks.extend(checks);

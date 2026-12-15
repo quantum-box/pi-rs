@@ -59,6 +59,12 @@ macro_rules! declare_task_schema {
             Tasks(Vec<Uuid>),
             /// Wake when any named task ends. An empty set is immediately ready.
             TasksAny(Vec<Uuid>),
+            /// Wake on a terminal direct child or an absolute deadline. At the
+            /// deadline, elapsed time takes precedence over child completion.
+            TasksAnyUntil {
+                children: Vec<Uuid>,
+                until_millis: i64,
+            },
             /// Wait until the scheduler publishes a registry, reopens, or reaches the deadline.
             RegistryChange {
                 observed: Uuid,
@@ -143,6 +149,10 @@ macro_rules! declare_task_schema {
             /// Children named by the wait, retained to refresh ended IDs at reservation.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             wake_children: Option<Vec<Uuid>>,
+            /// Deadline associated with a timed child wake. Present with an
+            /// empty ended list when the deadline won, even after a recovery.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            child_wait_deadline_millis: Option<i64>,
             /// Registration identity; absent on records created by the standalone API.
             #[serde(default)]
             kind: Option<String>,

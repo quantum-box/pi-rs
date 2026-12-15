@@ -545,12 +545,21 @@ binds the snapshot to the script and native VM protocol. The invocation uses
 the time remaining on the first deadline, including time spent offline. The
 ordinary native host continues to use its per-invocation clock and catalogue.
 
-The remaining adapter work covers parking QuickJS, advancing its logical
-clock and resolving promises in journal order, and waking a parked VM at the
-deadline. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+A replay-safe tool can park with `DurableWait::CodeMode`. The Rust scheduler
+stores the original absolute deadline alongside the parent's pending child
+wait. Either a child completion or the deadline makes the task runnable.
+The deadline takes precedence when it is due at reservation, and a recovery
+preserves a recorded timeout even if the system clock moves backwards.
+A timeout completes the tool through the usual settlement path, which also
+closes unfinished owned work. New timed wait records require a reader that
+supports this wait variant.
+
+The remaining native adapter work covers entering this wait from QuickJS
+and advancing its logical clock and resolving promises in journal order.
+The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
 cover explicit child waits. The upstream
-[timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
-remain open for native JavaScript execution.
+[timed wake cases](https://github.com/earendil-works/pi/blob/0e2afac2db7fe39f41340af7694a9361eeda302d/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
+remain open end to end for native JavaScript execution.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
 The wait stores the publication returned by `DurableTaskHost::registry_epoch`
