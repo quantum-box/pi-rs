@@ -19212,12 +19212,14 @@ impl Harness {
                 ));
             }
             let editable = |id: &Uuid| index.withdrawal_grants.get(id) == Some(&authority.grant_id);
-            let mut pending = PendingCompactionInputs {
-                total: index.ids.len(),
-                editable: index.ids.iter().filter(|id| editable(id)).count(),
-                rows: Vec::new(),
-            };
-            for id in index.ids.iter().take(limit) {
+            let mut steering = Vec::new();
+            let mut follow_up = Vec::new();
+            // Modes are stored in the receipts. Scan in admission order until
+            // no later steering input can change the bounded preview.
+            for id in &index.ids {
+                if steering.len() == limit {
+                    break;
+                }
                 let entry = snapshot
                     .get_bounded(&deferred_compaction_key(*id), MAX_DEFERRED_FITTED_BYTES)?
                     .ok_or_else(|| Error::Invalid("pending receipt missing".into()))?;
@@ -19232,6 +19234,13 @@ impl Harness {
                 {
                     return Err(Error::Invalid("pending receipt identity mismatch".into()));
                 }
+                let rows = match input.mode {
+                    InputMode::Steer => &mut steering,
+                    InputMode::FollowUp if follow_up.len() < limit - steering.len() => {
+                        &mut follow_up
+                    }
+                    InputMode::FollowUp => continue,
+                };
                 let blocks = match &record {
                     StoredDeferredCompactionInput::Text(_) => &[][..],
                     StoredDeferredCompactionInput::Fitted(input) => match &input.original_v1 {
@@ -19243,7 +19252,7 @@ impl Harness {
                     .iter()
                     .find_map(|block| block["text"].as_str())
                     .unwrap_or(&input.content);
-                pending.rows.push(PendingCompactionInput {
+                rows.push(PendingCompactionInput {
                     mode: input.mode,
                     // Keep one extra character for the RPC preview's ellipsis.
                     text: text
@@ -19258,7 +19267,13 @@ impl Harness {
                     editable: editable(id),
                 });
             }
-            Ok(pending)
+            let remaining = limit - steering.len();
+            steering.extend(follow_up.into_iter().take(remaining));
+            Ok(PendingCompactionInputs {
+                total: index.ids.len(),
+                editable: index.ids.iter().filter(|id| editable(id)).count(),
+                rows: steering,
+            })
         })?;
         Ok((state, pending))
     }
@@ -29859,6 +29874,13 @@ impl Scheduler {
     /// Withdraw all queued inputs, keeping the currently running input.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
         self.harness.clear_input_queue(id)
+    }
+
+    /// Withdraw ordinary queued inputs while preserving activated compaction inputs.
+    pub fn clear_ordinary_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
+        self.harness
+            .clear_input_queue_with(id, false, |_, _| Ok((Vec::new(), None)))
+            .map(|(ordinary, _)| ordinary)
     }
 
     /// Clear ordinary queued inputs and selectively withdraw pending compaction

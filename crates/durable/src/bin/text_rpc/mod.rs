@@ -934,7 +934,7 @@ fn clear_queue(
         return Ok(response);
     }
     scheduler
-        .clear_input_queue(id)
+        .clear_ordinary_input_queue(id)
         .map(|withdrawn| queue_response(withdrawn, seen, include_content))
         .map_err(|error| error.to_string())
 }
@@ -2292,6 +2292,34 @@ mod compaction_publication_tests {
                 .iter()
                 .any(|input| { input.id == kept && input.status == Status::Queued })
         );
+        // After the completion event, Alt+Up sends clear_queue without a scope.
+        let new_ordinary = scheduler
+            .submit_with_mode(
+                id,
+                None,
+                "ordinary after compaction".into(),
+                InputMode::Steer,
+            )
+            .unwrap();
+        let unscoped = json!({"type":"clear_queue","includeContent":true});
+        let reply = clear_queue(&mut scheduler, id, &inputs, &mut seen, &unscoped).unwrap();
+        assert_eq!(reply["steering"], json!(["ordinary after compaction"]));
+        assert_eq!(reply["followUp"], json!([]));
+        assert_eq!(reply["inputs"].as_array().unwrap().len(), 1);
+        assert!(seen.contains(&new_ordinary));
+        assert!(!seen.contains(&kept));
+        let state = scheduler.conversation(id).unwrap();
+        assert_eq!(state.running_submission().unwrap().id, earlier);
+        assert!(state.submissions.iter().any(|input| {
+            input.id == new_ordinary && matches!(input.status, Status::Unanswered { .. })
+        }));
+        assert!(
+            state
+                .submissions
+                .iter()
+                .any(|input| { input.id == kept && input.status == Status::Queued })
+        );
+
         model.finish_deferred.notify_one();
         scheduler.wait(id).await.unwrap();
         let state = scheduler.conversation(id).unwrap();
@@ -2308,7 +2336,97 @@ mod compaction_publication_tests {
         );
         assert!(state.submissions.iter().any(|input| input.id == earlier));
         assert!(state.submissions.iter().any(|input| input.id == later));
-        assert!(state.submissions.iter().any(|input| input.id == kept));
+        assert!(
+            state
+                .submissions
+                .iter()
+                .any(|input| { input.id == kept && matches!(input.status, Status::Done { .. }) })
+        );
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn pending_preview_prioritizes_steering_before_the_row_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(ModelStub::default());
+        let mut scheduler = Scheduler::open_paused_with_provider_adapter(
+            dir.path().join("db"),
+            Options {
+                model: model.clone(),
+                tools: vec![],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            },
+            model,
+        )
+        .unwrap();
+        let id = scheduler
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        for prompt in ["first turn", "second turn"] {
+            scheduler.submit(id, None, prompt.into()).unwrap();
+            scheduler.wait(id).await.unwrap();
+        }
+        scheduler.select_provider_adapter(id, true).unwrap();
+        let prior = scheduler
+            .deferred_compaction_authority(id, |_| Ok(()))
+            .unwrap();
+        let operation = scheduler
+            .request_foreground_manual_compaction(&prior, 0, None, true)
+            .unwrap()
+            .unwrap();
+        // There is no await between starting compaction and reading the preview.
+        for n in 0..8 {
+            scheduler
+                .stage_foreground_compaction_input(
+                    &prior,
+                    operation,
+                    Uuid::new_v4(),
+                    format!("prior follow-up {n}"),
+                    InputMode::FollowUp,
+                )
+                .unwrap();
+        }
+        let authority = scheduler
+            .deferred_compaction_authority(id, |_| Ok(()))
+            .unwrap();
+        scheduler
+            .stage_foreground_compaction_input(
+                &authority,
+                operation,
+                Uuid::new_v4(),
+                "current steering".into(),
+                InputMode::Steer,
+            )
+            .unwrap();
+        let inputs = RpcInputContext {
+            has_image_adapter: true,
+            deferred: DeferredInputs::Ready(authority),
+        };
+        let preview = pending_inputs::snapshot(&scheduler, id, &inputs).unwrap();
+        assert_eq!(preview["total"], 9);
+        assert_eq!(preview["editable"], 1);
+        let rows = preview["inputs"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            rows[0],
+            json!({"inputMode":"steer","text":"current steering","imageCount":0})
+        );
+        for (n, row) in rows[1..].iter().enumerate() {
+            assert_eq!(
+                *row,
+                json!({
+                    "inputMode":"followUp","text":format!("prior follow-up {n}"),
+                    "imageCount":0,"editable":false
+                })
+            );
+        }
+        scheduler.wait(id).await.unwrap();
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
