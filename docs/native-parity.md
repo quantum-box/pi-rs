@@ -4516,8 +4516,10 @@ the same database transaction as the withdrawal. If the reply is interrupted,
 `/recover-withdrawn` restores the withdrawn ordinary queue entries and the
 original deferred text and images to the editor in that conversation. If a
 previously saved draft exceeds the RPC limit, `/recover-withdrawn next` restores
-one input that fits. After sending or clearing it, run the command again for
-the remaining inputs. A successful fork from the durable TUI session tree clears
+one input that fits. If even one legacy input exceeds the current request limit,
+an empty editor can open it for editing. Shorten the text or remove an image
+before sending. After sending or clearing it, run the command again for the
+remaining inputs. A successful fork from the durable TUI session tree clears
 the restored draft. A failed fork keeps it in the source editor. The companion
 removes each restored input or the whole draft after the TUI confirms receipt.
 A pending draft blocks further recoverable withdrawals until confirmed.
