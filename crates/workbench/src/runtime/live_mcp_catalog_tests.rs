@@ -1374,7 +1374,6 @@ async fn shortened_mcp_tools_respect_exclusions_at_startup_and_catalog_refresh()
                 installed_ids: [configured[0].id().to_owned()].into(),
                 servers: configured.to_vec(),
                 declarations: Default::default(),
-                names,
             };
             let catalog = LiveMcpCatalog {
                 args,
@@ -1382,9 +1381,12 @@ async fn shortened_mcp_tools_respect_exclusions_at_startup_and_catalog_refresh()
                 resources: Default::default(),
                 configured_namespaces: Default::default(),
                 state: std::sync::Mutex::new(previous.clone()),
+                startups: Default::default(),
+                allow_background: true,
                 refresh: tokio::sync::Mutex::new(()),
                 closing: Default::default(),
             };
+            catalog.set_tool_name_owners(names);
             let check_registry = |registry: &Registry| {
                 let callable = registry.callable_tool_names();
                 assert!(!callable.iter().any(|name| name == READ_TOOL), "{pattern}");
@@ -1392,12 +1394,12 @@ async fn shortened_mcp_tools_respect_exclusions_at_startup_and_catalog_refresh()
             };
 
             assert!(registry.has_tool(READ_TOOL));
-            catalog.select_mcp_tools(&mut registry, &configured).unwrap();
+            catalog.select_mcp_tools(&mut registry, &configured, None).unwrap();
             check_registry(&registry);
 
             // An already connected server can change exposure and re-register its tools.
             let updated = catalog
-                .prepare_refresh(&registry, &previous, vec![deferred.clone()], &mut [])
+                .prepare_refresh(&registry, &previous, vec![deferred.clone()], &[])
                 .unwrap();
             check_registry(&updated.update.registry);
 
@@ -1405,19 +1407,18 @@ async fn shortened_mcp_tools_respect_exclusions_at_startup_and_catalog_refresh()
             let pending = McpCatalogState {
                 servers: vec![],
                 declarations: Default::default(),
-                names: Default::default(),
                 installed_ids: Default::default(),
             };
-            let mut added = [deferred.clone()];
+            let added = [deferred.clone()];
             let late = catalog
-                .prepare_refresh(&Registry::default(), &pending, vec![], &mut added)
+                .prepare_refresh(&Registry::default(), &pending, vec![], &added)
                 .unwrap();
             check_registry(&late.update.registry);
 
             for prepared in [updated, late] {
                 assert!(prepared.servers[0].has_deferred());
                 let (_, documents, _) =
-                    tool_discovery(&catalog.args, &prepared.update.registry, &prepared.servers)
+                    tool_discovery(&catalog.args, &prepared.update.registry, &prepared.servers, &[])
                         .unwrap();
                 assert!(
                     documents.iter().all(|doc| doc.tool.name != READ_TOOL),

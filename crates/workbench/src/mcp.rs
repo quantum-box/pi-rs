@@ -2781,6 +2781,7 @@ impl McpToolNameOwners {
                     let mut names: BTreeSet<_> =
                         mcp_tool_names(&server.server_name, &prefix, &server.catalog.definitions)
                             .into_values()
+                            .map(|name| name.published)
                             .collect();
                     names.extend(server.tools.iter().map(|tool| tool.spec.name.clone()));
                     names
