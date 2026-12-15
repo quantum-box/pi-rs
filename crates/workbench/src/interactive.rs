@@ -1667,6 +1667,12 @@ impl RadiusIntroSave {
 }
 
 #[derive(Default)]
+struct DrawOutcome {
+    ready_edit_previews: BTreeSet<uuid::Uuid>,
+    redraw: bool,
+}
+
+#[derive(Default)]
 struct View {
     radius_intro: Option<RadiusIntro>,
     live_model_choices: VecDeque<LiveModelChoice>,
@@ -5589,16 +5595,36 @@ render_call_id: None,
         theme: &Theme,
         busy: bool,
         keys: &Keys,
-    ) -> Result<BTreeSet<uuid::Uuid>> {
+    ) -> Result<DrawOutcome> {
         let _strike_budget = crate::ui::strike::frame_budget();
         self.expand_key = keys.first_binding("app.tools.expand");
         if args.tui_mode == Some(TuiMode::Regular) {
-            return self.draw_regular(args, theme, busy, keys, terminal::size()?, || {
-                std::io::stdout().lock()
+            let ready_edit_previews =
+                self.draw_regular(args, theme, busy, keys, terminal::size()?, || {
+                    std::io::stdout().lock()
+                })?;
+            return Ok(DrawOutcome {
+                ready_edit_previews,
+                ..Default::default()
             });
         }
+        self.draw_fullscreen(args, theme, busy, keys, terminal::size, || {
+            std::io::stdout().lock()
+        })
+    }
+
+    fn draw_fullscreen<W: Write>(
+        &mut self,
+        args: &Cli,
+        theme: &Theme,
+        busy: bool,
+        keys: &Keys,
+        mut terminal_size: impl FnMut() -> std::io::Result<(u16, u16)>,
+        open_output: impl FnOnce() -> W,
+    ) -> Result<DrawOutcome> {
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
-        let (width, height) = terminal::size()?;
+        let size = terminal_size()?;
+        let (width, height) = size;
         let width = usize::from(width.max(1));
         if let Some(intro) = &self.radius_intro {
             let hint = |action| crate::ui::keys::binding_hint(keys.first_binding(action));
@@ -5611,9 +5637,8 @@ render_call_id: None,
                 &hint("tui.select.cancel"),
                 theme,
             );
-            let stdout = std::io::stdout();
             let mut output = FrameWriter::new(
-                stdout.lock(),
+                open_output(),
                 !cfg!(windows),
                 synchronized_updates_supported(),
             )?;
@@ -5648,12 +5673,13 @@ render_call_id: None,
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
         // Errors and omission notices also need visible rows before acknowledgement.
-        let previewing = !modal && !searching && self.lines.iter().any(|entry| {
+        let awaiting_edit_preview = self.lines.iter().rev().any(|entry| {
             matches!(entry, Entry::Tool { finished: false, parts, .. }
                 if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
                     awaiting_frame: Some(_), ..
                 })))
         });
+        let previewing = awaiting_edit_preview && !modal && !searching;
         // Auto scrollbars normally overlay the last cell. A live edit
         // preview must keep its authorized filename readable until the
         // frame is acknowledged, even with zero output padding.
@@ -5857,9 +5883,8 @@ render_call_id: None,
                 cursor_column,
             )
         });
-        let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
-            stdout.lock(),
+            open_output(),
             !cfg!(windows),
             synchronized_updates_supported(),
         )?;
@@ -5978,11 +6003,25 @@ render_call_id: None,
         }
         self.write_radius_url_copy(&mut out)?;
         out.finish()?;
-        Ok(Self::take_ready_edit_previews(
-            &mut self.lines,
-            &lines[start..end],
-            body_height > 0 && (modal || searching),
-        ))
+        if !awaiting_edit_preview {
+            return Ok(DrawOutcome::default());
+        }
+        // A resize can make the flushed rows land outside the visible transcript.
+        // Keep the acknowledgement pending until a frame at the new size is drawn.
+        if terminal_size().ok() != Some(size) {
+            return Ok(DrawOutcome {
+                redraw: true,
+                ..Default::default()
+            });
+        }
+        Ok(DrawOutcome {
+            ready_edit_previews: Self::take_ready_edit_previews(
+                &mut self.lines,
+                &lines[start..end],
+                body_height > 0 && (modal || searching),
+            ),
+            redraw: false,
+        })
     }
     fn finish_regular(&mut self) -> Result<()> {
         if self.regular.started {
@@ -8906,15 +8945,15 @@ async fn run_terminal(
                     .status_refresh_wait(now, last_frame, frame_interval)
                     .is_zero())
         {
-            let ready = view.draw(&args, &theme, busy, &keys)?;
+            let frame = view.draw(&args, &theme, busy, &keys)?;
             if let Some(active) = &mut worker {
-                for operation in ready {
+                for operation in frame.ready_edit_previews {
                     let _ = active.send(json!({
                         "type": "edit_preview_ready", "operation_id": operation,
                     }));
                 }
             }
-            dirty = false;
+            dirty = frame.redraw;
             last_frame = Instant::now();
             if !radius_startup_checked
                 && !args.trust_pending
@@ -18958,6 +18997,73 @@ exit {exit}
         );
         let next = render(&view);
         assert!(View::take_ready_edit_previews(&mut view.lines, &next, false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fullscreen_edit_preview_waits_for_a_visible_frame_after_a_resize() {
+        use super::*;
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline", "--tui-mode", "fullscreen"]);
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let operation = uuid::Uuid::new_v4();
+        let mut view = View::default();
+        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+            {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+        ]}}}));
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":operation,
+            "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
+            "text":"-1 before\n+1 after"
+        }));
+
+        let size = Cell::new((80, 6));
+        let draw = |view: &mut View, resize_before_output| {
+            let mut output = Vec::new();
+            let size_queries = Cell::new(0);
+            let frame = view
+                .draw_fullscreen(
+                    &args,
+                    &theme,
+                    true,
+                    &keys,
+                    || {
+                        size_queries.set(size_queries.get() + 1);
+                        Ok(size.get())
+                    },
+                    || {
+                        // The layout is complete, but the frame has yet to be written.
+                        if let Some(new_size) = resize_before_output {
+                            size.set(new_size);
+                        }
+                        &mut output
+                    },
+                )
+                .unwrap();
+            (frame, String::from_utf8(output).unwrap(), size_queries.get())
+        };
+
+        let (stale, output, _) = draw(&mut view, Some((80, 1)));
+        assert!(output.contains("sample.txt"));
+        assert!(stale.ready_edit_previews.is_empty());
+        assert!(stale.redraw);
+
+        let (too_short, output, _) = draw(&mut view, None);
+        assert!(!output.contains("sample.txt"));
+        assert!(too_short.ready_edit_previews.is_empty());
+        assert!(!too_short.redraw);
+
+        size.set((80, 3));
+        let (visible, output, _) = draw(&mut view, None);
+        assert!(output.contains("sample.txt"));
+        assert_eq!(visible.ready_edit_previews, BTreeSet::from([operation]));
+        assert!(!visible.redraw);
+
+        let (next, _, size_queries) = draw(&mut view, None);
+        assert!(next.ready_edit_previews.is_empty());
+        assert_eq!(size_queries, 1);
     }
 
     #[test]

@@ -4042,7 +4042,9 @@ when the custom call renders only blank rows. Settled calls use the full custom
 rendering. In a short frame the standard heading can show just the end of the
 authorized path, and the diagnostic or notice can be clipped to the rows below
 it. The frontend acknowledges the frame when at least one nonblank heading or
-preview row remains visible. A one- or two-row fullscreen frame reserves its
+preview row remains visible. If the terminal dimensions change between layout
+and the post-flush check, the frontend schedules another frame and defers
+acknowledgement. A one- or two-row fullscreen frame reserves its
 rows for input and leaves the edit waiting for a larger frame, timeout, or
 cancellation.
 If the diff exceeds the space beneath its heading, the live frame shows a
