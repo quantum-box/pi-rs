@@ -934,6 +934,100 @@ fn display_entry_fork_uses_end_of_commit_documents_for_ordered_batch() {
 }
 
 #[test]
+fn checkout_inherited_display_entry_keeps_the_archived_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let root = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    harness
+        .reset(root, Some("before the marker".into()))
+        .unwrap();
+    let (first, later) = harness
+        .session_transaction(root, |tx| {
+            Ok((
+                tx.append_entry("marker.first", None)?,
+                tx.append_entry("marker.later", None)?,
+            ))
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(root).unwrap();
+    state.messages.push(Message::User {
+        content: "old branch".into(),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let original_tree = harness
+        .session_tree(&harness.session_entries_start(root).unwrap())
+        .unwrap();
+    let old_leaf = original_tree.leaf_id.unwrap();
+    let child = harness.fork_by_entry_id(root, old_leaf).unwrap();
+    let document = crate::document::Address {
+        scope: child.to_string(),
+        name: "checkout".into(),
+        key: "current".into(),
+    };
+    harness
+        .session_transaction(child, |tx| {
+            tx.put_document(
+                &document,
+                serde_json::json!({"value":"current"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+        })
+        .unwrap();
+
+    harness.checkout_session_entry(child, first).unwrap();
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    assert_eq!(
+        harness.document(&document).unwrap().unwrap().value["value"],
+        "current"
+    );
+    assert_eq!(
+        harness.conversation(child).unwrap().messages,
+        [Message::User {
+            content: "before the marker".into()
+        }]
+    );
+    let tree = harness
+        .session_tree(&harness.session_entries_start(child).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(first));
+    assert!(tree.entries.iter().any(|node| node.entry.id() == later));
+    assert!(tree.entries.iter().any(|node| node.entry.id() == old_leaf));
+    assert_eq!(
+        harness
+            .session_tree(&harness.session_entries_start(root).unwrap())
+            .unwrap()
+            .leaf_id,
+        Some(old_leaf)
+    );
+
+    let (mut state, version) = harness.load(child).unwrap();
+    state.messages.push(Message::User {
+        content: "new branch".into(),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let tree = harness
+        .session_tree(&harness.session_entries_start(child).unwrap())
+        .unwrap();
+    let leaf = tree
+        .entries
+        .iter()
+        .find(|node| Some(node.entry.id()) == tree.leaf_id)
+        .unwrap();
+    assert_eq!(leaf.parent_id, Some(first));
+}
+
+#[test]
 fn custom_session_entries_survive_reopen_and_respect_display_fork_cuts() {
     use std::num::NonZeroUsize;
 
@@ -1547,6 +1641,156 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
     assert_eq!(labels.len(), 1);
     assert_eq!(labels[0].target_id, summary.id);
     assert_eq!(labels[0].label.as_deref(), Some("decision"));
+}
+
+#[test]
+fn interior_append_distinguishes_earlier_document_writes_from_atomic_writes() {
+    for atomic in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        let config = Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        };
+        let id = h.create_conversation(config.clone()).unwrap();
+        let other = h.create_conversation(config).unwrap();
+        let address = crate::document::Address {
+            scope: if atomic { id } else { other }.to_string(),
+            name: "checkout".into(),
+            key: "during-history".into(),
+        };
+        let key = address.storage_key().unwrap();
+        let documents = crate::task_store::OwnedBatch {
+            checks: vec![Check {
+                key: key.clone(),
+                expected: Expected::Missing,
+            }],
+            mutations: vec![Mutation::Put {
+                key,
+                value: br#"{"value":"separate"}"#.to_vec(),
+            }],
+        };
+        if !atomic {
+            h.owner
+                .store()
+                .commit(&documents.checks, &documents.mutations)
+                .unwrap();
+        }
+        let (mut state, version) = h.load(id).unwrap();
+        let retained = Uuid::new_v4();
+        let discarded = Uuid::new_v4();
+        for (message_id, text) in [(retained, "retained"), (discarded, "later")] {
+            state.content_blocks.insert(
+                state.messages.len(),
+                crate::transcript::MessageContentBlocks {
+                    message_id,
+                    blocks: vec![serde_json::json!({"type":"text","text":text})],
+                },
+            );
+            state.messages.push(Message::User {
+                content: String::new(),
+            });
+        }
+        h.save_composed_locked(
+            &state,
+            Expected::Version(version),
+            None,
+            &[],
+            &[],
+            atomic.then_some(&documents),
+        )
+        .unwrap();
+
+        let fork = h.fork_by_entry_id(id, retained);
+        let checkout = h.checkout_session_entry(id, retained);
+        if atomic {
+            assert!(matches!(
+                fork,
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+            assert!(matches!(
+                checkout,
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+            assert_eq!(h.conversation(id).unwrap().messages.len(), 2);
+        } else {
+            let fork = fork.unwrap();
+            checkout.unwrap();
+            drop(h);
+            let h = Harness::open_paused(&path, options()).unwrap();
+            for conversation in [id, fork] {
+                let state = h.conversation(conversation).unwrap();
+                assert_eq!(state.messages.len(), 1);
+                assert_eq!(state.content_blocks[&0].message_id, retained);
+                let entries = h.session_entries_start(conversation).unwrap();
+                assert_eq!(h.session_tree(&entries).unwrap().leaf_id, Some(retained));
+            }
+            assert_eq!(
+                h.document(&address).unwrap().unwrap().value["value"],
+                "separate"
+            );
+        }
+    }
+}
+
+#[test]
+fn interior_reset_checkout_rejects_document_revision_change() {
+    for write_document in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        let id = h
+            .create_conversation(Config {
+                model: "test".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 10,
+            })
+            .unwrap();
+        if write_document {
+            let address = crate::document::Address {
+                scope: id.to_string(),
+                name: "checkout".into(),
+                key: "before-reset".into(),
+            };
+            let mut document = crate::document::Transaction::new();
+            document
+                .put(
+                    &address,
+                    Expected::Missing,
+                    serde_json::json!({"version":1}).as_object().unwrap(),
+                )
+                .unwrap();
+            document.commit(h.owner.store()).unwrap();
+        }
+
+        let (_, entries) = h
+            .reset_with_blocks(
+                id,
+                None,
+                vec![
+                    vec![serde_json::json!({"type":"text","text":"first"})],
+                    vec![serde_json::json!({"type":"text","text":"second"})],
+                ],
+            )
+            .unwrap();
+        let before = h.session_entries_start(id).unwrap();
+        let checkout = h.checkout_session_entry(id, entries[0]);
+        if write_document {
+            assert!(matches!(
+                checkout,
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+            assert_eq!(h.session_entries_start(id).unwrap(), before);
+        } else {
+            checkout.unwrap();
+            drop(h);
+            let h = Harness::open_paused(&path, options()).unwrap();
+            let cursor = h.session_entries_start(id).unwrap();
+            assert_eq!(h.session_tree(&cursor).unwrap().leaf_id, Some(entries[0]));
+        }
+    }
 }
 
 #[test]
