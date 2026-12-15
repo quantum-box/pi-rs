@@ -259,6 +259,9 @@ pub struct QueuedCustomMessage {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExtensionCommandAction {
+    Usage {
+        record: UsageRecord,
+    },
     Entry {
         entry: CustomEntry,
     },
@@ -318,13 +321,115 @@ pub struct ExtensionResources {
 }
 
 pub(crate) struct SessionEntryHost {
+    pub(crate) usage_scope: Option<CancellationToken>,
     pub(crate) messages: Arc<dyn ToolHost>,
     pub(crate) entries: tokio::sync::mpsc::Sender<SessionEntryRequest>,
 }
 
+/// Model usage incurred outside the session's own messages.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageRecord {
+    pub kind: String,
+    pub provider: String,
+    pub model: String,
+    pub usage: RecordedUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Pi usage counters, with uncached input counted separately from cache traffic.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total_tokens: u64,
+    pub cost: RecordedUsageCost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<u64>,
+}
+
+impl RecordedUsage {
+    pub fn input_with_cache(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedUsageCost {
+    #[serde(flatten)]
+    pub breakdown: crate::UsageCostBreakdown,
+    pub total: serde_json::Number,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_from_provider: Option<bool>,
+}
+
+impl RecordedUsageCost {
+    /// Cost used in session accounting. The original value remains in the wire record.
+    pub fn reported_total(&self) -> Option<f64> {
+        self.total
+            .as_f64()
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    }
+}
+
+pub(crate) enum SessionAppend {
+    Custom(CustomEntry),
+    Usage(Box<UsageRecord>, Option<CancellationToken>),
+}
+
+impl SessionAppend {
+    pub(crate) fn acknowledge(
+        self,
+        session: &mut crate::Session,
+        reply: tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+        on_commit: impl FnOnce(&crate::Session, &crate::Record),
+    ) -> Result<()> {
+        if reply.is_closed() {
+            return Ok(());
+        }
+        if matches!(self, Self::Custom(_))
+            && let Err(error) = session.ensure_settled()
+        {
+            return acknowledge_write(Err(error), reply, true);
+        }
+        let usage = matches!(self, Self::Usage(..));
+        let result = match self {
+            Self::Custom(entry) => session.append_custom_entry(entry),
+            Self::Usage(_, Some(scope)) if scope.is_cancelled() => Err(Error::Cancelled),
+            Self::Usage(record, _) => session.append_usage(*record).map(|_| ()),
+        };
+        if result.is_ok() {
+            on_commit(
+                session,
+                session.records().last().expect("appended session entry"),
+            );
+        }
+        acknowledge_write(result, reply, usage && session.ensure_writable().is_ok())
+    }
+}
+
+pub(crate) fn acknowledge_write(
+    result: Result<()>,
+    reply: tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+    recoverable: bool,
+) -> Result<()> {
+    let _ = reply.send(result.as_ref().map_err(ToString::to_string).copied());
+    if recoverable { Ok(()) } else { result }
+}
+
 pub(crate) enum SessionEntryRequest {
     Append(
-        CustomEntry,
+        SessionAppend,
         tokio::sync::oneshot::Sender<ExtensionResult<()>>,
     ),
     List(
@@ -374,10 +479,7 @@ pub(crate) async fn branch_custom_entries(
 async fn drive_session_entry_callback<F, T>(
     session: &mut crate::Session,
     observer: &mut crate::Observer<'_>,
-    mut incoming: tokio::sync::mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        tokio::sync::oneshot::Sender<ExtensionResult<()>>,
-    )>,
+    mut incoming: tokio::sync::mpsc::Receiver<crate::agent::CallbackWriteRequest>,
     mut entries: tokio::sync::mpsc::Receiver<SessionEntryRequest>,
     future: F,
 ) -> Result<T>
@@ -387,8 +489,8 @@ where
     enum Request {
         Entry(SessionEntryRequest),
         Message(
-            crate::QueuedCustomMessage,
-            tokio::sync::oneshot::Sender<ExtensionResult<()>>,
+            crate::agent::CallbackWrite,
+            tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
         ),
     }
     tokio::pin!(future);
@@ -404,13 +506,7 @@ where
                 }
             } => match request {
             Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
-                if reply.is_closed() { continue; }
-                if let Err(error) = session.ensure_settled() {
-                    let _ = reply.send(Err(error.to_string()));
-                    continue;
-                }
-                let persisted = session.append_custom_entry(entry).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom entry"))));
-                match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                entry.acknowledge(session, reply, |_, record| observer(crate::Notification::Committed(record)))?;
             }
             Request::Entry(SessionEntryRequest::List(custom_type, mut reply)) => {
                 if reply.is_closed() { continue; }
@@ -422,12 +518,7 @@ where
                 }
             }
             Request::Message(input, reply) => {
-                let persisted = if matches!(input.delivery, CustomMessageDelivery::NextTurn | CustomMessageDelivery::TriggerTurn) {
-                    crate::agent::queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| observer(crate::Notification::Committed(session.records().last().expect("appended custom message"))))
-                };
-                match persisted { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                input.acknowledge(session, observer, true, reply)?;
             }}
         }
     }
@@ -463,14 +554,32 @@ impl ToolHost for SessionEntryHost {
     }
     async fn append_entry(&self, entry: CustomEntry) -> ExtensionResult<()> {
         crate::journal::validate_custom_entry(&entry).map_err(|error| error.to_string())?;
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.entries
-            .send(SessionEntryRequest::Append(entry, reply))
-            .await
-            .map_err(|_| "extension callback has finished".to_owned())?;
-        response
-            .await
-            .map_err(|_| "custom entry acknowledgement was lost".to_owned())?
+        self.append(SessionAppend::Custom(entry)).await
+    }
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            messages: self.messages.clone(),
+            entries: self.entries.clone(),
+        }))
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        !self.entries.is_closed()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    async fn append_usage(&self, record: UsageRecord) -> ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("extension callback has ended".into());
+        }
+        self.append(SessionAppend::Usage(
+            Box::new(record),
+            self.usage_scope.clone(),
+        ))
+        .await
     }
     fn supports_custom_entry_read(&self) -> bool {
         true
@@ -490,6 +599,19 @@ impl ToolHost for SessionEntryHost {
         response
             .await
             .map_err(|_| "custom entry response was lost".to_owned())?
+    }
+}
+
+impl SessionEntryHost {
+    async fn append(&self, entry: SessionAppend) -> ExtensionResult<()> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.entries
+            .send(SessionEntryRequest::Append(entry, reply))
+            .await
+            .map_err(|_| "extension callback has finished".to_owned())?;
+        response
+            .await
+            .map_err(|_| "custom entry acknowledgement was lost".to_owned())?
     }
 }
 
@@ -653,6 +775,14 @@ pub trait ToolHost: Send + Sync {
     async fn append_entry(&self, _entry: CustomEntry) -> ExtensionResult<()> {
         Err("custom entry persistence is unavailable".into())
     }
+    /// Whether this callback can record external model usage.
+    fn supports_usage_records(&self) -> bool {
+        false
+    }
+    /// Persist usage on the active branch without adding model context.
+    async fn append_usage(&self, _record: UsageRecord) -> ExtensionResult<()> {
+        Err("usage recording is unavailable".into())
+    }
     /// Whether the host can read branch-local custom entries.
     fn supports_custom_entry_read(&self) -> bool {
         false
@@ -679,6 +809,10 @@ pub trait ToolHost: Send + Sync {
         Err("keyed custom messages are unavailable".into())
     }
     /// Scope a callback host to the extension being invoked.
+    #[doc(hidden)]
+    fn with_callback_lifetime(&self, _lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        None
+    }
     fn for_extension(&self, _extension_id: &str) -> Option<Arc<dyn ToolHost>> {
         None
     }
@@ -1499,6 +1633,11 @@ pub trait Extension: Send + Sync {
 
     fn id(&self) -> &str;
 
+    /// Declare selectable virtual models when this native extension is registered.
+    fn virtual_models(&self) -> Vec<crate::VirtualModel> {
+        Vec::new()
+    }
+
     fn dependencies(&self) -> &[&str] {
         &[]
     }
@@ -1846,6 +1985,16 @@ pub trait Extension: Send + Sync {
         _options: &crate::CustomMessageRenderOptions,
     ) -> ExtensionResult<Option<crate::RenderedCustomMessage>> {
         Ok(None)
+    }
+
+    /// Render a displayed message with its journal timestamp when available.
+    /// By default this calls the existing layout-only renderer.
+    async fn render_custom_message_with_context(
+        &self,
+        message: &CustomMessage,
+        context: &crate::CustomMessageRenderContext<'_>,
+    ) -> ExtensionResult<Option<crate::RenderedCustomMessage>> {
+        self.render_custom_message(message, context.options).await
     }
 
     /// Observe when an extension starts and stops waiting on a native UI prompt.
@@ -2496,6 +2645,7 @@ pub struct Registry {
     omit_mcp_declarations: bool,
     pub(crate) publish_tool_attempts: bool,
     branch_models: Arc<RwLock<BranchModels>>,
+    pub(crate) virtual_models: crate::virtual_model::VirtualModels,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) host_system_prompt: Option<Arc<crate::journal::HostSystemPrompt>>,
@@ -2520,6 +2670,8 @@ impl Registry {
         self.isolate_tool_runtime();
         self.branch_models = current.branch_models.clone();
         self.branch_reservations = current.branch_reservations.clone();
+        self.virtual_models.catalog = current.virtual_models.catalog.clone();
+        self.virtual_models.thinking = current.virtual_models.thinking.clone();
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
@@ -2864,6 +3016,11 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        let virtual_client = self
+            .virtual_models
+            .get(provider, name)
+            .cloned()
+            .map(|client| client as Arc<dyn crate::Model>);
         let key = (Some(session_id), Some(provider.to_owned()), name.to_owned());
         let reservation_key = (session_id, provider.to_owned(), name.to_owned());
         {
@@ -2872,10 +3029,12 @@ impl Registry {
                 .write()
                 .expect("branch reservations");
             let models = self.branch_models.read().expect("branch models");
-            let existing = models.named.get(&key);
+            let existing = virtual_client
+                .as_ref()
+                .or_else(|| models.named.get(&key).map(|(client, _)| client));
             if reservations.contains_key(&reservation_key)
                 || reservations.contains_key(&(session_id, String::new(), String::new()))
-                || existing.is_some_and(|(existing, _)| !Arc::ptr_eq(existing, &model))
+                || existing.is_some_and(|existing| !Arc::ptr_eq(existing, &model))
                 || (require_existing && existing.is_none())
             {
                 return Err(Error::Config(format!(
@@ -2894,7 +3053,7 @@ impl Registry {
             .read()
             .expect("branch reservations");
         let revoked = reservations.get(&_reservation.key) == Some(&true);
-        if !revoked {
+        if !revoked && virtual_client.is_none() {
             self.branch_models
                 .write()
                 .expect("branch models")
@@ -2974,6 +3133,11 @@ impl Registry {
             name.trim().is_empty() || provider.as_ref().is_some_and(|p| p.trim().is_empty())
         }) {
             return Err(Error::Config("provider or model name is empty".into()));
+        }
+        for (provider, name, _) in &bindings {
+            if let Some(provider) = provider {
+                self.ensure_physical_identity(provider, name)?;
+            }
         }
         let session_id = reservation.key.0;
         if let Some((provider, name, client)) = guarded
@@ -3079,6 +3243,13 @@ impl Registry {
         Ok((result, revoked))
     }
 
+    fn ensure_physical_identity(&self, provider: &str, name: &str) -> Result<()> {
+        if self.virtual_models.get(provider, name).is_some() {
+            return Err(Error::Config(format!("duplicate model {provider}/{name}")));
+        }
+        Ok(())
+    }
+
     /// Register a session-specific provider client and its effective run limits.
     pub fn register_session_provider_model_with_limits(
         &self,
@@ -3091,6 +3262,7 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        self.ensure_physical_identity(provider, name)?;
         let reservations = self
             .branch_reservations
             .read()
@@ -3116,6 +3288,11 @@ impl Registry {
         provider: &str,
         name: &str,
     ) -> Option<(Arc<dyn crate::Model>, Option<crate::Limits>)> {
+        // Older registry snapshots can still update the shared physical map.
+        // A virtual declaration is authoritative in the current snapshot.
+        if let Some(model) = self.virtual_models.get(provider, name) {
+            return Some((model.clone(), None));
+        }
         self.branch_models
             .read()
             .expect("branch models")
@@ -3289,7 +3466,9 @@ impl Registry {
                 let (sender, incoming) = tokio::sync::mpsc::channel(32);
                 let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
                 let host = Arc::new(SessionEntryHost {
+                    usage_scope: None,
                     messages: Arc::new(crate::agent::LifecycleMessageHost {
+                        usage_scope: None,
                         sender,
                         idle: true,
                         classifier: self.classifier.clone(),
@@ -3397,7 +3576,9 @@ impl Registry {
             let (sender, incoming) = tokio::sync::mpsc::channel(32);
             let (entry_sender, entries) = tokio::sync::mpsc::channel(32);
             let host = Arc::new(SessionEntryHost {
+                usage_scope: None,
                 messages: Arc::new(crate::agent::LifecycleMessageHost {
+                    usage_scope: None,
                     sender,
                     idle: true,
                     classifier: self.classifier.clone(),
@@ -3652,13 +3833,76 @@ impl Registry {
         prepare_input(&self.extensions, event, states).await
     }
 
+    /// Run input hooks while the caller services writes to the session.
+    pub async fn prepare_input_in_session(
+        &self,
+        event: InputEvent,
+        session: &mut crate::Session,
+        observer: &mut crate::Observer<'_>,
+    ) -> Result<Option<InputEvent>> {
+        let states = session.extension_states();
+        let (sender, incoming) = tokio::sync::mpsc::channel(32);
+        let (entries, entry_requests) = tokio::sync::mpsc::channel(32);
+        let host = Arc::new(SessionEntryHost {
+            usage_scope: None,
+            messages: Arc::new(crate::agent::LifecycleMessageHost {
+                usage_scope: None,
+                classifier: self.classifier.clone(),
+                idle: true,
+                sender,
+            }),
+            entries,
+        });
+        drive_session_entry_callback(
+            session,
+            observer,
+            incoming,
+            entry_requests,
+            self.prepare_input_with_host(event, &states, host),
+        )
+        .await?
+    }
+
+    /// Run queued input hooks while the owner of the session services usage writes.
+    #[doc(hidden)]
+    pub async fn prepare_queued_input(
+        &self,
+        event: InputEvent,
+        states: &ExtensionStates,
+        inputs: tokio::sync::mpsc::Sender<crate::AgentInput>,
+        session_id: uuid::Uuid,
+        run: CancellationToken,
+    ) -> Result<Option<InputEvent>> {
+        let host = Arc::new(crate::sdk::InputMessageHost {
+            classifier: self.classifier.clone(),
+            input: inputs,
+            session_id: Some(session_id),
+            custom_messages: false,
+            branch_input: None,
+            run: run.clone(),
+            callback: None,
+        });
+        self.prepare_input_with_host_scoped(event, states, host, &run)
+            .await
+    }
+
     pub(crate) async fn prepare_input_with_host(
         &self,
         event: InputEvent,
         states: &ExtensionStates,
         host: Arc<dyn ToolHost>,
     ) -> Result<Option<InputEvent>> {
-        prepare_input_inner(&self.extensions, event, states, Some(host)).await
+        prepare_input_with_host(&self.extensions, event, states, host).await
+    }
+
+    pub(crate) async fn prepare_input_with_host_scoped(
+        &self,
+        event: InputEvent,
+        states: &ExtensionStates,
+        host: Arc<dyn ToolHost>,
+        parent: &CancellationToken,
+    ) -> Result<Option<InputEvent>> {
+        prepare_input_with_host_scoped(&self.extensions, event, states, host, parent).await
     }
 
     pub fn set_refresher(&mut self, refresher: Arc<dyn RegistryRefresher>) {
@@ -4028,6 +4272,7 @@ impl Registry {
             omit_mcp_declarations: self.omit_mcp_declarations,
             publish_tool_attempts: self.publish_tool_attempts,
             branch_models: self.branch_models.clone(),
+            virtual_models: self.virtual_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
             classifier: None,
             host_system_prompt: None,
@@ -4062,6 +4307,7 @@ impl Registry {
             )));
         }
         self.extensions.remove(index);
+        self.virtual_models.remove(id);
         self.remove_owned_tools(id);
         self.prune_active_tools();
         if self
@@ -4088,6 +4334,7 @@ impl Registry {
         };
         let mut candidate = self.clone();
         candidate.extensions.remove(index);
+        candidate.virtual_models.remove(extension.id());
         if candidate
             .registered_mcp_servers()
             .iter()
@@ -4109,6 +4356,7 @@ impl Registry {
     /// Remove an extension and its declarations. The caller owns its shutdown.
     pub fn unregister(&mut self, id: &str) {
         self.extensions.retain(|extension| extension.id() != id);
+        self.virtual_models.remove(id);
         self.remove_owned_tools(id);
         self.prune_active_tools();
     }
@@ -4165,6 +4413,10 @@ impl Registry {
             }
             tools.insert(name.clone(), Arc::new(registered));
         }
+        let mut virtual_models = self.virtual_models.clone();
+        for model in extension.virtual_models() {
+            virtual_models.register(id, model)?;
+        }
         if !self.omit_mcp_declarations {
             let servers = extension.mcp_server_declarations();
             if !servers.is_empty() {
@@ -4182,6 +4434,7 @@ impl Registry {
         if !tools.is_empty() {
             Arc::make_mut(&mut self.tools).edit(|current| current.extend(tools));
         }
+        self.virtual_models = virtual_models;
         self.extensions.push(extension);
         Ok(())
     }
@@ -4192,7 +4445,7 @@ pub(crate) async fn prepare_input(
     event: InputEvent,
     states: &ExtensionStates,
 ) -> Result<Option<InputEvent>> {
-    prepare_input_inner(extensions, event, states, None).await
+    prepare_input_inner(extensions, event, states, None, None).await
 }
 
 pub(crate) async fn prepare_input_with_host(
@@ -4201,7 +4454,17 @@ pub(crate) async fn prepare_input_with_host(
     states: &ExtensionStates,
     host: Arc<dyn ToolHost>,
 ) -> Result<Option<InputEvent>> {
-    prepare_input_inner(extensions, event, states, Some(host)).await
+    prepare_input_inner(extensions, event, states, Some(host), None).await
+}
+
+pub(crate) async fn prepare_input_with_host_scoped(
+    extensions: &[Arc<dyn Extension>],
+    event: InputEvent,
+    states: &ExtensionStates,
+    host: Arc<dyn ToolHost>,
+    parent: &CancellationToken,
+) -> Result<Option<InputEvent>> {
+    prepare_input_inner(extensions, event, states, Some(host), Some(parent)).await
 }
 
 async fn prepare_input_inner(
@@ -4209,6 +4472,7 @@ async fn prepare_input_inner(
     mut event: InputEvent,
     states: &ExtensionStates,
     host: Option<Arc<dyn ToolHost>>,
+    parent: Option<&CancellationToken>,
 ) -> Result<Option<InputEvent>> {
     for extension in extensions
         .iter()
@@ -4218,11 +4482,17 @@ async fn prepare_input_inner(
         let response = crate::sdk::scope_extension_callback(owner, async {
             match &host {
                 Some(host) => {
+                    let lifetime =
+                        parent.map_or_else(CancellationToken::new, CancellationToken::child_token);
+                    let _revoke = lifetime.clone().drop_guard();
+                    let scoped = host
+                        .with_callback_lifetime(lifetime)
+                        .unwrap_or_else(|| host.clone());
                     extension
                         .input_with_host(
                             &event,
                             states.get(extension.id()),
-                            crate::sdk::scope_callback_host(host.clone()),
+                            crate::sdk::scope_callback_host(scoped),
                         )
                         .await
                 }

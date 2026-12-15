@@ -1,5 +1,6 @@
 //! Grapheme-safe editor with line movement, a kill ring, and undo snapshots.
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -223,6 +224,8 @@ impl<'a> DraftDisplay<'a> {
     }
 }
 
+const UNDO_LIMIT: usize = 1_000;
+
 #[derive(Clone)]
 struct Snapshot {
     text: String,
@@ -234,7 +237,7 @@ struct Snapshot {
 pub struct Editor {
     pub text: String,
     pub cursor: usize,
-    undo: Vec<Snapshot>,
+    undo: VecDeque<Snapshot>,
     collapsed: Vec<CollapsedPaste>,
     paste_count: usize,
     typing_word: bool,
@@ -253,15 +256,15 @@ enum InputMode {
 
 impl Editor {
     fn remember(&mut self) {
-        self.undo.push(Snapshot {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(Snapshot {
             text: self.text.clone(),
             cursor: self.cursor,
             collapsed: self.collapsed.clone(),
             paste_count: self.paste_count,
         });
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
-        }
         self.end_edit();
     }
 
@@ -904,7 +907,7 @@ impl Editor {
                 }
             }
             "tui.editor.undo" => {
-                if let Some(snapshot) = self.undo.pop() {
+                if let Some(snapshot) = self.undo.pop_back() {
                     self.text = snapshot.text;
                     self.cursor = snapshot.cursor;
                     self.collapsed = snapshot.collapsed;
@@ -1201,6 +1204,32 @@ mod tests {
             assert!(editor.action("tui.editor.undo"));
             assert_eq!(editor.text, expected);
             assert_eq!(editor.cursor, expected.len());
+        }
+    }
+
+    #[test]
+    fn undo_keeps_the_latest_thousand_steps_in_prompts_and_single_line_inputs() {
+        for (insert, action) in [
+            (
+                Editor::insert as fn(&mut Editor, &str),
+                Editor::action as fn(&mut Editor, &str) -> bool,
+            ),
+            (Editor::insert_settings_search, Editor::settings_search_action),
+        ] {
+            let mut editor = Editor::default();
+            for _ in 0..1_005 {
+                insert(&mut editor, "猫");
+            }
+            for count in (5..1_005).rev() {
+                assert!(action(&mut editor, "tui.editor.undo"));
+                assert_eq!(editor.text.len(), count * "猫".len());
+                assert_eq!(editor.cursor, editor.text.len());
+            }
+            assert!(action(&mut editor, "tui.editor.undo"));
+            assert_eq!(editor.text, "猫猫猫猫猫");
+            let (rows, cursor_row, cursor_column) = editor.visible_rows(20, 5);
+            assert_eq!(rows, ["猫猫猫猫猫"]);
+            assert_eq!((cursor_row, cursor_column), (0, 10));
         }
     }
 

@@ -8815,6 +8815,28 @@ impl AdmissionHandle<'_> {
         Ok(NamespacedToolResolution::Unavailable(reason))
     }
 
+    /// Recover the registration of an admitted child without resolving its
+    /// former name again. The parent must supply the committed keyed identity.
+    pub(crate) fn registered_checkpointable_child_handler(
+        &self,
+        identity: &crate::task_tool::Identity,
+    ) -> Result<Option<Arc<dyn Handler>>, Error> {
+        let definitions = self.definitions.read().map_err(|_| Error::Poisoned)?;
+        Ok(definitions
+            .registry
+            .entries
+            .get(&identity.kind)
+            .filter(|entry| {
+                entry.version == identity.definition_version
+                    && entry.replay_safe == identity.replay_safe
+                    && entry
+                        .conversation_checkpointable
+                        .as_ref()
+                        .is_some_and(|(registered, _, _)| registered == identity)
+            })
+            .map(|entry| entry.handler.clone()))
+    }
+
     pub(crate) fn admit_checkpointable_child(
         &self,
         tool: &crate::task_tool::TaskTool,
