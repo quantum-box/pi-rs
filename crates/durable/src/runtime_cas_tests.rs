@@ -984,6 +984,12 @@ fn custom_session_entries_survive_reopen_and_respect_display_fork_cuts() {
     );
     let page = harness.session_entries(&saved, NonZeroUsize::MIN).unwrap();
     assert_eq!(page.entries[0].id(), second);
+    // One commit appended both entries. Its pagination cursor would
+    // otherwise expose an incomplete tree at a committed position.
+    assert!(matches!(
+        harness.session_tree(page.older.as_ref().unwrap()),
+        Err(Error::Fork(crate::fork::Error::InvalidCursor))
+    ));
     let page = harness
         .session_entries(&page.older.unwrap(), NonZeroUsize::MIN)
         .unwrap();
@@ -1021,6 +1027,153 @@ fn custom_session_entries_survive_reopen_and_respect_display_fork_cuts() {
         )
         .unwrap();
     assert!(page.entries.is_empty());
+}
+
+#[test]
+fn session_tree_keeps_archived_roots_and_tracks_an_empty_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let root = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let initial = harness.set_session_name(root, "first path").unwrap();
+    let custom = harness
+        .session_transaction(root, |tx| tx.append_entry("extension.bookmark", None))
+        .unwrap();
+    harness
+        .set_session_label(root, custom, Some("old"))
+        .unwrap();
+    let before_reset = harness.session_entries_start(root).unwrap();
+    harness.reset(root, None).unwrap();
+    let empty = harness.session_entries_start(root).unwrap();
+    assert_eq!(harness.session_tree(&empty).unwrap().leaf_id, None);
+    let new_root = harness.set_session_name(root, "next path").unwrap();
+    let branch = harness.fork_by_entry_id(root, initial).unwrap();
+    drop(harness);
+
+    let harness = Harness::open_paused(&path, options()).unwrap();
+    let tree = harness
+        .session_tree(&harness.session_entries_start(root).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(new_root));
+    assert_eq!(
+        tree.entries
+            .iter()
+            .map(|node| (node.entry.id(), node.parent_id))
+            .collect::<Vec<_>>(),
+        [
+            (initial, None),
+            (custom, Some(initial)),
+            (tree.entries[2].entry.id(), Some(custom)),
+            (new_root, None),
+        ]
+    );
+    assert_eq!(
+        tree.entries[1].label.as_ref().unwrap().label.as_deref(),
+        Some("old")
+    );
+    assert_eq!(
+        harness.session_tree(&before_reset).unwrap().entries.len(),
+        3
+    );
+    assert_eq!(harness.session_tree(&empty).unwrap().leaf_id, None);
+    let forked = harness
+        .session_tree(&harness.session_entries_start(branch).unwrap())
+        .unwrap();
+    assert_eq!(forked.leaf_id, Some(initial));
+    assert_eq!(forked.entries.len(), 1);
+}
+
+#[test]
+fn session_tree_keeps_writes_from_coalesced_text_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    h.submit(id, None, "active".into()).unwrap();
+    h.reset(id, Some("first reset".into())).unwrap();
+    let first = h.submit_write(id, None, "app.first".into(), None).unwrap();
+    h.reset(id, Some("last reset".into())).unwrap();
+    let second = h.submit_write(id, None, "app.second".into(), None).unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    for reset in take_reset_batch(&mut state) {
+        place_reset(&mut state, reset);
+    }
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    let last_reset = tree
+        .entries
+        .iter()
+        .find(|node| {
+            matches!(&node.entry, SessionEntry::Message(entry)
+            if matches!(&entry.message, Message::User { content } if content == "last reset"))
+        })
+        .unwrap();
+    let first_write = tree
+        .entries
+        .iter()
+        .find(|node| node.entry.id() == first)
+        .unwrap();
+    let second_write = tree
+        .entries
+        .iter()
+        .find(|node| node.entry.id() == second)
+        .unwrap();
+    assert_eq!(first_write.parent_id, Some(last_reset.entry.id()));
+    assert_eq!(second_write.parent_id, Some(first));
+    assert_eq!(tree.leaf_id, Some(second));
+}
+
+#[test]
+fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound() {
+    let text = |id: u128, call: &str, with_blocks: bool| SessionMessageEntry {
+        history: MessageHistory {
+            id: Uuid::from_u128(id),
+            commit: 2,
+            origin: Uuid::nil(),
+            commit_boundary: true,
+        },
+        message: Message::Tool {
+            call_id: call.into(),
+            content: String::new(),
+            is_error: false,
+            is_structured: None,
+        },
+        blocks: with_blocks.then(Vec::new),
+        context_replacement: false,
+        compaction: None,
+    };
+    let earlier = serde_json::json!({"call_id":"shared","operation_id":"old","is_error":true});
+    let messages = [
+        text(1, "shared", false),
+        text(2, "shared", true),
+        text(3, "unknown", false),
+        text(4, "ambiguous", false),
+        text(5, "ambiguous", false),
+    ];
+    let current = [
+        earlier.clone(),
+        serde_json::json!({"call_id":"shared","operation_id":"new","is_error":false}),
+        serde_json::json!({"call_id":"shared","operation_id":"block","content_block_id":Uuid::from_u128(2),"is_error":true}),
+        serde_json::json!({"call_id":"ambiguous","operation_id":"unbound","is_error":true}),
+    ];
+    assert_eq!(
+        session_observation_tool_errors(&messages, &[earlier], &current),
+        HashMap::from([(Uuid::from_u128(1), false), (Uuid::from_u128(2), true)]),
+    );
 }
 
 #[test]
@@ -4841,6 +4994,18 @@ async fn repeated_compaction_retains_original_provenance() {
         .history
         .unwrap();
     assert_eq!(retained, history);
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(tree.entries.len(), 5);
+    assert_eq!(tree.entries[1].entry.id(), history.id);
+    for edges in tree.entries.windows(2) {
+        assert_eq!(edges[1].parent_id, Some(edges[0].entry.id()));
+    }
+    assert_eq!(
+        tree.leaf_id,
+        tree.entries.last().map(|node| node.entry.id())
+    );
     let fork = h.fork_by_entry_id(id, history.id).unwrap();
     assert!(
         h.conversation(fork)
@@ -4849,6 +5014,18 @@ async fn repeated_compaction_retains_original_provenance() {
             .iter()
             .any(|m| matches!(m, Message::User { content } if content == "kept"))
     );
+    drop(h);
+    let reopened = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let restored = reopened
+        .session_tree(&reopened.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(restored, tree);
+    let SessionEntry::Message(summary) = &restored.entries[4].entry else {
+        panic!("expected compaction summary");
+    };
+    let compaction = summary.compaction.as_ref().unwrap();
+    assert_eq!(compaction.summary, "summary");
+    assert_eq!(compaction.first_kept_entry_id, Some(history.id));
 }
 
 #[tokio::test]

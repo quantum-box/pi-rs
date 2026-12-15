@@ -294,6 +294,11 @@ impl Cursor {
                     .turn_partial(records, record)
                     .map(|message| json!({"type":"message", "message":message}))
             }
+            Event::UsageRecorded { record } => {
+                let mut entry = serde_json::to_value(record).expect("serializable usage record");
+                entry["type"] = json!("usage");
+                Some(entry)
+            }
             Event::CacheWarm {
                 metadata,
                 usage,
