@@ -9300,6 +9300,7 @@ async fn run_terminal(
                     && view.dynamic_autocomplete.file_confirmation_pending()
                     && !keys.matches("tui.input.tab", key)
                     && (keys.matches("tui.select.confirm", key)
+                        || keys.matches("tui.input.submit", key)
                         || keys.matches("app.message.followUp", key))
                 {
                     // Never send the draft when the confirmation belongs to a
