@@ -3660,11 +3660,7 @@ impl Handler for Executor {
                     version: if after_result.is_some() { 2 } else { 1 },
                     claim: _claim,
                     result: "callback returned".into(),
-                    nested_subject: if after_result.is_some() {
-                        self.nested_subject(task, &after_arguments)
-                    } else {
-                        None
-                    },
+                    nested_subject: self.nested_subject(task, &after_arguments),
                     after_result,
                 };
                 let saved = match (nested, snapshot_check.as_ref()) {
@@ -3727,17 +3723,10 @@ impl Handler for Executor {
                         ));
                         return Ok(Step::Succeed(serde_json::Value::Null));
                     }
-                    let known_callback = crate::task_scheduler::ConversationCancelReceipt {
-                        version: 1,
-                        claim: receipt.claim.clone(),
-                        result: "callback returned".into(),
-                        after_result: None,
-                        nested_subject: None,
-                    };
                     let known = if nested {
                         admission.store_nested_conversation_cancel_receipt_and_retire(
                             self,
-                            &known_callback,
+                            &receipt,
                             &_identity_lease,
                             expected,
                             &marker,
@@ -3745,7 +3734,7 @@ impl Handler for Executor {
                     } else {
                         admission.store_conversation_cancel_receipt_and_retire(
                             self,
-                            &known_callback,
+                            &receipt,
                             &_identity_lease,
                             expected,
                             &marker,

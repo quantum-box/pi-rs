@@ -545,7 +545,7 @@ path. The object is retained with the child outcome and restored in the
 Code Mode call's `details.calls[].subject` when the journal is replayed.
 A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
-JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/commit/0c67f9118fade7db71508ac7b15ff258e734a5f2).
+JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/38bfd276228478dde9785172f14e4322711550c9/packages/durable/docs/spec.md#L4125-L4148).
 An oversized subject or callback error produces a `subject_dropped` warning
 in the call details. When subject metadata is present, call rows that exceed
 the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
@@ -555,16 +555,19 @@ report uses the live attempt's ownership and invocation checks and the stream
 deduplicates it on replay. The warning remains available in the child result
 when reporting fails.
 
-When a conversation-owned nested tool has a verified selected after result
-for cancellation of a parked call or interruption after wake, the receipt
-retains the subject from the parked execution arguments. A parent can read
-the subject only after the terminal commit and its existing evidence checks,
-including after reopening. The interrupted tool's outcome remains uncertain.
+For a conversation-owned nested tool, an authenticated parked cancellation
+receipt retains the subject from the recorded execution arguments. A selected
+after hook requires verified after evidence. Interruption after wake retains the
+subject when the receipt includes that evidence, and the interrupted tool's
+outcome still requires reconciliation. A parent can read the subject after the
+terminal commit and its evidence checks, including when recovery completes the
+terminal commit from a saved receipt.
 The cancellation commits any subject warning with the terminal task. The
 extension report subscription indexes the saved warning on its next read,
 including after reopening. The terminal transaction stores the warning
-independently of the observer's index. Paths without a verified selected
-result remain follow-ups.
+independently of the observer's index. Subject handling remains open for
+cancellation during ordinary execution, interruption without verified after
+evidence, and settlement at the restart limit.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.

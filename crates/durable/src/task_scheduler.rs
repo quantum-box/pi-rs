@@ -1359,6 +1359,8 @@ fn validate_nested_cancel_terminal_evidence(
         || receipt_version == 0
         || evidence.receipt_version != receipt_version
         || receipt.result != "callback returned"
+        || !valid_cancel_subject(receipt.nested_subject.as_ref(), true)
+        || receipt.nested_subject.as_ref() != task.nested_cancel_subject()
         || identity.has_conversation_hooks() != (receipt.version == 2)
     {
         return Err("nested cancel terminal evidence mismatch".into());
@@ -5967,8 +5969,7 @@ impl AdmissionHandle<'_> {
         nested: bool,
     ) -> Result<Option<Value>, HookFenceError> {
         if !valid_cancel_subject(receipt.nested_subject.as_ref(), nested)
-            || receipt.nested_subject.is_some()
-                && (receipt.result != "callback returned" || receipt.after_result.is_none())
+            || receipt.nested_subject.is_some() && receipt.result != "callback returned"
         {
             return Err("invalid cancellation subject metadata".into());
         }
@@ -6022,8 +6023,10 @@ impl AdmissionHandle<'_> {
             .entries
             .get(kind)
             .ok_or("missing definition")?;
-        if reg.conversation_checkpointable.is_none()
-            || reg.replay_safe
+        let Some((identity, _, _)) = &reg.conversation_checkpointable else {
+            return Err("conversation cancel registration changed".into());
+        };
+        if reg.replay_safe
             || reg.version != current.task.definition_version()
             || !std::ptr::addr_eq(reg.handler.as_ref(), handler)
             || reg
@@ -6032,6 +6035,11 @@ impl AdmissionHandle<'_> {
                 .is_none_or(|abort| !Arc::ptr_eq(abort, &reg.handler))
         {
             return Err("conversation cancel registration changed".into());
+        }
+        if receipt.nested_subject.is_some()
+            && identity.has_conversation_hooks() != (receipt.version == 2)
+        {
+            return Err("cancel subject evidence does not match the selected hooks".into());
         }
         let validator = self.validator.ok_or("missing harness")?;
         let (conversation, mut checks) = if nested {
@@ -11781,7 +11789,7 @@ impl Scheduler {
                                         .map_err(|e| Error::Handler(e.to_string()))?,
                                 });
                             }
-                            if selected_hooks {
+                            if selected_hooks || next.task.nested_cancel_subject().is_some() {
                                 let terminal_key =
                                     conversation_cancel_terminal_key(running.task.id());
                                 let terminal = ConversationCancelTerminalMarker {
@@ -14690,6 +14698,7 @@ impl Scheduler {
         };
         if validate_conversation_cancel_receipt(&receipt, claim).is_err()
             || receipt.result != "callback returned"
+            || !valid_cancel_subject(receipt.nested_subject.as_ref(), true)
             || identity.has_conversation_hooks() != (receipt.version == 2)
         {
             return Ok(false);
@@ -14882,8 +14891,11 @@ impl Scheduler {
         }
         let mut next = item.clone();
         next.task.cancel().map_err(Error::Transition)?;
+        next.task
+            .set_nested_cancel_subject(receipt.nested_subject.clone());
         let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
         batch.checks.extend(checks);
+        stage_cancel_subject_report(store, &mut batch, &next.task, conversation, identity)?;
         let evidence = NestedCancelTerminalEvidence {
             version: 1,
             conversation,
@@ -14902,7 +14914,7 @@ impl Scheduler {
             key,
             value: serde_json::to_vec(&evidence).map_err(|e| Error::Handler(e.to_string()))?,
         });
-        if receipt.version == 2 {
+        if receipt.version == 2 || next.task.nested_cancel_subject().is_some() {
             let key = conversation_cancel_terminal_key(item.task.id());
             let terminal = ConversationCancelTerminalMarker {
                 version: 2,

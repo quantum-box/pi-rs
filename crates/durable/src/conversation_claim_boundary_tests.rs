@@ -1109,7 +1109,9 @@ async fn exercise_conversation_park_claim_with_late_publication(
         gate: if multilevel { None } else { Some(gate.clone()) },
         early: false,
     };
-    let drop_parked_subject = case == "nested_claim_actual_selected" && late_publication;
+    let drop_parked_subject = (case == "nested_claim_actual_selected" && late_publication)
+        || (case == "nested_claim_actual_selected_kill_parent"
+            && std::env::var_os("PI_TEST_NESTED_CANCEL_SUBJECT_WARNING").is_some());
     let leaf_tool: Arc<dyn DurableAsyncTool> =
         if case == "nested_claim_actual_busy_spec" || drop_parked_subject {
             Arc::new(ClaimFixtureTool {
@@ -7869,6 +7871,7 @@ async fn nested_child_receipt_survives_kill_and_reopen() {
         "snapshot",
         "unhooked",
         "unhooked_late",
+        "unhooked_warning",
     ] {
         exercise_nested_parent_receipt_recovery(mode, true).await;
     }
@@ -7877,6 +7880,16 @@ async fn nested_child_receipt_survives_kill_and_reopen() {
 #[cfg(unix)]
 async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     let unhooked = mode.starts_with("unhooked");
+    let subject_warning = mode == "unhooked_warning";
+    let clean_receipt = matches!(mode, "good" | "unhooked" | "busy" | "unhooked_warning");
+    let expected_subject = if subject_warning {
+        Err("parked subject unavailable".to_owned())
+    } else {
+        Ok(serde_json::Map::from_iter([(
+            "path".into(),
+            json!("parked/normalized"),
+        )]))
+    };
     let late = mode == "late" || mode == "unhooked_late";
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Cancel(Arc<AtomicUsize>);
@@ -7901,6 +7914,9 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     }
     if unhooked {
         command.env("PI_TEST_NESTED_UNHOOKED", "1");
+    }
+    if subject_warning {
+        command.env("PI_TEST_NESTED_CANCEL_SUBJECT_WARNING", "1");
     }
     let mut process = command.spawn().unwrap();
     let claim: crate::task_scheduler::ConversationCancelClaim =
@@ -7947,6 +7963,15 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
         assert_eq!(child.task.state(), &TaskState::Cancelled);
     }
     let child_id = child.task.id();
+    if child_cut {
+        let receipt_key =
+            format!("durable/replay-safe-async/{child_id}/conversation-park-cancel-receipt");
+        let entry = store.get(receipt_key.as_bytes()).unwrap().unwrap();
+        let receipt: crate::task_scheduler::ConversationCancelReceipt =
+            serde_json::from_slice(&entry.value).unwrap();
+        assert_eq!(receipt.nested_subject.as_ref(), Some(&expected_subject));
+        assert!(child.task.nested_cancel_subject().is_none());
+    }
     if mode == "replace" || mode == "snapshot" {
         let key = if mode == "replace" {
             format!("durable/replay-safe-async/{child_id}/conversation-park-cancel-receipt")
@@ -8080,12 +8105,21 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
         )
     }
     .unwrap();
-    let leaf_tool = Arc::new(AsyncTool {
+    let leaf_tool = AsyncTool {
         name: "leaf",
         child: Some("grandchild"),
         gate: None,
         early: false,
-    });
+    };
+    let leaf_tool: Arc<dyn DurableAsyncTool> = if subject_warning {
+        Arc::new(ClaimFixtureTool {
+            inner: leaf_tool,
+            changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            drop_subject: true,
+        })
+    } else {
+        Arc::new(leaf_tool)
+    };
     let leaf_identity_tool: Arc<dyn Tool> = leaf_tool.clone();
     let leaf_identity =
         crate::nested_identity::register(&leaf_identity_tool, Some("leaf-backend".into())).unwrap();
@@ -8159,7 +8193,7 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     .await
     .unwrap();
     let terminal = tasks.load(root_id).unwrap().unwrap();
-    if mode != "good" && mode != "unhooked" && mode != "busy" {
+    if !clean_receipt {
         assert!(
             matches!(terminal.task.state(), TaskState::Failed(reason) if reason.contains("reconciliation"))
         );
@@ -8171,8 +8205,41 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
     }
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        usize::from(child_cut && (mode == "good" || mode == "unhooked" || mode == "busy"))
+        usize::from(child_cut && clean_receipt)
     );
+    if child_cut {
+        let child = tasks.load(child_id).unwrap().unwrap();
+        if clean_receipt {
+            let (receipt, checks) =
+                crate::task_scheduler::parked_terminal_receipt_checks(&store, &child).unwrap();
+            assert_eq!(child.task.nested_cancel_subject(), Some(&expected_subject));
+            assert_eq!(receipt.nested_subject.as_ref(), Some(&expected_subject));
+            assert_eq!(receipt.after_result.is_some(), !unhooked);
+            store.commit(&checks, &[]).unwrap();
+        } else {
+            assert!(child.task.nested_cancel_subject().is_none());
+        }
+        let reports: Vec<_> = scheduler
+            .subscribe_extension_reports()
+            .unwrap()
+            .read(0, 16)
+            .unwrap()
+            .into_iter()
+            .filter(|delivery| delivery.batch.phase == "subject_dropped")
+            .collect();
+        if subject_warning {
+            let [delivery] = reports.as_slice() else {
+                panic!("expected one warning at recovery: {reports:?}");
+            };
+            assert_eq!(delivery.batch.operation_id, child_id);
+            assert_eq!(
+                delivery.batch.reports[0].error,
+                "parked subject unavailable"
+            );
+        } else {
+            assert!(reports.is_empty());
+        }
+    }
     if !unhooked && mode == "good" {
         let conversation = match terminal.task.owner() {
             crate::task::TaskOwner::Conversation(id) => *id,
