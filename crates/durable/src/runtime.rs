@@ -3663,6 +3663,24 @@ pub struct SessionTreeEntry {
     pub label: Option<SessionLabelEntry>,
 }
 
+impl SessionTreeEntry {
+    fn navigation_target(&self) -> (Option<Uuid>, Option<&SessionMessageEntry>) {
+        match &self.entry {
+            SessionEntry::Message(message)
+                if message.compaction.is_none()
+                    && message.branch_summary.is_none()
+                    && matches!(
+                        message.message,
+                        Message::User { .. } | Message::UserWithImages { .. }
+                    ) =>
+            {
+                (self.parent_id, Some(message))
+            }
+            _ => (Some(self.entry.id()), None),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionTree {
     pub entries: Vec<SessionTreeEntry>,
@@ -12052,15 +12070,16 @@ impl Harness {
             .iter()
             .map(|node| (node.entry.id(), node))
             .collect();
-        let mut selected_path = HashSet::new();
-        let mut current = Some(entry_id);
+        let selected = nodes.get(&entry_id).ok_or(InvalidCursor)?;
+        let (mut current, _) = selected.navigation_target();
+        let mut retained_path = HashSet::new();
         while let Some(entry) = current {
-            selected_path.insert(entry);
+            retained_path.insert(entry);
             current = nodes.get(&entry).ok_or(InvalidCursor)?.parent_id;
         }
         current = tree.leaf_id;
         let mut messages = Vec::new();
-        while let Some(entry) = current.filter(|entry| !selected_path.contains(entry)) {
+        while let Some(entry) = current.filter(|entry| !retained_path.contains(entry)) {
             let node = nodes.get(&entry).ok_or(InvalidCursor)?;
             if let SessionEntry::Message(message) = &node.entry
                 && !matches!(message.message, Message::Tool { .. })
@@ -12189,25 +12208,12 @@ impl Harness {
             .iter()
             .find(|node| node.entry.id() == entry_id)
             .ok_or(InvalidCursor)?;
-        let draft = match &selected.entry {
-            SessionEntry::Message(message)
-                if reedit_user
-                    && message.compaction.is_none()
-                    && message.branch_summary.is_none()
-                    && matches!(
-                        message.message,
-                        Message::User { .. } | Message::UserWithImages { .. }
-                    ) =>
-            {
-                Some(message.clone())
-            }
-            _ => None,
-        };
-        let target = if draft.is_some() {
-            selected.parent_id
+        let (target, draft) = if reedit_user {
+            selected.navigation_target()
         } else {
-            Some(entry_id)
+            (Some(entry_id), None)
         };
+        let draft = draft.cloned();
         if tree.leaf_id == target && summary.is_none() {
             return Ok(draft);
         }
