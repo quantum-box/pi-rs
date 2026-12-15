@@ -195,9 +195,18 @@ pub(super) fn project_tool_results<'a>(
                 {
                     owner.resource_read = true;
                 }
-                // A name parsed from a journal is enough to render a link,
-                // but only a catalog assignment can identify its reader.
+                // A restored catalog can reuse a public name. The recorded
+                // origin can confirm an assignment, never select a reader.
                 let read_tool = known
+                    .filter(|origin| {
+                        *is_structured == Some(true)
+                            && !origin.resource_read
+                            && response["piRsLinkSource"].as_array().is_some_and(|source| {
+                                source.len() == 2
+                                    && source[0] == origin.server
+                                    && source[1] == origin.member
+                            })
+                    })
                     .and_then(|origin| readable.get(origin.server))
                     .copied();
                 if let Some((text, structured)) =
@@ -680,6 +689,7 @@ mod tests {
                 {"type":"resource_link","uri":"mock://notes","title":"Notes","name":"notes","size":2048,"mimeType":"text/plain","description":"Read me"},
                 {"type":"audio","mimeType":"audio/wav","data":"YQ=="}
             ],
+            "piRsLinkSource":["fixture","fetch__notes"],
             "structuredContent":{"internal":"raw result retained"}
         }));
         let mut request = ModelRequest {
@@ -794,16 +804,42 @@ mod tests {
 
         let mut exact = readers.to_vec();
         exact.push((lookup, "docs", "v2__lookup", false));
+        // Older journals did not record the owner. Even an exact current
+        // name could have belonged to a different server in that session.
+        assert_eq!(project(original.clone(), exact.clone()), link);
+        let set_source = |request: &mut ModelRequest, server: &str, member: &str| {
+            let Message::Tool {
+                content,
+                is_structured,
+                ..
+            } = &mut request.messages[1]
+            else {
+                unreachable!()
+            };
+            let mut body: Value = serde_json::from_str(content).unwrap();
+            body["data"]["piRsLinkSource"] = json!([server, member]);
+            *content = body.to_string();
+            *is_structured = Some(true);
+        };
+        set_source(&mut original, "docs", "v2__lookup");
         assert!(
-            project(original.clone(), exact)
+            project(original.clone(), exact.clone())
                 .contains(r#"Read it with mcp__docs__read_resource (server "docs")"#)
         );
+        let mut rebound = readers.to_vec();
+        rebound.push((lookup, "docs__v2", "lookup", false));
+        assert_eq!(project(original.clone(), rebound.clone()), link);
+        set_source(&mut original, "docs__v2", "lookup");
+        assert_eq!(project(original.clone(), exact), link);
+        assert!(project(original.clone(), rebound).contains(r#"(server "docs__v2")"#));
 
         let normalized = vec![
             readers[0],
             (long, "docs--v2", "read_resource", true),
             (lookup, "docs--v2", "lookup", false),
         ];
+        assert_eq!(project(original.clone(), normalized.clone()), link);
+        set_source(&mut original, "docs--v2", "lookup");
         assert!(project(original.clone(), normalized.clone()).contains(r#"(server "docs--v2")"#));
 
         // Losing the exact reader must leave the URI visible without a hint.

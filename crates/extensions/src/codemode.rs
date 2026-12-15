@@ -1375,6 +1375,73 @@ fn api_name(name: &str) -> String {
     )
 }
 
+fn dotted_mcp_tool_path(name: &str) -> Option<(&str, &str)> {
+    let (head, rest) = name.trim().split_once(['.', '/'])?;
+    if head.eq_ignore_ascii_case("mcp") {
+        let dotted = rest.split_once(['.', '/']);
+        let joined = rest.split_once("__");
+        return dotted
+            .into_iter()
+            .chain(joined)
+            .min_by_key(|(server, _)| server.len());
+    }
+    let server = match head.split_at_checked("mcp__".len()) {
+        Some((prefix, server)) if prefix.eq_ignore_ascii_case("mcp__") => server,
+        _ => head,
+    };
+    Some((server, rest))
+}
+
+fn comparable_member(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+fn scoped_mcp_api_tool<'a>(
+    documents: &'a [SearchDocument],
+    server: &str,
+    member: &str,
+) -> Option<&'a SearchDocument> {
+    let owners = documents
+        .iter()
+        .map(|document| document.namespace.as_str())
+        .filter_map(|owner| owner.strip_prefix("mcp__"));
+    let owner = if let Some(exact) = owners.clone().find(|&owner| owner == server) {
+        exact
+    } else {
+        let wanted = comparable_member(server);
+        let mut folded = owners.filter(|owner| comparable_member(owner) == wanted);
+        let owner = folded.next()?;
+        // These spellings can hide the boundary in a dotted access.
+        if owner.starts_with('_')
+            || owner.ends_with('_')
+            || owner.contains("__")
+            || folded.any(|other| other != owner)
+        {
+            return None;
+        }
+        owner
+    };
+
+    // Use the registered namespace before considering the member's spelling.
+    let namespace = format!("mcp__{owner}");
+    let prefix = format!("{namespace}__");
+    let member = member.replace(['.', '/'], "__");
+    let members = documents
+        .iter()
+        .filter(|document| document.namespace == namespace)
+        .filter_map(|document| Some((document.tool.name.strip_prefix(&prefix)?, document)));
+    if let Some((_, document)) = members.clone().find(|(name, _)| *name == member) {
+        return Some(document);
+    }
+    let wanted = comparable_member(&member);
+    let mut folded = members.filter(|(name, _)| comparable_member(name) == wanted);
+    let (_, document) = folded.next()?;
+    folded.next().is_none().then_some(document)
+}
+
 type NamedTypes = Vec<(String, String)>;
 
 fn render_api(
@@ -1403,8 +1470,17 @@ fn render_api(
             .is_none()
             .then(|| documents.iter().find(|document| document.tool.name == name))
             .flatten();
+        let scoped_tool = namespace
+            .is_none()
+            .then(|| dotted_mcp_tool_path(name))
+            .flatten();
         let (mut matches, is_namespace) = if let Some(document) = exact {
             (vec![document], false)
+        } else if let Some((server, member)) = scoped_tool {
+            let matches = scoped_mcp_api_tool(documents, server, member)
+                .into_iter()
+                .collect();
+            (matches, false)
         } else {
             let mut matches: Vec<_> = documents
                 .iter()
@@ -1422,9 +1498,12 @@ fn render_api(
         if matches.is_empty() && namespace.is_none() {
             matches = documents
                 .iter()
+                .filter(|document| {
+                    scoped_tool.is_none() || (!mcp_qualified && document.namespace == "builtin")
+                })
                 .filter(|document| matches_name(&document.tool.name))
                 .collect();
-            if matches.is_empty() && !mcp_qualified {
+            if matches.is_empty() && !mcp_qualified && scoped_tool.is_none() {
                 let suffix = format!("__{wanted}");
                 matches = documents
                     .iter()
@@ -4750,7 +4829,7 @@ mod tests {
                     [() => tools.mcp.DocsV2.search, "Ambiguous namespace"],
                     [() => tools.MCP__DOCSV2.search, "Ambiguous namespace"],
                     [() => docs(), "is a namespace"],
-                    [() => docs.Unknown, 'await api("mcp__docs__Unknown")'],
+                    [() => docs.Unknown, 'await api("mcp__docs.Unknown")'],
                 ]) {
                     let error;
                     try { read(); } catch (e) { error = e; }
@@ -4919,6 +4998,136 @@ mod tests {
                 && reply.outcome.tool_content().contains("correct destination"),
             "{:?}",
             reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_mcp_members_and_api_keep_the_selected_server() {
+        const REGISTERED: &[(&str, &str)] = &[
+            ("mcp__docs__v2__lookup", "mcp__docs"),
+            ("mcp__docs_v2__status", "mcp__docs_v2"),
+            ("mcp__docs_v2__nested__read", "mcp__docs_v2"),
+            ("mcp__docs_v2__failed", "mcp__docs_v2"),
+            ("mcp__Docs_V2__failed", "mcp__Docs_V2"),
+            ("mcp__docsv2__inspect", "mcp__docsv2"),
+            ("mcp__guides__v2__lookup", "mcp__guides"),
+            ("mcp___lab__info", "mcp___lab"),
+            ("mcp__notes__v2__lookup", "mcp__notes"),
+            ("mcp__notes__v2__status", "mcp__notes__v2"),
+        ];
+
+        struct Catalog(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalog {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, _)| ToolSpec {
+                        name: name.into(),
+                        description: String::new(),
+                        parameters: json!({"type": "object"}),
+                    })
+                    .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, owner)| (name.into(), owner.into()))
+                    .collect()
+            }
+
+            async fn call(&self, name: &str, _: Value) -> Outcome {
+                self.0.lock().unwrap().push(name.into());
+                if name == "mcp__docs_v2__failed" {
+                    return Outcome::Failed("selected server failed".into());
+                }
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        let host = Arc::new(Catalog(Mutex::new(Vec::new())));
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                for (const [call, message] of [
+                    [() => tools.mcp.docs_v2.Lookup(), "tools.mcp__docs_v2.Lookup does not exist"],
+                    [() => tools.mcp.docs_v2__Lookup(), "tools.mcp__docs_v2.Lookup does not exist"],
+                    [() => tools.MCP["docs_v2__Look-Up"](), "does not exist"],
+                    [() => tools.mcp__docs_v2__Lookup(), "does not exist"],
+                    [() => tools.mcp.guides_v2__Lookup(), "does not exist"],
+                    [() => tools.mcp.DOCSV2__Lookup(), "Ambiguous namespace"],
+                    [() => tools.mcp.Lab__Info(), "Ambiguous namespace"],
+                ]) {
+                    let error;
+                    try { await call(); } catch (caught) { error = caught; }
+                    if (!(error instanceof TypeError) || !error.message.includes(message)) {
+                        throw Error("unexpected route: " + call + " returned " + error);
+                    }
+                }
+                let error;
+                try { await tools.mcp.docs_v2__Failed(); } catch (caught) { error = caught; }
+                if (!error?.message.includes("selected server failed")) throw Error(String(error));
+                if (await tools.mcp__docs__v2__lookup() !== "mcp__docs__v2__lookup" ||
+                    await tools.mcp.Docs_V2__Failed() !== "mcp__Docs_V2__failed" ||
+                    await tools.mcp.docsv2__Inspect() !== "mcp__docsv2__inspect" ||
+                    await tools.mcp.docs_v2__Nested.Read() !== "mcp__docs_v2__nested__read") {
+                    throw Error("wrong MCP route");
+                }
+
+                for (const selector of [
+                    "mcp.docs_v2__Lookup", "mcp__docs_v2.Lookup", "MCP/docs_v2/LOOKUP",
+                    "mcp.guides_v2__Lookup", "mcp.DOCSV2.Lookup",
+                    "mcp__docs__v2.Lookup", "docs__v2.Lookup", "mcp.Lab.Info",
+                    "mcp__notes__v2.Lookup",
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.startsWith("// no namespace or tool named")) throw Error(answer);
+                }
+                for (const [selector, expected] of [
+                    ["mcp.docs_v2.Failed", "mcp__docs_v2__failed"],
+                    ["docs_v2.Failed", "mcp__docs_v2__failed"],
+                    ["MCP/Docs_V2/FAILED", "mcp__Docs_V2__failed"],
+                    ["mcp.docs_v2__Sta-tus", "mcp__docs_v2__status"],
+                    ["mcp.docs_v2__Nested.Read", "mcp__docs_v2__nested__read"],
+                    ["mcp__docs__v2__lookup", "mcp__docs__v2__lookup"],
+                    ["mcp___lab__info", "mcp___lab__info"],
+                    ["mcp__notes__v2__lookup", "mcp__notes__v2__lookup"],
+                    ["mcp__notes__v2.Status", "mcp__notes__v2__status"],
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.includes("tools." + expected + "(") ||
+                        answer.split("tools.").length !== 2) throw Error(answer);
+                }
+                return "selected server preserved";
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            host.clone(),
+        )
+        .await;
+        let output = reply.outcome.tool_content();
+        assert!(!reply.outcome.is_error(), "{output}");
+        assert!(output.contains("selected server preserved"), "{output}");
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            [
+                "mcp__docs_v2__failed",
+                "mcp__docs__v2__lookup",
+                "mcp__Docs_V2__failed",
+                "mcp__docsv2__inspect",
+                "mcp__docs_v2__nested__read",
+            ]
         );
     }
 

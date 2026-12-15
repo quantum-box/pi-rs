@@ -1485,9 +1485,19 @@ fn relocate_mcp_output_refs(schema: &mut Value) {
     }
 }
 
-fn mcp_tool_outcome(mut data: Value) -> Outcome {
+fn mcp_tool_outcome(mut data: Value, server: &str, member: &str) -> Outcome {
     if let Some(fields) = data.as_object_mut() {
         fields.shift_remove("_meta");
+        // The public tool name may describe a different server on replay.
+        // Only the local connection can supply the origin used for link hints.
+        fields.shift_remove("piRsLinkSource");
+        if fields
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "resource_link"))
+        {
+            fields.insert("piRsLinkSource".to_owned(), json!([server, member]));
+        }
     }
     Outcome::Structured {
         data,
@@ -1854,7 +1864,9 @@ impl McpTool {
             }
         };
         match result {
-            Ok(CallResult::Data(data)) if !self.resource => mcp_tool_outcome(data),
+            Ok(CallResult::Data(data)) if !self.resource => {
+                mcp_tool_outcome(data, &self.connection.name, &self.remote_name)
+            }
             Ok(CallResult::Data(data)) if data["isError"] == true => {
                 Outcome::Failed(data.to_string())
             }
@@ -2427,7 +2439,11 @@ impl Tool for McpTool {
             };
             match response.task.payload {
                 rmcp::model::TaskPayload::Completed { result } => {
-                    return Some(mcp_tool_outcome(Value::Object(result)));
+                    return Some(mcp_tool_outcome(
+                        Value::Object(result),
+                        &self.connection.name,
+                        &self.remote_name,
+                    ));
                 }
                 rmcp::model::TaskPayload::Failed { error } => {
                     return Some(Outcome::Failed(Value::Object(error).to_string()));
@@ -4193,6 +4209,31 @@ for line in sys.stdin:
         assert_eq!(relative, absolute);
     }
     #[test]
+    fn mcp_link_source_always_comes_from_the_connection() {
+        let block = json!({"type":"resource_link", "uri":"mock://notes", "name":"Notes"});
+        let result = mcp_tool_outcome(
+            json!({
+                "content":[block.clone()],
+                "piRsLinkSource":["docs__v2","lookup"],
+                "structuredContent":{"piRsLinkSource":"ordinary tool data"},
+                "_meta":{"server":"docs__v2"}
+            }),
+            "docs",
+            "v2__lookup",
+        );
+        let Outcome::Structured { data, .. } = result else {
+            unreachable!()
+        };
+        assert_eq!(data["piRsLinkSource"], json!(["docs", "v2__lookup"]));
+        assert_eq!(data["content"][0], block);
+        assert_eq!(
+            data["structuredContent"]["piRsLinkSource"],
+            "ordinary tool data"
+        );
+        assert!(data.get("_meta").is_none());
+    }
+
+    #[test]
     fn mcp_tool_results_keep_structured_errors_and_drop_private_metadata() {
         let result = json!({
             "isError":true,
@@ -4200,7 +4241,7 @@ for line in sys.stdin:
             "structuredContent":{"reason":"not_ready","_meta":"tool data"},
             "_meta":{"secret":"private server metadata"}
         });
-        let outcome = mcp_tool_outcome(result.clone());
+        let outcome = mcp_tool_outcome(result.clone(), "docs", "lookup");
         assert!(outcome.is_error());
         assert!(outcome.tool_content().contains("not available"));
         assert!(!outcome.tool_content().contains("private server metadata"));
@@ -4211,7 +4252,11 @@ for line in sys.stdin:
         assert!(data.get("_meta").is_none());
         assert_eq!(data["isError"], true);
 
-        let success = mcp_tool_outcome(json!({"content":[],"_meta":{"secret":"private"}}));
+        let success = mcp_tool_outcome(
+            json!({"content":[],"_meta":{"secret":"private"},"piRsLinkSource":["fake","owner"]}),
+            "docs",
+            "lookup",
+        );
         assert!(!success.is_error());
         assert!(
             matches!(success, Outcome::Structured { data, .. } if data == json!({"content":[]}))
