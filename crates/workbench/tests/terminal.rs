@@ -3268,6 +3268,10 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     use serde_json::{Value, json};
     use std::net::{TcpListener, TcpStream};
 
+    const COMPLETED_DOWNLOAD: &str = "org/public-model:Q4_K_M";
+    const POLL_STOP: &str = "org/stop-poll";
+    const SSE_STOP: &str = "org/stop-sse";
+
     fn next(
         listener: &TcpListener,
         pending: &mut Vec<TcpStream>,
@@ -3310,7 +3314,11 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     }
 
     fn catalog(socket: TcpStream, target: Option<(&str, &str)>) {
-        let mut rows = vec![json!({"id":"other-live","status":{"value":"loaded"}})];
+        catalog_with_live_model(socket, target, "other-live");
+    }
+
+    fn catalog_with_live_model(socket: TcpStream, target: Option<(&str, &str)>, live_model: &str) {
+        let mut rows = vec![json!({"id":live_model,"status":{"value":"loaded"}})];
         if let Some((model, status)) = target {
             rows.push(json!({"id":model,"status":{"value":status}}));
         }
@@ -3364,12 +3372,13 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
             r#"[{"id":"org/public-model"},{"id":"org/private-model","private":true},{"id":"bad/../repo"}]"#,
         );
 
-        for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
+        for model in [COMPLETED_DOWNLOAD, POLL_STOP, SSE_STOP] {
+            let complete = model == COMPLETED_DOWNLOAD;
             let (socket, route, body) = next(&listener, &mut pending);
             assert_eq!((route.as_str(), body), (get, None));
             catalog(
                 socket,
-                (!complete).then_some(("org/public-model:Q4_K_M", "unloaded")),
+                (!complete).then_some((COMPLETED_DOWNLOAD, "unloaded")),
             );
             let mut watcher = next(&listener, &mut pending);
             let mut mutation = next(&listener, &mut pending);
@@ -3424,32 +3433,50 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
                     }
                     path if path == stop && !complete => {
                         assert_eq!(body, Some(json!({"model":model})));
-                        write!(
-                            stream,
-                            "data: {}\n\n",
-                            json!({"event":"download_failed","model":model,"data":{"stopped":true}})
-                        )
-                        .unwrap();
+                        let sse_first = model == SSE_STOP;
+                        let (status, refreshed_row) = if sse_first {
+                            write!(
+                                stream,
+                                "data: {}\n\n",
+                                json!({"event":"download_failed","model":model,"data":{"stopped":true}})
+                            )
+                            .unwrap();
+                            ("downloading", "sse-live")
+                        } else {
+                            // Leave the stream open without a terminal event through the refresh.
+                            ("incomplete", "poll-live")
+                        };
                         reply(socket, "application/json", "{}");
-                        for status in ["downloading", "incomplete"] {
+
+                        let (socket, route, body) = next(&listener, &mut pending);
+                        assert_eq!((route.as_str(), body), (get, None));
+                        catalog(socket, Some((model, status)));
+
+                        if sse_first {
+                            // Keep the catalog stale so only SSE can confirm the stop.
+                            // The watcher may need another poll to observe the event.
+                            while let Some(socket) =
+                                llama_request_until(&listener, &mut pending, || {
+                                    !matches!(
+                                        complete_frame.try_recv(),
+                                        Err(std::sync::mpsc::TryRecvError::Empty)
+                                    )
+                                })
+                            {
+                                let (socket, route, body) = request(socket);
+                                assert_eq!((route.as_str(), body), (get, None));
+                                catalog_with_live_model(
+                                    socket,
+                                    Some((model, status)),
+                                    refreshed_row,
+                                );
+                            }
+                        } else {
+                            // The incomplete poll settles the stop. The next read is
+                            // the catalog refresh, with a row absent from the poll.
                             let (socket, route, body) = next(&listener, &mut pending);
                             assert_eq!((route.as_str(), body), (get, None));
-                            catalog(socket, Some((model, status)));
-                        }
-                        // A poll can observe "incomplete" before the stopped SSE
-                        // event is delivered. In that order the UI still needs a
-                        // final catalog read after the two mandatory requests.
-                        while let Some(socket) =
-                            llama_request_until(&listener, &mut pending, || {
-                                !matches!(
-                                    complete_frame.try_recv(),
-                                    Err(std::sync::mpsc::TryRecvError::Empty)
-                                )
-                            })
-                        {
-                            let (socket, route, body) = request(socket);
-                            assert_eq!((route.as_str(), body), (get, None));
-                            catalog(socket, Some((model, "incomplete")));
+                            catalog_with_live_model(socket, Some((model, status)), refreshed_row);
                         }
                         break;
                     }
@@ -3526,34 +3553,36 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
         frame.contains("Downloaded org/public-model:Q4_K_M") && frame.contains("other-live")
     });
 
-    master.write_all(b"Download GGUF by repository\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Hugging Face GGUF repository")
-    });
-    master.write_all(b"org/stop-model\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Download GGUF? · org/stop-model")
-    });
-    master.write_all(b"\x1b[B\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
-    master.write_all(b"\x1b[27u").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Stop download? · org/stop-model")
-    });
-    master.write_all(b"\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Downloading org/stop-model")
-    });
-    master.write_all(b"\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Stop download? · org/stop-model")
-    });
-    master.write_all(b"\x1b[B\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Paused download of org/stop-model")
-            && frame.contains("incomplete")
-            && frame.contains("other-live")
-    });
+    for (model, refreshed_row) in [(POLL_STOP, "poll-live"), (SSE_STOP, "sse-live")] {
+        master.write_all(b"Download GGUF by repository\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Hugging Face GGUF repository")
+        });
+        write!(master, "{model}\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Download GGUF? · {model}"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+        master.write_all(b"\x1b[27u").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Stop download? · {model}"))
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Downloading {model}"))
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Stop download? · {model}"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Paused download of {model}"))
+                && frame.contains(refreshed_row)
+                && (model == SSE_STOP || frame.contains("incomplete"))
+        });
+    }
     rendered.send(()).unwrap();
     server.join().unwrap();
 }
