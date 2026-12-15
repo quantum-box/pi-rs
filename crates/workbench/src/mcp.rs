@@ -2612,8 +2612,7 @@ impl McpToolNameOwners {
         let mut used = None;
         for (index, tool) in server.tools.iter().enumerate() {
             let owner = McpToolOwner::new(&server.server_name, tool);
-            let name = if let Some(previous) =
-                self.names.get(&owner).filter(|name| !occupied(name))
+            let name = if let Some(previous) = self.names.get(&owner).filter(|name| !occupied(name))
             {
                 if previous == &tool.spec.name {
                     continue;
