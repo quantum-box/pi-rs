@@ -37,6 +37,11 @@ class OAuth(http.server.BaseHTTPRequestHandler):
     token_requests = 0
     bearer_requests = 0
     disconnected = False
+    fail_next_listing = False
+    failed_session_started = threading.Event()
+    deleting = threading.Event()
+    release_delete = threading.Event()
+    deleted = threading.Event()
 
     @property
     def base(self):
@@ -67,6 +72,15 @@ class OAuth(http.server.BaseHTTPRequestHandler):
         else:
             self.reply(405)
 
+    def do_DELETE(self):
+        assert self.path == "/mcp"
+        assert self.headers.get("Mcp-Session-Id") == "fixture-failed-sign-in"
+        assert self.headers.get("Authorization") == "Bearer fixture-access"
+        self.deleting.set()
+        assert self.release_delete.wait(4), "session cleanup response was never released"
+        self.deleted.set()
+        self.reply(204)
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path == "/token":
@@ -91,18 +105,33 @@ class OAuth(http.server.BaseHTTPRequestHandler):
             return
         type(self).bearer_requests += 1
         req = json.loads(body)
+        headers = None
         if req["method"] == "initialize":
+            if self.fail_next_listing and not self.deleted.is_set():
+                if self.failed_session_started.is_set():
+                    self.reply(409, {"error": "previous session still active"})
+                    return
+                self.failed_session_started.set()
+                headers = {"Mcp-Session-Id": "fixture-failed-sign-in"}
             result = {
                 "protocolVersion": req["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fixture", "version": "1"},
             }
         elif req["method"] == "tools/list":
+            if self.fail_next_listing and not self.deleted.is_set():
+                assert self.headers.get("Mcp-Session-Id") == "fixture-failed-sign-in"
+                self.reply(200, {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {"code": -32000, "message": "fixture tool listing failure"},
+                })
+                return
             result = {"tools":[{"name":"managed","inputSchema":{"type":"object"}}]}
         else:
             self.reply(202)
             return
-        self.reply(200, {"jsonrpc":"2.0","id":req["id"],"result":result})
+        self.reply(200, {"jsonrpc":"2.0","id":req["id"],"result":result}, headers)
 
     def log_message(self, format, *args):
         pass
@@ -157,12 +186,12 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 125, 0, 0))
     endpoint = f"http://127.0.0.1:{chat.server_port}/v1/chat/completions"
     process = subprocess.Popen([
-        sys.argv[1], "--endpoint", endpoint, "--model", "fixture",
+        sys.argv[1], "--provider", "ollama", "--endpoint", endpoint, "--model", "fixture",
         "--offline", "--no-trust", "--tui-mode", "fullscreen",
     ],
         cwd=root,
         env={
-            **os.environ,
+            "HOME": str(home),
             "PI_RS_HOME": str(home),
             "TERM": "xterm-256color",
             "PATH": str(browser) + os.pathsep + os.environ.get("PATH", ""),
@@ -177,9 +206,9 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
     )
     os.close(slave)
 
-    def expect(*patterns):
+    def expect(*patterns, timeout=12, absent=False):
         data = b""
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if select.select([master], [], [], .15)[0]:
                 try:
@@ -188,8 +217,10 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
                     break
             text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data).decode(errors="replace")
             if all(pattern in text for pattern in patterns):
+                assert not absent, (patterns, text)
                 return
-        raise AssertionError((patterns, data[-4500:].decode(errors="replace")))
+        if not absent:
+            raise AssertionError((patterns, data[-4500:].decode(errors="replace")))
     def send(keys):
         os.write(master, keys)
     def expect_server_list():
@@ -243,18 +274,27 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         authorization = urllib.parse.urlsplit(capture.read_text())
         parameters = urllib.parse.parse_qs(authorization.query)
         callback = parameters["redirect_uri"][0]
+        OAuth.fail_next_listing = True
         for state in ["fixture-wrong-state", parameters["state"][0]]:
             redirect = callback + "?" + urllib.parse.urlencode({"state": state, "code": "fixture-code"})
             send(redirect.encode() + b"\r")
             if state == "fixture-wrong-state":
                 expect("Invalid redirect URL")
                 assert OAuth.token_requests == 1
-        expect("Signed in", "Tools · 1")
+        assert OAuth.deleting.wait(8), "post-sign-in tool listing failure did not start cleanup"
+        assert OAuth.token_requests == 2
+        expect("Status · failed", timeout=0.5, absent=True)
+        assert not OAuth.deleted.is_set()
+        OAuth.release_delete.set()
+        expect("Status · failed", "Tools · 0")
+        send(b"r")
+        expect("Status · connected", "Tools · 1")
         assert OAuth.token_requests == 2
         OAuth.disconnected = True
         send(b"r")
         expect("Status · failed", "Tools · 0")
     finally:
+        OAuth.release_delete.set()
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:

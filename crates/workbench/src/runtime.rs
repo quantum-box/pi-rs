@@ -801,15 +801,17 @@ impl Runtime {
             index
         });
         let mut servers = catalog.servers();
-        check_config()?;
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
-            result = mcp_config::connect(args, name, config) => result,
-        };
+            ready = catalog.wait_for_close(name) => ready?,
+        }
+        check_config()?;
+        let result = mcp_config::connect(args, name, config, cancel).await;
         let mut tool_name_owners = catalog.tool_name_owners();
         let replacement = match result {
             Ok(server) => assign_mcp_tool_names(&self.registry, &tool_name_owners, Arc::new(server)),
+            Err(pi_rs::Error::Cancelled) => return Err(pi_rs::Error::Cancelled),
             Err(error) => {
                 check_config()?;
                 let failure = FailedMcpStartup::new(name, config, &error, None, true);
@@ -901,12 +903,8 @@ impl Runtime {
             // earlier handshake discovered one, including after sign-out.
             let mut probe = config.clone();
             probe.oauth = None;
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(pi_rs::Error::Cancelled),
-                result = mcp_config::connect(args, name, &probe) => result,
-            };
-            match result {
+            match mcp_config::connect(args, name, &probe, cancel).await {
+                Err(pi_rs::Error::Cancelled) => return Err(pi_rs::Error::Cancelled),
                 Err(pi_rs::Error::AuthorizationRequired { challenge, .. }) => {
                     pending.challenge = challenge;
                 }
@@ -2577,7 +2575,8 @@ fn compose_startup_extensions(
     extensions.extend(
         configured
             .iter()
-            .map(|server| -> Arc<dyn Extension> { server.clone() }),
+            .cloned()
+            .map(|server| -> Arc<dyn Extension> { server }),
     );
     let registry = Registry::compose_with_mcp_declarations(extensions, disabled, mcp_enabled)?;
     Ok((registry, names))

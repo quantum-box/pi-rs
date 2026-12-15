@@ -1977,7 +1977,9 @@ retain precedence. Extension-registered servers retain their extension scope
 and their extension controls their enabled state and exposure. The manager offers Sign in for a server requiring OAuth
 and Sign out for a live OAuth connection. Sign-in opens the browser, checks
 the applied configuration before saving credentials, and reconnects the
-server. Sign-in can validate a read-only trusted project without creating
+server. If HTTP tool discovery fails after sign-in, the manager waits for
+session cleanup before reporting the failure.
+Sign-in can validate a read-only trusted project without creating
 a project lock file there. Sign-out cancels pending tool discovery, removes the
 server's live tools, and closes its connection before clearing its stored OAuth
 credentials. A credential-store error leaves the server disconnected.
