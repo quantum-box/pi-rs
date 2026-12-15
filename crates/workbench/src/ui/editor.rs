@@ -228,6 +228,7 @@ const UNDO_LIMIT: usize = 1_000;
 
 #[derive(Clone)]
 struct Snapshot {
+    session_bound: bool,
     text: String,
     cursor: usize,
     collapsed: Vec<CollapsedPaste>,
@@ -249,6 +250,9 @@ fn shift_source_range(source: &mut Range<usize>, edit: &Range<usize>, delta: isi
 
 #[derive(Default)]
 pub struct Editor {
+    /// This text was withdrawn from the current session. Undo must restore
+    /// its origin along with the text so it cannot follow a fork.
+    pub(crate) session_bound: bool,
     pub text: String,
     pub cursor: usize,
     undo: VecDeque<Snapshot>,
@@ -276,6 +280,7 @@ impl Editor {
             self.undo.pop_front();
         }
         self.undo.push_back(Snapshot {
+            session_bound: self.session_bound,
             text: self.text.clone(),
             cursor: self.cursor,
             collapsed: self.collapsed.clone(),
@@ -313,6 +318,7 @@ impl Editor {
 
     pub fn replace(&mut self, text: String) {
         self.remember();
+        self.session_bound = false;
         self.text = text;
         self.cursor = self.text.len();
         self.collapsed.clear();
@@ -336,6 +342,7 @@ impl Editor {
             .retain(|_, source| shift_source_range(source, &range, delta));
         self.text.replace_range(range, replacement);
         if self.text.is_empty() {
+            self.session_bound = false;
             self.tracked_ranges.clear();
         }
     }
@@ -722,6 +729,7 @@ impl Editor {
         self.collapsed.clear();
         self.tracked_ranges.clear();
         self.paste_count = 0;
+        self.session_bound = false;
         std::mem::take(&mut self.text)
     }
     /// Returns false at the first/last logical line so the caller can browse history.
@@ -957,6 +965,7 @@ impl Editor {
             }
             "tui.editor.undo" => {
                 if let Some(snapshot) = self.undo.pop_back() {
+                    self.session_bound = snapshot.session_bound;
                     self.text = snapshot.text;
                     self.cursor = snapshot.cursor;
                     self.collapsed = snapshot.collapsed;

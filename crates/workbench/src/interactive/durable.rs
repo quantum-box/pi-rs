@@ -341,7 +341,7 @@ struct Conversation {
     withdrawal_recovery_request: Option<WithdrawalRecoveryRequest>,
     restored_withdrawal: Option<WithdrawalAcknowledgement>,
     withdrawal_ack_pending: bool,
-    withdrawal_in_draft: bool,
+    withdrawal_images: bool,
     recovery: Option<Recovery>,
     recovered_operations: HashSet<Uuid>,
     recovered_submissions: HashSet<Uuid>,
@@ -845,9 +845,12 @@ impl Conversation {
                                 "The restored draft would exceed the 4 MiB RPC limit. Use /recover-withdrawn to recover the saved inputs after sending the current draft.",
                             );
                         } else {
+                            let bound_text = !draft.input.content.is_empty();
+                            let bound_images = !draft.images.is_empty();
                             restore_draft(view, draft);
                             if let Some(acknowledgement) = acknowledgement {
-                                self.withdrawal_in_draft = true;
+                                view.editor.session_bound |= bound_text;
+                                self.withdrawal_images |= bound_images;
                                 self.restored_withdrawal = Some(WithdrawalAcknowledgement {
                                     draft: acknowledgement,
                                     submission: None,
@@ -1044,7 +1047,7 @@ impl Conversation {
         }
         send(&encoded)?;
         let draft = view.draft_message(text);
-        self.withdrawal_in_draft = false;
+        self.withdrawal_images = false;
         view.editor.take();
         view.history_index = None;
         self.submissions.insert(id, draft);
@@ -1303,8 +1306,10 @@ impl Conversation {
             }
             (draft, None)
         };
+        let bound_text = !draft.input.content.is_empty();
+        self.withdrawal_images |= !draft.images.is_empty();
         restore_draft(view, draft);
-        self.withdrawal_in_draft = true;
+        view.editor.session_bound |= bound_text;
         self.restored_withdrawal = Some(WithdrawalAcknowledgement {
             draft: identity,
             submission,
@@ -1327,7 +1332,8 @@ impl Conversation {
         self.deferred_restorations = DeferredRestorations::default();
         // A withdrawn input belongs to its source conversation. Once sent or
         // cleared, a later ordinary draft can follow the user into the fork.
-        if std::mem::take(&mut self.withdrawal_in_draft) {
+        let bound_images = std::mem::take(&mut self.withdrawal_images);
+        if view.editor.session_bound || (bound_images && !view.draft_images.is_empty()) {
             view.editor = Editor::default();
             view.draft_images.clear();
         } else if self.restored_withdrawal.is_some() {
@@ -2108,7 +2114,7 @@ impl Conversation {
         }
         send(&encoded)?;
         let input = view.draft_message(text);
-        self.withdrawal_in_draft = false;
+        self.withdrawal_images = false;
         view.editor.take();
         view.history_index = None;
         view.draft_images.clear();
@@ -2825,6 +2831,7 @@ fn show_oversized_draft_edit_hint(view: &mut View) {
 
 fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
     if !input.input.content.is_empty() {
+        let bound_text = view.editor.session_bound;
         let existing = view.editor.take();
         let content = [input.input.content, existing]
             .into_iter()
@@ -2832,6 +2839,7 @@ fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
             .collect::<Vec<_>>()
             .join("\n\n");
         view.editor.replace(content);
+        view.editor.session_bound = bound_text;
     }
     input.images.append(&mut view.draft_images);
     view.draft_images = input.images;
@@ -3153,13 +3161,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     if view.draft_editor_action(action, key)
                         || view.editor_vertical_action(action)
                     {
+                        conversation.withdrawal_images &= !view.draft_images.is_empty();
                         continue;
                     }
                     match action {
                         "app.exit" => return Ok(()),
                         "app.message.copy" => conversation.request_copy(&mut worker, true)?,
                         "app.clear" => {
-                            conversation.withdrawal_in_draft = false;
+                            conversation.withdrawal_images = false;
                             view.editor.take();
                             view.draft_images.clear();
                         }
@@ -4917,11 +4926,39 @@ for line in sys.stdin:
         assert_eq!(sent["message"], "");
         assert_eq!(sent["images"], json!([legacy["images"][0]]));
         assert!(view.draft_images.is_empty());
-        assert!(!c.withdrawal_in_draft);
+        assert!(!c.withdrawal_images);
         view.editor.replace("later draft".into());
         c.finish_draft_fork(&mut view);
         assert_eq!(view.editor.text, "later draft");
         view.editor.action("tui.editor.undo");
+        assert_eq!(view.editor.text, "later draft");
+    }
+
+    #[test]
+    fn fork_distinguishes_undone_withdrawals_from_later_drafts() {
+        let mut c = Conversation::default();
+        let mut view = View::default();
+        view.editor.replace("withdrawn".into());
+        view.editor.session_bound = true;
+        view.editor.take();
+        assert!(!view.editor.session_bound);
+        view.editor.action("tui.editor.undo");
+        assert_eq!(view.editor.text, "withdrawn");
+        c.finish_draft_fork(&mut view);
+        assert!(view.editor.text.is_empty());
+        view.editor.action("tui.editor.undo");
+        assert!(view.editor.text.is_empty());
+
+        c.withdrawal_images = true;
+        view.draft_images.push(pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "YWJj".into(),
+        });
+        let key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(view.draft_editor_action("tui.editor.deleteCharBackward", key));
+        assert!(view.draft_images.is_empty());
+        view.editor.insert("later draft");
+        c.finish_draft_fork(&mut view);
         assert_eq!(view.editor.text, "later draft");
     }
 
@@ -6422,10 +6459,10 @@ for line in sys.stdin:
         assert_eq!(view.editor.text, "original draft");
         assert_eq!(view.draft_images[0].data, "aW1hZ2U=");
         view.editor.replace("existing draft".into());
-        conversation.withdrawal_in_draft = true;
+        view.editor.session_bound = true;
         conversation.withdrawal_ack_pending = true;
         conversation.event(&mut view, &mut args, response);
-        assert!(conversation.withdrawal_in_draft);
+        assert!(view.editor.session_bound);
         assert!(conversation.withdrawal_ack_pending);
         assert_eq!(view.editor.text, "existing draft");
         assert_eq!(view.draft_images.len(), 1);
