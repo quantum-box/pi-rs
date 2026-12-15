@@ -2564,6 +2564,12 @@ pub struct McpToolNames {
 }
 
 impl McpToolNames {
+    /// Match recorded names with the same normalization used at registration.
+    #[doc(hidden)]
+    pub fn server_prefix(server: &str) -> String {
+        normalize(server)
+    }
+
     /// Reserve literal short names across the whole unpublished startup catalog.
     /// When two tools have the same literal name, the first server keeps it.
     #[doc(hidden)]
