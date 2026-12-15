@@ -1054,7 +1054,7 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
                 let input = request["input"].to_string();
                 assert!(input.contains("File read."));
                 assert!(input.contains("Focus on results"));
-                assert!(!input.contains("Read the fixture"));
+                assert!(input.contains("User: Read the fixture"));
                 assert!(!input.contains("durable-file-content"));
                 assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
                 vec![
