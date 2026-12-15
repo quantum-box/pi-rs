@@ -8577,6 +8577,8 @@ introduce a token such as `mode=@file`. Pi-rs also supports literal equals
 signs after an explicit file trigger, as in `mode=@cfg=value/child`, within
 the same token. Directory completions continue inside double quotes.
 Quoted Unix paths escape literal double quotes and backslashes.
+Relative path completion resolves parent segments lexically before listing the
+directory, including when a canceled component is missing.
 A directory symlink keeps its link name and gains a trailing slash, so
 completion continues through it. File symlinks and links whose target cannot
 be resolved use file completion. A file adds a separating space. A path such as
@@ -10052,12 +10054,12 @@ the remaining skills continue loading. The check uses the supplied filename
 before following symlinks, matching Pi.
 Missing explicit skill paths also warn and leave other resources available.
 Unmatched explicit glob patterns remain errors as a native extension.
-Literal lookup resolves parent segments lexically. A parent segment can erase
-a component with glob metacharacters outside the working-directory prefix only
-if that component names an existing directory at its resolved location.
-An unresolved component keeps its parent segments in the native glob pattern.
-Glob expansion treats the working-directory prefix and existing leading
-directories as literal and expands the remaining pattern.
+An explicit CLI skill path that exists after lexical resolution takes precedence
+over glob expansion, even if a canceled component with glob metacharacters
+is missing. When literal lookup misses, a canceled pattern component that
+does not resolve to a directory keeps its parent segments in the native glob
+pattern. Glob expansion treats the working-directory prefix and existing
+leading directories as literal and expands the remaining pattern.
 
 ### Google Generative AI constrained tools
 

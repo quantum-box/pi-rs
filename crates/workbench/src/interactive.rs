@@ -6,7 +6,7 @@ mod radius_intro;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{TranscriptMarkdownContext, TranscriptMarkdownKind};
@@ -43,6 +43,7 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use pi_rs::{Error, Result, Session};
+use pi_rs_workbench::package_filter::normalize_filter_path;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
@@ -13775,11 +13776,28 @@ fn builtin_candidates(
             .unwrap_or("");
         let literal_at_query = (at_file && !name.starts_with('@')).then(|| name.to_lowercase());
         let ends_in_separator = file_word.ends_with(std::path::is_separator);
-        let directory = if ends_in_separator {
-            args.workspace.join(path)
+        let parent = if ends_in_separator { path } else { parent };
+        let relative_parents = !matches!(
+            parent.components().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        ) && parent.components().any(|part| part == Component::ParentDir);
+        let directory = args.workspace.join(parent);
+        let directory = if relative_parents {
+            normalize_filter_path(&directory)
         } else {
-            args.workspace.join(parent)
+            directory
         };
+        // Pi preserves the typed directory after a trailing slash. For a
+        // partial filename it joins the parent and name lexically.
+        let display_parent = (relative_parents && !ends_in_separator).then(|| {
+            let normalized = normalize_filter_path(parent);
+            if parent.starts_with(".") {
+                Path::new(".").join(normalized)
+            } else {
+                normalized
+            }
+        });
+        let parent = display_parent.as_deref().unwrap_or(parent);
         std::fs::read_dir(directory)
             .into_iter()
             .flatten()
@@ -13796,12 +13814,14 @@ fn builtin_candidates(
                 if !matches {
                     return None;
                 }
-                let parent = if ends_in_separator { path } else { parent };
                 let file_type = entry.file_type().ok()?;
                 let directory =
                     file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir());
                 let suffix = if directory { "/" } else { "" };
-                let display_path = parent.join(&file_name).display().to_string();
+                let mut display_path = parent.join(&file_name).display().to_string();
+                if display_parent.is_some() && !at_file && !quoted && display_path.starts_with('!') {
+                    display_path.insert_str(0, "./");
+                }
                 #[cfg(windows)]
                 let display_path = display_path.replace('\\', "/");
                 let path = format!("{display_path}{suffix}");
@@ -18433,6 +18453,56 @@ exit {exit}
         assert!(view.clear_extension_chrome());
         view.editor.replace("#".into());
         assert!(!complete_extension_input(&args, &mut view, false));
+    }
+
+    #[test]
+    fn relative_tab_completion_resolves_missing_parent_segments() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("report.txt"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = root.to_owned();
+        let mut view = View::default();
+
+        for (prefix, completed) in [
+            ("missing/../rep", "report.txt"),
+            ("./missing/../rep", "./report.txt"),
+            ("missing/../", "missing/../report.txt"),
+        ] {
+            view.editor.replace(prefix.into());
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, completed, "{prefix}");
+        }
+
+        std::fs::write(root.join("!report.txt"), "").unwrap();
+        view.editor.replace("missing/../!rep".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "./!report.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_tab_completion_resolves_parents_before_following_symlinks() {
+        use super::*;
+        use clap::Parser;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("target/nested")).unwrap();
+        std::fs::write(root.join("target/report-other.txt"), "").unwrap();
+        std::fs::write(root.join("report.txt"), "").unwrap();
+        symlink("target/nested", root.join("link")).unwrap();
+
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = root.to_owned();
+        let mut view = View::default();
+        view.editor.replace("link/../rep".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "report.txt");
     }
 
     #[test]

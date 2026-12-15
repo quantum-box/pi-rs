@@ -590,9 +590,9 @@ pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(Pa
     if text.starts_with("file://") || !has_pattern(text) || !path_has_pattern(&workspace, &path) {
         return Ok((literal, false));
     }
-    // A resolved directory is a package source even when a removed component
-    // looked like a glob in the original spelling.
-    if kind == Kind::Extension && literal.is_dir() {
+    // Existing skill paths and extension package directories take precedence
+    // over native glob expansion after lexical resolution.
+    if (kind == Kind::Skill && literal.exists()) || (kind == Kind::Extension && literal.is_dir()) {
         return Ok((literal, false));
     }
     let trimmed = text.trim_end_matches(super::resources::is_prompt_space);
@@ -1236,6 +1236,10 @@ mod glob_tests {
         for input in [
             "missing/../literal[1]/../demo/SKILL.md",
             "literal[1]/missing/../../demo/SKILL.md",
+            "missing/../absent[1]/../demo/SKILL.md",
+            "no-match-*/../demo/SKILL.md",
+            "no-match-*/../.",
+            "missing/../literal[1]/../no-match-*/../demo/SKILL.md",
             "demo*/SKILL.md",
             "literal[1]/../demo*/SKILL.md",
             "missing/../literal[1]/../demo*/SKILL.md",
@@ -1255,11 +1259,9 @@ mod glob_tests {
         }
 
         for input in [
-            "missing/../absent[1]/../demo/SKILL.md",
-            "no-match-*/../demo/SKILL.md",
-            "no-match-*/../.",
+            "missing/../absent[1]/../unavailable/SKILL.md",
+            "no-match-*/../unavailable/SKILL.md",
             "absent[1]/../demo*/SKILL.md",
-            "missing/../literal[1]/../no-match-*/../demo/SKILL.md",
             "literal[1]/../no-match-*/../demo*/SKILL.md",
         ] {
             let error = resolve(
@@ -1290,8 +1292,9 @@ mod glob_tests {
         args.workspace = workspace;
 
         for (input, expected) in [
-            ("literal[1]/demo*/SKILL.md", literal),
-            ("literal[12]/demo*/SKILL.md", alternate),
+            ("literal[1]/demo/missing[1]/../SKILL.md", &literal),
+            ("literal[1]/demo*/SKILL.md", &literal),
+            ("literal[12]/demo*/SKILL.md", &alternate),
         ] {
             let mut warnings = Vec::new();
             let paths = resolve(
@@ -1302,7 +1305,7 @@ mod glob_tests {
                 &mut warnings,
             )
             .unwrap();
-            assert_eq!(paths, [expected], "{input}");
+            assert_eq!(paths.as_slice(), std::slice::from_ref(expected), "{input}");
             assert!(warnings.is_empty(), "{input}: {warnings:?}");
         }
     }
