@@ -590,6 +590,11 @@ pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(Pa
     if text.starts_with("file://") || !has_pattern(text) || !path_has_pattern(&workspace, &path) {
         return Ok((literal, false));
     }
+    // A resolved directory is a package source even when a removed component
+    // looked like a glob in the original spelling.
+    if kind == Kind::Extension && literal.is_dir() {
+        return Ok((literal, false));
+    }
     let trimmed = text.trim_end_matches(super::resources::is_prompt_space);
     let input = InputPaths {
         literal_spelling: absolute(&workspace, trimmed),
@@ -698,18 +703,23 @@ fn expand_glob(
     base: &Path,
     path: &Path,
     kind: Kind,
-    required: bool,
+    explicit: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
-    let (root, suffix) = split_glob_path(base, path);
+    let lexical_parents = explicit && kind == Kind::Prompt;
+    let (root, suffix) = split_glob_path(base, path, lexical_parents);
     let spelling = path.to_string_lossy();
     let suffix = suffix.to_string_lossy();
     // Components can trim trailing separators and dots from the suffix.
     // Keep those bytes in the pattern by splitting the original spelling.
     let split = spelling.rfind(&*suffix).expect("suffix of the glob path");
     let (prefix, suffix) = spelling.split_at(split);
-    let escaped = globset::escape(prefix) + suffix;
-    // Use the walker's separators while retaining the original glob components and `..`.
+    let escaped = if lexical_parents && Path::new(prefix) != root.as_path() {
+        format!("{}/{}", globset::escape(&root.to_string_lossy()), suffix)
+    } else {
+        globset::escape(prefix) + suffix
+    };
+    // Use the walker's separators while retaining the original glob suffix.
     let mut pattern = String::with_capacity(escaped.len());
     for ch in escaped.chars() {
         let ch = if ch == '\\' { '/' } else { ch };
@@ -724,7 +734,7 @@ fn expand_glob(
         .map_err(|error| Error::Config(format!("invalid resource pattern {spelling:?}: {error}")))?
         .compile_matcher();
     let found = collect_matching(&root, kind, false, warnings, Some(&matcher))?;
-    if required && found.is_empty() {
+    if explicit && found.is_empty() {
         return Err(Error::Config(format!(
             "Resource pattern {spelling:?} matched no files"
         )));
@@ -732,7 +742,11 @@ fn expand_glob(
     Ok(found)
 }
 
-fn split_glob_path<'a>(base: &Path, path: &'a Path) -> (PathBuf, &'a Path) {
+fn split_glob_path<'a>(
+    base: &Path,
+    path: &'a Path,
+    lexical_parents: bool,
+) -> (PathBuf, &'a Path) {
     use std::path::Component;
 
     let mut root = PathBuf::new();
@@ -755,7 +769,16 @@ fn split_glob_path<'a>(base: &Path, path: &'a Path) -> (PathBuf, &'a Path) {
                 }
             }
         }
-        root.push(component);
+        if lexical_parents && component == Component::ParentDir {
+            // Only cancel directories reached through the literal prefix.
+            // Resolve the parent before the walker can follow a symlink.
+            if !root.is_dir() {
+                return (root, suffix);
+            }
+            root.pop();
+        } else {
+            root.push(component);
+        }
     }
 }
 
@@ -1309,6 +1332,41 @@ mod glob_tests {
         std::fs::remove_file(skill).unwrap();
         let error = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap_err();
         assert!(error.to_string().contains("matched no files"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_prompt_glob_resolves_literal_parent_before_following_symlink() {
+        use clap::Parser;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let workspace = root.join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        symlink("../other/sub", workspace.join("link[1]")).unwrap();
+        let review = workspace.join("review.md");
+        std::fs::write(&review, "workspace prompt").unwrap();
+        std::fs::write(root.join("other/review.md"), "symlink parent prompt").unwrap();
+
+        let mut args = Cli::try_parse_from(["pi", "--no-prompt-templates"]).unwrap();
+        args.workspace = workspace;
+        let mut warnings = Vec::new();
+        let paths = resolve(
+            &args,
+            Kind::Prompt,
+            &[],
+            &[ExplicitPath::Cli("link[1]/../*.md".into())],
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(paths, [review]);
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).unwrap(),
+            "workspace prompt"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

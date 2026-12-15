@@ -3676,6 +3676,21 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         );
     }
 
+    #[test]
+    fn cli_package_sources_resolve_parents_before_glob_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        std::fs::create_dir(workspace.join("pkg1")).unwrap();
+        for name in ["pkg", "pkg[1]"] {
+            let package = workspace.join(name);
+            std::fs::create_dir(&package).unwrap();
+            let source = format!("missing[1]/../{name}");
+            let selected = cli_package_source(&source, workspace).unwrap();
+            assert_eq!(Path::new(&selected), package.canonicalize().unwrap());
+        }
+        assert!(!is_package_source("missing[1]/../p*", workspace));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cli_package_sources_keep_leading_bom_in_relative_names() {

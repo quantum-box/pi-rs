@@ -3387,12 +3387,13 @@ basenames, as in Pi.
 Native executable extensions are discovered in user and trusted-project
 extension directories, and configured files or directories resolve from their
 own settings directory. Settings entries are trimmed before literal lookup.
-Native positive globs use the original spelling as a pattern. CLI resource paths
-resolve from the working directory and expand home-relative paths such as
-`~//path` from the home directory. Skills, prompt templates and themes use the
-same scoped discovery. Explicit CLI paths take precedence, followed by project
-resources and user resources. Canonical paths prevent duplicate loading through
-aliases.
+Native positive globs use the original spelling as a pattern. CLI prompt globs
+resolve `..` in their literal directory prefix before following symlinks.
+CLI resource paths resolve from the working directory and expand home-relative
+paths such as `~//path` from the home directory. Skills, prompt templates and
+themes use the same scoped discovery. Explicit CLI paths take precedence,
+followed by project resources and user resources. Canonical paths prevent
+duplicate loading through aliases.
 
 Resource exclusions and exact inclusion overrides apply to configured roots
 and discovered paths. Built-in extension overrides retain separate user and
