@@ -12267,6 +12267,118 @@ fn provider_flag_without_model_survives_workspace_refresh_and_new_session() {
     }
 }
 
+#[test]
+fn supplied_compaction_handles_imports_with_both_retention_modes() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"compaction":{"keepRecentTokens":1}}).to_string(),
+    )
+    .unwrap();
+    let source = root.path().join("pi.jsonl");
+    let journal = root.path().join("native.jsonl");
+    let entries = [
+        json!({"type":"session","version":3,"cwd":root.path()}),
+        json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"old turn"}}),
+        json!({"type":"message","id":"script","parentId":"old","message":{"role":"assistant","content":[
+            {"type":"toolCall","id":"call","name":"codemode","arguments":{}}
+        ]}}),
+        json!({"type":"message","id":"result","parentId":"script","message":{
+            "role":"toolResult","toolCallId":"call","toolName":"codemode","content":[],
+            "nestedCalls":{"complete":true,"calls":[
+                {"id":"call/1","name":"write","arguments":{"path":"written.ts"},"status":"ok"}
+            ]}
+        }}),
+        json!({"type":"message","id":"new","parentId":"result","message":{"role":"user","content":"retained turn"}}),
+    ];
+    let jsonl = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| row.to_string() + "\n")
+            .collect::<String>()
+    };
+    std::fs::write(&source, jsonl(&entries)).unwrap();
+
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi"));
+        cmd.current_dir(root.path())
+            .env("PI_RS_HOME", root.path())
+            .args([
+                "--offline",
+                "--no-mcp",
+                "--no-trust",
+                "--no-extensions",
+                "--session",
+            ])
+            .arg(&journal)
+            .stdin(Stdio::null());
+        cmd
+    };
+    let imported = command().arg("import").arg(&source).output().unwrap();
+    assert!(imported.status.success(), "{imported:?}");
+    let valid = std::fs::read_to_string(&journal).unwrap();
+    let mut entries: Vec<Value> = valid
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result = entries
+        .iter_mut()
+        .find(|row| row["event"]["entry"]["id"] == "result")
+        .unwrap();
+    let count = &mut result["piRsRecordMetadata"]["pi_rs_import_conversion_count_v1"];
+    assert_eq!(*count, json!(1));
+    *count = json!(0);
+    let corrupted = jsonl(&entries);
+
+    let summary = "  supplied summary  ";
+    for turns in [&[][..], &["--keep-turns", "1"][..]] {
+        let compact = || {
+            command()
+                .args([
+                    "--model",
+                    "anthropic/claude-opus-4-6",
+                    "--api-key",
+                    "fixture-key",
+                ])
+                .args(["compact", "--summary", summary])
+                .args(turns)
+                .output()
+                .unwrap()
+        };
+        std::fs::write(&journal, &corrupted).unwrap();
+        let rejected = compact();
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("invalid imported Pi conversion provenance"),
+            "{rejected:?}"
+        );
+        assert!(
+            !Session::open(&journal)
+                .unwrap()
+                .records()
+                .iter()
+                .any(|record| { matches!(record.event, pi_rs::Event::Compacted { .. }) })
+        );
+
+        std::fs::write(&journal, &valid).unwrap();
+        let accepted = compact();
+        assert!(accepted.status.success(), "{accepted:?}");
+        let session = Session::open(&journal).unwrap();
+        let record = session
+            .records()
+            .iter()
+            .find(|record| matches!(record.event, pi_rs::Event::Compacted { .. }))
+            .unwrap();
+        assert!(
+            matches!(&record.event, pi_rs::Event::Compacted { summary: text, .. } if text == summary)
+        );
+        assert_eq!(
+            session.record_metadata(record.id).unwrap()["details"],
+            json!({"readFiles": [], "modifiedFiles": ["written.ts"]})
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn supplied_compaction_hooks_trigger_durable_turns_in_print_mode() {
