@@ -7743,7 +7743,9 @@ controls independent of the selected chat model.
 and opens the selected repository in the same editable input. A separate
 confirmation starts the router download with `POST /models` and the exact
 model ID. The picker follows selected-model SSE events and polls catalog status.
-Catalog polls update the displayed progress when the router provides it.
+Catalog polls read the selected model's `status.progress`, including after an
+SSE disconnect. Workbench also accepts the older model-level `progress` when
+the status has no progress object. A poll reports a single set of file totals.
 Workbench records the catalog before starting the download and reloads it on
 completion. If a bare repository ID disappears, a single newly completed
 cache row for that repository can confirm completion. This includes a
