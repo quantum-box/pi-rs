@@ -7687,7 +7687,14 @@ Cloudflare Workers AI System One includes six bundled classifiers and supports
 the `/run` request and response envelopes. Clef 2 (`@cf/cloudflare/clef-2`)
 accepts up to 32 PNG, JPEG, or WebP images per request. The other bundled Clef
 models accept up to four. System One checks `inputLimits.images.maxPerRequest`
-before sending the request.
+before sending the request. For these four IDs, pi-rs uses the bundled limit
+when a classifier configured for the Workers AI System One API omits it.
+A smaller configured value takes precedence, and a larger value is capped at
+the bundled limit. The catalog reports the effective limit. This applies under
+the `cloudflare-workers-ai` provider and to the official Workers AI endpoint
+under a custom provider name. At the pinned upstream revision, System One reads
+the limit directly from the supplied model metadata.
+[Upstream System One image limits](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/ai/src/api/system-one-shared.ts#L133-L145)
 The official endpoint uses an explicit account ID from stored credential metadata or
 `CLOUDFLARE_ACCOUNT_ID`; Pi does not discover accounts over the network.
 Endpoint-scoped credentials supply a stored account only when it reconstructs

@@ -465,6 +465,26 @@ struct Configured {
     compat: Compat,
 }
 
+impl Configured {
+    fn apply_image_request_cap(&mut self, cap: u64) {
+        let mut limits = match self.input_limits.take() {
+            Some(Value::Object(limits)) => limits,
+            _ => Map::new(),
+        };
+        let mut images = match limits.remove("images") {
+            Some(Value::Object(images)) => images,
+            _ => Map::new(),
+        };
+        let max_images = images
+            .get("maxPerRequest")
+            .and_then(Value::as_u64)
+            .map_or(cap, |configured| configured.min(cap));
+        images.insert("maxPerRequest".into(), json!(max_images));
+        limits.insert("images".into(), Value::Object(images));
+        self.input_limits = Some(Value::Object(limits));
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     provider: String,
@@ -503,6 +523,18 @@ impl Catalogue {
         let mut combined: Map<String, Value> =
             serde_json::from_str(include_str!("../assets/operation-models-v1.6.0.json"))
                 .expect("pinned Pi model operation catalogue");
+        // Save the service limits before configured models replace bundled entries.
+        let workers_ai_image_caps: BTreeMap<_, _> = combined
+            .get("cloudflare-workers-ai")
+            .and_then(|provider| provider["models"].as_array())
+            .into_iter()
+            .flatten()
+            .filter(|model| model["api"] == "cloudflare-workers-ai-system-one")
+            .filter_map(|model| {
+                let cap = model["inputLimits"]["images"]["maxPerRequest"].as_u64()?;
+                Some((model["id"].as_str()?.to_owned(), cap))
+            })
+            .collect();
         let mut decision_profiles = Vec::new();
         for (provider, configured) in providers {
             let name = provider.to_ascii_lowercase();
@@ -664,6 +696,12 @@ impl Catalogue {
                     }
                 };
                 let (base, endpoint) = endpoint_for(base)?;
+                if matches!(api, Api::WorkersAiSystemOne)
+                    && let Some(&cap) = workers_ai_image_caps.get(&configured.id)
+                    && (cloudflare || official_cloudflare_endpoint(&endpoint))
+                {
+                    configured.apply_image_request_cap(cap);
+                }
                 let key_base = match &configured_binding {
                     Some(binding) => binding.as_deref(),
                     None => provider["baseUrl"]
@@ -4653,6 +4691,121 @@ mod tests {
                 )),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn configured_workers_ai_clef_uses_its_effective_image_limit() {
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let mut context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+        });
+        for (id, configured_limits, expected) in [
+            ("@cf/cloudflare/clef", None, 4_usize),
+            ("@cf/cloudflare/clef-2", None, 32),
+            (
+                "@cf/cloudflare/clef-flash",
+                Some(json!({"resize":{"maxWidth":640}})),
+                4,
+            ),
+            (
+                "@cf/cloudflare/clef-omni",
+                Some(json!({"maxPerRequest":2})),
+                2,
+            ),
+            ("@cf/cloudflare/clef", Some(json!({"maxPerRequest":10})), 4),
+        ] {
+            let mut model = json!({"type":"classifier","id":id,"input":["text","image"],
+                "api":"cloudflare-workers-ai-system-one","name":"Configured Clef"});
+            let mut expected_limits = json!({"images":{"maxPerRequest":expected}});
+            if let Some(images) = configured_limits {
+                model["inputLimits"] = json!({"maxRequestBytes":4096,"images":images});
+                expected_limits = model["inputLimits"].clone();
+                expected_limits["images"]["maxPerRequest"] = json!(expected);
+            }
+            let config = json!({"cloudflare-workers-ai":{"models":[model]}});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let mut matches = catalogue
+                .0
+                .iter()
+                .filter(|entry| entry.provider == "cloudflare-workers-ai" && entry.model.id == id);
+            let entry = matches.next().unwrap();
+            assert!(matches.next().is_none(), "{id}");
+            let descriptor = entry.descriptor();
+            assert_eq!(descriptor["name"], "Configured Clef");
+            assert_eq!(descriptor["inputLimits"], expected_limits, "{id}");
+
+            context["images"] = json!(vec![image.clone(); expected]);
+            let (body, _) = classifier_payload(entry, &context).unwrap();
+            assert_eq!(body["input"]["images"].as_array().unwrap().len(), expected);
+
+            context["images"] = json!(vec![image.clone(); expected + 1]);
+            let error = classifier_payload(entry, &context).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "accepts at most {expected} images, got {}",
+                    expected + 1
+                )),
+                "{id}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn workers_ai_clef_image_caps_are_scoped_to_the_classifier_route() {
+        let clef = "@cf/cloudflare/clef";
+        let custom = "@cf/cloudflare/clef-custom";
+        let workers_api = "cloudflare-workers-ai-system-one";
+        let relay = "http://127.0.0.1:1234/ai";
+        let config = json!({
+            "cloudflare-workers-ai":{"models":[
+                {"type":"classifier","id":custom,"api":workers_api,
+                    "input":["text","image"],"baseUrl":relay},
+                {"type":"classifier","id":clef,"api":"typesafe-system-one",
+                    "input":["text","image"],"baseUrl":relay}
+            ]},
+            "other":{"baseUrl":relay,"models":[
+                {"type":"classifier","id":clef,"api":workers_api,"input":["text","image"]}
+            ]},
+            "account":{"baseUrl":"https://api.cloudflare.com/client/v4/accounts/fixture/ai/run","models":[
+                {"type":"classifier","id":clef,"api":workers_api,"input":["text","image"]}
+            ]}
+        });
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+            "images": vec![image; 5],
+        });
+        for (provider, id) in [
+            ("cloudflare-workers-ai", custom),
+            ("cloudflare-workers-ai", clef),
+            ("other", clef),
+            ("account", clef),
+        ] {
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == id)
+                .unwrap();
+            if provider == "account" {
+                assert_eq!(
+                    entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+                    4
+                );
+                let error = classifier_payload(entry, &context).unwrap_err().to_string();
+                assert!(error.contains("accepts at most 4 images, got 5"), "{error}");
+            } else {
+                assert!(
+                    entry.descriptor().get("inputLimits").is_none(),
+                    "{provider}/{id}"
+                );
+                classifier_payload(entry, &context).unwrap();
+            }
         }
     }
 
