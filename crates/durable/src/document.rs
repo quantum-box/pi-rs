@@ -2331,6 +2331,17 @@ pub(crate) enum TaskSubmissionDraft {
     },
 }
 
+impl TaskSubmissionDraft {
+    fn check_cancellation(&self) -> Result<(), Error> {
+        if matches!(self, Self::PreparedInput { cancel, .. } if cancel.is_cancelled()) {
+            return Err(Error::InvalidSessionAdmission(
+                "image admission interrupted".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct TaskDocumentBinding {
     definition: Option<StoredDocumentDefinition>,
@@ -3483,11 +3494,7 @@ impl<'a> TaskDocuments<'a> {
             )
             .await;
         let draft = result.map_err(|error| self.remember_task_input_error(error))?;
-        if matches!(draft, TaskSubmissionDraft::PreparedInput { .. }) && cancel.is_cancelled() {
-            return Err(Error::InvalidSessionAdmission(
-                "image admission interrupted".into(),
-            ));
-        }
+        draft.check_cancellation()?;
         self.stage_submission_with_snapshot(target, request_id, draft, notify, captured, || {})
     }
 
@@ -3602,6 +3609,7 @@ impl<'a> TaskDocuments<'a> {
                     .validate_task_input_context(conversation, &snapshot);
                 validation.map_err(|error| self.remember_task_input_error(error))?;
             }
+            admissions.last().unwrap().draft.check_cancellation()?;
             self.task_input.as_mut().unwrap().admissions = admissions;
             return Ok(());
         }
@@ -3644,6 +3652,7 @@ impl<'a> TaskDocuments<'a> {
             Ok(admissions)
         })();
         let admissions = validation.map_err(|error| self.remember_task_input_error(error))?;
+        admissions[0].draft.check_cancellation()?;
         self.task_input = Some(TaskInputIntent {
             conversation,
             version: record.version,

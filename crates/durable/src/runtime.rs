@@ -5096,6 +5096,35 @@ pub(crate) struct PreparedConversationSave {
 pub(crate) struct StagedTaskInput {
     pub(crate) batch: crate::task_store::OwnedBatch,
     pub(crate) start_leases: Vec<durable_store::controls::MutationLease>,
+    pub(crate) image_admission: Option<TaskImageAdmissionGuard>,
+}
+
+pub(crate) struct TaskImageAdmissionGuard {
+    adapter: Arc<dyn crate::model::ProviderAdapter>,
+    model: String,
+    profile: Option<crate::images::ModelImageProfile>,
+    cancels: Vec<pi_rs_core::CancellationToken>,
+    conversation_key: Vec<u8>,
+    profile_changed: bool,
+}
+
+impl TaskImageAdmissionGuard {
+    pub(crate) fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
+        // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
+        self.profile_changed |= self.adapter.image_profile(&self.model) != self.profile;
+        if self.cancels.iter().any(|cancel| cancel.is_cancelled()) {
+            return Err(TaskInputPreparationError::Rejected(
+                "image admission interrupted".into(),
+            ));
+        }
+        if self.profile_changed {
+            return Err(durable_store::Error::Conflict {
+                key: self.conversation_key.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -6707,43 +6736,50 @@ impl Harness {
                     mutations: vec![],
                 },
                 start_leases: vec![],
+                image_admission: None,
             });
         }
         // Only a newly admitted fitted input sets the guard. Check the full
         // candidate now that later drafts have been applied and deduplicated.
-        if let Some(profile) = fitted_profile {
-            let adapter = self.provider_adapter.as_deref().ok_or_else(|| {
+        let image_admission = if let Some(profile) = fitted_profile {
+            let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
                 DError::InvalidSessionAdmission("prepared image adapter is missing".into())
             })?;
-            self.validate_fitted_provider_input(
+            let validation = self.validate_fitted_provider_input(
                 &state,
-                adapter,
+                adapter.as_ref(),
                 profile,
                 Self::queued_provider_inputs(&state),
-            )
-            .map_err(|error| match error {
-                error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
-                other => task_input_admission_error(other).into(),
-            })?;
+            );
 
             // The adapter may change the profile or cancel an admission while
             // validating the final candidate. Duplicate inputs have no token.
-            let profile_changed = adapter.image_profile(&state.config.model) != profile;
-            if intent.admissions.iter().any(|item| {
-                matches!(
-                    &item.draft,
-                    crate::document::TaskSubmissionDraft::PreparedInput { cancel, .. }
-                        if cancel.is_cancelled()
-                )
-            }) {
-                return Err(TaskInputPreparationError::Rejected(
-                    "image admission interrupted".into(),
-                ));
-            }
-            if profile_changed {
-                return Err(durable_store::Error::Conflict { key }.into());
-            }
-        }
+            let mut guard = TaskImageAdmissionGuard {
+                adapter: adapter.clone(),
+                model: state.config.model.clone(),
+                profile,
+                cancels: intent
+                    .admissions
+                    .iter()
+                    .filter_map(|item| match &item.draft {
+                        crate::document::TaskSubmissionDraft::PreparedInput { cancel, .. } => {
+                            Some(cancel.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                conversation_key: key.clone(),
+                profile_changed: false,
+            };
+            guard.revalidate()?;
+            validation.map_err(|error| match error {
+                error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
+                other => task_input_admission_error(other).into(),
+            })?;
+            Some(guard)
+        } else {
+            None
+        };
         let prepared = match self.prepare_save(&state, Expected::Version(version)) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -6792,6 +6828,7 @@ impl Harness {
         Ok(StagedTaskInput {
             batch: crate::task_store::OwnedBatch { checks, mutations },
             start_leases: prepared.start_leases,
+            image_admission,
         })
     }
 }
@@ -6895,12 +6932,41 @@ impl Harness {
                     .insert(history.id, index);
             }
         }
-        for ((origin, commit), positions) in by_commit {
-            for entry in self.session_messages_in_observation(origin, commit)? {
-                if let (Some(&index), Some(metadata)) =
-                    (positions.get(&entry.history.id), entry.input_entry)
+        let mut visited = HashSet::new();
+        while !by_commit.is_empty() {
+            for ((origin, commit), positions) in std::mem::take(&mut by_commit) {
+                for (&id, &index) in &positions {
+                    if !visited.insert((origin, commit, id, index)) {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                }
+                let entries = self.session_messages_in_observation(origin, commit)?;
+                if commit == 1
+                    && !entries.is_empty()
+                    && let Some(cut) = self.fork_parent(origin)?
+                    && matches!(cut.boundary, ForkBoundary::Message { .. })
                 {
-                    input.input_entries.insert(index, metadata);
+                    // Interior text forks recreate the prefix with local IDs.
+                    // Follow only selected positions in the authenticated seed.
+                    let histories = self.text_fork_seed_histories(&entries, &cut)?;
+                    for (entry, original) in entries.into_iter().zip(histories) {
+                        if let (Some(&index), Some(original)) =
+                            (positions.get(&entry.history.id), original)
+                        {
+                            by_commit
+                                .entry((original.origin, original.commit))
+                                .or_default()
+                                .insert(original.id, index);
+                        }
+                    }
+                } else {
+                    for entry in entries {
+                        if let (Some(&index), Some(metadata)) =
+                            (positions.get(&entry.history.id), entry.input_entry)
+                        {
+                            input.input_entries.insert(index, metadata);
+                        }
+                    }
                 }
             }
         }
@@ -13173,35 +13239,16 @@ impl Harness {
             if !visited.insert(cut.source) {
                 return Err(INVALID.into());
             }
-            let ForkBoundary::Message {
-                entry_id: prefix_end,
-            } = seed_cut.boundary
-            else {
-                return Err(INVALID.into());
-            };
             let seed = self.session_messages_in_observation(cut.source, 1)?;
             let index = seed
                 .iter()
                 .position(|entry| entry.history.id == entry_id)
                 .ok_or(INVALID)?;
-            self.authenticate_fork_anchor(seed_cut.source, seed_cut.source_observation)?;
-            let source = self
-                .session_observation_transcript(seed_cut.source, seed_cut.source_observation)?
-                .ok_or(INVALID)?;
-            let occurrences = self.resolved_occurrences(seed_cut.source, source)?;
-            let prefix = occurrences.get(..seed.len()).ok_or(INVALID)?;
-            if prefix
-                .last()
-                .and_then(|(_, history)| history.as_ref())
-                .map(|h| h.id)
-                != Some(prefix_end)
-                || !seed.iter().zip(prefix).all(|(seed, (message, history))| {
-                    seed.blocks.is_none() && &seed.message == message && history.is_some()
-                })
-            {
+            let histories = self.text_fork_seed_histories(&seed, &seed_cut)?;
+            if histories.iter().any(Option::is_none) {
                 return Err(INVALID.into());
             }
-            let original = prefix[index].1.as_ref().ok_or(INVALID)?;
+            let original = histories[index].as_ref().ok_or(INVALID)?;
             cut.source = original.origin;
             cut.source_observation = original.commit;
             cut.boundary = ForkBoundary::Message {
@@ -13209,6 +13256,38 @@ impl Harness {
             };
         }
         Ok(cut)
+    }
+
+    // Match the recreated text seed to the exact parent prefix, including
+    // the terminal entry ID. Text equality alone cannot identify occurrences.
+    fn text_fork_seed_histories(
+        &self,
+        seed: &[SessionMessageEntry],
+        cut: &ForkParent,
+    ) -> Result<Vec<Option<MessageHistory>>, Error> {
+        const INVALID: crate::fork::Error = crate::fork::Error::InvalidSnapshot;
+        let ForkBoundary::Message { entry_id } = cut.boundary else {
+            return Err(INVALID.into());
+        };
+        self.authenticate_fork_anchor(cut.source, cut.source_observation)?;
+        let source = self
+            .session_observation_transcript(cut.source, cut.source_observation)?
+            .ok_or(INVALID)?;
+        let occurrences = self.resolved_occurrences(cut.source, source)?;
+        let prefix = occurrences.get(..seed.len()).ok_or(INVALID)?;
+        if prefix
+            .last()
+            .and_then(|(_, history)| history.as_ref())
+            .map(|history| history.id)
+            != Some(entry_id)
+            || !seed
+                .iter()
+                .zip(prefix)
+                .all(|(entry, (message, _))| entry.blocks.is_none() && &entry.message == message)
+        {
+            return Err(INVALID.into());
+        }
+        Ok(prefix.iter().map(|(_, history)| history.clone()).collect())
     }
 
     fn session_observation(
@@ -13573,36 +13652,6 @@ impl Harness {
             return Ok(Vec::new());
         };
         let observation = record.cursor.0;
-        let mut input_entries = HashMap::new();
-        let mut input_entry_ids = HashSet::new();
-        if let Some(value) = record.value.get("submissions") {
-            let submissions: Vec<Submission> = serde_json::from_value(value.clone())?;
-            for submission in submissions {
-                if let Some(binding) = submission.input_entry {
-                    if submission.kind != SubmissionKind::Input
-                        || binding.message_id.is_nil()
-                        || !input_entry_ids.insert(binding.message_id)
-                        || (binding.placed && submission.status == Status::Queued)
-                        || (!binding.placed
-                            && matches!(submission.status, Status::Running | Status::Done { .. }))
-                        || binding.entry.validate().is_err()
-                        || submission
-                            .input_blocks
-                            .as_ref()
-                            .is_some_and(|blocks| blocks.message_id != binding.message_id)
-                    {
-                        return Err(crate::fork::Error::InvalidSnapshot.into());
-                    }
-                    if binding.placed
-                        && input_entries
-                            .insert(binding.message_id, binding.entry)
-                            .is_some()
-                    {
-                        return Err(crate::fork::Error::InvalidSnapshot.into());
-                    }
-                }
-            }
-        }
         let store = self.owner.store();
         let transcript = crate::transcript::Transcript::new(store, source);
         let mut batches = Vec::new();
@@ -13674,10 +13723,7 @@ impl Harness {
                     .enumerate()
                     .map(|(index, (message, id))| {
                         let branch_summary = summary.as_ref().filter(|summary| summary.id == id);
-                        if branch_summary.is_some_and(|summary| summary.message() != message)
-                            || (input_entries.contains_key(&id)
-                                && !matches!(&message, Message::User { .. }))
-                        {
+                        if branch_summary.is_some_and(|summary| summary.message() != message) {
                             return Err(crate::fork::Error::InvalidSnapshot);
                         }
                         Ok(SessionMessageEntry {
@@ -13689,7 +13735,7 @@ impl Harness {
                             },
                             message,
                             blocks: blocks_for(id),
-                            input_entry: input_entries.get(&id).cloned(),
+                            input_entry: None,
                             context_replacement: base,
                             compaction: None,
                             branch_summary: branch_summary.cloned().map(Box::new),
@@ -13708,6 +13754,19 @@ impl Harness {
         }
         if !batches.is_empty() {
             self.authenticate_fork_anchor(source, observation)?;
+            // A host observation can refer to an earlier transcript commit.
+            // Only interpret submissions for records that own message batches.
+            let input_entries = Self::session_observation_input_entries(record)?;
+            for entry in batches.iter_mut().flat_map(|batch| &mut batch.entries) {
+                if entry.compaction.is_none()
+                    && let Some(metadata) = input_entries.get(&entry.history.id)
+                {
+                    if !matches!(&entry.message, Message::User { .. }) {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                    entry.input_entry = Some(metadata.clone());
+                }
+            }
         }
         if summary.is_some()
             && !batches
@@ -13719,6 +13778,42 @@ impl Harness {
         }
         batches.reverse();
         Ok(batches)
+    }
+
+    fn session_observation_input_entries(
+        record: &crate::observer::Record,
+    ) -> Result<HashMap<Uuid, crate::input_entry::InputEntry>, Error> {
+        let mut input_entries = HashMap::new();
+        let mut input_entry_ids = HashSet::new();
+        if let Some(value) = record.value.get("submissions") {
+            let submissions: Vec<Submission> = serde_json::from_value(value.clone())?;
+            for submission in submissions {
+                if let Some(binding) = submission.input_entry {
+                    if submission.kind != SubmissionKind::Input
+                        || binding.message_id.is_nil()
+                        || !input_entry_ids.insert(binding.message_id)
+                        || (binding.placed && submission.status == Status::Queued)
+                        || (!binding.placed
+                            && matches!(submission.status, Status::Running | Status::Done { .. }))
+                        || binding.entry.validate().is_err()
+                        || submission
+                            .input_blocks
+                            .as_ref()
+                            .is_some_and(|blocks| blocks.message_id != binding.message_id)
+                    {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                    if binding.placed
+                        && input_entries
+                            .insert(binding.message_id, binding.entry)
+                            .is_some()
+                    {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                }
+            }
+        }
+        Ok(input_entries)
     }
 
     /// Fork at a bookmark change, session-info entry, placed custom entry or original message.
@@ -41272,6 +41367,128 @@ mod scheduler_tests {
             "retained body",
         ] {
             assert!(!content.contains(excluded));
+        }
+    }
+
+    #[tokio::test]
+    async fn before_compact_preserves_input_entries_after_an_interior_fork() {
+        use crate::extension::BeforeCompact;
+        use crate::input_entry::InputEntry;
+        use serde_json::json;
+
+        for with_image in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let model = Arc::new(AutoBlockModel {
+                window: None,
+                summaries: std::sync::Mutex::new(vec![]),
+            });
+            let mut scheduler =
+                Scheduler::open_paused(dir.path().join("db"), auto_options(model)).unwrap();
+            let h = &mut scheduler.harness;
+            h.install_provider_adapter(Arc::new(AutoBlockAdapter {
+                calls: AtomicUsize::new(0),
+                overflow: false,
+                requests: std::sync::Mutex::new(vec![]),
+            }))
+            .unwrap();
+            let parent = h.create_conversation(config()).unwrap();
+            h.select_provider_adapter(parent, true).unwrap();
+            let image_id = with_image.then(|| {
+                h.append_user_blocks(
+                    parent,
+                    vec![json!({"type":"image","data":"aGk=","mimeType":"image/png"})],
+                )
+                .unwrap()
+            });
+            scheduler
+                .stage_input_with_entry(
+                    parent,
+                    "same body".into(),
+                    InputMode::Steer,
+                    InputEntry {
+                        kind: "app.excluded".into(),
+                        data: Some(json!({"origin": "steer"})),
+                    },
+                )
+                .unwrap();
+            let h = &mut scheduler.harness;
+            let explicit_null = InputEntry {
+                kind: "pi.example".into(),
+                data: Some(serde_json::Value::Null),
+            };
+            h.submit_with_entry(
+                parent,
+                None,
+                "same body".into(),
+                AdmissionOptions::default(),
+                explicit_null.clone(),
+            )
+            .unwrap();
+            let prompt_index = usize::from(with_image);
+            let parent_state = h.conversation(parent).unwrap();
+            let original = h
+                .resolved_occurrences(parent, parent_state.transcript.unwrap())
+                .unwrap();
+            assert_eq!(original.len(), prompt_index + 2);
+            let (prompt, prompt_history) = &original[prompt_index];
+            let (steer, steer_history) = &original[prompt_index + 1];
+            let prompt_history = prompt_history.as_ref().unwrap();
+            let steer_history = steer_history.as_ref().unwrap();
+            assert_eq!(prompt, steer);
+            assert_eq!(prompt_history.commit, steer_history.commit);
+            assert!(!prompt_history.commit_boundary);
+            assert_ne!(prompt_history.id, steer_history.id);
+
+            let child = h.fork_by_entry_id(parent, prompt_history.id).unwrap();
+            let child_state = h.conversation(child).unwrap();
+            let child_prefix = h
+                .resolved_occurrences(child, child_state.transcript.unwrap())
+                .unwrap();
+            assert_eq!(child_prefix.len(), prompt_index + 1);
+            let child_history = child_prefix[prompt_index].1.as_ref().unwrap();
+            assert_eq!(child_history.id == prompt_history.id, with_image);
+            assert!(child_state.submissions.is_empty());
+
+            let cancel = CancellationToken::new();
+            for text in ["same body", "retained body"] {
+                h.submit(child, None, text.into()).unwrap();
+                h.resume_conversation(child, &cancel).await.unwrap();
+            }
+
+            let seen = Arc::new(std::sync::Mutex::new(vec![]));
+            h.install_extension(block_compact_extension(block_hook(
+                BeforeCompact::Pass,
+                seen.clone(),
+                Arc::new(Semaphore::new(0)),
+                false,
+                "first",
+            )))
+            .unwrap();
+            h.select_extensions(child, vec!["block-hook".into()])
+                .unwrap();
+            h.request_manual_compaction(child, 0, None)
+                .unwrap()
+                .unwrap();
+            h.resume_conversation(child, &cancel).await.unwrap();
+
+            let seen = seen.lock().unwrap();
+            let [input] = seen.as_slice() else {
+                panic!("expected exactly one compaction hook");
+            };
+            assert_eq!(input.first_kept, prompt_index + 3);
+            assert_eq!(&input.messages[prompt_index], prompt);
+            assert_eq!(&input.messages[prompt_index + 1], prompt);
+            assert_eq!(
+                input.input_entries,
+                [(prompt_index, explicit_null)].into_iter().collect()
+            );
+            assert_eq!(
+                input
+                    .content_blocks
+                    .get(&0)
+                    .map(|binding| binding.message_id),
+                image_id
+            );
         }
     }
 

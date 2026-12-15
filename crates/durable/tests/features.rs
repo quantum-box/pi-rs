@@ -6014,9 +6014,12 @@ fn legacy_submission_round_trip_omits_unset_entry_metadata() {
 }
 
 #[test]
-fn session_history_skips_observer_records_without_a_transcript() {
+fn session_history_skips_host_observations_without_new_transcript_entries() {
     use durable_store::Store;
-    use pi_rs_durable::{observer::Observer, runtime::SessionEntry};
+    use pi_rs_durable::{
+        observer::{Cursor, Observer},
+        runtime::SessionEntry,
+    };
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
@@ -6050,14 +6053,27 @@ fn session_history_skips_observer_records_without_a_transcript() {
         matches!(&node.entry, SessionEntry::Custom { entry, .. }
             if entry.id == write_id && entry.data.as_ref() == Some(&data))
     }));
+    let head = h.history_head(id).unwrap();
     drop(h);
 
     let store = Store::open(&path).unwrap();
     let observer = Observer::new(&store, id);
-    let append = observer
-        .prepare_append(&json!({"submissions": null}))
+    let previous = observer
+        .read(Cursor(head.0 - 1), NonZeroUsize::MIN)
         .unwrap();
-    store.commit(&append.checks, &append.mutations).unwrap();
+    let record = &previous.records[0];
+    assert_eq!(record.cursor, head);
+    let transcript = &record.value["_transcript"];
+    assert!(!transcript.is_null());
+    assert!(messages.iter().any(|entry| entry.history.commit == head.0));
+    for value in [
+        json!({"submissions": null}),
+        json!({"_transcript": transcript, "submissions": null}),
+    ] {
+        let append = observer.prepare_append(&value).unwrap();
+        assert!(append.cursor.0 > head.0);
+        store.commit(&append.checks, &append.mutations).unwrap();
+    }
     drop(store);
 
     let h = Harness::open_paused(&path, opts()).unwrap();

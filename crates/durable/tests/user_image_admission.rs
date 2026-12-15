@@ -8,7 +8,10 @@ use pi_rs_durable::{
     runtime::{Config, Harness, Options},
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use uuid::Uuid;
 
 struct Unused;
@@ -22,12 +25,17 @@ impl Model for Unused {
 struct Adapter {
     dispatched: Mutex<Vec<Value>>,
     cancel_on_image_admission: Option<CancellationToken>,
+    cancel_on_context_validation: Option<CancellationToken>,
+    image_admission_validated: AtomicBool,
 }
 #[async_trait]
 impl ProviderAdapter for Adapter {
     fn validate_image_admission(&self, _: &ProviderResultRequest) -> Result<(), Error> {
         if let Some(cancel) = &self.cancel_on_image_admission {
             cancel.cancel();
+        }
+        if self.cancel_on_context_validation.is_some() {
+            self.image_admission_validated.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -36,6 +44,11 @@ impl ProviderAdapter for Adapter {
         "image-admission-test/v1"
     }
     fn supports_durable_blocks(&self) -> bool {
+        if let Some(cancel) = &self.cancel_on_context_validation
+            && self.image_admission_validated.swap(false, Ordering::SeqCst)
+        {
+            cancel.cancel();
+        }
         true
     }
     fn image_profile(&self, model: &str) -> Option<ModelImageProfile> {
@@ -2260,6 +2273,7 @@ fn check_task_image_preparation_profile_conflicts(replay_safe: bool) {
 struct CancelledImageTask {
     admission: Arc<UserImageAdmission>,
     cancel: CancellationToken,
+    stage_prior_write: bool,
 }
 
 #[test]
@@ -2343,6 +2357,10 @@ impl pi_rs_durable::task::scheduler::Handler for CancelledImageTask {
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
+        if self.stage_prior_write {
+            docs.submit_write("prior-write".into(), "app.test".into(), None, None)
+                .map_err(|error| error.to_string())?;
+        }
         let result = runtime.block_on(docs.submit_fitted_user_blocks(
             Some("cancelled-image".into()),
             vec![image_block()],
@@ -2377,7 +2395,7 @@ impl pi_rs_durable::task::scheduler::Handler for CancelledImageTask {
 fn task_cancelled_image_preparation_leaves_no_staged_input() {
     let cancel = CancellationToken::new();
     cancel.cancel();
-    check_task_image_cancellation(Adapter::default(), cancel, &[]);
+    check_task_image_cancellation(Adapter::default(), cancel, false, &[]);
 }
 
 #[test]
@@ -2387,20 +2405,55 @@ fn task_image_cancelled_in_adapter_validation_leaves_no_staged_input() {
         cancel_on_image_admission: Some(cancel.clone()),
         ..Default::default()
     };
-    check_task_image_cancellation(adapter, cancel, &[12]);
+    check_task_image_cancellation(adapter, cancel, false, &[12]);
 }
 
-fn check_task_image_cancellation(adapter: Adapter, cancel: CancellationToken, widths: &[u32]) {
+#[test]
+fn task_image_cancelled_in_final_context_check_leaves_no_staged_input() {
+    for stage_prior_write in [false, true] {
+        let cancel = CancellationToken::new();
+        let adapter = Adapter {
+            cancel_on_context_validation: Some(cancel.clone()),
+            ..Default::default()
+        };
+        check_task_image_cancellation(adapter, cancel, stage_prior_write, &[12]);
+    }
+}
+
+fn check_task_image_cancellation(
+    adapter: Adapter,
+    cancel: CancellationToken,
+    stage_prior_write: bool,
+    widths: &[u32],
+) {
     use durable_store::Store;
     use pi_rs_durable::document::{Address, Documents};
     use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
-    use pi_rs_durable::task_store::TaskStore;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let mut h = Harness::open_paused(&path, options()).unwrap();
-    h.install_provider_adapter(Arc::new(adapter)).unwrap();
+    h.install_provider_adapter(Arc::new(Adapter::default()))
+        .unwrap();
     let id = h.create_conversation(config("first")).unwrap();
     h.select_provider_adapter(id, true).unwrap();
+    if adapter.cancel_on_context_validation.is_some() {
+        // The late context check asks about block support only with block history.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let token = CancellationToken::new();
+                let fit = UserImageAdmission::new(Arc::new(Processor::default()));
+                h.submit_fitted_user_blocks(id, None, vec![image_block()], &fit, &token)
+                    .await
+                    .unwrap();
+                h.resume_conversation(id, &token).await.unwrap();
+            });
+        assert_eq!(h.conversation(id).unwrap().content_blocks.len(), 1);
+    }
+    let before = h.conversation(id).unwrap();
+    h.install_provider_adapter(Arc::new(adapter)).unwrap();
     let processor = Arc::new(Processor::default());
     let mut registry = Registry::default();
     registry.register(
@@ -2409,9 +2462,10 @@ fn check_task_image_cancellation(adapter: Adapter, cancel: CancellationToken, wi
         CancelledImageTask {
             admission: Arc::new(UserImageAdmission::new(processor.clone())),
             cancel,
+            stage_prior_write,
         },
     );
-    let driver = h.start_tasks(registry).unwrap();
+    let mut tasks = h.attach_tasks(registry).unwrap();
     let task = Task::new(
         Uuid::new_v4(),
         TaskOwner::Conversation(id),
@@ -2423,35 +2477,40 @@ fn check_task_image_cancellation(adapter: Adapter, cancel: CancellationToken, wi
     )
     .unwrap()
     .registered("cancel-image".into(), true);
-    driver.submit(&task).unwrap();
-    let store = Store::open(&path).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if let Some(state) = TaskStore::new(&store).load(task.id()).unwrap()
-            && matches!(
-                state.task.state(),
-                TaskState::Succeeded(_) | TaskState::Failed(_)
-            )
-        {
-            assert!(
-                matches!(state.task.state(), TaskState::Succeeded(_)),
-                "{:?}",
-                state.task.state()
-            );
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "task did not settle");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    tasks.submit(&task).unwrap();
+    assert!(tasks.tick(0).unwrap());
+    let task = tasks.get(task.id()).unwrap().unwrap();
+    assert!(
+        matches!(task.state(), TaskState::Succeeded(_)),
+        "{:?}",
+        task.state()
+    );
     assert_eq!(processor.0.lock().unwrap().as_slice(), widths);
-    assert!(h.conversation(id).unwrap().submissions.is_empty());
+    let after = h.conversation(id).unwrap();
+    assert_eq!(after.content_blocks, before.content_blocks);
+    assert_eq!(after.submissions.len(), before.submissions.len());
+    assert_eq!(
+        after.application_writes.len(),
+        before.application_writes.len() + usize::from(stage_prior_write)
+    );
+    if stage_prior_write {
+        assert_eq!(
+            after
+                .application_writes
+                .last()
+                .unwrap()
+                .request_id
+                .as_deref(),
+            Some("prior-write")
+        );
+    }
+    let store = Store::open(&path).unwrap();
     let address = Address {
         scope: "test".into(),
         name: "after-cancel".into(),
         key: "".into(),
     };
     assert!(Documents::new(&store).get(&address).unwrap().is_some());
-    driver.shutdown().unwrap();
 }
 
 struct PendingImageProcessor {
@@ -3900,7 +3959,7 @@ async fn transaction_fitted_duplicate_preserves_notes_and_skips_processing() {
 
 enum FinalImageAdmissionChange {
     Cancel(CancellationToken),
-    ShrinkProfile,
+    ShrinkProfile { reject: bool },
 }
 
 struct MutableProfileAdapter {
@@ -3927,7 +3986,12 @@ impl ProviderAdapter for MutableProfileAdapter {
         if self.image_admissions.fetch_add(1, SeqCst) == 1 {
             match &self.final_admission_change {
                 Some(FinalImageAdmissionChange::Cancel(cancel)) => cancel.cancel(),
-                Some(FinalImageAdmissionChange::ShrinkProfile) => self.width.store(6, SeqCst),
+                Some(FinalImageAdmissionChange::ShrinkProfile { reject }) => {
+                    self.width.store(6, SeqCst);
+                    if *reject {
+                        return Err(Error::Config("image fitted to the old profile".into()));
+                    }
+                }
                 None => {}
             }
         }
@@ -3975,20 +4039,62 @@ impl ProviderAdapter for MutableProfileAdapter {
 
 #[test]
 fn task_image_cancelled_in_final_validation_rolls_back_the_step() {
-    check_final_task_image_validation(
+    check_task_image_settlement(
         FinalImageAdmissionChange::Cancel(CancellationToken::new()),
         true,
+        false,
     );
 }
 
 #[test]
 fn task_image_profile_changed_in_final_validation_follows_replay_policy() {
     for replay_safe in [true, false] {
-        check_final_task_image_validation(FinalImageAdmissionChange::ShrinkProfile, replay_safe);
+        check_task_image_settlement(
+            FinalImageAdmissionChange::ShrinkProfile { reject: false },
+            replay_safe,
+            false,
+        );
     }
 }
 
-fn check_final_task_image_validation(change: FinalImageAdmissionChange, replay_safe: bool) {
+#[cfg(feature = "test-hooks")]
+#[test]
+fn task_image_cancelled_while_sqlite_writer_is_busy_rolls_back_the_step() {
+    check_task_image_settlement(
+        FinalImageAdmissionChange::Cancel(CancellationToken::new()),
+        true,
+        true,
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn task_image_profile_changed_while_sqlite_writer_is_busy_follows_replay_policy() {
+    for replay_safe in [true, false] {
+        check_task_image_settlement(
+            FinalImageAdmissionChange::ShrinkProfile { reject: false },
+            replay_safe,
+            true,
+        );
+    }
+}
+
+#[test]
+fn task_image_rejected_after_profile_change_follows_replay_policy() {
+    for replay_safe in [true, false] {
+        check_task_image_settlement(
+            FinalImageAdmissionChange::ShrinkProfile { reject: true },
+            replay_safe,
+            false,
+        );
+    }
+}
+
+fn check_task_image_settlement(
+    change: FinalImageAdmissionChange,
+    replay_safe: bool,
+    change_during_write_wait: bool,
+) {
     use durable_store::Store;
     use pi_rs_durable::{
         document::{Documents, TaskDocuments},
@@ -4046,9 +4152,14 @@ fn check_final_task_image_validation(change: FinalImageAdmissionChange, replay_s
     let mut adapter = MutableProfileAdapter::new(12);
     let cancel = match &change {
         FinalImageAdmissionChange::Cancel(cancel) => cancel.clone(),
-        FinalImageAdmissionChange::ShrinkProfile => CancellationToken::new(),
+        FinalImageAdmissionChange::ShrinkProfile { .. } => CancellationToken::new(),
     };
-    adapter.final_admission_change = Some(change);
+    let writer_change = if change_during_write_wait {
+        Some(change)
+    } else {
+        adapter.final_admission_change = Some(change);
+        None
+    };
     let adapter = Arc::new(adapter);
     h.install_provider_adapter(adapter.clone()).unwrap();
     let id = h.create_conversation(config("first")).unwrap();
@@ -4078,7 +4189,42 @@ fn check_final_task_image_validation(change: FinalImageAdmissionChange, replay_s
     .unwrap()
     .registered("final-image".into(), replay_safe);
     tasks.submit(&task).unwrap();
-    assert!(tasks.tick(0).unwrap());
+    match writer_change {
+        None => assert!(tasks.tick(0).unwrap()),
+        #[cfg(feature = "test-hooks")]
+        Some(change) => {
+            use pi_rs_durable::task_scheduler::{
+                PendingSettlement, SettlementError, TickReservation, hook_fence_test_hook,
+            };
+
+            let TickReservation::Invocation(job) = tasks.reserve_tick(0).unwrap() else {
+                panic!("missing image task invocation");
+            };
+            let completed = job.execute().unwrap();
+            let (locked, writer) = std::sync::mpsc::channel();
+            let writer_path = path.clone();
+            hook_fence_test_hook::install(task.id(), "settlement", move || {
+                let connection = rusqlite::Connection::open(writer_path).unwrap();
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                assert!(locked.send(connection).is_ok());
+            });
+            let pending = match tasks.settle_invocation(completed) {
+                Err(SettlementError::PendingPrepared { pending }) => pending,
+                other => panic!("expected a busy prepared settlement: {other:?}"),
+            };
+            assert!(matches!(&*pending, PendingSettlement::Prepared { .. }));
+            assert_eq!(adapter.image_admissions.load(SeqCst), 2);
+            let writer = writer.try_recv().unwrap();
+            match change {
+                FinalImageAdmissionChange::Cancel(cancel) => cancel.cancel(),
+                FinalImageAdmissionChange::ShrinkProfile { .. } => adapter.width.store(6, SeqCst),
+            }
+            writer.execute_batch("ROLLBACK").unwrap();
+            assert!(tasks.try_resume_pending(*pending).unwrap());
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        Some(_) => unreachable!("writer contention requires test hooks"),
+    }
 
     assert_eq!(adapter.image_admissions.load(SeqCst), 2);
     assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
