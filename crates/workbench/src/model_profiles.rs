@@ -770,6 +770,13 @@ static BUILTIN_MODELS: LazyLock<BTreeMap<String, Vec<ConfiguredModel>>> = LazyLo
     models
 });
 
+// Request metadata for retired Qwen IDs on custom relays. Keep these out
+// of the built-in catalog so they cannot affect listings or retirements.
+static QWEN_RELAY_MODELS: LazyLock<Vec<ConfiguredModel>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../assets/qwen-token-plan-relay-models.json"))
+        .expect("retired Qwen Token Plan relay models")
+});
+
 fn configure_azure(
     providers: &mut serde_json::Map<String, Value>,
     env: impl Fn(&str) -> Option<String>,
@@ -2360,12 +2367,41 @@ impl Profiles {
     }
 
     pub fn model(&self, provider: &Provider, id: &str) -> Option<ModelMetadata> {
+        self.model_with_definition(provider, id, self.definition(provider, id))
+    }
+
+    pub(super) fn model_for_endpoint(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> Option<ModelMetadata> {
+        let definition = self.definition(provider, id).or_else(|| {
+            if !super::model_selection::is_qwen_token_plan(provider)
+                || provider.adapter() != Adapter::ChatCompletions
+                || endpoint.is_empty()
+                || builtin_chat::find(provider.id())?.is_official_endpoint(endpoint)
+            {
+                return None;
+            }
+            let canonical = super::model_selection::retired_builtin_model_id(provider, id)?;
+            QWEN_RELAY_MODELS.iter().find(|model| model.id == canonical)
+        });
+        self.model_with_definition(provider, id, definition)
+    }
+
+    fn model_with_definition(
+        &self,
+        provider: &Provider,
+        id: &str,
+        definition: Option<&ConfiguredModel>,
+    ) -> Option<ModelMetadata> {
         let profile = self.entries.get(provider.id());
         let adapter = self.model_adapter(provider, id);
         let interactions_levels = (adapter == Adapter::GoogleInteractions)
             .then(|| pi_rs::google::interactions_thinking_levels(id))
             .flatten();
-        let mut model = self.definition(provider, id).map(|model| {
+        let mut model = definition.map(|model| {
             let mut metadata = model.metadata.clone();
             if interactions_levels.is_some() {
                 metadata.reasoning.get_or_insert(true);
@@ -4467,6 +4503,46 @@ mod tests {
             assert!(profiles.model(&provider, "deepseek-v3.2").is_none());
             assert!(profiles.model(&provider, "deepseek-v4-flash").is_none());
         }
+    }
+
+    #[test]
+    fn retired_qwen_request_profiles_are_relay_only_and_respect_overrides() {
+        let relay = "http://127.0.0.1:1234/v1/chat/completions";
+        let profiles = Profiles::default();
+        let team = profiles.provider("qwen-token-plan").unwrap();
+        let individual = profiles.provider("qwen-token-plan-individual").unwrap();
+        let model_id = "MiniMax-M2.5";
+        for endpoint in [
+            team.default_endpoint(),
+            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ] {
+            assert!(profiles.model_for_endpoint(&team, model_id, endpoint).is_none());
+        }
+        assert!(profiles.model_for_endpoint(&individual, model_id, relay).is_none());
+        assert!(!profiles.model_ids(&team).iter().any(|id| id == model_id));
+        assert!(!profiles.has_model_definition(&team, model_id));
+        let model = profiles.model_for_endpoint(&team, model_id, relay).unwrap();
+        assert_eq!(model.reasoning, Some(true));
+        assert_eq!(model.max_tokens, Some(32_768));
+
+        let overridden = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
+            "baseUrl":relay,
+            "modelOverrides":{"MiniMax-M2.5":{"reasoning":false,"maxTokens":8192}}
+        }}})).unwrap();
+        let model = overridden.model_for_endpoint(&team, model_id, relay).unwrap();
+        assert_eq!(model.reasoning, Some(false));
+        assert_eq!(model.max_tokens, Some(8192));
+        assert_eq!(model.context_window, Some(196_608));
+
+        let configured = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
+            "baseUrl":relay,
+            "models":[{"id":"MiniMax-M2.5","baseUrl":"http://127.0.0.1:5678/v1","contextWindow":65536}]
+        }}})).unwrap();
+        let endpoint = configured.model_endpoint(&team, model_id).unwrap();
+        assert_eq!(endpoint, "http://127.0.0.1:5678/v1/chat/completions");
+        let model = configured.model_for_endpoint(&team, model_id, endpoint).unwrap();
+        assert_eq!(model.context_window, Some(65_536));
+        assert_eq!(model.reasoning, Some(false));
     }
 
     #[test]

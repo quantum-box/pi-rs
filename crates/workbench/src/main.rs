@@ -588,17 +588,29 @@ impl Cli {
         }
     }
 
+    fn model_metadata(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<model_profiles::ModelMetadata> {
+        self.model_profiles.model_for_endpoint(
+            provider,
+            model,
+            self.model_endpoint_for(provider, Some(model)),
+        )
+    }
+
+    fn selected_model_metadata(&self) -> Option<model_profiles::ModelMetadata> {
+        self.model_metadata(&self.provider, &self.model)
+    }
+
     fn effective_context_window(&self) -> Option<u32> {
-        self.context_window.or_else(|| {
-            self.model_profiles
-                .model(&self.provider, &self.model)?
-                .context_window
-        })
+        self.context_window
+            .or_else(|| self.selected_model_metadata()?.context_window)
     }
 
     fn effective_max_output_tokens(&self) -> u32 {
-        self.model_profiles
-            .model(&self.provider, &self.model)
+        self.selected_model_metadata()
             .and_then(|model| model.max_tokens)
             .or_else(|| self.llama_chat_model().map(|model| model.context_window))
             .map_or(self.max_output_tokens, |max| {
@@ -608,8 +620,7 @@ impl Cli {
 
     fn provider_thinking(&self) -> Option<&str> {
         if self
-            .model_profiles
-            .model(&self.provider, &self.model)
+            .selected_model_metadata()
             .is_some_and(|model| model.reasoning == Some(false))
         {
             None
@@ -622,9 +633,7 @@ impl Cli {
         if !self.settings.resize_model_images() {
             return None;
         }
-        self.model_profiles
-            .model(&self.provider, &self.model)?
-            .image_resize()
+        self.selected_model_metadata()?.image_resize()
     }
 
     fn allow_model_probes(&self) -> bool {
@@ -1423,8 +1432,7 @@ impl Cli {
         model: &str,
         catalogs: &mut [model_selection::Catalog],
     ) {
-        if self.models.is_none()
-            && model_selection::is_qwen_token_plan(provider)
+        if model_selection::is_qwen_token_plan(provider)
             && self.retirement_requires_relay_catalog(provider)
             && self.advertised_models(provider).is_none()
             && let Some(catalog) = catalogs

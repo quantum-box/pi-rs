@@ -388,12 +388,7 @@ impl Runtime {
         }
     }
     pub(super) fn refresh_read_image_policy(&self, args: &Cli) {
-        set_read_image_policy(
-            &self.read_image_model,
-            &args.model_profiles,
-            &args.provider,
-            &args.model,
-        );
+        set_read_image_policy(&self.read_image_model, args, &args.provider, &args.model);
     }
 
     pub(super) fn live_tool_model_context<'a>(
@@ -419,7 +414,7 @@ impl Runtime {
                 .as_deref()
                 .unwrap_or(super::providers::Provider::Ollama.id());
             if let Some(provider) = profiles.provider(provider) {
-                set_read_image_policy(&policy, profiles, &provider, model);
+                set_read_image_policy(&policy, args, &provider, model);
             }
             context.provider = provider.into();
             context.model = model.clone();
@@ -1811,12 +1806,7 @@ async fn configure_after(
         });
         registry.set_refresher(catalog.clone());
         let provider = model_client(args, super::thinking::reported(args).is_some(), true)?;
-        set_read_image_policy(
-            &read_image_model,
-            &args.model_profiles,
-            &args.provider,
-            &args.model,
-        );
+        set_read_image_policy(&read_image_model, args, &args.provider, &args.model);
 
         // Subprocesses must inherit the frontend's live controls rather than
         // re-resolving them from project settings when a worker is replaced.
@@ -1876,11 +1866,11 @@ async fn configure_after(
 
 fn set_read_image_policy(
     policy: &ReadImageModel,
-    profiles: &super::model_profiles::Profiles,
+    args: &Cli,
     provider: &super::providers::Provider,
     model: &str,
 ) {
-    let profile = profiles.model(provider, model);
+    let profile = args.model_metadata(provider, model);
     policy.set_profile(
         model,
         profile.as_ref().and_then(|model| model.supports_images()),
@@ -1924,7 +1914,9 @@ pub(super) fn model_client(
             profiles: args.model_profiles.clone(),
             provider: args.provider.clone(),
             selected_model: args.model.clone(),
-            explicit_endpoint: args.explicit_endpoint_for(&args.provider).is_some(),
+            explicit_endpoint: args
+                .explicit_endpoint_for(&args.provider)
+                .map(str::to_owned),
             bound_support: None,
         })
     });
@@ -1933,18 +1925,17 @@ pub(super) fn model_client(
         prompt_models: Some(Arc::new(super::image_policy::PromptModels {
             profiles: args.model_profiles.clone(),
             provider: args.provider.clone(),
+            endpoint: args
+                .model_endpoint_for(&args.provider, Some(&args.model))
+                .to_owned(),
         })),
         client: if observe { client.observe() } else { client },
         block_images: args.settings.block_model_images(),
         supports_images: args
-            .model_profiles
-            .model(&args.provider, &args.model)
+            .selected_model_metadata()
             .and_then(|model| model.supports_images())
             .or_else(|| args.llama_chat_model().map(|model| model.images)),
-        price: args
-            .model_profiles
-            .model(&args.provider, &args.model)
-            .and_then(|model| model.cost),
+        price: args.selected_model_metadata().and_then(|model| model.cost),
         session_affinity: args.model_profiles.session_affinity(
             &args.provider,
             &args.model,

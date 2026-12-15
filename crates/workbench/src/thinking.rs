@@ -24,9 +24,7 @@ pub(super) fn adopted_reasoning(args: &Cli) -> Option<bool> {
         .filter(|(model, _, _)| model == &args.model)
         .and_then(|(_, _, reasoning)| *reasoning)
         .or_else(|| {
-            args.model_profiles
-                .model(&args.provider, &args.model)
-                .and_then(|model| model.reasoning)
+            args.selected_model_metadata().and_then(|model| model.reasoning)
         })
 }
 
@@ -45,7 +43,7 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
     let adapter = args
         .model_profiles
         .model_adapter(&args.provider, &args.model);
-    let metadata = args.model_profiles.model(&args.provider, &args.model);
+    let metadata = args.selected_model_metadata();
     let required = adapter == super::providers::Adapter::Bedrock
         && pi_rs::bedrock::requires_thinking(
             &args.model,

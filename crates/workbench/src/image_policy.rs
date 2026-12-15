@@ -31,6 +31,7 @@ pub(super) struct WorkbenchModel {
 pub(super) struct PromptModels {
     pub profiles: super::model_profiles::Profiles,
     pub provider: super::providers::Provider,
+    pub endpoint: String,
 }
 
 #[derive(Clone)]
@@ -38,11 +39,18 @@ pub(super) struct FinalStrictPolicy {
     pub profiles: super::model_profiles::Profiles,
     pub provider: super::providers::Provider,
     pub selected_model: String,
-    pub explicit_endpoint: bool,
+    pub explicit_endpoint: Option<String>,
     pub bound_support: Option<(bool, bool)>,
 }
 
 impl FinalStrictPolicy {
+    fn endpoint(&self, model: &str) -> &str {
+        self.explicit_endpoint
+            .as_deref()
+            .or_else(|| self.profiles.model_endpoint(&self.provider, model))
+            .unwrap_or_else(|| self.profiles.endpoint(&self.provider))
+    }
+
     fn baseline(&self) -> Result<bool> {
         match self.bound_support {
             Some((strict, _)) => Ok(strict),
@@ -55,7 +63,9 @@ impl FinalStrictPolicy {
         {
             return false;
         }
-        let metadata = self.profiles.model(&self.provider, model);
+        let metadata = self
+            .profiles
+            .model_for_endpoint(&self.provider, model, self.endpoint(model));
         self.profiles
             .chat_compatibility(&self.provider, metadata.as_ref())
             .supports_openai_grammar_tools()
@@ -81,7 +91,9 @@ impl FinalStrictPolicy {
     }
 
     fn support(&self, model: &str) -> Result<bool> {
-        let metadata = self.profiles.model(&self.provider, model);
+        let metadata = self
+            .profiles
+            .model_for_endpoint(&self.provider, model, self.endpoint(model));
         let adapter = self.profiles.model_adapter(&self.provider, model);
         if adapter
             != self
@@ -92,17 +104,10 @@ impl FinalStrictPolicy {
                 "final request model uses a different API route".into(),
             ));
         }
-        if !self.explicit_endpoint {
-            let endpoint = |name: &str| {
-                self.profiles
-                    .model_endpoint(&self.provider, name)
-                    .unwrap_or_else(|| self.profiles.endpoint(&self.provider))
-            };
-            if endpoint(model) != endpoint(&self.selected_model) {
-                return Err(pi_rs::Error::Config(
-                    "final request model uses a different endpoint route".into(),
-                ));
-            }
+        if self.endpoint(model) != self.endpoint(&self.selected_model) {
+            return Err(pi_rs::Error::Config(
+                "final request model uses a different endpoint route".into(),
+            ));
         }
         if model != self.selected_model
             && !self.profiles.has_model_definition(&self.provider, model)
@@ -174,7 +179,7 @@ impl Model for WorkbenchModel {
         let route = self.prompt_models.as_ref()?;
         let name = route
             .profiles
-            .model(&route.provider, model)
+            .model_for_endpoint(&route.provider, model, &route.endpoint)
             .and_then(|metadata| metadata.name)
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| model.to_owned());
@@ -1836,7 +1841,7 @@ mod final_strict_policy_tests {
             provider: profiles.provider("openai-codex").unwrap(),
             profiles,
             selected_model: "gpt-6.1-sol".into(),
-            explicit_endpoint: false,
+            explicit_endpoint: None,
             bound_support: None,
         };
         assert!(policy.baseline().unwrap());
@@ -1858,7 +1863,7 @@ mod final_strict_policy_tests {
             provider: profiles.provider("amazon-bedrock").unwrap(),
             profiles,
             selected_model: "anthropic.claude-fable-5-2".into(),
-            explicit_endpoint: false,
+            explicit_endpoint: None,
             bound_support: None,
         };
         assert!(policy.baseline().unwrap());
@@ -1878,7 +1883,7 @@ mod final_strict_policy_tests {
             provider: profiles.provider("fixture").unwrap(),
             profiles,
             selected_model: "first".into(),
-            explicit_endpoint: false,
+            explicit_endpoint: None,
             bound_support: None,
         };
         assert!(policy.support("first").unwrap());
@@ -1895,7 +1900,7 @@ mod final_strict_policy_tests {
         assert!(other.support("unknown").is_err());
         assert!(other.support("partial").is_err());
         let explicit = FinalStrictPolicy {
-            explicit_endpoint: true,
+            explicit_endpoint: Some("http://127.0.0.1:1234/v1/chat/completions".into()),
             ..policy
         };
         assert!(explicit.support("other-route").unwrap());
@@ -1953,7 +1958,7 @@ mod final_stream_policy_tests {
                                 profiles: args.model_profiles.clone(),
                                 provider: args.provider.clone(),
                                 selected_model: args.model.clone(),
-                                explicit_endpoint: false,
+                                explicit_endpoint: None,
                                 bound_support: None,
                             })),
                             client,
@@ -2133,7 +2138,7 @@ mod measured_anchor_policy_tests {
             profiles: args.model_profiles.clone(),
             provider: args.provider.clone(),
             selected_model: "m".into(),
-            explicit_endpoint: false,
+            explicit_endpoint: None,
             bound_support: None,
         });
         let model = WorkbenchModel {
@@ -2271,7 +2276,7 @@ mod route_binding_tests {
                         profiles: args.model_profiles.clone(),
                         provider: args.provider.clone(),
                         selected_model: "a".into(),
-                        explicit_endpoint: false,
+                        explicit_endpoint: None,
                         bound_support: None,
                     })),
                     client,

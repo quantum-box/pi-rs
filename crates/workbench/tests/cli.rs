@@ -11664,23 +11664,55 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
     let individual = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";
     let current = "qwen4-max";
-    for (provider, saved, advertised, scope, expected) in [
-        (individual, preview, None, &[][..], preview),
-        (individual, preview, None, &["qwen4-max*"][..], preview),
+    for (provider, saved, advertised, scope, cli_scope, expected) in [
+        (individual, preview, None, &[][..], None, preview),
+        (
+            individual,
+            preview,
+            None,
+            &["qwen4-max*"][..],
+            None,
+            preview,
+        ),
         (
             individual,
             preview,
             None,
             &["qwen3.8-max*"][..],
+            None,
             "qwen3.8-max",
         ),
-        (individual, preview, None, &[current][..], current),
-        (individual, preview, None, &[current, preview][..], preview),
+        (individual, preview, None, &[current][..], None, current),
+        (
+            individual,
+            preview,
+            None,
+            &[current, preview][..],
+            None,
+            preview,
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &[current][..],
+            Some("qwen-token-plan-individual/qwen4-max*"),
+            preview,
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &[preview][..],
+            Some("qwen-token-plan-individual/qwen4-max"),
+            current,
+        ),
         (
             individual,
             preview,
             Some(current),
             &["qwen4-max*"][..],
+            None,
             current,
         ),
         (
@@ -11688,6 +11720,7 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             "MiniMax-M2.5",
             None,
             &[],
+            None,
             "MiniMax-M2.5",
         ),
         (
@@ -11695,9 +11728,19 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             preview,
             Some(preview),
             &["qwen4-max*"],
+            None,
             preview,
         ),
-        ("qwen-token-plan", "glm-5", Some(current), &[], current),
+        ("qwen-token-plan", "kimi-k2.5", None, &[], None, "kimi-k2.5"),
+        ("qwen-token-plan", "glm-5", None, &[], None, "glm-5"),
+        (
+            "qwen-token-plan",
+            "glm-5",
+            Some(current),
+            &[],
+            None,
+            current,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut settings =
@@ -11758,27 +11801,85 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
                     "data: [DONE]\n\n"
                 );
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-                Some((listed, body["model"].clone()))
+                Some((listed, body))
             })
         });
         let connection = ["--endpoint", endpoint.as_str(), "--api-key", "fixture"];
-        let rpc = saved_model_rpc(root.path(), &connection, &[]);
-        let output = relay_fixture_cli(root.path(), false)
-            .args(connection)
-            .args(["--print", "hello"])
-            .output()
-            .unwrap();
+        let mut selection = connection.to_vec();
+        if let Some(scope) = cli_scope {
+            selection.extend(["--models", scope]);
+        }
+
+        let legacy = match expected {
+            "MiniMax-M2.5" => Some((None, 196_608_u64, 32_768_u64)),
+            "kimi-k2.5" => Some((None, 262_144, 98_304)),
+            "glm-5" => Some((Some("high"), 202_752, 16_384)),
+            "qwen4-max-preview" => Some((Some("xhigh"), 1_000_000, 393_216)),
+            _ => None,
+        };
+        if cli_scope.is_some() && legacy.is_some() {
+            let listing = relay_fixture_cli(root.path(), false)
+                .args(connection)
+                .args(["--mode", "json", "--list-models", saved])
+                .output()
+                .unwrap();
+            assert!(
+                listing.status.success(),
+                "{}",
+                String::from_utf8_lossy(&listing.stderr)
+            );
+            for line in String::from_utf8(listing.stdout).unwrap().lines() {
+                let row: Value = serde_json::from_str(line).unwrap();
+                assert_ne!(row["model"], saved, "{settings}: {row}");
+            }
+        }
+        let rpc = saved_model_rpc(root.path(), &selection, &[]);
+        let mut print = relay_fixture_cli(root.path(), false);
+        print.args(selection);
+        if legacy.is_some() {
+            print.args([
+                "--thinking",
+                "high",
+                "--tools",
+                "read",
+                "--max-output-tokens",
+                "20000",
+                "--output-budget",
+                "20000",
+            ]);
+        }
+        let output = print.args(["--print", "hello"]).output().unwrap();
         assert!(
             output.status.success(),
             "{settings}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let (listed, sent_model) = server.join().unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
+        let (listed, body) = server.join().unwrap();
         assert!(listed, "{settings}");
-        assert_eq!(sent_model, expected, "{settings}");
+        assert_eq!(body["model"], expected, "{settings}");
+        if let Some((effort, _, max_tokens)) = legacy {
+            assert_eq!(body["enable_thinking"], true, "{expected}: {body}");
+            assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), effort);
+            assert!(body.get("thinking_budget").is_none(), "{expected}: {body}");
+            assert_eq!(
+                body["max_tokens"],
+                max_tokens.min(20_000),
+                "{expected}: {body}"
+            );
+            assert!(body.get("store").is_none(), "{expected}: {body}");
+            assert_eq!(body["messages"][0]["role"], "system");
+            assert_eq!(body["tools"][0]["function"]["strict"], true);
+        }
         for model in saved_model_states(rpc) {
             assert_eq!(model["provider"], provider, "{settings}");
             assert_eq!(model["id"], expected, "{settings}");
+            if let Some((_, context_window, max_tokens)) = legacy {
+                assert_eq!(model["api"], "openai-completions");
+                assert_eq!(model["reasoning"], true, "{model}");
+                assert_eq!(model["contextWindow"], context_window, "{model}");
+                assert_eq!(model["maxTokens"], max_tokens, "{model}");
+            }
         }
         assert_eq!(std::fs::read_to_string(path).unwrap(), saved_settings);
     }

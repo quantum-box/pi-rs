@@ -2729,7 +2729,7 @@ fn apply_radius_metadata(
 }
 
 fn model_value_without_cache(args: &Cli, provider: &super::Provider, model: &str) -> Value {
-    let configured = args.model_profiles.model(provider, model);
+    let configured = args.model_metadata(provider, model);
     let name = configured
         .as_ref()
         .and_then(|metadata| metadata.name.as_deref())

@@ -553,10 +553,13 @@ with the December 15, 2026 models.dev v2 snapshot. Each Team region lists
 If a saved default names the retired `qwen4-max-preview`, or a Team model
 removed in this snapshot, startup selects an available model on an official
 endpoint. On a custom relay, retirement requires a model list that omits the
-saved ID. If the catalog lookup fails, `enabledModels` can still match the
-saved ID. A scope that excludes it can select another model. An explicit model
-argument or an entry in the user catalog keeps its configured ID. The
-international providers default to QwenCloud, and the China providers default
+saved ID. If the catalog lookup fails, either `--models` or `enabledModels`
+can still match the saved ID. Startup and RPC `new_session` prefer the saved ID
+when it matches the scope. A scope that excludes it can select another model.
+Retired IDs used on custom relays keep their previous request and thinking
+settings. The bundled compatibility metadata adds no entries to model listings.
+An explicit model argument or an entry in the user catalog keeps its configured
+ID. The international providers default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
 when explicitly configured. An API key saved with an endpoint stays scoped to
 that endpoint. A Pi auth entry without an endpoint follows the named provider's official

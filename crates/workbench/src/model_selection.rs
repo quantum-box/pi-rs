@@ -136,7 +136,7 @@ pub(super) fn is_qwen_token_plan(provider: &Provider) -> bool {
     )
 }
 
-fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
+pub(super) fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
     let ids: &[_] = match provider.id() {
         "ant-ling" => &["Ling-2.6-flash", "Ling-2.6-1T", "Ring-2.6-1T"],
         "qwen-token-plan" | "qwen-token-plan-cn" => {
