@@ -4486,7 +4486,12 @@ Core and SDK tests cover active controls, branch history and idle operations.
 Explicit and automatic compaction accept queue controls while awaiting their
 summary response. SDK and frontend callers use the same acknowledged control
 channel, and late SDK controls are drained before the operation closes. Existing
-callers of `Agent::summarize` keep the original interface.
+callers of `Agent::summarize` keep the original interface. The opted-in
+durable TUI shows deferred inputs alongside the ordinary queue with dimmed
+steering and follow-up previews. Alt+Up, or Alt+Q on Windows/WSL, restores
+ordinary queued inputs and deferred inputs submitted through the current
+connection. Pending inputs retained across a reconnect appear as read-only
+until compaction settles.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
 cancelling that summary, and completing a later compaction without restoring the

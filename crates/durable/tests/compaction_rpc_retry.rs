@@ -770,6 +770,17 @@ fn opted_in_rpc_compaction_resumes_the_deferred_image_and_preserves_older_input(
         assert_eq!(staged["data"]["disposition"], "deferred");
         assert_eq!(staged["data"]["submissionId"], json!(submission));
     }
+    rpc.send(json!({"type":"durable_get_pending_inputs","id":"pending-image-preview"}));
+    let preview = rpc.until(|frame| frame["id"] == "pending-image-preview");
+    assert_eq!(preview["success"], true, "{preview}");
+    assert_eq!(
+        preview["data"]["inputs"],
+        json!([
+            {"inputMode":"followUp","text":"unrelated held","imageCount":0},
+            {"inputMode":"followUp","text":"scope image","imageCount":1},
+        ]),
+    );
+    assert_eq!(preview["data"]["total"], 2);
     rpc.send(
         json!({"type":"durable_get_deferred_compaction_status","id":"unknown-status",
         "operationId":uuid::Uuid::new_v4()}),
@@ -848,6 +859,8 @@ fn opted_in_rpc_resumes_deferred_input_once_after_compaction_retry_wait_is_kille
     let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
+    let (resumed_tx, resumed_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         for index in 0..6 {
             let (mut socket, _) = listener.accept().unwrap();
@@ -863,7 +876,11 @@ fn opted_in_rpc_resumes_deferred_input_once_after_compaction_retry_wait_is_kille
                     let body = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
                     write!(socket, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 }
-                4 => send_answer(&mut socket, "recovered summary"),
+                4 => {
+                    resumed_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                    send_answer(&mut socket, "recovered summary");
+                }
                 5 => send_answer(&mut socket, "deferred answer"),
                 _ => send_answer(&mut socket, "answer"),
             }
@@ -900,6 +917,14 @@ fn opted_in_rpc_resumes_deferred_input_once_after_compaction_retry_wait_is_kille
     let staged = rpc.until(|frame| frame["id"] == "stage");
     assert_eq!(staged["success"], true, "{staged}");
     assert_eq!(staged["data"]["disposition"], "deferred");
+    rpc.send(json!({"type":"durable_get_pending_inputs","id":"pending-before-restart"}));
+    let preview = rpc.until(|frame| frame["id"] == "pending-before-restart");
+    let row = json!({"inputMode":"followUp","text":DEFERRED,"imageCount":0});
+    assert_eq!(preview["success"], true, "{preview}");
+    assert_eq!(
+        preview["data"],
+        json!({"sessionId":id,"total":1,"inputs":[row]}),
+    );
     release_tx.send(()).unwrap();
 
     // The second 429 gives a four-second window to kill in the saved wait.
@@ -928,6 +953,27 @@ fn opted_in_rpc_resumes_deferred_input_once_after_compaction_retry_wait_is_kille
         &endpoint,
         &["--conversation", &id, "--resume-deferred-compaction-inputs"],
     );
+    resumed_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    reopened.send(json!({"type":"durable_get_pending_inputs","id":"pending-after-restart"}));
+    let preview = reopened.until(|frame| frame["id"] == "pending-after-restart");
+    let mut retained = row;
+    retained["editable"] = json!(false);
+    assert_eq!(preview["success"], true, "{preview}");
+    assert_eq!(
+        preview["data"],
+        json!({"sessionId":id,"total":1,"editable":0,"inputs":[retained]}),
+    );
+    reopened.send(
+        json!({"type":"clear_queue","id":"try-withdraw","includeContent":true,
+        "deferredCompaction":{"operationId":operation,"submissionIds":[submission]}}),
+    );
+    let withdrawal = reopened.until(|frame| frame["id"] == "try-withdraw");
+    assert_eq!(withdrawal["success"], true, "{withdrawal}");
+    assert_eq!(
+        withdrawal["data"]["deferredCompaction"]["submissionIds"],
+        json!([])
+    );
+    finish_tx.send(()).unwrap();
     let compacted = reopened.until(|frame| {
         assert_ne!(frame["type"], "agent_start", "deferred input started early");
         frame["type"] == "durable_compaction_end"
@@ -949,6 +995,13 @@ fn opted_in_rpc_resumes_deferred_input_once_after_compaction_retry_wait_is_kille
     let settled = reopened.until(|frame| frame["id"] == "settled");
     assert_eq!(settled["data"]["isStreaming"], false, "{settled}");
     assert_eq!(settled["data"]["pendingMessageCount"], 0, "{settled}");
+    reopened.send(json!({"type":"durable_get_pending_inputs","id":"pending-after-delivery"}));
+    let preview = reopened.until(|frame| frame["id"] == "pending-after-delivery");
+    assert_eq!(preview["success"], true, "{preview}");
+    assert_eq!(
+        preview["data"],
+        json!({"sessionId":id,"total":0,"inputs":[]})
+    );
 
     reopened.send(json!({"type":"get_messages","id":"history"}));
     let history = reopened.until(|frame| frame["id"] == "history");

@@ -913,6 +913,23 @@ impl StoredDeferredCompactionInput {
     }
 }
 
+/// Bounded display rows from the active foreground compaction inventory.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Default)]
+pub struct PendingCompactionInputs {
+    pub total: usize,
+    pub editable: usize,
+    pub rows: Vec<PendingCompactionInput>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+pub struct PendingCompactionInput {
+    pub mode: InputMode,
+    pub text: String,
+    pub image_count: usize,
+    pub editable: bool,
+}
+
 /// An owner-scoped capability issued by a trusted foreground host after it
 /// validates the saved route. It cannot outlive its owner or installed adapter.
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -19160,6 +19177,92 @@ impl Harness {
         Ok((state, version))
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn foreground_pending_compaction_inputs(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        limit: usize,
+    ) -> Result<(Conversation, PendingCompactionInputs), Error> {
+        let (state, version) = self.validated_foreground_read_state(authority)?;
+        let Some(operation) = state
+            .deferred_input_compaction()
+            .filter(|operation| state.accepts_deferred_compaction_inputs(*operation))
+        else {
+            return Ok((state, PendingCompactionInputs::default()));
+        };
+        let pending = self.owner.store().with_read_snapshot(|snapshot| {
+            // A settlement or abort can change the conversation while a
+            // withdrawal can change only the index. Read both consistently.
+            if snapshot.key_version(&Self::key(state.id))? != Some(version) {
+                return Err(Error::Invalid(
+                    "conversation changed during pending input read".into(),
+                ));
+            }
+            let Some(entry) = snapshot.get_bounded(
+                &deferred_index_key(state.id, operation),
+                MAX_DEFERRED_INDEX_BYTES,
+            )?
+            else {
+                return Ok(PendingCompactionInputs::default());
+            };
+            let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+            if !index.matches_foreground(&state, authority, operation) {
+                return Err(Error::Invalid(
+                    "invalid foreground compaction inventory".into(),
+                ));
+            }
+            let editable = |id: &Uuid| index.withdrawal_grants.get(id) == Some(&authority.grant_id);
+            let mut pending = PendingCompactionInputs {
+                total: index.ids.len(),
+                editable: index.ids.iter().filter(|id| editable(id)).count(),
+                rows: Vec::new(),
+            };
+            for id in index.ids.iter().take(limit) {
+                let entry = snapshot
+                    .get_bounded(&deferred_compaction_key(*id), MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("pending receipt missing".into()))?;
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
+                let input = record.receipt();
+                if input.id != *id
+                    || input.conversation != state.id
+                    || input.operation != operation
+                    || input.model != index.model
+                    || input.provider_adapter != index.provider_adapter
+                    || input.host_route != index.host_route
+                {
+                    return Err(Error::Invalid("pending receipt identity mismatch".into()));
+                }
+                let blocks = match &record {
+                    StoredDeferredCompactionInput::Text(_) => &[][..],
+                    StoredDeferredCompactionInput::Fitted(input) => match &input.original_v1 {
+                        Some(DeferredOriginalBlocks::Different(blocks)) => blocks.as_slice(),
+                        _ => input.fitted_v1.as_slice(),
+                    },
+                };
+                let text = blocks
+                    .iter()
+                    .find_map(|block| block["text"].as_str())
+                    .unwrap_or(&input.content);
+                pending.rows.push(PendingCompactionInput {
+                    mode: input.mode,
+                    // Keep one extra character for the RPC preview's ellipsis.
+                    text: text
+                        .chars()
+                        .take_while(|ch| *ch != '\n')
+                        .take(257)
+                        .collect(),
+                    image_count: blocks
+                        .iter()
+                        .filter(|block| block["type"] == "image")
+                        .count(),
+                    editable: editable(id),
+                });
+            }
+            Ok(pending)
+        })?;
+        Ok((state, pending))
+    }
+
     /// Read exactly one original detached payload using a foreground capability.
     /// `None` includes pending, activated, unknown evidence, and non-member IDs.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -27993,6 +28096,18 @@ impl Scheduler {
     ) -> Result<DeferredCompactionBatchStatus, Error> {
         self.harness
             .foreground_compaction_batch_status(authority, operation)
+    }
+
+    /// Read bounded previews alongside the ordinary queue at the same store
+    /// observation. The current grant controls editability across reconnects.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn foreground_pending_compaction_inputs(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        limit: usize,
+    ) -> Result<(Conversation, PendingCompactionInputs), Error> {
+        self.harness
+            .foreground_pending_compaction_inputs(authority, limit)
     }
 
     /// Read one original payload only when this foreground batch is detached.

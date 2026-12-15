@@ -842,8 +842,8 @@ async fn respond(
             }
             Some(data)
         }).map_err(|error| error.to_string()),
-        "durable_get_pending_inputs" => scheduler.conversation(id)
-            .map(|state| Some(pending_inputs::snapshot(&state)))
+        "durable_get_pending_inputs" => pending_inputs::snapshot(scheduler, id, inputs)
+            .map(Some)
             .map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
@@ -2205,6 +2205,19 @@ mod compaction_publication_tests {
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
+        let preview = pending_inputs::snapshot(&scheduler, id, &inputs).unwrap();
+        assert_eq!(preview["total"], 5);
+        assert_eq!(preview["editable"], 3);
+        assert_eq!(
+            preview["inputs"],
+            json!([
+                {"inputMode":"steer","text":"ordinary queue","imageCount":0},
+                {"inputMode":"followUp","text":DEFERRED_PROMPT,"imageCount":0,"editable":false},
+                {"inputMode":"followUp","text":"input from the prior grant","imageCount":0,"editable":false},
+                {"inputMode":"followUp","text":"withdraw me","imageCount":0},
+                {"inputMode":"followUp","text":"keep me","imageCount":0},
+            ])
+        );
         let request = json!({
             "type":"clear_queue", "includeContent":true,
             "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, later, removed, Uuid::new_v4()]}
@@ -2217,6 +2230,10 @@ mod compaction_publication_tests {
             json!([removed])
         );
         assert!(seen.contains(&ordinary));
+        let preview = pending_inputs::snapshot(&scheduler, id, &inputs).unwrap();
+        assert_eq!(preview["total"], 3);
+        assert_eq!(preview["editable"], 1);
+        assert_eq!(preview["inputs"][2]["text"], "keep me");
         let repeated = clear_queue(&mut scheduler, id, &inputs, &mut seen, &request).unwrap();
         assert_eq!(repeated["inputs"], json!([]));
         assert_eq!(repeated["deferredCompaction"]["submissionIds"], json!([]));
@@ -2266,6 +2283,9 @@ mod compaction_publication_tests {
         assert_eq!(reply["deferredCompaction"]["submissionIds"], json!([]));
         let state = scheduler.conversation(id).unwrap();
         assert_eq!(state.running_submission().unwrap().id, earlier);
+        let preview = pending_inputs::snapshot(&scheduler, id, &inputs).unwrap();
+        assert_eq!(preview["inputs"], json!([]));
+        assert_eq!(preview["total"], 0);
         assert!(
             state
                 .submissions

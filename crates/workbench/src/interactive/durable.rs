@@ -2451,28 +2451,37 @@ mod tests {
 
     #[test]
     fn recovery_rechecks_old_companions_without_consuming_a_new_draft() {
-        let mut args = Cli::try_parse_from(["pi"]).unwrap();
-        let mut view = View::default();
-        let mut c = Conversation::default();
-        view.editor.replace(format!("/recover-deferred {}", Uuid::new_v4()));
-        assert!(c.start_recovery(&mut view));
-        assert!(view.editor.text.is_empty());
-        let mut request = Value::Null;
-        c.poll_recovery(|value| {
-            request = value;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(request["type"], "get_state");
-        assert!(!request["id"].is_null());
-        view.editor.replace("typed during capability check".into());
-        c.event(&mut view, &mut args, json!({
-            "type":"response", "id":request["id"], "command":"get_state", "success":true, "data":{}
-        }));
-        assert!(c.recovery.is_none());
-        assert!(!c.detached_recovery_capability);
-        assert_eq!(view.editor.text, "typed during capability check");
-        c.poll_recovery(|_| panic!("an old companion cannot recover detached inputs")).unwrap();
+        for success in [true, false] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let mut view = View::default();
+            let mut c = Conversation::default();
+            view.editor.replace(format!("/recover-deferred {}", Uuid::new_v4()));
+            assert!(c.start_recovery(&mut view));
+            assert!(view.editor.text.is_empty());
+            let mut request = Value::Null;
+            c.poll_recovery(|value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(request["type"], "get_state");
+            assert!(!request["id"].is_null());
+            view.editor.replace("typed during capability check".into());
+            let mut reply = json!({
+                "type":"response", "id":request["id"], "command":"get_state", "success":success,
+            });
+            if success {
+                reply["data"] = json!({});
+            } else {
+                reply["error"] = json!("unsupported durable RPC command");
+            }
+            c.event(&mut view, &mut args, reply);
+            assert!(c.recovery.is_none());
+            assert!(!c.detached_recovery_capability);
+            assert_eq!(view.editor.text, "typed during capability check");
+            c.poll_recovery(|_| panic!("an old companion cannot recover detached inputs"))
+                .unwrap();
+        }
     }
 
     #[test]
