@@ -8472,12 +8472,13 @@ when the callback saves it and makes another lookup. A later normal
 lookup can supply an executable command with the same value, including
 when the callback restores the command's leading slash. The terminal
 tracks each returned row using its value, label, and description. When
-a callback carries state into another delegated lookup and the returned
-rows for a path are all identical to the saved file, the protocol cannot
-identify the command by position. Enter keeps those rows editable, even
-if there is only one. A distinct label or a bare command name lets the
-callback keep a command executable. Tab inserts the selected completion,
-and Escape keeps the original draft.
+a callback carries state into another delegated lookup, it can relabel
+either the file or the command. The protocol has no stable row identity.
+Enter keeps all rows with the saved absolute path editable, regardless of
+their label or order. Return the bare command name to make that row
+executable. Asking for `Next` discards the earlier delegation state, so
+a fresh command lookup can restore its slash and run normally. Tab inserts
+the selected completion, and Escape keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a

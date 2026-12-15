@@ -310,17 +310,12 @@ fn forced_slash_rows(
         let mut claimed = vec![false; items.len()];
         for (index, source) in lookup.items.iter().enumerate() {
             let forced = lookup.forced_slash_rows.contains(&index);
-            // A stateful delegate can return a saved file after consulting the
-            // command catalog. The wire format carries no identity for equal
-            // rows. Never execute one based on its apparent position alone.
-            if forced
-                && lookup.delegated_with_state
-                && items
-                    .iter()
-                    .all(|row| row.value != source.value || row == source)
-            {
+            // A callback can relabel either the saved file or a later
+            // command. Once their slash-prefixed values coincide the wire
+            // format has no row identity. A bare name still denotes a command.
+            if forced && lookup.delegated_with_state {
                 for (index, row) in items.iter().enumerate() {
-                    if row == source {
+                    if row.value == source.value {
                         claimed[index] = true;
                         origins[index] = Some(true);
                     }
@@ -428,7 +423,12 @@ where
                 let mut lookups = Vec::new();
                 loop {
                     let (forwarded, state) = match reply {
-                        AutocompleteReply::Next => (call.clone(), None),
+                        AutocompleteReply::Next => {
+                            // AfterNext carries no state from an earlier delegation.
+                            // Its result starts a fresh set of candidate origins.
+                            lookups.clear();
+                            (call.clone(), None)
+                        }
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
                         reply => {
                             provenance.forced_slash_rows =
