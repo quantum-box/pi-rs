@@ -5080,6 +5080,24 @@ pub(crate) struct StagedTaskInput {
     pub(crate) start_leases: Vec<durable_store::controls::MutationLease>,
 }
 
+#[derive(Debug)]
+pub(crate) enum TaskInputPreparationError {
+    Document(crate::document::Error),
+    ProviderRejected(pi_rs_core::Error),
+}
+
+impl From<crate::document::Error> for TaskInputPreparationError {
+    fn from(error: crate::document::Error) -> Self {
+        Self::Document(error)
+    }
+}
+
+impl From<durable_store::Error> for TaskInputPreparationError {
+    fn from(error: durable_store::Error) -> Self {
+        Self::Document(error.into())
+    }
+}
+
 impl std::ops::Deref for StagedTaskInput {
     type Target = crate::task_store::OwnedBatch;
     fn deref(&self) -> &Self::Target {
@@ -6571,7 +6589,7 @@ impl Harness {
     pub(crate) fn prepare_task_input(
         &self,
         intent: &crate::document::TaskInputIntent,
-    ) -> Result<StagedTaskInput, crate::document::Error> {
+    ) -> Result<StagedTaskInput, TaskInputPreparationError> {
         use crate::document::Error as DError;
         // Keep all nested reset proofs obtained while hydrating and preparing
         // this candidate until their checks are attached to its task commit.
@@ -6608,7 +6626,7 @@ impl Harness {
                 }
                 .into());
             }
-            return Err(error);
+            return Err(error.into());
         }
         let supports = self.supports_context_blocks(&state);
         let has_fitted_input = intent.admissions.iter().any(|item| {
@@ -6648,13 +6666,14 @@ impl Harness {
             changed |= tx.table_written;
         }
         tx.table_written = changed;
+        let fitted_profile = tx.image_profile_guard;
         let (state, batch, changed, tasks, children) = tx.into_parts()?;
         if !tasks.is_empty()
             || !children.is_empty()
             || !batch.checks.is_empty()
             || !batch.mutations.is_empty()
         {
-            return Err(DError::InvalidBatch);
+            return Err(DError::InvalidBatch.into());
         }
         if !changed {
             let mut checks = vec![Check {
@@ -6670,11 +6689,28 @@ impl Harness {
                 start_leases: vec![],
             });
         }
+        // Only a newly admitted fitted input sets the guard. Check the full
+        // candidate now that later drafts have been applied and deduplicated.
+        if let Some(profile) = fitted_profile {
+            let adapter = self.provider_adapter.as_deref().ok_or_else(|| {
+                DError::InvalidSessionAdmission("prepared image adapter is missing".into())
+            })?;
+            self.validate_fitted_provider_input(
+                &state,
+                adapter,
+                profile,
+                Self::queued_provider_inputs(&state),
+            )
+            .map_err(|error| match error {
+                Error::Model(error) => TaskInputPreparationError::ProviderRejected(error),
+                other => task_input_admission_error(other).into(),
+            })?;
+        }
         let prepared = match self.prepare_save(&state, Expected::Version(version)) {
             Ok(prepared) => prepared,
             Err(error) => {
                 check_task_notification_binding(self.owner.store(), intent)?;
-                return Err(task_input_admission_error(error));
+                return Err(task_input_admission_error(error).into());
             }
         };
         let wake_key = task_input_wake_key(intent.conversation);
@@ -6703,7 +6739,7 @@ impl Harness {
                 // prepare_save has already fenced this exact missing binding.
                 mutations.push(Mutation::Put {
                     key: crate::owned_subagent::notification_binding_key(&notify),
-                    value: serde_json::to_vec(&(intent.conversation, id))?,
+                    value: serde_json::to_vec(&(intent.conversation, id)).map_err(DError::from)?,
                 });
             }
         }

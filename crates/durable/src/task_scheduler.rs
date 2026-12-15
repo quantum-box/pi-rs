@@ -18548,7 +18548,9 @@ impl Scheduler {
         let mut reservation_only = HashMap::<Uuid, Vec<crate::runtime::SubmissionNotify>>::new();
         let mut reservation_destinations = Vec::new();
         let mut reservation_conversations_only = false;
-        let document_result = documents.prepare(&running).and_then(|mut prepared| {
+        use crate::runtime::TaskInputPreparationError;
+        let document_result = (|| -> Result<_, TaskInputPreparationError> {
+            let mut prepared = documents.prepare(&running)?;
             if let Some(intent) = &prepared.task_input {
                 reservation_conversations_only = !prepared
                     .document_batch
@@ -18603,18 +18605,19 @@ impl Scheduler {
                 prepared.document_batch = combined.into_owned_batch()?;
             }
             Ok(prepared)
-        });
+        })();
         #[cfg(test)]
         if self.inject_preparation_error == 2 {
             return Err(task_store::Error::Store(durable_store::Error::LockPoisoned).into());
         }
         #[cfg(test)]
         let document_result = if self.inject_batch_prepare_conflict {
-            Err(crate::document::Error::Store(
-                durable_store::Error::Conflict {
+            Err(
+                crate::document::Error::Store(durable_store::Error::Conflict {
                     key: b"test/prepare".to_vec(),
-                },
-            ))
+                })
+                .into(),
+            )
         } else {
             document_result
         };
@@ -18624,7 +18627,9 @@ impl Scheduler {
         }
         let prepared_documents = match document_result {
             Ok(prepared) => prepared,
-            Err(crate::document::Error::Store(durable_store::Error::Conflict { .. })) => {
+            Err(TaskInputPreparationError::Document(crate::document::Error::Store(
+                durable_store::Error::Conflict { .. },
+            ))) => {
                 if let Some(root) = pending_abort_root_for_running(
                     &self.ts(),
                     running.task.id(),
@@ -18664,7 +18669,17 @@ impl Scheduler {
                     .store(false, std::sync::atomic::Ordering::Release);
                 return Ok(true);
             }
-            Err(error) => return Err(error.into()),
+            Err(TaskInputPreparationError::ProviderRejected(error)) => {
+                return self.finish_running_failure(
+                    &running,
+                    crate::runtime::Error::Model(error).to_string(),
+                    &owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
+            }
+            Err(TaskInputPreparationError::Document(error)) => return Err(error.into()),
         };
         let has_task_submission = prepared_documents.task_input.is_some();
         let mut transaction = prepared_documents.transaction;
