@@ -107,13 +107,13 @@
         const candidates = names.map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || key in Object.prototype ||
-                    key === "then" || key === "toJSON") {
-                    return Reflect.get(object, key, receiver);
-                }
+                if (typeof key !== "string") return Reflect.get(object, key, receiver);
                 if (Object.hasOwn(object, key)) {
                     // Only the full flat key identifies the tool across a server boundary.
                     if (prefix) checkMemberPath(prefix, key, label + "." + key);
+                    return Reflect.get(object, key, receiver);
+                }
+                if (key in Object.prototype || key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
                 // Check the supplied boundary before resolving the parent or normalizing a member.
