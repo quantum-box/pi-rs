@@ -189,6 +189,18 @@ struct WithdrawalDraftId {
     withdrawal: Uuid,
 }
 
+#[derive(Clone, Copy)]
+struct WithdrawalAcknowledgement {
+    draft: WithdrawalDraftId,
+    submission: Option<Uuid>,
+}
+
+struct WithdrawalRecoveryRequest {
+    id: Uuid,
+    deadline: Instant,
+    single: bool,
+}
+
 const DRAFT_SEPARATOR: &str = "\n\n";
 
 #[derive(Default)]
@@ -333,8 +345,8 @@ struct Conversation {
     detached_recovery_capability: bool,
     withdrawal_recovery_capability: bool,
     withdrawal_recovery_notice_pending: bool,
-    withdrawal_recovery_request: Option<(Uuid, Instant)>,
-    restored_withdrawal: Option<WithdrawalDraftId>,
+    withdrawal_recovery_request: Option<WithdrawalRecoveryRequest>,
+    restored_withdrawal: Option<WithdrawalAcknowledgement>,
     withdrawal_ack_pending: bool,
     recovery: Option<Recovery>,
     recovered_operations: HashSet<Uuid>,
@@ -800,7 +812,10 @@ impl Conversation {
                         } else {
                             restore_draft(view, draft);
                             if let Some(acknowledgement) = acknowledgement {
-                                self.restored_withdrawal = Some(acknowledgement);
+                                self.restored_withdrawal = Some(WithdrawalAcknowledgement {
+                                    draft: acknowledgement,
+                                    submission: None,
+                                });
                                 self.withdrawal_ack_pending = true;
                             }
                         }
@@ -1126,19 +1141,25 @@ impl Conversation {
         view: &mut View,
         send: impl FnOnce(Value) -> Result<()>,
     ) -> Result<bool> {
-        if !self.withdrawal_recovery_capability
-            || view.editor.text.trim() != "/recover-withdrawn"
-            || !view.draft_images.is_empty()
-        {
+        if !self.withdrawal_recovery_capability || !view.draft_images.is_empty() {
             return Ok(false);
         }
+        let single = match view.editor.text.trim() {
+            "/recover-withdrawn" => false,
+            "/recover-withdrawn next" => true,
+            _ => return Ok(false),
+        };
         if self.withdrawal_recovery_request.is_some() {
             view.append("Withdrawn draft recovery is already in progress.");
         } else {
             let id = Uuid::new_v4();
-            send(json!({"type":"durable_get_withdrawn_compaction_draft","id":id}))?;
-            self.withdrawal_recovery_request =
-                Some((id, Instant::now() + Duration::from_secs(30)));
+            send(json!({"type":"durable_get_withdrawn_compaction_draft","id":id,
+                "partialAcknowledgement":true}))?;
+            self.withdrawal_recovery_request = Some(WithdrawalRecoveryRequest {
+                id,
+                deadline: Instant::now() + Duration::from_secs(30),
+                single,
+            });
         }
         view.editor.take();
         view.history_index = None;
@@ -1146,12 +1167,12 @@ impl Conversation {
     }
 
     fn receive_withdrawal_recovery(&mut self, view: &mut View, response: &Value) {
-        if !self.withdrawal_recovery_request
-            .is_some_and(|(id, _)| response["id"] == json!(id))
-        {
+        let Some(request) = self
+            .withdrawal_recovery_request
+            .take_if(|request| response["id"] == json!(request.id))
+        else {
             return;
-        }
-        self.withdrawal_recovery_request = None;
+        };
         if response["success"] != true {
             view.append(response["error"].as_str().unwrap_or("Withdrawn draft recovery failed."));
             return;
@@ -1174,8 +1195,41 @@ impl Conversation {
             view.append("Withdrawn draft identity mismatch.");
             return;
         };
-        if self.restored_withdrawal != Some(identity) {
-            let Some(draft) = decode_withdrawal_draft(view, data) else {
+        let Some(inputs) = data["inputs"].as_array().filter(|inputs| !inputs.is_empty()) else {
+            view.append("Invalid withdrawn draft. The saved draft was preserved.");
+            return;
+        };
+        if self.restored_withdrawal.is_some_and(|ack| {
+            ack.draft == identity
+                && ack.submission.is_none_or(|id| {
+                    inputs.iter().any(|input| entry_id(&input["submissionId"]) == Some(id))
+                })
+        }) {
+            // Retry an unconfirmed handoff before restoring any more inputs.
+            self.withdrawal_ack_pending = true;
+            view.append("Retried confirmation for the previously restored draft. Try recovery again.");
+            return;
+        }
+        let partial = data["partialAcknowledgement"] == true;
+        let (draft, submission) = if request.single {
+            if !partial {
+                view.append("This companion does not support recovering withdrawn inputs one at a time.");
+                return;
+            }
+            let mut ordered: Vec<_> = inputs.iter().collect();
+            ordered.sort_by_key(|input| input["followUp"] == true);
+            let next = ordered.into_iter().find_map(|input| {
+                let id = entry_id(&input["submissionId"])?;
+                let draft = decode_withdrawal_draft(view, std::slice::from_ref(input))?;
+                self.withdrawal_fits(view, &draft).then_some((draft, id))
+            });
+            let Some((draft, id)) = next else {
+                view.append("No saved withdrawn input can fit in the current draft. The saved inputs were preserved.");
+                return;
+            };
+            (draft, Some(id))
+        } else {
+            let Some(draft) = decode_withdrawal_draft(view, inputs) else {
                 view.append("Invalid withdrawn draft. The saved draft was preserved.");
                 return;
             };
@@ -1183,13 +1237,24 @@ impl Conversation {
                 view.append(
                     "The recovered draft would exceed the 4 MiB RPC limit. The saved inputs were preserved.",
                 );
+                if partial {
+                    view.append("Use /recover-withdrawn next to restore one input at a time.");
+                }
                 return;
             }
-            restore_draft(view, draft);
-            self.restored_withdrawal = Some(identity);
-            view.append("Restored withdrawn inputs to the draft.");
-        }
+            (draft, None)
+        };
+        restore_draft(view, draft);
+        self.restored_withdrawal = Some(WithdrawalAcknowledgement {
+            draft: identity,
+            submission,
+        });
         self.withdrawal_ack_pending = true;
+        view.append(if submission.is_some() {
+            "Restored one withdrawn input to the draft."
+        } else {
+            "Restored withdrawn inputs to the draft."
+        });
     }
 
     fn acknowledge_withdrawal_draft(
@@ -1200,10 +1265,15 @@ impl Conversation {
         // an acknowledgement sent now reaches the companion.
         if !self.fork_pending
             && self.withdrawal_ack_pending
-            && let Some(identity) = self.restored_withdrawal
+            && let Some(ack) = self.restored_withdrawal
         {
-            send(json!({"type":"durable_ack_withdrawn_compaction_draft",
-                "operationId":identity.operation,"withdrawalId":identity.withdrawal}))?;
+            let mut request = json!({"type":"durable_ack_withdrawn_compaction_draft",
+                "operationId":ack.draft.operation,"withdrawalId":ack.draft.withdrawal});
+            if let Some(submission) = ack.submission {
+                request["type"] = json!("durable_ack_withdrawn_compaction_input");
+                request["submissionId"] = json!(submission);
+            }
+            send(request)?;
             self.withdrawal_ack_pending = false;
         }
         Ok(())
@@ -1383,7 +1453,8 @@ impl Conversation {
 
     fn expire_recovery(&mut self, view: &mut View, now: Instant) -> bool {
         let withdrawal_expired = self.withdrawal_recovery_request
-            .is_some_and(|(_, deadline)| now >= deadline);
+            .as_ref()
+            .is_some_and(|request| now >= request.deadline);
         if withdrawal_expired {
             self.withdrawal_recovery_request = None;
             view.append("Withdrawn draft recovery timed out. Try /recover-withdrawn again.");
@@ -2252,8 +2323,7 @@ fn legacy_queue_order<'a>(data: &Value, inputs: &'a [Value]) -> Option<Vec<&'a V
         .collect()
 }
 
-fn decode_withdrawal_draft(view: &View, data: &Value) -> Option<pi_rs::QueuedMessage> {
-    let inputs = data["inputs"].as_array().filter(|inputs| !inputs.is_empty())?;
+fn decode_withdrawal_draft(view: &View, inputs: &[Value]) -> Option<pi_rs::QueuedMessage> {
     let mut ids = HashSet::new();
     let mut parts = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -4150,6 +4220,106 @@ for line in sys.stdin:
         assert!(view.editor.text.is_empty());
         c.submit(&mut view, false, |_| panic!("the child draft must be empty"))
             .unwrap();
+    }
+
+    #[test]
+    fn oversized_saved_withdrawal_can_restore_one_input_at_a_time() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let conversation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let withdrawal = Uuid::new_v4();
+        let mut view = View {
+            session_name: Some(conversation.to_string()),
+            ..Default::default()
+        };
+        let mut c = Conversation {
+            withdrawal_recovery_capability: true,
+            ..Default::default()
+        };
+        let follow_up = Uuid::new_v4();
+        let steer = Uuid::new_v4();
+        let image = |group: &str| group.repeat(MAX_RPC_REQUEST_BYTES / 8 + 1);
+        let saved = [
+            json!({"submissionId":follow_up,"followUp":true,"content":[
+                {"type":"text","text":"follow-up"},
+                {"type":"image","mimeType":"image/png","data":image("AAEC")}
+            ]}),
+            json!({"submissionId":steer,"followUp":false,"content":[
+                {"type":"text","text":"steering"},
+                {"type":"image","mimeType":"image/png","data":image("AwQF")}
+            ]}),
+        ];
+        let mut recover = |c: &mut Conversation,
+                           view: &mut View,
+                           command: &str,
+                           inputs: &[Value],
+                           partial: bool| {
+            view.editor.replace(command.into());
+            let mut request = Value::Null;
+            assert!(c.start_withdrawal_recovery(view, |value| {
+                request = value;
+                Ok(())
+            }).unwrap());
+            assert_eq!(request["partialAcknowledgement"], true);
+            c.event(view, &mut args, json!({
+                "type":"response","command":"durable_get_withdrawn_compaction_draft",
+                "success":true,"id":request["id"],
+                "data":{"conversationId":conversation,"operationId":operation,"withdrawalId":withdrawal,
+                    "inputs":inputs,"partialAcknowledgement":partial}
+            }));
+        };
+        recover(&mut c, &mut view, "/recover-withdrawn", &saved, true);
+        assert!(view.editor.text.is_empty());
+        assert!(view.draft_images.is_empty());
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text))
+            if text.contains("/recover-withdrawn next")));
+        c.acknowledge_withdrawal_draft(|_| panic!("the oversized batch must remain saved"))
+            .unwrap();
+
+        recover(&mut c, &mut view, "/recover-withdrawn next", &saved, false);
+        assert!(view.editor.text.is_empty());
+        c.acknowledge_withdrawal_draft(|_| panic!("the old companion cannot acknowledge one input"))
+            .unwrap();
+
+        let check_ack = |c: &mut Conversation, submission| {
+            let mut called = false;
+            c.acknowledge_withdrawal_draft(|ack| {
+                assert_eq!(ack, json!({"type":"durable_ack_withdrawn_compaction_input",
+                    "operationId":operation,"withdrawalId":withdrawal,"submissionId":submission}));
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(called);
+        };
+        let submit = |c: &mut Conversation, view: &mut View, text: &str, original: &Value| {
+            assert_eq!(view.editor.text, text);
+            let mut called = false;
+            c.submit(view, false, |bytes| {
+                assert!(bytes.len() < MAX_RPC_REQUEST_BYTES);
+                let request: Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(request["message"], text);
+                assert_eq!(request["images"], json!([original["content"][1]]));
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(called);
+            assert!(view.draft_images.is_empty());
+        };
+        recover(&mut c, &mut view, "/recover-withdrawn next", &saved, true);
+        check_ack(&mut c, steer);
+        submit(&mut c, &mut view, "steering", &saved[1]);
+
+        // A lost acknowledgement leaves the original snapshot on the server.
+        recover(&mut c, &mut view, "/recover-withdrawn next", &saved, true);
+        assert!(view.editor.text.is_empty());
+        assert!(view.draft_images.is_empty());
+        check_ack(&mut c, steer);
+
+        recover(&mut c, &mut view, "/recover-withdrawn next", &saved[..1], true);
+        check_ack(&mut c, follow_up);
+        submit(&mut c, &mut view, "follow-up", &saved[0]);
     }
 
     #[test]

@@ -814,15 +814,22 @@ async fn respond(
             let authority = inputs.deferred.authority()?;
             let draft = scheduler.deferred_withdrawal_draft(authority)
                 .map_err(|error| error.to_string())?;
-            serde_json::to_value(draft).map(Some).map_err(|error| error.to_string())
+            let mut draft = serde_json::to_value(draft).map_err(|error| error.to_string())?;
+            if !draft.is_null() && request["partialAcknowledgement"] == true {
+                draft["partialAcknowledgement"] = json!(true);
+            }
+            Ok(Some(draft))
         })(),
         #[cfg(feature = "experimental-compaction-deferred")]
-        "durable_ack_withdrawn_compaction_draft" => (|| {
+        "durable_ack_withdrawn_compaction_draft" | "durable_ack_withdrawn_compaction_input" => (|| {
             let authority = inputs.deferred.authority()?;
             let parse = |key: &str| parse_non_nil_uuid(&request[key])
                 .ok_or_else(|| format!("{key} must be a non-nil UUID"));
-            scheduler.acknowledge_deferred_withdrawal_draft(
-                authority, parse("operationId")?, parse("withdrawalId")?,
+            let submission = (command == "durable_ack_withdrawn_compaction_input")
+                .then(|| parse("submissionId"))
+                .transpose()?;
+            scheduler.acknowledge_deferred_withdrawal(
+                authority, parse("operationId")?, parse("withdrawalId")?, submission,
             ).map_err(|error| error.to_string())?;
             Ok(None)
         })(),
@@ -1086,9 +1093,12 @@ fn clear_queue(
                 operation,
                 &ids,
                 withdrawal,
-                |ordinary| match scope.get("draftRequestSize") {
-                    Some(size) => check_withdrawal_request_size(size, ordinary),
-                    None => Ok(()),
+                |ordinary, draft| {
+                    let size = scope.get("draftRequestSize");
+                    if size.is_none() && withdrawal.is_none() {
+                        return Ok(());
+                    }
+                    check_withdrawal_request_size(size, operation, ordinary, draft)
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -1108,16 +1118,31 @@ fn clear_queue(
 
 #[cfg(feature = "experimental-compaction-deferred")]
 fn check_withdrawal_request_size(
-    size: &Value,
+    size: Option<&Value>,
+    operation: Uuid,
     ordinary: &[pi_rs_durable::runtime::WithdrawnInput],
+    draft: Option<&pi_rs_durable::runtime::DeferredWithdrawalDraft>,
 ) -> Result<(), Error> {
-    let invalid = || Error::Invalid("invalid withdrawal draft request size".into());
-    let mut bytes = size["bytes"]
-        .as_u64()
-        .filter(|bytes| *bytes > 0)
-        .ok_or_else(invalid)?;
-    let mut has_text = size["hasText"].as_bool().ok_or_else(invalid)?;
-    let mut has_images = size["hasImages"].as_bool().ok_or_else(invalid)?;
+    let (mut bytes, mut has_text, mut has_images) = if let Some(size) = size {
+        let invalid = || Error::Invalid("invalid withdrawal draft request size".into());
+        (
+            size["bytes"]
+                .as_u64()
+                .filter(|bytes| *bytes > 0)
+                .ok_or_else(invalid)?,
+            size["hasText"].as_bool().ok_or_else(invalid)?,
+            size["hasImages"].as_bool().ok_or_else(invalid)?,
+        )
+    } else {
+        // Older clients omit the editor size. Measure the saved inputs using an
+        // empty editor and the longest submit envelope, including its newline.
+        let request = json!({
+            "type":"durable_defer_compaction_input","id":Uuid::nil(),
+            "operationId":operation,"submissionId":Uuid::nil(),
+            "message":"","images":[],"streamingBehavior":"followUp"
+        });
+        (serde_json::to_vec(&request)?.len() as u64 + 1, false, false)
+    };
     let oversized = || {
         Error::Invalid(
             "Restoring queued inputs would exceed the 4 MiB RPC limit. The queue and draft were preserved."
@@ -1127,18 +1152,14 @@ fn check_withdrawal_request_size(
     if bytes > MAX_REQUEST_BYTES {
         return Err(oversized());
     }
-    // The editor measured its own draft and the original deferred inputs. Add
-    // the ordinary inputs in the same JSON representation as an editor submit.
-    for input in ordinary {
-        let message = submission_message(&input.submission);
-        let blocks = message["content"].as_array().into_iter().flatten();
+    let mut add_blocks = |blocks: &[Value]| -> Result<(), Error> {
         let text = blocks
-            .clone()
+            .iter()
             .filter(|block| block["type"] == "text")
             .filter_map(|block| block["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        if !text.trim().is_empty() {
+        if !text.is_empty() && (size.is_none() || !text.trim().is_empty()) {
             // Subtract the two quotes and count the escaped draft separator.
             bytes += (serde_json::to_vec(&text)?.len() - 2) as u64;
             if has_text {
@@ -1146,7 +1167,7 @@ fn check_withdrawal_request_size(
             }
             has_text = true;
         }
-        for block in blocks.filter(|block| block["type"] == "image") {
+        for block in blocks.iter().filter(|block| block["type"] == "image") {
             if let (Some(mime_type), Some(data)) =
                 (block["mimeType"].as_str(), block["data"].as_str())
             {
@@ -1157,6 +1178,21 @@ fn check_withdrawal_request_size(
         }
         if bytes > MAX_REQUEST_BYTES {
             return Err(oversized());
+        }
+        Ok(())
+    };
+    // A supplied size already includes the original deferred inputs and the editor.
+    if size.is_none()
+        && let Some(draft) = draft
+    {
+        for blocks in draft.input_blocks() {
+            add_blocks(blocks)?;
+        }
+    }
+    for input in ordinary {
+        let message = submission_message(&input.submission);
+        if let Some(blocks) = message["content"].as_array() {
+            add_blocks(blocks)?;
         }
     }
     Ok(())
@@ -2660,6 +2696,65 @@ mod compaction_publication_tests {
             deferred: DeferredInputs::Ready(authority),
         };
         let withdrawal = Uuid::new_v4();
+        let authority = inputs.deferred.authority().unwrap();
+        let large = [Uuid::new_v4(), Uuid::new_v4()];
+        for submission in large {
+            // FitFixture accepts synthetic base64 and returns a small fitted image.
+            // The retained original, rather than the fitted image, sets the limit.
+            let images = vec![json!({"type":"image","mimeType":"image/jpeg",
+                "data":"YWJj".repeat(MAX_REQUEST_BYTES as usize / 8 + 1)})];
+            let encoded = serde_json::to_vec(&json!({
+                "type":"durable_defer_compaction_input","id":submission,"operationId":operation,
+                "submissionId":submission,"message":"large original","images":images,
+                "streamingBehavior":"followUp"
+            }))
+            .unwrap();
+            assert!(encoded.len() < MAX_REQUEST_BYTES as usize);
+            scheduler
+                .stage_fitted_foreground_compaction_input(
+                    authority,
+                    operation,
+                    submission,
+                    vec![
+                        json!({"type":"text","text":"large original"}),
+                        images[0].clone(),
+                    ],
+                    &UserImageAdmission::new(Arc::new(FitFixture)),
+                    InputMode::FollowUp,
+                    &CancellationToken::default(),
+                )
+                .await
+                .unwrap();
+        }
+        let legacy_recoverable = json!({
+            "type":"clear_queue","id":Uuid::new_v4(),
+            "deferredCompaction":{"operationId":operation,"submissionIds":large,
+                "retainForRecovery":1}
+        });
+        let mut seen = HashSet::new();
+        assert!(
+            clear_queue(&mut scheduler, id, &inputs, &mut seen, &legacy_recoverable)
+                .unwrap_err()
+                .contains("4 MiB")
+        );
+        assert!(seen.is_empty());
+        assert!(!scheduler.has_deferred_withdrawal_draft(authority).unwrap());
+        assert_eq!(
+            scheduler
+                .foreground_compaction_batch_status(authority, operation)
+                .unwrap()
+                .submission_ids,
+            [removed, kept, large[0], large[1]],
+        );
+        assert_eq!(
+            scheduler
+                .conversation(id)
+                .unwrap()
+                .queued_inputs()
+                .map(|(_, input)| input.id)
+                .collect::<HashSet<_>>(),
+            HashSet::from([follow_up, steer]),
+        );
         // Measure the added text, separators and image independently of the check.
         let base = json!({"message":"edit this original","images":[original[1]]});
         let ordinary_image = ordinary_blocks
@@ -2685,7 +2780,6 @@ mod compaction_publication_tests {
                 "draftRequestSize":{"bytes":fits,"hasText":true,"hasImages":true}
             }
         });
-        let mut seen = HashSet::new();
         let mut oversized = request.clone();
         oversized["deferredCompaction"]["draftRequestSize"]["bytes"] = json!(fits + 1);
         let error = clear_queue(&mut scheduler, id, &inputs, &mut seen, &oversized).unwrap_err();
@@ -2706,7 +2800,7 @@ mod compaction_publication_tests {
                 .foreground_compaction_batch_status(authority, operation)
                 .unwrap()
                 .submission_ids,
-            [removed, kept],
+            [removed, kept, large[0], large[1]],
         );
         assert!(!scheduler.has_deferred_withdrawal_draft(authority).unwrap());
 
@@ -2762,7 +2856,7 @@ mod compaction_publication_tests {
                 .foreground_compaction_batch_status(authority, operation)
                 .unwrap()
                 .submission_ids,
-            [kept],
+            [kept, large[0], large[1]],
         );
         scheduler.wait(id).await.unwrap();
         scheduler.shutdown().await.unwrap();
@@ -2815,7 +2909,8 @@ mod compaction_publication_tests {
         let submission_count = scheduler.conversation(id).unwrap().submissions.len();
         let mut seen = HashSet::new();
         let mut reply = Value::Null;
-        let recover = json!({"type":"durable_get_withdrawn_compaction_draft","id":Uuid::new_v4()});
+        let recover = json!({"type":"durable_get_withdrawn_compaction_draft","id":Uuid::new_v4(),
+            "partialAcknowledgement":true});
         assert!(
             !respond(
                 &mut scheduler,
@@ -2839,6 +2934,7 @@ mod compaction_publication_tests {
             reply["data"],
             json!({
                 "conversationId":id,"operationId":operation,"withdrawalId":withdrawal,
+                "partialAcknowledgement":true,
                 "inputs":[
                     {"submissionId":follow_up,"followUp":true,"content":[
                         {"type":"text","text":ordinary_text}
@@ -2865,14 +2961,58 @@ mod compaction_publication_tests {
             .acknowledge_deferred_withdrawal_draft(authority, operation, Uuid::new_v4())
             .unwrap();
         assert!(scheduler.has_deferred_withdrawal_draft(authority).unwrap());
+        let ack_one = json!({
+            "type":"durable_ack_withdrawn_compaction_input","operationId":operation,
+            "withdrawalId":withdrawal,"submissionId":removed
+        });
+        for _ in 0..2 {
+            respond(
+                &mut scheduler,
+                id,
+                "fixture",
+                &inputs,
+                &mut None,
+                &mut seen,
+                &mut None,
+                &mut None,
+                Ok(ack_one.clone()),
+                |reply| {
+                    assert_eq!(reply["success"], true);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // A remaining draft can contain only ordinary references. Reopening it
+        // must preserve those references and exclude the acknowledged original.
+        scheduler.shutdown().await.unwrap();
+        let scheduler = open();
+        let authority = scheduler
+            .deferred_compaction_authority(id, |_| Ok(()))
+            .unwrap();
+        let saved =
+            serde_json::to_value(scheduler.deferred_withdrawal_draft(&authority).unwrap()).unwrap();
+        let recovered = reply["data"]["inputs"].as_array().unwrap();
+        assert_eq!(saved["inputs"], json!(&recovered[..2]));
+        scheduler
+            .acknowledge_deferred_withdrawal(&authority, operation, withdrawal, Some(follow_up))
+            .unwrap();
+        let saved =
+            serde_json::to_value(scheduler.deferred_withdrawal_draft(&authority).unwrap()).unwrap();
+        assert_eq!(saved["inputs"], json!([reply["data"]["inputs"][1]]));
+        scheduler
+            .acknowledge_deferred_withdrawal(&authority, operation, withdrawal, Some(steer))
+            .unwrap();
+        assert!(!scheduler.has_deferred_withdrawal_draft(&authority).unwrap());
         for _ in 0..2 {
             scheduler
-                .acknowledge_deferred_withdrawal_draft(authority, operation, withdrawal)
+                .acknowledge_deferred_withdrawal_draft(&authority, operation, withdrawal)
                 .unwrap();
         }
         assert!(
             scheduler
-                .deferred_withdrawal_draft(authority)
+                .deferred_withdrawal_draft(&authority)
                 .unwrap()
                 .is_none()
         );
