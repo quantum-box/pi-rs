@@ -594,12 +594,6 @@ impl DynamicAutocomplete {
             || self.menu.as_ref().is_some_and(|menu| menu.has_native_files)
     }
 
-    pub(super) fn submits_command(&self, value: &str) -> bool {
-        self.menu
-            .as_ref()
-            .is_some_and(|menu| menu.slash.is_command(value))
-    }
-
     pub(super) fn defer_submit(&mut self, key: KeyEvent) -> bool {
         if let Some(pending) = &mut self.pending
             && matches!(pending.call, AutocompleteCall::ApplyCompletion { .. })
@@ -671,6 +665,13 @@ impl View {
             return &self.autocomplete_draft() == draft;
         }
         self.editor.text == draft.text && self.editor.cursor == draft.cursor
+    }
+
+    pub(super) fn can_submit_dynamic_completion(&self) -> bool {
+        self.dynamic_autocomplete
+            .menu
+            .as_ref()
+            .is_some_and(|menu| self.autocomplete_current(&menu.draft))
     }
 
     pub(super) fn insert_native_completion(
@@ -851,7 +852,13 @@ impl View {
             .suggestion_fallback(args, &self.editor, &draft.text, force, false)
             .map_or(
                 (None, SlashCompletion::None, FileCompletion::None),
-                |fallback| (Some(fallback.reply), fallback.slash, fallback.file_completion),
+                |fallback| {
+                    (
+                        Some(fallback.reply),
+                        fallback.slash,
+                        fallback.file_completion,
+                    )
+                },
             );
         let call = AutocompleteCall::GetSuggestions { draft, force };
         // A wrapper can delegate to current-line commands even when the editor
@@ -860,8 +867,7 @@ impl View {
             && !force
             && completion_prefix(&self.editor).is_some_and(|(boundary, line)| {
                 boundary > 0 && self.editor.completion_starts_at_line(boundary) && slash_name(&line)
-            })
-        {
+            }) {
             self.delegated_fallback(args, &call).map(|(reply, _)| reply)
         } else {
             None
@@ -1261,30 +1267,27 @@ impl View {
                 };
                 let slash = if native {
                     pending.slash
-                } else if !force
-                    && prefix.starts_with('/')
-                    && slash_name(&draft.text[..draft.cursor])
-                {
-                    let forced_paths: BTreeSet<_> = event["forced_slash_values"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect();
-                    SlashCompletion::Candidates(
-                        items
-                            .iter()
-                            .filter(|item| {
-                                !item.value.starts_with('/')
-                                    || (!forced_paths.contains(item.value.as_str())
-                                        && self.known_slash_command(args, &item.value))
-                            })
-                            .map(|item| item.value.clone())
-                            .collect(),
-                    )
                 } else {
                     SlashCompletion::None
                 };
+                let slash_context =
+                    !force && prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor]);
+                let forced_rows: BTreeSet<usize> =
+                    serde_json::from_value(event["forced_slash_rows"].clone()).unwrap_or_default();
+                let command_rows: Vec<_> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        if native {
+                            slash.is_command(&item.value)
+                        } else {
+                            slash_context
+                                && !forced_rows.contains(&index)
+                                && (!item.value.starts_with('/')
+                                    || self.known_slash_command(args, &item.value))
+                        }
+                    })
+                    .collect();
                 let range = native_range.clone().unwrap_or(draft.cursor..draft.cursor);
                 let native_rows = native_files
                     .filter(|(native_prefix, _)| *native_prefix == prefix)
@@ -1307,11 +1310,12 @@ impl View {
                 if force && items.len() == 1 {
                     self.apply_dynamic_completion(worker, &items[0], native_rows[0]);
                 } else {
-                    let mut picker = Picker::extension_completion_with_files(
+                    let mut picker = Picker::extension_completion_with_rows(
                         items,
                         range,
                         args.settings.autocomplete_max_visible(),
                         &native_rows,
+                        &command_rows,
                     );
                     if focus_completion {
                         picker.focus_completion(&prefix);
@@ -1571,7 +1575,13 @@ mod tests {
         // The moved caret cannot split a code point or enter the collapsed payload.
         for cursor in [moved.cursor + 1, 1] {
             assert_eq!(
-                apply(AutocompleteDraft { cursor, ..draft.clone() }, "@src/r"),
+                apply(
+                    AutocompleteDraft {
+                        cursor,
+                        ..draft.clone()
+                    },
+                    "@src/r"
+                ),
                 None
             );
         }
@@ -2058,7 +2068,10 @@ mod tests {
         );
         let plain = view.delegated_fallback(
             &args,
-            &AutocompleteCall::GetSuggestions { draft, force: false },
+            &AutocompleteCall::GetSuggestions {
+                draft,
+                force: false,
+            },
         );
         let Some((AutocompleteReply::Suggestions { prefix, items }, false)) = plain else {
             panic!("expected delegated commands on the current line");

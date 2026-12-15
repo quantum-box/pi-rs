@@ -45,6 +45,7 @@ pub enum Selection {
     Completion {
         range: std::ops::Range<usize>,
         at_file: bool,
+        submits_command: bool,
         label: Option<String>,
         text: String,
         description: Option<String>,
@@ -313,7 +314,7 @@ impl Picker {
         limit: usize,
         at_file: bool,
     ) -> Self {
-        Self::completion_menu(candidates, range, limit, false, |_| at_file)
+        Self::completion_menu(candidates, range, limit, false, |_| (at_file, false))
     }
 
     pub fn extension_completion(
@@ -321,16 +322,19 @@ impl Picker {
         range: std::ops::Range<usize>,
         limit: usize,
     ) -> Self {
-        Self::completion_menu(candidates, range, limit, true, |_| false)
+        Self::completion_menu(candidates, range, limit, true, |_| (false, false))
     }
 
-    pub(crate) fn extension_completion_with_files(
+    pub(crate) fn extension_completion_with_rows(
         candidates: Vec<pi_rs::UiAutocompleteItem>,
         range: std::ops::Range<usize>,
         limit: usize,
         native_rows: &[bool],
+        command_rows: &[bool],
     ) -> Self {
-        Self::completion_menu(candidates, range, limit, true, |index| native_rows[index])
+        Self::completion_menu(candidates, range, limit, true, |index| {
+            (native_rows[index], command_rows[index])
+        })
     }
 
     fn completion_menu(
@@ -338,13 +342,13 @@ impl Picker {
         range: std::ops::Range<usize>,
         limit: usize,
         extension_completion: bool,
-        is_native_file: impl Fn(usize) -> bool,
+        row_kind: impl Fn(usize) -> (bool, bool),
     ) -> Self {
         let items = candidates
             .into_iter()
             .enumerate()
             .map(|(index, item)| {
-                let at_file = is_native_file(index);
+                let (at_file, submits_command) = row_kind(index);
                 let label = if extension_completion || at_file {
                     item.label.clone().unwrap_or_else(|| item.value.clone())
                 } else {
@@ -355,6 +359,7 @@ impl Picker {
                     selection: Selection::Completion {
                         range: range.clone(),
                         at_file,
+                        submits_command,
                         label: item.label,
                         text: item.value,
                         description: item.description,

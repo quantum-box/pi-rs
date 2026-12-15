@@ -8466,11 +8466,13 @@ lookup, catalog entries for known commands are passed to callbacks without
 the leading slash and keep supported arguments. Enter also runs known
 slash-led commands returned by a callback in this context. A literal value
 returned from a forced lookup stays in the editor after confirmation, even
-when the callback saves it and makes another lookup. If a later normal
-reply returns the same value, its command can run on confirmation. A
-callback may also restore the leading slash of a command. If it returns
-both a saved absolute path and a bare command such as `/quit` and `quit`,
-confirming the path only edits the draft. Tab inserts the selected completion, and Escape keeps the original draft.
+when the callback saves it and makes another lookup. A later normal
+lookup can supply an executable command with the same value, including
+when the callback restores the command's leading slash. The terminal
+tracks each returned row using its value, label, and description. For
+identical rows, retained files match from the start of the menu and
+commands from the end. Tab inserts the selected completion, and Escape
+keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a
