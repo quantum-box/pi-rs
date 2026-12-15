@@ -1725,8 +1725,13 @@ impl Transaction {
         Ok(())
     }
 
-    pub(crate) fn commit_task_graph(&self, store: &Store, version: u64) -> Result<(), Error> {
-        store.commit_task_documents_with_prefix_put_fence(
+    pub(crate) fn commit_task_graph(
+        &self,
+        store: &Store,
+        version: u64,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error> {
+        store.commit_task_documents_with_cancel_check(
             &self.checks,
             &self.mutations,
             &self.acquisitions,
@@ -1736,6 +1741,7 @@ impl Transaction {
                 b"runtime/conversation/",
             ],
             version,
+            is_cancelled,
         )?;
         Ok(())
     }
@@ -4942,7 +4948,7 @@ mod nested_entry_tests {
             matches!(tx.checks.iter().find(|check| check.key == key).unwrap().expected, Expected::VersionBefore(version, when) if version == after.version && when == deadline)
         );
         assert!(matches!(
-            tx.commit_task_graph(&db, db.put_version().unwrap()),
+            tx.commit_task_graph(&db, db.put_version().unwrap(), None),
             Err(Error::Store(durable_store::Error::Conflict { .. }))
         ));
         assert_eq!(

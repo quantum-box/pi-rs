@@ -19472,6 +19472,18 @@ impl Scheduler {
             }
             #[cfg(feature = "test-hooks")]
             hook_fence_test_hook::run(prepared.running.task.id(), "settlement");
+            let is_cancelled = || {
+                #[cfg(feature = "test-hooks")]
+                hook_fence_test_hook::run(prepared.running.task.id(), "settlement-writer-locked");
+                prepared
+                    .image_admission
+                    .as_ref()
+                    .is_some_and(|guard| guard.is_cancelled())
+            };
+            let cancel_check = prepared
+                .image_admission
+                .as_ref()
+                .map(|_| &is_cancelled as &dyn Fn() -> bool);
             #[cfg(test)]
             let result = if std::mem::take(&mut self.inject_commit_busy_once) {
                 Err(crate::document::Error::Store(
@@ -19481,14 +19493,18 @@ impl Scheduler {
                     )),
                 ))
             } else {
-                prepared
-                    .transaction
-                    .commit_task_graph(owner.store(), prepared.graph_version)
+                prepared.transaction.commit_task_graph(
+                    owner.store(),
+                    prepared.graph_version,
+                    cancel_check,
+                )
             };
             #[cfg(not(test))]
-            let result = prepared
-                .transaction
-                .commit_task_graph(owner.store(), prepared.graph_version);
+            let result = prepared.transaction.commit_task_graph(
+                owner.store(),
+                prepared.graph_version,
+                cancel_check,
+            );
             if matches!(
                 result,
                 Err(crate::document::Error::Store(
@@ -19504,6 +19520,22 @@ impl Scheduler {
                 return Err(Error::Busy);
             }
             prepared.writer_busy = false;
+            if matches!(
+                result,
+                Err(crate::document::Error::Store(
+                    durable_store::Error::CommitCancelled
+                ))
+            ) {
+                prepared.commit_uncertain = false;
+                return self.finish_running_failure(
+                    &prepared.running,
+                    "image admission interrupted".into(),
+                    owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
+            }
             let Err(crate::document::Error::Store(durable_store::Error::Conflict { ref key })) =
                 result
             else {
@@ -30048,9 +30080,11 @@ mod tests {
                     .unwrap();
                 external.commit(owner.store()).unwrap();
                 assert!(matches!(
-                    prepared
-                        .transaction
-                        .commit_task_graph(owner.store(), prepared.graph_version),
+                    prepared.transaction.commit_task_graph(
+                        owner.store(),
+                        prepared.graph_version,
+                        None
+                    ),
                     Err(crate::document::Error::Store(
                         durable_store::Error::Conflict { .. }
                     ))

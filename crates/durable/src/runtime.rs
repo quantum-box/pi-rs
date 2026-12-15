@@ -5118,10 +5118,14 @@ pub(crate) struct TaskImageAdmissionGuard {
 }
 
 impl TaskImageAdmissionGuard {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancels.iter().any(|cancel| cancel.is_cancelled())
+    }
+
     pub(crate) fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
         // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
         self.profile_changed |= self.adapter.image_profile(&self.model) != self.profile;
-        if self.cancels.iter().any(|cancel| cancel.is_cancelled()) {
+        if self.is_cancelled() {
             return Err(TaskInputPreparationError::Rejected(
                 "image admission interrupted".into(),
             ));
@@ -12621,7 +12625,9 @@ impl Harness {
                     continue;
                 }
             };
-            visited.insert(entry.id());
+            if !visited.insert(entry.id()) {
+                return Err(crate::fork::Error::InvalidSnapshot.into());
+            }
             if let SessionEntry::Label { entry, .. } = &entry {
                 latest_labels.insert(entry.target_id, entry.clone());
             }
@@ -14030,6 +14036,11 @@ impl Harness {
             }
             let (_, base, metadata) = change.parts()?;
             let Some((ids, _commit, origin)) = metadata else {
+                // An inline transcript migrated from an older store starts with
+                // an ID-less replacement. Only the later batches can name entries.
+                if base && !page.has_more {
+                    break;
+                }
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             };
             let mut matches = ids
@@ -46013,22 +46024,21 @@ mod scheduler_tests {
         assert_eq!(reopened.messages, state.messages);
         assert_eq!(h.message_render_ids(&reopened).unwrap(), render_ids);
     }
-    #[test]
-    fn input_entry_metadata_survives_legacy_transcript_migration() {
+    #[tokio::test]
+    async fn migrated_input_entry_can_be_forked_and_checked_out_by_id() {
+        use crate::fork::Error::{InvalidCursor, InvalidSnapshot};
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
-        let model = Arc::new(GatedModel {
-            started: Arc::new(Semaphore::new(0)),
-            release: Arc::new(Semaphore::new(0)),
-            active: AtomicUsize::new(0),
-            maximum: AtomicUsize::new(0),
-        });
+        let model = placement_model();
+        model.release.add_permits(2);
         let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
         let id = h.create_conversation(config()).unwrap();
         let mut legacy = h.conversation(id).unwrap();
         legacy.transcript = None;
+        legacy.occurrence_epoch_proven = false;
         legacy.messages.push(Message::User {
-            content: "legacy".into(),
+            content: "same body".into(),
         });
         let store = h.owner.store();
         let head = store
@@ -46056,33 +46066,93 @@ mod scheduler_tests {
         h.submit_with_entry(
             id,
             None,
-            "new".into(),
+            "same body".into(),
             AdmissionOptions::default(),
             metadata.clone(),
         )
         .unwrap();
         drop(h);
-        let h = Harness::open_paused(&path, options(model)).unwrap();
-        let state = h.conversation(id).unwrap();
-        assert!(
-            state
-                .messages
-                .iter()
-                .any(|message| matches!(message, Message::User { content } if content == "legacy"))
-        );
-        assert!(
-            state
-                .messages
-                .iter()
-                .any(|message| matches!(message, Message::User { content } if content == "new"))
-        );
-        let cursor = h.session_entries_start(id).unwrap();
-        let tree = h.session_tree(&cursor).unwrap();
-        let entry = tree.entries.iter().find_map(|node| match &node.entry {
-            SessionEntry::Message(entry) if matches!(&entry.message, Message::User { content } if content == "new") => Some(entry),
-            _ => None,
-        }).unwrap();
+
+        let mut h = Harness::open_paused(&path, options(model)).unwrap();
+        let limit = std::num::NonZeroUsize::new(16).unwrap();
+        let page = h
+            .session_messages(&h.session_messages_start(id).unwrap(), limit)
+            .unwrap();
+        let [entry] = page.entries.as_slice() else {
+            panic!("only the new input has a history ID");
+        };
         assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+        let entry_id = entry.history.id;
+        let expected = vec![entry.message.clone(), entry.message.clone()];
+
+        let cancel = CancellationToken::new();
+        h.resume_conversation(id, &cancel).await.unwrap();
+        h.submit_and_run(id, None, "later".into(), &cancel)
+            .await
+            .unwrap();
+        assert!(h.conversation(id).unwrap().messages.len() > expected.len());
+
+        let child = h.fork_by_entry_id(id, entry_id).unwrap();
+        let grandchild = h.fork_by_entry_id(child, entry_id).unwrap();
+        h.checkout_session_entry(id, entry_id).unwrap();
+        for conversation in [id, child, grandchild] {
+            let state = h.conversation(conversation).unwrap();
+            assert_eq!(state.messages, expected);
+            let occurrences = h
+                .resolved_occurrences(conversation, state.transcript.unwrap())
+                .unwrap();
+            assert!(occurrences[0].1.is_none());
+            assert_eq!(occurrences[1].1.as_ref().unwrap().id, entry_id);
+            let tree = h
+                .session_tree(&h.session_entries_start(conversation).unwrap())
+                .unwrap();
+            assert_eq!(tree.leaf_id, Some(entry_id));
+            let node = tree
+                .entries
+                .iter()
+                .find(|node| node.entry.id() == entry_id)
+                .unwrap();
+            let SessionEntry::Message(entry) = &node.entry else {
+                panic!("expected an input entry");
+            };
+            assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+        }
+
+        let state = h.conversation(id).unwrap();
+        let legacy_render_id = h.message_render_ids(&state).unwrap()[0].unwrap();
+        for invalid in [Uuid::nil(), Uuid::new_v4(), legacy_render_id] {
+            assert!(matches!(
+                h.fork_by_entry_id(id, invalid),
+                Err(Error::Fork(InvalidCursor))
+            ));
+            assert!(matches!(
+                h.checkout_session_entry(id, invalid),
+                Err(Error::Fork(InvalidCursor))
+            ));
+        }
+
+        // Simulate two persisted batches claiming the same occurrence ID.
+        let (mut state, version) = h.load(id).unwrap();
+        let index = state.messages.len();
+        state.messages.push(Message::User {
+            content: String::new(),
+        });
+        state.content_blocks.insert(
+            index,
+            crate::transcript::MessageContentBlocks {
+                message_id: entry_id,
+                blocks: vec![serde_json::json!({"type":"text","text":"duplicate ID"})],
+            },
+        );
+        h.save(&state, Expected::Version(version)).unwrap();
+        assert!(matches!(
+            h.fork_by_entry_id(id, entry_id),
+            Err(Error::Fork(InvalidSnapshot))
+        ));
+        assert!(matches!(
+            h.checkout_session_entry(id, entry_id),
+            Err(Error::Fork(InvalidSnapshot))
+        ));
     }
 
     #[test]

@@ -146,6 +146,8 @@ pub enum Error {
     Storage(rusqlite::Error),
     /// The SQLite writer lock was unavailable before a transaction began.
     WriteLockBusy(rusqlite::Error),
+    /// The guarded transaction was cancelled and rolled back before commit.
+    CommitCancelled,
     LockPoisoned,
     VersionExhausted,
     InvalidSnapshot,
@@ -160,6 +162,7 @@ impl fmt::Display for Error {
             Self::Conflict { key } => write!(f, "condition failed for key {key:?}"),
             Self::Storage(e) => write!(f, "storage error: {e}"),
             Self::WriteLockBusy(e) => write!(f, "writer lock unavailable before transaction: {e}"),
+            Self::CommitCancelled => write!(f, "commit cancelled before persistence"),
             Self::LockPoisoned => write!(f, "store lock poisoned"),
             Self::VersionExhausted => write!(f, "store version exhausted"),
             Self::MigrationOwnerUnavailable(reason) => write!(
@@ -3135,7 +3138,7 @@ impl Store {
     /// All checks are evaluated against the pre-commit state; mutations apply
     /// in order. A failed check rolls back the complete batch.
     pub fn commit(&self, checks: &[Check], mutations: &[Mutation]) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], None, None)
+        self.commit_inner(checks, mutations, &[], None, None, None)
     }
 
     /// Replace an eligible inline running model partial with its expiration
@@ -3371,6 +3374,7 @@ impl Store {
                 terminal,
                 replacement,
             }),
+            None,
         )
     }
 
@@ -3384,7 +3388,14 @@ impl Store {
         prefixes: &[&[u8]],
         boundary: u64,
     ) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], Some((prefixes, boundary)), None)
+        self.commit_inner(
+            checks,
+            mutations,
+            &[],
+            Some((prefixes, boundary)),
+            None,
+            None,
+        )
     }
 
     /// Commit explicit document acquisitions with ordinary checked mutations.
@@ -3394,7 +3405,7 @@ impl Store {
         mutations: &[Mutation],
         acquisitions: &[TaskDocumentAcquisition],
     ) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, acquisitions, None, None)
+        self.commit_inner(checks, mutations, acquisitions, None, None, None)
     }
     /// As above, with a graph put fence for scheduler finalization.
     pub fn commit_task_documents_with_prefix_put_fence(
@@ -3405,12 +3416,35 @@ impl Store {
         prefixes: &[&[u8]],
         boundary: u64,
     ) -> Result<(), Error> {
+        self.commit_task_documents_with_cancel_check(
+            checks,
+            mutations,
+            acquisitions,
+            prefixes,
+            boundary,
+            None,
+        )
+    }
+
+    /// Check cancellation after SQLite grants the writer lock and again
+    /// immediately before COMMIT. The callback runs under the connection lock
+    /// and must not call back into the store.
+    pub fn commit_task_documents_with_cancel_check(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        acquisitions: &[TaskDocumentAcquisition],
+        prefixes: &[&[u8]],
+        boundary: u64,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error> {
         self.commit_inner(
             checks,
             mutations,
             acquisitions,
             Some((prefixes, boundary)),
             None,
+            is_cancelled,
         )
     }
 
@@ -3436,6 +3470,7 @@ impl Store {
         acquisitions: &[TaskDocumentAcquisition],
         prefix_fence: Option<(&[&[u8]], u64)>,
         inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
+        is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(), Error> {
         let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
         #[cfg(feature = "experimental-graph-revision")]
@@ -3453,6 +3488,10 @@ impl Store {
                 }
                 _ => Error::Storage(error),
             })?;
+        if is_cancelled.is_some_and(|check| check()) {
+            tx.rollback()?;
+            return Err(Error::CommitCancelled);
+        }
         #[cfg(feature = "experimental-graph-revision")]
         validate_owned_reservation(&tx, mutations)?;
         if let Some((prefixes, boundary)) = prefix_fence {
@@ -4043,6 +4082,10 @@ impl Store {
                 }
             }
         }
+        if is_cancelled.is_some_and(|check| check()) {
+            tx.rollback()?;
+            return Err(Error::CommitCancelled);
+        }
         tx.commit()?;
         if let Some(sequence) = sequence {
             self.commits.send_replace(sequence as u64);
@@ -4065,6 +4108,89 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod document_history_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_during_sqlite_writer_wait_prevents_commit() {
+        // SQLite calls this on the thread inside BEGIN IMMEDIATE. Releasing the
+        // competing writer here makes the original BEGIN succeed after waiting.
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Connection>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn release_writer(_: i32) -> bool {
+            WRITER.with(|writer| {
+                writer
+                    .borrow_mut()
+                    .take()
+                    .is_some_and(|connection| connection.execute_batch("ROLLBACK").is_ok())
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let before = store.put_version().unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        WRITER.with(|slot| *slot.borrow_mut() = Some(writer));
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .busy_handler(Some(release_writer))
+            .unwrap();
+        let is_cancelled = || WRITER.with(|writer| writer.borrow().is_none());
+        assert!(!is_cancelled());
+        assert!(matches!(
+            store.commit_task_documents_with_cancel_check(
+                &[],
+                &[Mutation::Put {
+                    key: b"cancelled".to_vec(),
+                    value: b"value".to_vec(),
+                }],
+                &[],
+                &[b"cancelled"],
+                before,
+                Some(&is_cancelled),
+            ),
+            Err(Error::CommitCancelled)
+        ));
+        assert!(is_cancelled());
+        assert_eq!(store.put_version().unwrap(), before);
+        assert!(store.get(b"cancelled").unwrap().is_none());
+    }
+
+    #[test]
+    fn cancellation_before_commit_rolls_back_writes_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let before = store.put_version().unwrap();
+        let mutation = Mutation::Put {
+            key: b"cancelled".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let checks = std::cell::Cell::new(0);
+        let cancel_at_commit = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        assert!(matches!(
+            store.commit_task_documents_with_cancel_check(
+                &[],
+                std::slice::from_ref(&mutation),
+                &[],
+                &[b"cancelled"],
+                before,
+                Some(&cancel_at_commit),
+            ),
+            Err(Error::CommitCancelled)
+        ));
+        assert_eq!(checks.get(), 2);
+        assert_eq!(store.put_version().unwrap(), before);
+        assert!(store.get(b"cancelled").unwrap().is_none());
+        store.commit(&[], &[mutation]).unwrap();
+        assert_eq!(store.get(b"cancelled").unwrap().unwrap().value, b"value");
+    }
 
     #[test]
     fn snapshot_stages_results_and_reads_live_key_at_same_boundary() {

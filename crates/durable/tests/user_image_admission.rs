@@ -4042,7 +4042,7 @@ fn task_image_cancelled_in_final_validation_rolls_back_the_step() {
     check_task_image_settlement(
         FinalImageAdmissionChange::Cancel(CancellationToken::new()),
         true,
-        false,
+        ImageSettlementTiming::FinalValidation,
     );
 }
 
@@ -4052,7 +4052,7 @@ fn task_image_profile_changed_in_final_validation_follows_replay_policy() {
         check_task_image_settlement(
             FinalImageAdmissionChange::ShrinkProfile { reject: false },
             replay_safe,
-            false,
+            ImageSettlementTiming::FinalValidation,
         );
     }
 }
@@ -4063,7 +4063,7 @@ fn task_image_cancelled_while_sqlite_writer_is_busy_rolls_back_the_step() {
     check_task_image_settlement(
         FinalImageAdmissionChange::Cancel(CancellationToken::new()),
         true,
-        true,
+        ImageSettlementTiming::WriterBusy,
     );
 }
 
@@ -4074,7 +4074,7 @@ fn task_image_profile_changed_while_sqlite_writer_is_busy_follows_replay_policy(
         check_task_image_settlement(
             FinalImageAdmissionChange::ShrinkProfile { reject: false },
             replay_safe,
-            true,
+            ImageSettlementTiming::WriterBusy,
         );
     }
 }
@@ -4085,15 +4085,33 @@ fn task_image_rejected_after_profile_change_follows_replay_policy() {
         check_task_image_settlement(
             FinalImageAdmissionChange::ShrinkProfile { reject: true },
             replay_safe,
-            false,
+            ImageSettlementTiming::FinalValidation,
         );
     }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn task_image_cancelled_after_sqlite_acquires_writer_rolls_back_the_step() {
+    check_task_image_settlement(
+        FinalImageAdmissionChange::Cancel(CancellationToken::new()),
+        true,
+        ImageSettlementTiming::WriterAcquired,
+    );
+}
+
+enum ImageSettlementTiming {
+    FinalValidation,
+    #[cfg(feature = "test-hooks")]
+    WriterBusy,
+    #[cfg(feature = "test-hooks")]
+    WriterAcquired,
 }
 
 fn check_task_image_settlement(
     change: FinalImageAdmissionChange,
     replay_safe: bool,
-    change_during_write_wait: bool,
+    timing: ImageSettlementTiming,
 ) {
     use durable_store::Store;
     use pi_rs_durable::{
@@ -4154,11 +4172,13 @@ fn check_task_image_settlement(
         FinalImageAdmissionChange::Cancel(cancel) => cancel.clone(),
         FinalImageAdmissionChange::ShrinkProfile { .. } => CancellationToken::new(),
     };
-    let writer_change = if change_during_write_wait {
-        Some(change)
-    } else {
-        adapter.final_admission_change = Some(change);
-        None
+    let writer_change: Option<FinalImageAdmissionChange> = match timing {
+        ImageSettlementTiming::FinalValidation => {
+            adapter.final_admission_change = Some(change);
+            None
+        }
+        #[cfg(feature = "test-hooks")]
+        _ => Some(change),
     };
     let adapter = Arc::new(adapter);
     h.install_provider_adapter(adapter.clone()).unwrap();
@@ -4201,26 +4221,45 @@ fn check_task_image_settlement(
                 panic!("missing image task invocation");
             };
             let completed = job.execute().unwrap();
-            let (locked, writer) = std::sync::mpsc::channel();
             let writer_path = path.clone();
-            hook_fence_test_hook::install(task.id(), "settlement", move || {
-                let connection = rusqlite::Connection::open(writer_path).unwrap();
-                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-                assert!(locked.send(connection).is_ok());
-            });
-            let pending = match tasks.settle_invocation(completed) {
-                Err(SettlementError::PendingPrepared { pending }) => pending,
-                other => panic!("expected a busy prepared settlement: {other:?}"),
-            };
-            assert!(matches!(&*pending, PendingSettlement::Prepared { .. }));
-            assert_eq!(adapter.image_admissions.load(SeqCst), 2);
-            let writer = writer.try_recv().unwrap();
-            match change {
-                FinalImageAdmissionChange::Cancel(cancel) => cancel.cancel(),
-                FinalImageAdmissionChange::ShrinkProfile { .. } => adapter.width.store(6, SeqCst),
+            if matches!(timing, ImageSettlementTiming::WriterAcquired) {
+                let FinalImageAdmissionChange::Cancel(cancel) = change else {
+                    unreachable!("writer acquisition test requires cancellation");
+                };
+                hook_fence_test_hook::install(task.id(), "settlement-writer-locked", move || {
+                    let contender = rusqlite::Connection::open(writer_path).unwrap();
+                    contender.busy_timeout(std::time::Duration::ZERO).unwrap();
+                    assert!(matches!(
+                        contender.execute_batch("BEGIN IMMEDIATE"),
+                        Err(rusqlite::Error::SqliteFailure(code, _))
+                            if code.code == rusqlite::ErrorCode::DatabaseBusy
+                    ));
+                    cancel.cancel();
+                });
+                assert!(tasks.settle_invocation(completed).unwrap());
+            } else {
+                let (locked, writer) = std::sync::mpsc::channel();
+                hook_fence_test_hook::install(task.id(), "settlement", move || {
+                    let connection = rusqlite::Connection::open(writer_path).unwrap();
+                    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    assert!(locked.send(connection).is_ok());
+                });
+                let pending = match tasks.settle_invocation(completed) {
+                    Err(SettlementError::PendingPrepared { pending }) => pending,
+                    other => panic!("expected a busy prepared settlement: {other:?}"),
+                };
+                assert!(matches!(&*pending, PendingSettlement::Prepared { .. }));
+                assert_eq!(adapter.image_admissions.load(SeqCst), 2);
+                let writer = writer.try_recv().unwrap();
+                match change {
+                    FinalImageAdmissionChange::Cancel(cancel) => cancel.cancel(),
+                    FinalImageAdmissionChange::ShrinkProfile { .. } => {
+                        adapter.width.store(6, SeqCst)
+                    }
+                }
+                writer.execute_batch("ROLLBACK").unwrap();
+                assert!(tasks.try_resume_pending(*pending).unwrap());
             }
-            writer.execute_batch("ROLLBACK").unwrap();
-            assert!(tasks.try_resume_pending(*pending).unwrap());
         }
         #[cfg(not(feature = "test-hooks"))]
         Some(_) => unreachable!("writer contention requires test hooks"),
@@ -4235,6 +4274,7 @@ fn check_task_image_settlement(
     let store = Store::open(&path).unwrap();
     let documents = Documents::new(&store);
     assert!(documents.get(&tx_address()).unwrap().is_none());
+    assert!(store.list(b"runtime/task-input-wake/").unwrap().is_empty());
 
     let state = tasks.get(task.id()).unwrap().unwrap();
     if cancel.is_cancelled() {
