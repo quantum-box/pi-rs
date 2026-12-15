@@ -10666,6 +10666,218 @@ fn model_listing_uses_proxy_before_a_model_request() {
 }
 
 #[test]
+fn model_listings_do_not_refresh_expired_sign_ins() {
+    let root = tempfile::tempdir().unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let auth = root.path().join("auth.json");
+    let mut saved = json!({
+        "anthropic": {
+            "type": "oauth", "access": "sk-ant-oat-access", "refresh": "refresh", "expires": 0
+        },
+        "radius": {
+            "type": "oauth", "gateway": "https://radius.pi.dev/",
+            "access": "old-token", "refresh": "fixture-refresh", "expires": 0
+        },
+        "github-copilot": {
+            "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+            "expires": 1, "availableModelIds": ["gpt-6.2-sol"]
+        }
+    });
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"httpProxy": format!("http://{proxy_addr}")}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"ollama":{"baseUrl":"http://127.0.0.1:1/v1"}}}).to_string(),
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        handle_proxy_requests(proxy, |mut socket, mut reader, first| {
+            if first == "GET /done HTTP/1.1\r\n" {
+                return Some(std::mem::take(&mut requests));
+            }
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            requests.push(first);
+            // Reject every request without opening a tunnel to the destination.
+            socket
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            None
+        })
+    });
+
+    let command = || {
+        let mut command = isolated_cli_command(root.path());
+        command.args(["--no-session", "--no-trust", "--no-mcp", "--no-extensions"]);
+        command
+    };
+    let anthropic = command()
+        .args(["--provider", "anthropic", "--list-models=claude-opus-4-6"])
+        .output()
+        .unwrap();
+    let radius = command()
+        .args(["--provider", "radius", "--list-models=balanced"])
+        .output()
+        .unwrap();
+    let unscoped = command().args(["--list-models"]).output().unwrap();
+    let copilot = saved
+        .as_object_mut()
+        .unwrap()
+        .remove("github-copilot")
+        .unwrap();
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    let mut child = command()
+        .args([
+            "--mode",
+            "rpc",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture-active",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let event = serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+            if sender.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let mut request_models = |id: &str, timeout: Duration| {
+        let request = json!({"id":id,"type":"get_available_models"});
+        writeln!(input, "{request}").unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let response = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("RPC model list timed out: {error}");
+                });
+            if response["id"] == id {
+                return response;
+            }
+        }
+    };
+    let timeout = Duration::from_secs(20);
+    let signed_out = request_models("signed-out", timeout);
+    saved["github-copilot"] = copilot;
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    let signed_in = request_models("signed-in", timeout);
+    saved["github-copilot"]["availableModelIds"] = json!(["gemini-4-neon"]);
+    std::fs::write(&auth, saved.to_string()).unwrap();
+    let updated = request_models("updated", timeout);
+
+    let lock = root.path().join("auth.json.lock");
+    std::fs::create_dir(&lock).unwrap();
+    saved["github-copilot"]["availableModelIds"] = json!([]);
+    let saved = saved.to_string();
+    std::fs::write(&auth, &saved).unwrap();
+    let locked = request_models("locked", Duration::from_secs(5));
+    assert!(lock.is_dir());
+    std::fs::remove_dir(lock).unwrap();
+    let unlocked = request_models("unlocked", timeout);
+    drop(input);
+    let rpc = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+
+    TcpStream::connect(proxy_addr)
+        .unwrap()
+        .write_all(b"GET /done HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert!(
+        requests.iter().all(|request| {
+            request.starts_with("CONNECT 127.0.0.1:1 ")
+                || request.starts_with("GET http://127.0.0.1:1/")
+        }),
+        "unexpected account request: {requests:?}"
+    );
+    assert_eq!(std::fs::read_to_string(auth).unwrap(), saved);
+    let anthropic_row = ("anthropic", "claude-opus-4-6");
+    let radius_row = ("radius", "balanced");
+    let copilot_row = ("github-copilot", "gpt-6.2-sol");
+    for (output, expected) in [
+        (anthropic, &[anthropic_row][..]),
+        (radius, &[radius_row][..]),
+        (unscoped, &[anthropic_row, radius_row, copilot_row][..]),
+    ] {
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for &(provider, model) in expected {
+            assert!(
+                stdout.lines().any(|line| {
+                    let mut columns = line.split_whitespace();
+                    columns.next() == Some(provider) && columns.next() == Some(model)
+                }),
+                "missing fixture model {provider}/{model}: {stdout}"
+            );
+        }
+    }
+    assert!(rpc.status.success(), "{rpc:?}");
+    for (response, expected) in [
+        (&signed_out, None),
+        (&signed_in, Some("gpt-6.2-sol")),
+        (&updated, Some("gemini-4-neon")),
+        (&locked, Some("gemini-4-neon")),
+        (&unlocked, None),
+    ] {
+        assert_eq!(response["success"], true, "{response}");
+        let copilot: Vec<_> = response["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|model| model["provider"] == "github-copilot")
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(copilot.as_slice(), expected.as_slice(), "{response}");
+    }
+    for response in [&signed_out, &signed_in, &updated, &locked, &unlocked] {
+        let models = response["data"]["models"].as_array().unwrap();
+        let contains = |provider: &str, id: &str| {
+            models
+                .iter()
+                .any(|model| model["provider"] == provider && model["id"] == id)
+        };
+        assert!(
+            contains("anthropic", "claude-opus-4-6"),
+            "{}",
+            response["id"]
+        );
+        // Radius must verify the current account before using its catalog.
+        // A competing writer makes that check unavailable for this request.
+        if response["id"] == "locked" {
+            assert!(!models.iter().any(|model| model["provider"] == "radius"));
+        } else {
+            assert!(contains("radius", "balanced"), "{}", response["id"]);
+        }
+    }
+}
+
+#[test]
 fn radius_auth_refresh_uses_proxy_from_settings() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

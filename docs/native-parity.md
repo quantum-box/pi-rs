@@ -3221,9 +3221,11 @@ attachment notices in the terminal.
 ### Model scope checkpoint
 
 `--list-models [search]` lists models from available providers, with fuzzy
-filtering and JSON output support. `--models` selects an ordered, deduplicated
-scope using exact IDs, case-insensitive globs or fuzzy matches. The terminal
-picker and cycling use that scope. Known thinking suffixes such as `:high` are
+filtering and JSON output support. Account-backed listings use configured and
+cached catalog data without refreshing or saving sign-in credentials.
+`--models` selects an ordered, deduplicated scope using exact IDs,
+case-insensitive globs or fuzzy matches. The terminal picker and cycling use
+that scope. Known thinking suffixes such as `:high` are
 separated from the model ID, while Ollama tags such as `:4b` remain intact.
 An explicit `--thinking` overrides the startup suffix. Cross-provider lookup
 and capability-aware thinking still await the provider catalog.
@@ -6233,8 +6235,16 @@ has no explicit provider, model, or endpoint override.
 including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
 RPC `get_available_models` returns the available catalogs independently of
-the cycling scope. Loopback tests exercised all three providers in one session
-and a PTY verified provider toggling, reordering, and persistence.
+the cycling scope. Account-backed routes use configured and cached catalog
+data and retain models discovered at startup. GitHub Copilot listings reread
+the saved subscription or API key. Concurrent listings serialize reads and
+snapshot updates, with a single 100 ms wait budget per caller.
+Read-only stores use the checked configuration snapshot. On read failure they
+reuse the last readable snapshot, initially the startup state. Radius checks
+the current account before reusing its catalog, so a busy sign-in store can
+temporarily omit the OAuth catalog. Local and API key routes retain live discovery.
+Loopback tests exercised all three providers in one session and a PTY verified
+provider toggling, reordering, and persistence.
 
 User-level `models.json` supports `providers.ollama`, `providers.anthropic`, and `providers.google`
 connection profiles with `baseUrl`, `api`, and `apiKey`. Profile keys can be
@@ -8787,7 +8797,8 @@ Native exchanges at the official Anthropic endpoint
 and shares the access token in memory. It rereads the identity file on
 exchange, starts a background exchange within 120 seconds of expiry,
 waits for a fresh token within 30 seconds, and invalidates a token rejected
-with HTTP 401 by Messages, model listing, or model lookup for the next request.
+with HTTP 401 by Messages, live catalog discovery, or model lookup for the
+next request.
 `pi auth check --no-refresh` checks the identity
 file locally or reports a configured authentication header without running
 its command. A regular check exchanges the assertion when needed, and

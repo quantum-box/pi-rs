@@ -133,6 +133,8 @@ struct Cli {
     #[arg(skip)]
     model_keys: model_auth::Keys,
     #[arg(skip)]
+    copilot_listing_snapshot: model_auth::CopilotListingSnapshot,
+    #[arg(skip)]
     extension_flags: cli_compat::ExtensionFlags,
     #[arg(skip)]
     extension_flag_order: Vec<String>,

@@ -2589,12 +2589,12 @@ fn available_models_at(
     }
     let args = args.clone();
     super::model_selection::discover_models(move || async move {
-        let mut catalogs = super::model_selection::catalogs_with_llama_cache(
-            &args,
-            false,
-            super::operation_models::LlamaCachePolicy::ReadOnly,
-        )
-        .await?;
+        let cache = super::operation_models::LlamaCachePolicy::ReadOnly;
+        let mut catalogs = if include_details {
+            super::model_selection::listing_catalogs(&args, false, cache).await?
+        } else {
+            super::model_selection::catalogs_with_llama_cache(&args, false, cache).await?
+        };
         if !include_details {
             catalogs.sort_by_key(|catalog| {
                 args.model_profiles
