@@ -2249,6 +2249,31 @@ mod compaction_publication_tests {
             )
             .unwrap();
         assert!(!scheduler.has_deferred_withdrawal_draft(&authority).unwrap());
+        let ordinary_text = "ordinary follow-up to edit";
+        let follow_up = scheduler
+            .stage_input(id, ordinary_text.into(), InputMode::FollowUp)
+            .unwrap();
+        let steer = scheduler
+            .stage_fitted_user_blocks(
+                id,
+                vec![
+                    json!({"type":"text","text":"ordinary image to edit"}),
+                    json!({"type":"image","mimeType":"image/jpeg","data":"YWJj"}),
+                ],
+                &UserImageAdmission::new(Arc::new(FitFixture)),
+                InputMode::Steer,
+                &CancellationToken::default(),
+            )
+            .await
+            .unwrap()
+            .submission_id;
+        let queued = scheduler.conversation(id).unwrap();
+        let (_, input) = queued
+            .queued_inputs()
+            .find(|(_, input)| input.id == steer)
+            .unwrap();
+        let ordinary_blocks = &input.input_blocks.as_ref().unwrap().blocks;
+        assert!(ordinary_blocks.iter().any(|block| block["type"] == "image"));
         let inputs = RpcInputContext {
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
@@ -2268,9 +2293,20 @@ mod compaction_publication_tests {
             &mut seen,
             &mut None,
             &mut None,
-            Ok(request),
+            Ok(request.clone()),
             |reply| {
                 assert_eq!(reply["success"], true);
+                assert_eq!(reply["data"]["steering"], json!(["ordinary image to edit"]));
+                assert_eq!(reply["data"]["followUp"], json!([ordinary_text]));
+                assert_eq!(
+                    reply["data"]["inputs"],
+                    json!([
+                        {"role":"user","timestamp":0,"inputMode":"followUp","content":[
+                            {"type":"text","text":ordinary_text}
+                        ]},
+                        {"role":"user","timestamp":0,"inputMode":"steer","content":ordinary_blocks}
+                    ])
+                );
                 assert_eq!(
                     reply["data"]["deferredCompaction"],
                     json!({
@@ -2283,6 +2319,12 @@ mod compaction_publication_tests {
         .await
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let repeated = clear_queue(&mut scheduler, id, &inputs, &mut seen, &request).unwrap();
+        assert_eq!(repeated["inputs"], json!([]));
+        assert_eq!(
+            repeated["deferredCompaction"],
+            json!({"operationId":operation,"submissionIds":[]})
+        );
         let next = json!({
             "type":"clear_queue", "id":Uuid::new_v4(),
             "deferredCompaction":{"operationId":operation,"submissionIds":[kept],"retainForRecovery":1}
@@ -2303,6 +2345,14 @@ mod compaction_publication_tests {
             let key = format!("runtime/deferred-compaction-input/v1/{removed}");
             let entry = store.get(key.as_bytes()).unwrap().unwrap();
             assert_eq!(entry.value.as_slice(), br#"{"withdrawn":true}"#);
+            let key = format!("runtime/deferred-withdrawal-draft/v1/{id}");
+            let entry = store.get(key.as_bytes()).unwrap().unwrap();
+            let stored: Value = serde_json::from_slice(&entry.value).unwrap();
+            assert_eq!(stored["ordinarySubmissionIds"], json!([follow_up, steer]));
+            assert_eq!(
+                stored["inputs"],
+                json!([{"submissionId":removed,"followUp":false,"content":original}])
+            );
         }
 
         let mut scheduler = open();
@@ -2336,6 +2386,8 @@ mod compaction_publication_tests {
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
+        let submission_count = scheduler.conversation(id).unwrap().submissions.len();
+        let mut seen = HashSet::new();
         let mut reply = Value::Null;
         let recover = json!({"type":"durable_get_withdrawn_compaction_draft","id":Uuid::new_v4()});
         assert!(
@@ -2361,9 +2413,24 @@ mod compaction_publication_tests {
             reply["data"],
             json!({
                 "conversationId":id,"operationId":operation,"withdrawalId":withdrawal,
-                "inputs":[{"submissionId":removed,"followUp":false,"content":original}]
+                "inputs":[
+                    {"submissionId":follow_up,"followUp":true,"content":[
+                        {"type":"text","text":ordinary_text}
+                    ]},
+                    {"submissionId":steer,"followUp":false,"content":ordinary_blocks},
+                    {"submissionId":removed,"followUp":false,"content":original}
+                ]
             })
         );
+        assert!(seen.is_empty());
+        let state = scheduler.conversation(id).unwrap();
+        assert_eq!(state.submissions.len(), submission_count);
+        for input in [follow_up, steer] {
+            assert!(state.submissions.iter().any(|item| {
+                item.id == input
+                    && matches!(&item.status, Status::Unanswered { reason } if reason == "aborted")
+            }));
+        }
         let authority = inputs.deferred.authority().unwrap();
         scheduler
             .acknowledge_deferred_withdrawal_draft(authority, Uuid::new_v4(), withdrawal)

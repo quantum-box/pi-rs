@@ -313,6 +313,7 @@ struct Conversation {
     deferred_compaction_opt_in: bool,
     detached_recovery_capability: bool,
     withdrawal_recovery_capability: bool,
+    withdrawal_recovery_notice_pending: bool,
     withdrawal_recovery_request: Option<(Uuid, Instant)>,
     restored_withdrawal: Option<WithdrawalDraftId>,
     withdrawal_ack_pending: bool,
@@ -583,11 +584,11 @@ impl Conversation {
                         self.detached_recovery_capability = supports_detached_recovery(deferred);
                         self.withdrawal_recovery_capability =
                             deferred["version"] == 1 && deferred["withdrawalRecovery"] == 1;
-                        if self.deferred_compaction_opt_in
+                        self.withdrawal_recovery_notice_pending = self.deferred_compaction_opt_in
                             && self.withdrawal_recovery_capability
-                            && deferred["withdrawalDraftPending"] == true
-                        {
-                            view.append("Use /recover-withdrawn to edit the unconfirmed withdrawn draft.");
+                            && deferred["withdrawalDraftPending"] == true;
+                        if !self.awaiting_history {
+                            self.show_withdrawal_recovery_notice(view);
                         }
                         self.deferred_compaction_operation = None;
                         if self.deferred_compaction_capability {
@@ -821,6 +822,7 @@ impl Conversation {
         assistant_watermark: Option<u64>,
     ) {
         self.awaiting_history = false;
+        self.show_withdrawal_recovery_notice(view);
         for event in std::mem::take(&mut self.pending_events) {
             if event["type"] == "message_start"
                 && event["message"]["role"] == "user"
@@ -987,6 +989,12 @@ impl Conversation {
                 withdrawal,
             });
         (drafts, acknowledgement)
+    }
+
+    fn show_withdrawal_recovery_notice(&mut self, view: &mut View) {
+        if std::mem::take(&mut self.withdrawal_recovery_notice_pending) {
+            view.append("Use /recover-withdrawn to edit the unconfirmed withdrawn draft.");
+        }
     }
 
     fn start_withdrawal_recovery(
@@ -1832,7 +1840,7 @@ fn legacy_queue_order<'a>(data: &Value, inputs: &'a [Value]) -> Option<Vec<&'a V
 }
 
 fn decode_withdrawal_draft(view: &View, data: &Value) -> Option<pi_rs::QueuedMessage> {
-    let inputs = data["inputs"].as_array().filter(|inputs| (1..=128).contains(&inputs.len()))?;
+    let inputs = data["inputs"].as_array().filter(|inputs| !inputs.is_empty())?;
     let mut ids = HashSet::new();
     let mut parts = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -3297,8 +3305,13 @@ mod tests {
     #[test]
     fn reconnected_withdrawal_requires_user_action_and_acknowledges_after_restoring() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.tui_mode = Some(TuiMode::Fullscreen);
         let mut view = View::default();
-        let mut c = Conversation::default();
+        let mut c = Conversation {
+            awaiting_history: true,
+            deferred_compaction_opt_in: true,
+            ..Default::default()
+        };
         let conversation = Uuid::new_v4();
         let operation = Uuid::new_v4();
         let withdrawal = Uuid::new_v4();
@@ -3309,6 +3322,16 @@ mod tests {
                 "version":1,"withdrawalRecovery":1,"withdrawalDraftPending":true
             }}
         }));
+        c.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_messages","success":true,
+            "data":{"messages":[{"role":"user","content":[{"type":"text","text":"saved message"}]}]}
+        }));
+        assert!(view.lines.iter().any(|line| matches!(line, Entry::User(_))));
+        assert_eq!(
+            view.lines.iter().filter(|line| matches!(line, Entry::Notice(text)
+                if text.contains("/recover-withdrawn"))).count(),
+            1
+        );
         assert!(view.editor.text.is_empty());
         c.acknowledge_withdrawal_draft(|_| panic!("startup must not acknowledge"))
             .unwrap();
@@ -3328,10 +3351,18 @@ mod tests {
             "type":"response","command":"durable_get_withdrawn_compaction_draft",
             "success":true,"id":id,
             "data":{"conversationId":Uuid::new_v4(),"operationId":operation,"withdrawalId":withdrawal,
-                "inputs":[{"submissionId":Uuid::new_v4(),"followUp":false,"content":[
-                    {"type":"text","text":"original text"},
-                    {"type":"image","mimeType":"image/jpeg","data":"YWJj"}
-                ]}]
+                "inputs":[
+                    {"submissionId":Uuid::new_v4(),"followUp":true,"content":[
+                        {"type":"text","text":"ordinary follow-up"}
+                    ]},
+                    {"submissionId":Uuid::new_v4(),"followUp":false,"content":[
+                        {"type":"text","text":"ordinary steering"}
+                    ]},
+                    {"submissionId":Uuid::new_v4(),"followUp":false,"content":[
+                        {"type":"text","text":"original deferred text"},
+                        {"type":"image","mimeType":"image/jpeg","data":"YWJj"}
+                    ]}
+                ]
             }
         });
         c.event(&mut view, &mut args, reply.clone());
@@ -3343,7 +3374,8 @@ mod tests {
         reply["id"] = start(&mut c, &mut view);
         view.editor.replace("new unsent draft".into());
         c.event(&mut view, &mut args, reply.clone());
-        let restored = "original text\n\nnew unsent draft";
+        let restored =
+            "ordinary steering\n\noriginal deferred text\n\nordinary follow-up\n\nnew unsent draft";
         assert_eq!(view.editor.text, restored);
         assert_eq!(view.draft_images[0].data, "YWJj");
         assert_eq!(view.draft_images[0].mime_type, "image/jpeg");

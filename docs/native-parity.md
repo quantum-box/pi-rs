@@ -4500,9 +4500,10 @@ companion preserves activated deferred inputs when clearing the queue.
 When both sides support withdrawal recovery, the opted-in TUI requests that the
 companion save one unconfirmed withdrawal per conversation, up to 16 MiB, in
 the same database transaction as the withdrawal. If the reply is interrupted,
-`/recover-withdrawn` restores the original text and images for editing in that
-conversation. The companion deletes the saved draft after the TUI confirms
-receipt. A pending draft blocks further recoverable withdrawals until confirmed.
+`/recover-withdrawn` restores the withdrawn ordinary queue entries and the
+original deferred text and images to the editor in that conversation. The
+companion deletes the saved draft after the TUI confirms receipt. A pending
+draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
 cancelling that summary, and completing a later compaction without restoring the

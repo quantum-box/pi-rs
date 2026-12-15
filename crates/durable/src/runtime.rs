@@ -1006,6 +1006,9 @@ pub struct DeferredWithdrawalDraft {
     operation_id: Uuid,
     withdrawal_id: Uuid,
     inputs: Vec<DeferredWithdrawalInput>,
+    // Ordinary payloads already live in this conversation's submission records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ordinary_submission_ids: Vec<Uuid>,
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -1015,6 +1018,21 @@ struct DeferredWithdrawalInput {
     submission_id: Uuid,
     follow_up: bool,
     content: Vec<serde_json::Value>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+impl DeferredWithdrawalInput {
+    fn from_ordinary(submission: &Submission, mode: InputMode) -> Self {
+        let content = submission.input_blocks.as_ref().map_or_else(
+            || vec![serde_json::json!({"type":"text", "text":submission.content})],
+            |value| value.blocks.clone(),
+        );
+        Self {
+            submission_id: submission.id,
+            follow_up: mode == InputMode::FollowUp,
+            content,
+        }
+    }
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -18706,6 +18724,7 @@ impl Harness {
         operation: Uuid,
         submissions: &HashSet<Uuid>,
         withdrawal_id: Option<Uuid>,
+        ordinary: &[WithdrawnInput],
     ) -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error> {
         if !self.owns_compaction_authority(authority)
             || state.id != authority.conversation
@@ -18738,6 +18757,7 @@ impl Harness {
                 operation_id: operation,
                 withdrawal_id,
                 inputs: Vec::new(),
+                ordinary_submission_ids: Vec::new(),
             });
             let mut draft_bytes = 0;
             for &id in index.ids.iter().filter(|id| submissions.contains(*id)) {
@@ -18802,13 +18822,15 @@ impl Harness {
             if withdrawn.is_empty() {
                 return Ok((withdrawn, None));
             }
-            if let Some(draft) = draft {
+            if let Some(mut draft) = draft {
                 let key = deferred_withdrawal_draft_key(state.id);
                 if snapshot.key_version(&key)?.is_some() {
                     return Err(Error::Invalid(
                         "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more deferred inputs.".into(),
                     ));
                 }
+                draft.ordinary_submission_ids
+                    .extend(ordinary.iter().map(|input| input.submission.id));
                 let value = serde_json::to_vec(&draft)?;
                 if value.len() > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
                     return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
@@ -19383,6 +19405,11 @@ impl Harness {
         authority: &DeferredCompactionAuthority,
     ) -> Result<Option<(DeferredWithdrawalDraft, u64, u64)>, Error> {
         let (state, version) = self.validated_foreground_read_state(authority)?;
+        if state.id != authority.conversation {
+            return Err(Error::Invalid(
+                "withdrawal draft conversation mismatch".into(),
+            ));
+        }
         self.owner.store().with_read_snapshot(|snapshot| {
             if snapshot.key_version(&Self::key(state.id))? != Some(version) {
                 return Err(Error::Invalid(
@@ -19394,7 +19421,7 @@ impl Harness {
             else {
                 return Ok(None);
             };
-            let draft: DeferredWithdrawalDraft = serde_json::from_slice(&entry.value)?;
+            let mut draft: DeferredWithdrawalDraft = serde_json::from_slice(&entry.value)?;
             if draft.conversation_id != state.id
                 || draft.withdrawal_id.is_nil()
                 || !state.manual_compactions.iter().any(|operation| {
@@ -19404,6 +19431,47 @@ impl Harness {
                 || draft.inputs.len() > MAX_DEFERRED_COMPACTION_INPUTS
             {
                 return Err(Error::Invalid("invalid deferred withdrawal draft".into()));
+            }
+            if !draft.ordinary_submission_ids.is_empty() {
+                let references = std::mem::take(&mut draft.ordinary_submission_ids);
+                let mut ids: HashSet<_> = references.iter().copied().collect();
+                if ids.len() != references.len()
+                    || ids.contains(&Uuid::nil())
+                    || draft
+                        .inputs
+                        .iter()
+                        .any(|input| ids.contains(&input.submission_id))
+                {
+                    return Err(Error::Invalid(
+                        "invalid ordinary withdrawal references".into(),
+                    ));
+                }
+                let mut ordinary = Vec::with_capacity(ids.len());
+                for submission in &state.submissions {
+                    if !ids.remove(&submission.id) {
+                        continue;
+                    }
+                    if submission.kind != SubmissionKind::Input
+                        || !matches!(&submission.status, Status::Unanswered { reason } if reason == "aborted")
+                    {
+                        return Err(Error::Invalid(
+                            "invalid ordinary withdrawal reference".into(),
+                        ));
+                    }
+                    let mode = state
+                        .input_modes
+                        .get(&submission.id)
+                        .copied()
+                        .unwrap_or(InputMode::FollowUp);
+                    ordinary.push(DeferredWithdrawalInput::from_ordinary(submission, mode));
+                }
+                if !ids.is_empty() {
+                    return Err(Error::Invalid("ordinary withdrawal input is missing".into()));
+                }
+                // Match clear_queue: ordinary inputs precede deferred inputs
+                // within each mode after the editor groups steering and follow-ups.
+                ordinary.append(&mut draft.inputs);
+                draft.inputs = ordinary;
             }
             Ok(Some((draft, entry.version, version)))
         })
@@ -20424,7 +20492,7 @@ impl Harness {
     /// Withdraw all queued inputs in one commit and return them in admission order.
     /// Inputs that have already entered a run remain part of that run.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
-        self.clear_input_queue_with(id, true, |_, _| Ok((Vec::new(), None)))
+        self.clear_input_queue_with(id, true, |_, _, _| Ok((Vec::new(), None)))
             .map(|(ordinary, _)| ordinary)
     }
 
@@ -20435,6 +20503,7 @@ impl Harness {
         prepare_deferred: impl Fn(
             &Self,
             &Conversation,
+            &[WithdrawnInput],
         )
             -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error>,
     ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
@@ -20443,7 +20512,6 @@ impl Harness {
         let _start_lease = gate.try_enter().ok_or(Error::TaskPublicationBusy)?;
         loop {
             let (mut state, version) = self.load(id)?;
-            let (deferred_ids, deferred_batch) = prepare_deferred(self, &state)?;
             let mut withdrawn = Vec::new();
             for input in &mut state.submissions {
                 if input.status == Status::Queued
@@ -20465,6 +20533,7 @@ impl Harness {
                     };
                 }
             }
+            let (deferred_ids, deferred_batch) = prepare_deferred(self, &state, &withdrawn)?;
             if withdrawn.is_empty() && deferred_batch.is_none() {
                 return Ok((withdrawn, deferred_ids));
             }
@@ -29989,7 +30058,7 @@ impl Scheduler {
     /// Withdraw ordinary queued inputs while preserving activated compaction inputs.
     pub fn clear_ordinary_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
         self.harness
-            .clear_input_queue_with(id, false, |_, _| Ok((Vec::new(), None)))
+            .clear_input_queue_with(id, false, |_, _, _| Ok((Vec::new(), None)))
             .map(|(ordinary, _)| ordinary)
     }
 
@@ -30022,16 +30091,20 @@ impl Scheduler {
         if withdrawal_id.is_some_and(|id| id.is_nil()) {
             return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
         }
-        self.harness
-            .clear_input_queue_with(authority.conversation, false, |harness, state| {
+        self.harness.clear_input_queue_with(
+            authority.conversation,
+            false,
+            |harness, state, ordinary| {
                 harness.prepare_deferred_compaction_withdrawal(
                     state,
                     authority,
                     operation,
                     submissions,
                     withdrawal_id,
+                    ordinary,
                 )
-            })
+            },
+        )
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
