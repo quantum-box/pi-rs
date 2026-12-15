@@ -11,7 +11,7 @@ use crate::package_pattern::comparable_path;
 
 /// The location compared across installed generations of one package.
 #[doc(hidden)]
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResourceLocation {
     WithinPackage(PathBuf),
     BuiltExecutable(std::ffi::OsString),
@@ -41,12 +41,37 @@ pub fn states(
     autoload: bool,
     matches: impl Fn(&Path, &str, bool) -> Result<bool>,
 ) -> Result<Vec<(usize, bool)>> {
+    Ok(votes(paths, patterns, autoload, matches)?
+        .into_iter()
+        .map(|(index, vote)| (index, vote.enabled))
+        .collect())
+}
+
+/// A resource's effective state, with the deciding rule for a delta.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct FilterVote {
+    pub enabled: bool,
+    pub delta_pattern: Option<usize>,
+}
+
+#[doc(hidden)]
+pub fn votes(
+    paths: &[PathBuf],
+    patterns: Option<&[String]>,
+    autoload: bool,
+    matches: impl Fn(&Path, &str, bool) -> Result<bool>,
+) -> Result<Vec<(usize, FilterVote)>> {
+    let default_vote = |enabled| FilterVote {
+        enabled,
+        delta_pattern: None,
+    };
     let Some(patterns) = patterns else {
         return Ok(if autoload {
             paths
                 .iter()
                 .enumerate()
-                .map(|(index, _)| (index, true))
+                .map(|(index, _)| (index, default_vote(true)))
                 .collect()
         } else {
             Vec::new()
@@ -54,7 +79,7 @@ pub fn states(
     };
     if !autoload {
         let mut enabled = IndexMap::new();
-        for pattern in patterns {
+        for (pattern_index, pattern) in patterns.iter().enumerate() {
             let prefix = pattern.chars().next();
             let override_pattern = matches!(prefix, Some('+' | '-' | '!'));
             let target = if override_pattern {
@@ -65,7 +90,13 @@ pub fn states(
             // A later pattern replaces the vote while preserving the first match position.
             for (index, path) in paths.iter().enumerate() {
                 if matches(path, target, matches!(prefix, Some('+' | '-')))? {
-                    enabled.insert(index, !matches!(prefix, Some('-' | '!')));
+                    enabled.insert(
+                        index,
+                        FilterVote {
+                            enabled: !matches!(prefix, Some('-' | '!')),
+                            delta_pattern: Some(pattern_index),
+                        },
+                    );
                 }
             }
         }
@@ -75,7 +106,7 @@ pub fn states(
         return Ok(paths
             .iter()
             .enumerate()
-            .map(|(index, _)| (index, false))
+            .map(|(index, _)| (index, default_vote(false)))
             .collect());
     }
     let any = |path: &Path, prefix: Option<char>, exact: bool| -> Result<bool> {
@@ -112,7 +143,11 @@ pub fn states(
             }
         }
     }
-    Ok(enabled.into_iter().enumerate().collect())
+    Ok(enabled
+        .into_iter()
+        .enumerate()
+        .map(|(index, enabled)| (index, default_vote(enabled)))
+        .collect())
 }
 
 #[doc(hidden)]

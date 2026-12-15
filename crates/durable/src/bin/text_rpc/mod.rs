@@ -1,4 +1,6 @@
 //! Companion implementation of the line-delimited Pi RPC protocol.
+mod session_history;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
@@ -531,6 +533,12 @@ pub(super) async fn run(
                 return Err("interrupted".into());
             }
             received = input.recv(), if input_open => {
+                if let Some(Ok(request)) = &received
+                    && request["type"] == "get_tree"
+                {
+                    reply_tree(scheduler, id, request)?;
+                    continue;
+                }
                 match received {
                     Some(request) => {
                         #[cfg(feature = "experimental-compaction-deferred")]
@@ -850,6 +858,9 @@ async fn respond(
                 .or_else(|| last_assistant_text(&state.messages))
                 .map_or_else(|| json!({}), |text| json!({"text": text})))
         }).map_err(|error| error.to_string()),
+        "get_entries" => session_history::snapshot(scheduler, id)
+            .and_then(|tree| tree.entries_after(request.get("since")))
+            .map(Some),
         "get_messages" => scheduler.conversation(id).and_then(|state| {
             let ids = scheduler.message_render_ids(&state)?;
             let pending_visible_inputs: Vec<_> = state.submissions.iter()
@@ -1352,6 +1363,29 @@ fn publish_compaction_and_turns(
         turn.settle(scheduler, state, failure.clone())?;
         *active = None;
     }
+}
+
+// A deeply nested tree must stay encoded throughout the response. Passing it
+// through the ordinary Value output would reconstruct a recursive tree.
+fn reply_tree(scheduler: &Scheduler, id: Uuid, request: &Value) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct TreeResponse<'a> {
+        #[serde(flatten)]
+        response: Value,
+        data: &'a serde_json::value::RawValue,
+    }
+
+    match session_history::snapshot(scheduler, id).and_then(|tree| tree.nested()) {
+        Ok(data) => emit(&TreeResponse {
+            response: response(request, Ok(None)),
+            data: &data,
+        }),
+        Err(error) => reply(request, Err(error)),
+    }
+}
+
+fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
+    emit(&response(request, result))
 }
 
 fn message_update(message: Value, mut event: Value) -> io::Result<()> {

@@ -188,6 +188,8 @@ Upstream was rechecked at commit `04fd0897e4df737cd8422bc99085d6953da804ec` on 2
 
 **Custom session entries:** Use `SessionTransaction::append_entry` to record typed JSON for a host or extension, together with any associated document edits. `Harness::session_entries` returns placed writes as `SessionEntry::Custom` with their original ID and commit, including entries inherited through a fork. Queued and withdrawn writes are omitted. Custom entries can be bookmarked and selected by `fork_by_entry_id` where Durable can prove the display cut. A display cut within a batch retains entries through the selected ID and uses the document state from that commit. Custom entries stay outside model context. Capture a new session-entry cursor to include custom entries. Previously saved cursors preserve their original projection and paging offsets.
 
+`Harness::session_tree` and `Scheduler::session_tree` read a saved session-entry capture as a chronological list of nodes with parent IDs, resolved labels, and the active leaf. A reset starts a new root and retains the archived paths. Compaction appends a summary on the existing path. A captured empty reset has no active leaf until the next entry. Use `fork_by_entry_id` for historical cuts the runtime can authenticate. Companion RPC exposes the same snapshot through `get_tree` and `get_entries`, including an exclusive `since` entry ID for `get_entries`. Tool result errors use metadata from the original observation. Reused call IDs and compaction do not change that association. Entries without a stored timestamp use the Unix epoch. A compacted entry with a recorded retained ID exposes the summary and `firstKeptEntryId`, with `tokensBefore` set to zero. Older compactions without that ID expose the persisted summary message. In-place navigation and branch summarization remain pending.
+
 **Defined session documents:** The same checked host transaction can read and
 change current-only documents shared through an enrolled session. Forks
 inherit membership and read the same current value. Changing membership or
@@ -249,6 +251,8 @@ P0 means recovery/effect safety or fundamental execution semantics; P1 means cor
 **Interior entry fork checkpoint:** New append batches record a versioned proof when all runtime fork-state fields (configuration, queue modes, extensions, provider adapter, allowed tools, tool state, resets and application writes) are unchanged across the atomic commit. A fork by occurrence ID or position may truncate such a batch at an interior message, using that commit's state, only when the resulting context has complete and valid tool calls and results. Child creation remains atomic and the parent is unchanged; reopening preserves the child. Older batches, other state-changing batches, and replacement batches do not acquire proof retroactively and reject interior cuts; the same-commit configuration checkpoint above describes the tool-free exception. Interior forks materialize a new transcript and assign fresh IDs; original IDs are not retained in that materialized transcript. Application document inheritance is described in the newer custom document history and fork checkpoint; task history is not reconstructed. This remains narrower than upstream's ordered entries and per-entry document history.
 
 **Entry metadata checkpoint:** New immutable message batches carry a UUID per message occurrence and the originating conversation and observation sequence for the atomic commit that stored them. The matching historical fork snapshot contains that commit's configuration, tool state and runtime documents. These values describe the whole commit; only the last message in a batch has an exact commit boundary. Intermediate messages must not be interpreted as having independently captured state. Existing inline and transcript batches remain readable without fabricated IDs; position forks reject unannotated batches. Proven compaction replacements preserve retained occurrence IDs and their original commit, origin and boundary; resets and other replacements still assign new IDs. Inherited entries retain their original conversation/commit association. `fork_by_entry_id` resolves IDs by scanning retained observations in bounded pages, including after resets and reopening, and forks only a proven final batch message using its original commit. Visible inherited chains are checked for ambiguous IDs before selecting a local match, and duplicate occurrences or unprovable chains fail closed. Missing provider/tool settings and unproven foreign occurrences fail closed; the inherited-entry checkpoint above describes the supported shared-chain case. The child starts idle without parent abort work; the parent abort state is untouched. Historical state between messages in one batch, application entries and complete external document/task history remain unsupported. Append metadata grows linearly with message count; compaction replacements also materialize per-message provenance. UUID generation, JSON serialization and proof validation add CPU, while full transcript reconstruction and retained commit snapshots remain unbounded. No benchmark was performed.
+
+**Session tree captures:** [Upstream pi](https://github.com/earendil-works/pi/blob/8016c229888fc862487566d6defab7823b6b4155/packages/coding-agent/src/core/session-manager.ts#L1568-L1598) resolves labels when building a nested tree. The Rust SDK returns chronological nodes with parent IDs and a separate active leaf. Capture a position with `session_entries_start` and pass it to `Harness::session_tree` or `Scheduler::session_tree`. A saved capture retains its view after a reset or reopen. A pagination cursor partway through a commit cannot stand in for a complete capture. Compaction adds a summary on the current path.
 
 **Current-view checkpoint:** `view` provides a newest-first message window, persisted conversation metadata and committed generation progress; `view_page` walks the captured immutable transcript backwards across later commits. Both message count and record visits are bounded, but individual stored batches and metadata are not byte-bounded. This is a pull snapshot, not upstream's watch, operation stream, automatic window adjustment or complete entry stream. See the durable README for migration and size limitations.
 
@@ -533,6 +537,26 @@ that parks the VM, replays the script journal, or manages a
 tests](../crates/durable/tests/task_tool_immediate_park.rs) cover explicit
 child waits. JavaScript replay and the upstream [timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
 are outside this Rust API.
+
+A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
+The wait stores the publication returned by `DurableTaskHost::registry_epoch`
+and an absolute deadline. A new registry publication or a scheduler reopen
+before the deadline lets the tool resolve its request again. The deadline also
+wakes the parked task. The scheduler preserves the wake reason through recovery
+and exposes it through `DurableTaskHost::registry_wake`. The wait releases the
+worker before the registry is replaced. A tool that parks again can carry the
+original deadline forward in its checkpoint.
+
+A host can authorize a replay-safe checkpointable parent for a catalog of registered
+namespace children with `Registry::set_child_namespace`. The Rust tool
+uses `DurableTaskHost::start_namespaced_child_now` for a qualified name.
+An exact name wins, then a unique case- and punctuation-insensitive match.
+If a catalog is pending, the first lookup returns a one-minute deadline.
+Later waits use the absolute deadline supplied from the checkpoint. A published catalog can satisfy the next
+attempt. The keyed child transaction records both the request spelling and
+the resolved definition, so later catalog changes do not redirect the call.
+Native Code Mode still needs to route namespace declarations through this
+catalog and resume its script from a durable call journal.
 
 ### Parallel parked nested calls: compatibility boundary
 
