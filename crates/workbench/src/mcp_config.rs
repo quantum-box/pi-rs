@@ -649,9 +649,8 @@ impl BackgroundDiscovery {
         let cancelled = cancel.clone();
         let task = tokio::spawn(async move {
             if let Some(result) = connect_until_cancelled(&cancelled, connect).await {
-                let result = result.map(|server| {
-                    Arc::new(server.with_startup_namespace(task_namespace))
-                });
+                let result =
+                    result.map(|server| Arc::new(server.with_startup_namespace(task_namespace)));
                 sender.send_replace(Some(result.map_err(Arc::new)));
             }
         });
