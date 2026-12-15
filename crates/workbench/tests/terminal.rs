@@ -8418,6 +8418,19 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_request_image(&first, first_model, caption, first_width);
 
+        if !switch_model {
+            // Only ops/followup opts into active execution. A padded
+            // ops/show must not enter the queue via either submission key.
+            master
+                .write_all(b"\x1b[200~ /ops/show test \x1b[201~\r")
+                .unwrap();
+            write!(
+                master,
+                "\x1b[200~\u{feff}\u{a0}/ops/show\u{feff}\x1b[201~\x1b\r"
+            )
+            .unwrap();
+        }
+
         let path = "  /tmp/a  b.txt  ";
         let prose = "  indented  text  ";
         let drafts = [" \u{feff}/ops/followup keep  two spaces  ", path, prose];

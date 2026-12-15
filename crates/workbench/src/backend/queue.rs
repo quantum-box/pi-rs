@@ -265,9 +265,13 @@ impl Processor {
                 .await
                 .map_err(|_| Error::Config("resource discovery stopped".into()))?;
         }
-        if let Some(name) = message
-            .input
-            .content
+        let content = message.input.content.as_str();
+        let command = if source == InputSource::Interactive {
+            content.trim_matches(crate::resources::is_prompt_space)
+        } else {
+            content
+        };
+        if let Some(name) = command
             .strip_prefix('/')
             .and_then(|text| text.split_whitespace().next())
             && self
