@@ -1,8 +1,6 @@
 //! Bounded Windows clipboard interop for WSL. The bridge is invoked only on an
 //! explicit clipboard action, after the corresponding native clipboard lookup.
 
-#[cfg(target_os = "linux")]
-use std::io::IsTerminal;
 use std::io::Write;
 use std::process::Stdio;
 use std::time::Duration;
@@ -12,10 +10,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
+#[cfg(target_os = "linux")]
+use super::clipboard::{emit_osc52, remote_terminal};
+
 const PATH_LIMIT: usize = 4096;
 const TEXT_LIMIT: usize = 1024 * 1024;
 const PNG_LIMIT: usize = 50 * 1024 * 1024;
-const OSC52_LIMIT: usize = 100_000;
 const PATH_TIMEOUT: Duration = Duration::from_secs(1);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -228,12 +228,16 @@ pub(super) fn copy_text_sync(text: &str) -> pi_rs::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) async fn copy_radius_url_native(text: &str) -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+    copy_native(text, wsl_native_commands(wayland, x11)).await || WINDOWS.write_text(text).await
+}
+
+#[cfg(target_os = "linux")]
 pub(super) async fn copy_text(text: &str) -> pi_rs::Result<()> {
     let has_env = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    let remote = ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION"]
-        .into_iter()
-        .any(has_env)
-        || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|value| value == "1");
+    let remote = remote_terminal();
     let wayland = has_env("WAYLAND_DISPLAY");
     let x11 = has_env("DISPLAY");
     if copy_native(text, wsl_native_commands(wayland, x11)).await {
@@ -322,28 +326,10 @@ async fn copy_fallback(
     copied || emitted
 }
 
-fn osc52_sequence(text: &str) -> Option<String> {
-    if text.len() > OSC52_LIMIT / 4 * 3 {
-        return None;
-    }
-    Some(format!("\x1b]52;c;{}\x07", STANDARD.encode(text)))
-}
-
-#[cfg(target_os = "linux")]
-fn emit_osc52(text: &str) -> bool {
-    let stdout = std::io::stdout();
-    if !stdout.is_terminal() {
-        return false;
-    }
-    osc52_sequence(text).is_some_and(|sequence| {
-        let mut stdout = stdout.lock();
-        stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::osc52_sequence;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
