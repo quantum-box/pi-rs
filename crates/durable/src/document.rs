@@ -2615,7 +2615,8 @@ impl<'a> TaskDocuments<'a> {
     pub(crate) fn read_nested_woken_after(
         &mut self,
         task: &crate::task::Task,
-        adapter: &crate::task_tool::TaskTool,
+        identity: &crate::task_tool::Identity,
+        handler: Option<&dyn crate::task_scheduler::Handler>,
     ) -> Result<Option<crate::extension::ToolBlockResult>, crate::runtime::Error> {
         use crate::runtime::Error;
         let key = crate::task_scheduler::woken_conversation_terminal_key(task.id());
@@ -2626,17 +2627,15 @@ impl<'a> TaskDocuments<'a> {
             });
             return Ok(None);
         }
-        let identity = adapter
-            .identity()
-            .ok_or_else(|| Error::Invalid("child identity unavailable".into()))?;
+        let handler = handler
+            .filter(|handler| handler.conversation_woken_cancel_enabled())
+            .ok_or_else(|| Error::Invalid("child woken registration unavailable".into()))?;
         if task.kind() != Some(identity.kind.as_str())
             || task.definition_version() != identity.definition_version
-            || !adapter.handler().conversation_woken_cancel_enabled()
         {
             return Err(Error::Invalid("child woken identity changed".into()));
         }
-        let lease = adapter
-            .handler()
+        let lease = handler
             .conversation_cleanup_identity_lease()
             .map_err(|e| match e {
                 crate::nested_identity::LeaseFailure::Busy => Error::TaskPublicationBusy,
@@ -3767,6 +3766,15 @@ impl<'a> TaskDocuments<'a> {
             return Err("task is not a direct child".into());
         }
         Ok(child.task.clone())
+    }
+
+    pub(crate) fn code_mode_child_identity(
+        &self,
+        key: &str,
+        child: uuid::Uuid,
+    ) -> Result<crate::task_tool::Identity, String> {
+        crate::keyed_child::tool_identity_for_child(self.store, self.task.id(), key, child)
+            .map_err(|error| error.to_string())
     }
 
     /// Probe an immediately admitted child while it can still change. The
