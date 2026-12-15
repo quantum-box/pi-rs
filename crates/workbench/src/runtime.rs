@@ -1875,13 +1875,21 @@ impl LiveMcpCatalog {
     ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
         let declarations = self.declared_configs(current);
         let catalog = self.snapshot();
-        let server = catalog.servers.into_iter().find(|server| {
-            server.startup_namespace() == Some(namespace)
-                && !server.is_retired()
+        let servers = catalog.servers.iter().filter(|server| {
+            !server.is_retired()
                 && catalog.declarations.get(&server.server_name)
                     == declarations.get(&server.server_name)
         });
-        if let Some(server) = server {
+        if let Some(server) = servers
+            .clone()
+            .find(|server| server.startup_namespace() == Some(namespace))
+        {
+            let mut selection = super::tool_selection::Selection::new(&self.args)
+                .map_err(|error| error.to_string())?;
+            // A logical name can have owners outside the turn's registry.
+            for connection in servers {
+                selection.register_mcp_aliases(connection.tool_selection_aliases());
+            }
             let mut registry = current.clone();
             // Late tools are added to this child registry for programmatic use.
             registry
@@ -1900,9 +1908,6 @@ impl LiveMcpCatalog {
                     .register(server.clone())
                     .map_err(|error| error.to_string())?;
             }
-            let mut selection = super::tool_selection::Selection::new(&self.args)
-                .map_err(|error| error.to_string())?;
-            selection.register_mcp_aliases(server.tool_selection_aliases());
             registry.retain_tools(|tool| {
                 current.has_tool(&tool.name) || selection.callable(&tool.name)
             });

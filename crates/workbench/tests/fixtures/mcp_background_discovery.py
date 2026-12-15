@@ -24,12 +24,19 @@ def wait_for(path, timeout):
 FAILURE_CANARY = "fixture-secret-in-mcp-error"
 RECONNECT_CANARY = "fixture-secret-in-reconnect-error"
 AUTH_CANARY = "fixture-secret-in-auth-challenge"
+LONG_MCP_MEMBER = "a" * 60
 
 
 def stdio(root, mode):
+    tool_name = {
+        "long-name-first": f"v2__{LONG_MCP_MEMBER}",
+        "long-name-second": LONG_MCP_MEMBER,
+    }.get(mode, "hello")
     gate = {
         "ready": None,
         "list": "tools/list",
+        "long-name-first": "tools/list",
+        "long-name-second": "tools/list",
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
         "reconnect-success": "tools/list",
@@ -58,7 +65,7 @@ def stdio(root, mode):
             }
         elif method == "tools/list":
             result = {"tools": [{
-                "name": "hello",
+                "name": tool_name,
                 "description": "Get the fixture greeting",
                 "inputSchema": {"type": "object"},
             }]}
@@ -436,6 +443,87 @@ const hits = await pending;
                     assert (root / "called").read_text().splitlines() == ["hello"]
             finally:
                 (root / "release").touch()
+
+
+def check_codemode_late_name_collision(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        later = root / "docs__v2"
+        first_member = f"v2__{LONG_MCP_MEMBER}"
+        logical = f"mcp__docs__{first_member}"
+
+        def published(server, member):
+            digest = hashlib.sha256(server.encode() + b"\0" + member.encode()).hexdigest()[:8]
+            return f"{logical[:55]}_{digest}"
+
+        first_key = published("docs", first_member)
+        late_key = published("docs__v2", LONG_MCP_MEMBER)
+        assert first_key != late_key
+        configure(
+            root,
+            mode="long-name-first",
+            server_name="docs",
+            extra_servers=[("docs__v2", "long-name-second")],
+        )
+
+        # Both attempts are absent from the turn's dispatch registry. Publish
+        # docs first, then reuse its cached callable after docs__v2 publishes.
+        calls = [
+            ("codemode", {"code": f"""
+const firstKey = {json.dumps(first_key)};
+const lateKey = {json.dumps(late_key)};
+await tools.write({{path: "release", content: "release docs"}});
+const docs = await describeNamespace("mcp__docs");
+if (docs?.tools.length !== 1 || docs.tools[0].name !== firstKey) throw Error(JSON.stringify(docs));
+const callFirst = tools[firstKey];
+if ((await callFirst({{}})).content[0].text !== "late MCP greeting") throw Error("wrong docs result");
+
+await tools.write({{path: "docs__v2/release", content: "release docs__v2"}});
+const late = await describeNamespace("mcp__docs__v2");
+const rejected = async call => {{
+    try {{ await call(); }} catch {{ return true; }}
+    return false;
+}};
+const lateRejected = await rejected(() => tools[lateKey]({{}}));
+const cachedRejected = await rejected(() => callFirst({{}}));
+if (late !== undefined || !lateRejected || !cachedRejected)
+    throw Error(JSON.stringify({{late, lateRejected, cachedRejected}}));
+return "ambiguous late and cached calls rejected";
+"""}),
+            ("codemode", {"code": """
+if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__")))
+    throw Error("ambiguous tools entered the next script's startup catalog");
+return "ambiguous tools absent from startup catalog";
+"""}),
+        ]
+        with model_fixture(root, calls, stdio_gates=[root / "gated", later / "gated"]) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + [
+                "--tools", f"codemode,write,{logical}", "--no-session",
+                "-p", "Give a short fixture answer",
+            ]
+            try:
+                process = subprocess.run(
+                    args, cwd=root, env=subprocess_env(), capture_output=True, text=True,
+                    timeout=15,
+                )
+                assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                    process.stdout, process.stderr,
+                )
+                assert len(requests) == 2, requests
+                (first_released, first), (second_released, second) = requests
+                assert not first_released and second_released, requests
+                assert "codemode" in offered(first), first
+                assert_script_results(second, 0, [
+                    "ambiguous late and cached calls rejected",
+                    "ambiguous tools absent from startup catalog",
+                ])
+                assert (root / "called").read_text().splitlines() == [first_member]
+                assert (later / "listed").exists()
+                assert not (later / "called").exists()
+            finally:
+                (root / "release").touch()
+                (later / "release").touch()
 
 
 def check_foreground_deadline(cli):
@@ -1783,6 +1871,8 @@ if __name__ == "__main__":
             check_foreground_deadline(cli)
         elif scenario in ("codemode-short-name-selected", "codemode-short-name-excluded"):
             check_codemode_pending_short_name(cli, scenario == "codemode-short-name-excluded")
+        elif scenario == "codemode-late-name-collision":
+            check_codemode_late_name_collision(cli)
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):

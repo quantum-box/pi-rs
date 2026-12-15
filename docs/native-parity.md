@@ -2918,7 +2918,9 @@ unshortened name for tools over 64 characters, including server-wide patterns
 such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
 specified. For shorter names that collide across servers or extensions, only
 the published spelling selects the tool. If two overlength names coincide,
-select by published name. An exclusion of the shared key excludes both tools.
+select by published name. Late Codemode discovery checks for this ambiguity
+across all published servers with current configurations. An exclusion of the
+shared key excludes both tools.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 

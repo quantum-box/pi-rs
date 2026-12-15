@@ -65,6 +65,11 @@ fn codemode_late_discovery_excludes_shortened_tools_by_logical_namespace() {
 }
 
 #[test]
+fn codemode_late_discovery_rejects_ambiguous_logical_names_across_servers() {
+    run_fixture("codemode-late-name-collision");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }
