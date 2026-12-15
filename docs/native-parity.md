@@ -4523,11 +4523,11 @@ an empty editor can open it for editing. Shorten the text to fit. When the text
 field is empty, Backspace (or the configured backward-delete key) removes the
 last attached image. After sending or clearing the draft, run the command again
 for the remaining inputs. Moving through the same conversation with `/tree`
-keeps unsent text and images. A successful fork clears a withdrawn draft
-that is still in the editor, but preserves an ordinary draft. A failed fork
-keeps the draft and any pending confirmation in the source conversation. The
-companion removes each restored input or the whole draft after the TUI confirms
-receipt.
+keeps unsent text and images. A successful fork clears a draft that still
+contains withdrawn text or images. Once those are removed, ordinary draft text
+and images follow the fork. A failed fork keeps the draft and any pending
+confirmation in the source conversation. The companion removes each restored
+input or the whole draft after the TUI confirms receipt.
 A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
