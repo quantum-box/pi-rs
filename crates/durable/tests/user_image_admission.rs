@@ -805,6 +805,7 @@ enum ImageHostCompletion {
     ToolFailure,
     HostError,
     WithChild { image_first: bool },
+    ObserveAbort(std::sync::mpsc::Sender<[Result<(), String>; 2]>),
 }
 
 struct ImageHostTool {
@@ -876,8 +877,25 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
                 } else {
                     host.start_child("child", "image_host_child", json!({}))
                         .await?;
+                    // A table write takes precedence even over malformed metadata.
+                    let mut invalid = request();
+                    invalid.entry.as_mut().unwrap().kind.clear();
+                    assert_eq!(
+                        host.submit_fitted_user_blocks(invalid).await,
+                        Err(pi_rs_durable::document::Error::ReadAfterWrite.to_string())
+                    );
                     host.submit_fitted_user_blocks(request()).await?;
                 }
+            }
+            ImageHostCompletion::ObserveAbort(ref results) => {
+                // Poll the processor first. Keep the waiter alive when its peer fails.
+                let (preparing, waiting) = tokio::join!(
+                    biased;
+                    host.submit_fitted_user_blocks(request()),
+                    host.submit_fitted_user_blocks(request())
+                );
+                results.send([preparing, waiting]).unwrap();
+                return Err("fixture aborted".into());
             }
             _ => {
                 tokio::try_join!(
@@ -892,6 +910,7 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
             }
             ImageHostCompletion::ToolFailure => Outcome::Failed(IMAGE_HOST_FAILURE.into()),
             ImageHostCompletion::HostError => return Err(IMAGE_HOST_FAILURE.into()),
+            ImageHostCompletion::ObserveAbort(_) => unreachable!(),
         };
         Ok(DurableToolStep::Complete(outcome))
     }
@@ -1783,6 +1802,7 @@ async fn abort_cancels_checkpointable_tool_image_preparation_and_waiter() {
     use pi_rs_durable::task_scheduler::Registry;
     let dir = tempfile::tempdir().unwrap();
     let (started, receiver) = std::sync::mpsc::channel();
+    let (results, observed) = std::sync::mpsc::channel();
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut registry = Registry::default();
     let tool = register_conversation_replay_safe_durable_tool(
@@ -1792,7 +1812,7 @@ async fn abort_cancels_checkpointable_tool_image_preparation_and_waiter() {
                 started,
                 dropped: dropped.clone(),
             }))),
-            completion: ImageHostCompletion::Success,
+            completion: ImageHostCompletion::ObserveAbort(results),
             target: Arc::default(),
             entered: Arc::default(),
         }),
@@ -1831,6 +1851,12 @@ async fn abort_cancels_checkpointable_tool_image_preparation_and_waiter() {
     .unwrap()
     .unwrap();
     assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    let [preparing, waiting] = observed.try_recv().expect("both admissions must finish");
+    assert!(
+        preparing.is_err(),
+        "in-flight preparation succeeded after abort"
+    );
+    assert_eq!(waiting, Err("task image admission cancelled".into()));
     assert!(
         !scheduler
             .conversation(id)

@@ -3410,6 +3410,12 @@ impl<'a> TaskDocuments<'a> {
         entry: Option<crate::input_entry::InputEntry>,
         cancel: &pi_rs_core::CancellationToken,
     ) -> Result<(), Error> {
+        if !self.keyed_children.is_empty()
+            || self.entries.as_ref().is_some_and(|entry| entry.4)
+            || !self.signals.batch.mutations.is_empty()
+        {
+            return Err(Error::ReadAfterWrite);
+        }
         if let Some(entry) = &entry {
             entry
                 .validate()
@@ -3423,12 +3429,6 @@ impl<'a> TaskDocuments<'a> {
             return Err(Error::InvalidSessionAdmission(
                 "cross-conversation notification must target the submitting task".into(),
             ));
-        }
-        if !self.keyed_children.is_empty()
-            || self.entries.as_ref().is_some_and(|entry| entry.4)
-            || !self.signals.batch.mutations.is_empty()
-        {
-            return Err(Error::ReadAfterWrite);
         }
         if request_id.as_ref().is_some_and(String::is_empty) {
             return Err(Error::InvalidSessionAdmission("request ID required".into()));
