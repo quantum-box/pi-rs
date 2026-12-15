@@ -27,6 +27,7 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
             "range" => range_autocomplete_fixture_reply(&request),
             "rewrite" => rewrite_autocomplete_fixture_reply(&request),
             "file-refresh" => file_refresh_fixture_reply(&request),
+            "slash-file-refresh" => slash_file_refresh_fixture_reply(&request),
             "file-provenance" => file_provenance_fixture_reply(&request),
             _ => autocomplete_fixture_reply(&request, scenario == "gated"),
         },
@@ -49,7 +50,7 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
                     "joint" => &["joint"],
                     "range" => &["alias"],
                     "rewrite" => &["alias"],
-                    "file-refresh" | "file-provenance" => &["inner"],
+                    "file-refresh" | "slash-file-refresh" | "file-provenance" => &["inner"],
                     "gated" if !std::path::Path::new("gate-suggestions").exists() => &["inner"],
                     _ => &["inner", "outer"],
                 };
@@ -59,6 +60,12 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
                         "extension":"theme-extension","triggers":[]})),
                         true
                     );
+                }
+                if scenario == "slash-file-refresh" {
+                    assert!(ui(json!({
+                        "method":"setAutocompleteProvider", "key":"slash",
+                        "provider":{"trigger":"/","items":[{"value":"/quit","label":"Quit path"}]},
+                    })).is_null());
                 }
                 if scenario == "wrapped" {
                     assert_eq!(
@@ -220,6 +227,32 @@ fn file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value 
         return Value::Null;
     }
     json!({"type":"next"})
+}
+
+fn slash_file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    let call = &request["call"];
+    match call["method"].as_str() {
+        Some("getSuggestions") => match call["draft"]["text"].as_str() {
+            Some("/quit") if !wait_for_release() => Value::Null,
+            Some("/qui" | "/quit") => {
+                let mut delegated = call.clone();
+                delegated["force"] = json!(true);
+                json!({"type":"delegate","call":delegated})
+            }
+            _ => Value::Null,
+        },
+        Some("afterDelegate") => {
+            let mut result = call["result"].clone();
+            assert_eq!(result["items"][0]["value"], "/quit");
+            if call["call"]["draft"]["text"] == "/quit" {
+                result["items"][0]["label"] = json!("Refreshed quit path");
+            }
+            result
+        }
+        _ => Value::Null,
+    }
 }
 
 fn file_provenance_fixture_reply(request: &serde_json::Value) -> serde_json::Value {

@@ -263,6 +263,14 @@ pub struct AutocompleteResolution {
     pub used_original_fallback: bool,
 }
 
+/// A frontend fallback with its host-only metadata.
+#[doc(hidden)]
+pub struct AutocompleteFallback<P> {
+    pub reply: AutocompleteReply,
+    pub metadata: P,
+    pub path_suggestions: bool,
+}
+
 /// Host metadata for a fallback reached while resolving a callback chain.
 #[doc(hidden)]
 pub struct AutocompleteSource<P> {
@@ -274,34 +282,36 @@ pub struct AutocompleteSource<P> {
 #[doc(hidden)]
 pub struct AutocompleteProvenance<P> {
     pub sources: Vec<AutocompleteSource<P>>,
-    pub forced_slash_rows: BTreeSet<usize>,
+    pub slash_path_rows: BTreeSet<usize>,
 }
 
 struct SuggestionLookup {
     items: Vec<UiAutocompleteItem>,
-    forced_slash_rows: BTreeSet<usize>,
+    slash_path_rows: BTreeSet<usize>,
     slash_commands: bool,
 }
 
-fn forced_slash_rows(
+fn slash_path_rows(
     call: &AutocompleteCall,
     reply: &AutocompleteReply,
     lookups: &[SuggestionLookup],
+    path_suggestions: bool,
 ) -> BTreeSet<usize> {
     let AutocompleteReply::Suggestions { items, .. } = reply else {
         return BTreeSet::new();
     };
-    let force = matches!(call, AutocompleteCall::GetSuggestions { force: true, .. });
+    let unmatched_are_paths =
+        path_suggestions || matches!(call, AutocompleteCall::GetSuggestions { force: true, .. });
     let mut retained_paths = BTreeSet::new();
     let mut ordinary_rows = vec![false; items.len()];
     for lookup in lookups {
         let mut claimed = vec![false; items.len()];
         for (index, source) in lookup.items.iter().enumerate() {
-            if lookup.forced_slash_rows.contains(&index) {
+            if lookup.slash_path_rows.contains(&index) {
                 retained_paths.insert(source.value.as_str());
                 continue;
             }
-            if !force {
+            if !unmatched_are_paths {
                 continue;
             }
             // A forced request can pass through rows from an ordinary lookup.
@@ -332,7 +342,8 @@ fn forced_slash_rows(
         .enumerate()
         .filter_map(|(index, (item, ordinary))| {
             (item.value.starts_with('/')
-                && (retained_paths.contains(item.value.as_str()) || force && !ordinary))
+                && (retained_paths.contains(item.value.as_str())
+                    || unmatched_are_paths && !ordinary))
                 .then_some(index)
         })
         .collect()
@@ -349,7 +360,7 @@ struct Chain<'a, F> {
 impl<F, Fut, P> Chain<'_, F>
 where
     F: Fn(AutocompleteCall) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Option<(AutocompleteReply, P)>> + Send,
+    Fut: std::future::Future<Output = Option<AutocompleteFallback<P>>> + Send,
     P: Send,
 {
     async fn invoke(
@@ -389,7 +400,7 @@ where
                 };
                 let mut provenance = AutocompleteProvenance {
                     sources: Vec::new(),
-                    forced_slash_rows: BTreeSet::new(),
+                    slash_path_rows: BTreeSet::new(),
                 };
                 let mut lookups = Vec::new();
                 loop {
@@ -403,8 +414,8 @@ where
                         }
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
                         reply => {
-                            provenance.forced_slash_rows =
-                                forced_slash_rows(call, &reply, &lookups);
+                            provenance.slash_path_rows =
+                                slash_path_rows(call, &reply, &lookups, false);
                             return Some((
                                 AutocompleteResolution {
                                     reply,
@@ -420,7 +431,7 @@ where
                             None,
                             AutocompleteProvenance {
                                 sources: Vec::new(),
-                                forced_slash_rows: BTreeSet::new(),
+                                slash_path_rows: BTreeSet::new(),
                             },
                         ),
                     };
@@ -452,7 +463,7 @@ where
                             {
                                 lookups.push(SuggestionLookup {
                                     items,
-                                    forced_slash_rows: source.forced_slash_rows,
+                                    slash_path_rows: source.slash_path_rows,
                                     slash_commands: prefix.starts_with('/')
                                         && matches!(
                                             forwarded,
@@ -506,20 +517,21 @@ where
                 };
                 (self.fallback)(call.clone())
                     .await
-                    .filter(|(reply, _)| final_reply(reply, call))
-                    .map(|(reply, metadata)| {
-                        let forced_slash_rows = forced_slash_rows(call, &reply, &[]);
+                    .filter(|fallback| final_reply(&fallback.reply, call))
+                    .map(|fallback| {
+                        let slash_path_rows =
+                            slash_path_rows(call, &fallback.reply, &[], fallback.path_suggestions);
                         (
                             AutocompleteResolution {
-                                reply,
+                                reply: fallback.reply,
                                 used_original_fallback: true,
                             },
                             AutocompleteProvenance {
                                 sources: vec![AutocompleteSource {
-                                    metadata,
+                                    metadata: fallback.metadata,
                                     from_original_draft: matches_original,
                                 }],
-                                forced_slash_rows,
+                                slash_path_rows,
                             },
                         )
                     })
@@ -627,7 +639,13 @@ impl Registry {
             call,
             |call| {
                 let reply = fallback(call);
-                async move { reply.await.map(|reply| (reply, ())) }
+                async move {
+                    reply.await.map(|reply| AutocompleteFallback {
+                        reply,
+                        metadata: (),
+                        path_suggestions: false,
+                    })
+                }
             },
             callback_timeout,
         )
@@ -637,7 +655,7 @@ impl Registry {
 
     /// Preserve host metadata from fallbacks the wrapper can return or decorate.
     /// Record which fallbacks match the original draft and caret and which
-    /// returned slash rows came from forced lookups.
+    /// returned slash rows came from path searches or forced lookups.
     #[doc(hidden)]
     pub async fn autocomplete_resolution_with_provenance<F, Fut, P>(
         &self,
@@ -648,7 +666,7 @@ impl Registry {
     ) -> Option<(AutocompleteResolution, AutocompleteProvenance<P>)>
     where
         F: Fn(AutocompleteCall) -> Fut + Send + Sync,
-        Fut: std::future::Future<Output = Option<(AutocompleteReply, P)>> + Send,
+        Fut: std::future::Future<Output = Option<AutocompleteFallback<P>>> + Send,
         P: Send,
     {
         if !call.valid_input() || providers.len() > 32 {
@@ -1064,7 +1082,13 @@ mod tests {
                 .autocomplete_resolution_with_provenance(
                     &providers,
                     &call,
-                    |call| std::future::ready(Some((suggestions(), call))),
+                    |call| {
+                        std::future::ready(Some(AutocompleteFallback {
+                            reply: suggestions(),
+                            metadata: call,
+                            path_suggestions: false,
+                        }))
+                    },
                     std::time::Duration::from_millis(300),
                 )
                 .await

@@ -8206,6 +8206,117 @@ fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes
     }
 }
 
+fn slash_path_refresh_blocks_quit_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) =
+            start_gated_autocomplete_fixture(root.path(), mode, "slash-file-refresh", "success");
+        master.write_all(b"\x1b[200~/qu\x1b[201~i").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Quit path");
+
+        master.write_all(b"t").unwrap();
+        let _stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        // A second lookup can reach the gate only if Enter and Alt+Enter did not submit /quit.
+        master.write_all(b"\r\x1b\r\t").unwrap();
+        let mut latest = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        latest.write_all(b"R").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Refreshed quit path");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/quitX");
+    }
+}
+
+fn nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let report = root.path().join("report.txt");
+        std::fs::write(&report, "").unwrap();
+        std::fs::write(root.path().join("report-path"), report.to_str().unwrap()).unwrap();
+        let journal = root.path().join("session.jsonl");
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &["--tui-mode", mode, "--session", journal.to_str().unwrap()],
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+report = Path("report-path").read_text()
+request = json.loads(sys.stdin.readline())
+if "--pi-rs-extension-v1" in sys.argv:
+    kind = request["type"]
+    result = None
+    if kind == "describe":
+        result = {"id":"path-collision","dependencies":[],"commands":[report[1:]],"tools":[],
+                  "lifecycle_hook":True,"lifecycle_host_calls":True,"session_lifecycle_hook":True,
+                  "autocomplete_hook":True,"command_effects":True}
+    elif kind == "autocomplete":
+        call = request["call"]
+        if call["method"] == "getSuggestions" and call["draft"]["text"] == "/rep":
+            assert not call["force"]
+            query = str(Path(report).with_name("rep"))
+            result = {"type":"delegate", "call":{"method":"getSuggestions",
+                      "draft":{"text":query,"cursor":len(query.encode("utf-8"))},"force":False}}
+        elif call["method"] == "afterDelegate":
+            result = call["result"]
+            assert result["items"] == [{"value":report}]
+            result["prefix"] = "/rep"
+            result["items"][0]["label"] = "Delegated absolute report"
+    elif kind == "command_effects":
+        assert request["name"] == report[1:]
+        with open("collision-invocations", "a") as trace:
+            print(request["arguments"], file=trace)
+        result = {"actions":[{"type":"message","message":{
+            "customType":"path-collision","content":"Explicit path command ran","display":True
+        }}]}
+    print(json.dumps({"version":1,"response":{"Ok":result}}))
+    sys.exit(0)
+
+def ui(method, **fields):
+    print(json.dumps({"type":"ui","request":{"method":method,**fields}}), flush=True)
+    return json.loads(sys.stdin.readline())["Ok"]
+
+if request["request"]["event"]["type"] == "session_start":
+    assert ui("setAutocompleteCallback", key="file", extension="path-collision", triggers=["/"]) is True
+    assert ui("notify", message="Path collision ready") is None
+print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Path collision ready");
+
+        // Paste the complete command so this submission has no completion menu.
+        write!(master, "\x1b[200~{} probe\x1b[201~\r", report.display()).unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Explicit path command ran");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("collision-invocations")).unwrap(),
+            "probe\n",
+        );
+
+        master.write_all(b"\x1b[200~/re\x1b[201~p").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Delegated absolute report");
+        master.write_all(b"\r\x01Read ").unwrap();
+        let prompt = format!("Read {}", report.display());
+        wait_for_fixture_frame(&mut master, root.path(), mode, &prompt);
+        master.write_all(b"\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("{mode} prompt containing the completed path"),
+            |_| {
+                pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+                    session.branch().iter().any(|record| {
+                        matches!(&record.event, pi_rs::Event::User { content, .. } if content == &prompt)
+                    })
+                })
+            },
+            String::new,
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("collision-invocations")).unwrap(),
+            "probe\n",
+        );
+    }
+}
+
 fn accepted_absolute_file_bypasses_a_matching_extension_command_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -10078,6 +10189,8 @@ elif request["type"] == "input":
         result = {"action":"transform","text":"Ordinary input after hook"}
     else:
         result = {"action":"continue"}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
 else:
     result = None
 print(json.dumps({"version":1,"response":{"Ok":result}}))
@@ -16546,6 +16659,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
         native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
         forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes,
+        slash_path_refresh_blocks_quit_in_both_modes,
+        nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes,
         accepted_absolute_file_bypasses_a_matching_extension_command_in_both_modes,
         matching_extension_literal_and_wrapped_native_file_keep_their_own_triggers_in_both_modes,
         force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_modes,

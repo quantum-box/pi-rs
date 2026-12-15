@@ -8545,9 +8545,9 @@ delegation and stays in the editor after confirmation. In a command-name
 lookup, catalog entries for known commands are passed to callbacks without
 the leading slash and keep supported arguments. Enter also runs known
 slash-led commands returned by a callback in this context. While a path
-from a forced lookup remains in the menu, Enter keeps every row with the
-same slash-prefixed value editable, regardless of lookup order, row order,
-or label. Return the bare command name to make that row executable.
+from a filesystem search or a forced lookup remains in the menu, Enter keeps
+every row with the same slash-prefixed value editable, regardless of lookup
+order, row order, or label. Return the bare command name to make that row executable.
 `Next` discards the origins from that callback's earlier lookups. A fresh
 command lookup can restore its slash and run normally. Tab inserts the
 selected completion, and Escape keeps the original draft.
@@ -8626,8 +8626,9 @@ decorated rows have the same value and there is no exact match, their
 leading `@` stays literal. A wrapper
 can also insert only a suffix if the edit still produces the selected native
 token. The terminal withholds Enter and follow-up confirmation while a
-changed file menu is refreshing, including after Tab requests a forced
-refresh. Superseded replies cannot complete the pending selection.
+changed file menu is refreshing. This includes menus with a slash-prefixed
+path and refreshes requested with Tab. Superseded replies cannot complete the
+pending selection.
 [Pi file completion update](https://github.com/earendil-works/pi/commit/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596)
 and [path completion symlink handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L675-L685).
 
