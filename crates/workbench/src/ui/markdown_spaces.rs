@@ -1,6 +1,4 @@
-//! Work-in-progress source-gap classification for Markdown block spacing.
-//! The caller must provide normalized LF source and already identified
-//! reference-definition ranges; no rendered output is changed by this module.
+//! Source-gap classification for Markdown block spacing on normalized LF source.
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::ops::Range;
@@ -29,14 +27,13 @@ struct GapToken {
 /// ranges are invalid or the gap contains unclassified source.
 fn classify_gap(
     source: &str,
-    definitions: &[Range<usize>],
+    definitions: impl IntoIterator<Item = Range<usize>>,
     mut previous: bool,
 ) -> Option<Vec<GapToken>> {
     let mut output = Vec::new();
     let mut cursor = 0;
     for definition in definitions
-        .iter()
-        .cloned()
+        .into_iter()
         .chain(std::iter::once(source.len()..source.len()))
     {
         if definition.start < cursor
@@ -75,6 +72,136 @@ fn classify_gap(
         cursor = definition.end;
     }
     Some(output)
+}
+
+// Pulldown's definition span excludes the indentation and trailing spaces that
+// Marked consumes with the definition. Leave the line endings for classify_gap.
+fn reference_definition_range(source: &str, range: Range<usize>) -> Range<usize> {
+    let start = include_line_indent(source, range.start);
+    let end = range.start + source[range.start..range.end].trim_end_matches('\n').len();
+    let trailing = source.as_bytes()[end..]
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    start..end + trailing
+}
+
+// The renderer already identified the visible blocks and skipped comments.
+// In between, only blank lines and reference definitions remain.
+pub(super) fn paragraph_gap_blank_rows(
+    source: &str,
+    gap: Range<usize>,
+    definitions: &[Range<usize>],
+    comments: &[Range<usize>],
+    next_is_list: bool,
+) -> Option<usize> {
+    let source_gap = source.get(gap.clone())?;
+    let start = source_gap.trim_start_matches([' ', '\t', '\n']);
+    if start.is_empty() {
+        // The parser includes the paragraph's final newline in its range.
+        return Some(usize::from(!next_is_list || source_gap.contains('\n')));
+    }
+    if !(start.starts_with('[') || start.starts_with("<!--")) {
+        return None;
+    }
+    let first = definitions.partition_point(|definition| definition.start < gap.start);
+    let definitions = definitions[first..]
+        .iter()
+        .take_while(|definition| definition.end <= gap.end);
+    if comments.is_empty() {
+        let mut ranges = definitions
+            .clone()
+            .map(|definition| {
+                reference_definition_range(
+                    source_gap,
+                    definition.start - gap.start..definition.end - gap.start,
+                )
+            })
+            .peekable();
+        if ranges.peek().is_some()
+            && let Some(tokens) = classify_gap(source_gap, ranges, true)
+        {
+            let spaces = tokens
+                .iter()
+                .filter(|token| token.kind == GapKind::Space)
+                .count();
+            let margin = tokens
+                .first()
+                .is_some_and(|token| token.kind == GapKind::Definition);
+            return Some(spaces + usize::from(margin));
+        }
+    }
+
+    use BlockTokenKind::{Block, Definition, Space};
+    const COMMENT: BlockTokenKind = Block(BlockFlavor::Html);
+    let mut definitions = definitions.map(|definition| definition.start).peekable();
+    let mut tokens = Vec::new();
+    let mut cursor = gap.start;
+    for comment in comments
+        .iter()
+        .cloned()
+        .chain(std::iter::once(gap.end..gap.end))
+    {
+        if comment.end > gap.end {
+            return None;
+        }
+        let mut blank = false;
+        for line in source.get(cursor..comment.start)?.split_inclusive('\n') {
+            let space = line.ends_with('\n') && line.trim_matches([' ', '\t', '\n']).is_empty();
+            if space && !blank {
+                tokens.push(Space);
+            }
+            blank = space;
+            cursor += line.len();
+            // Duplicate definitions separate blank runs without emitting a token.
+            while definitions.next_if(|&start| start < cursor).is_some() {
+                tokens.push(Definition);
+            }
+        }
+        if !comment.is_empty() {
+            tokens.push(COMMENT);
+        }
+        cursor = comment.end;
+    }
+
+    // Match the block renderer's reverse removal order. A comment flanked by
+    // spaces consumes the following space, including beside another comment.
+    let mut tokens = tokens.into_iter().rev().peekable();
+    let mut remaining = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token == COMMENT {
+            if tokens.peek() == Some(&Space) && remaining.last() == Some(&Space) {
+                remaining.pop();
+            }
+        } else {
+            remaining.push(token);
+        }
+    }
+    // Only a direct paragraph-to-list transition suppresses the implicit margin.
+    let margin = match remaining.last() {
+        Some(Space) => false,
+        None => !next_is_list,
+        _ => true,
+    };
+    Some(remaining.iter().filter(|&&token| token == Space).count() + usize::from(margin))
+}
+
+pub(super) fn strip_html_comments(html: &str) -> Cow<'_, str> {
+    let Some(first) = html.find("<!--") else {
+        return html.into();
+    };
+    let mut result = html[..first].to_owned();
+    let mut rest = &html[first + 4..];
+    while let Some(end) = rest.find("-->") {
+        rest = &rest[end + 3..];
+        let Some(start) = rest.find("<!--") else {
+            result.push_str(rest);
+            break;
+        };
+        result.push_str(&rest[..start]);
+        rest = &rest[start + 4..];
+    }
+    result.into()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,25 +249,34 @@ pub(super) fn include_line_indent(source: &str, start: usize) -> usize {
 pub(super) const INLINE_COMMENT_PREFIX: char = '\u{1}';
 
 // Pulldown lets an indented comment interrupt a paragraph. Marked treats it
-// as inline HTML. Give the continuation a text prefix in the parser input
-// while retaining source offsets for indentation and rendered spans.
+// as inline HTML. Give the continuation a text prefix while retaining source
+// offsets for indentation and rendered spans. Normalize before both rendering
+// paths so a deadline cannot change the interpretation of the same source.
 pub(super) fn inline_indented_comments(source: &str) -> Cow<'_, str> {
-    if source.len() > 256 * 1024
-        || source.contains(INLINE_COMMENT_PREFIX)
-        || !source.contains("<!--")
-        || !source.contains("\n ")
-    {
+    if source.len() > 256 * 1024 || source.contains(INLINE_COMMENT_PREFIX) {
         return Cow::Borrowed(source);
     }
+    // Skip the parser unless a line can open an indented top-level comment.
+    // Work backwards once so the event scan can stop after the last candidate.
+    let Some(last_candidate) = source.rmatch_indices("\n ").find_map(|(newline, _)| {
+        let start = newline + 1;
+        let indent = source.as_bytes()[start..]
+            .iter()
+            .take(4)
+            .take_while(|&&byte| byte == b' ')
+            .count();
+        let opener = start + indent;
+        (indent < 4 && source[opener..].starts_with("<!--")).then_some(opener)
+    }) else {
+        return Cow::Borrowed(source);
+    };
     let mut rewritten = None;
     let mut depth = 0;
     let mut paragraph_end = None;
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-        if super::strike::frame_expired() {
-            return Cow::Borrowed(source);
-        }
         match event {
+            Event::Start(_) if depth == 0 && range.start > last_candidate => break,
             Event::Start(tag) => {
                 if depth == 0
                     && let Some(end) = paragraph_end.take()
@@ -264,10 +400,9 @@ pub(super) fn unclosed_fence(source: &str) -> bool {
     })
 }
 
-/// Build a bounded top-level block/gap inventory. This is not yet connected to
-/// rendering: its token boundaries must first match the pinned oracle.
+/// Build a bounded inventory of top-level Markdown blocks and the gaps between them.
 pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
-    if source.len() > 256 * 1024 || source.contains('\r') {
+    if super::strike::frame_expired() || source.len() > 256 * 1024 || source.contains('\r') {
         return None;
     }
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
@@ -414,20 +549,17 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
                 });
             let duplicate =
                 earlier_in_document || !seen_definitions.insert(unicase::UniCase::new(label));
-            let mut finish = from + span.end;
-            while finish > start && gap.as_bytes()[finish - 1] == b'\n' {
-                finish -= 1;
-            }
-            if finish <= start {
+            let range = reference_definition_range(gap, start..from + span.end);
+            if range.end <= start {
                 return None;
             }
-            definitions.push(start..finish);
+            from = range.end;
             if duplicate {
-                duplicate_definitions.push(start..finish);
+                duplicate_definitions.push(range.clone());
             }
-            from = finish;
+            definitions.push(range);
         }
-        for token in classify_gap(gap, &definitions, !result.is_empty())? {
+        for token in classify_gap(gap, definitions, !result.is_empty())? {
             // Marked consumes duplicate definitions without emitting a def
             // token; whitespace on either side remains independently visible.
             if token.kind == GapKind::Definition && duplicate_definitions.contains(&token.range) {
@@ -517,7 +649,7 @@ mod tests {
                     }
                     index += 1;
                 }
-                let actual: Vec<_> = classify_gap(&gap, &definitions, first > 0)
+                let actual: Vec<_> = classify_gap(&gap, definitions, first > 0)
                     .unwrap()
                     .into_iter()
                     .map(|token| token.kind)

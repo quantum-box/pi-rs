@@ -1,4 +1,72 @@
-use pi_rs_workbench::template_resources::TemplateReadGrants;
+use pi_rs_workbench::template_resources::{
+    PromptTemplate, TemplateReadGrants, expand_prompt_template,
+};
+
+#[test]
+fn prompt_template_command_expands_snapshot_after_source_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("review.md");
+    std::fs::write(&path, "$1|$2|$ARGUMENTS|${2:-default}|${@:2:2}|${4:-$1}").unwrap();
+    let snapshot = TemplateReadGrants {
+        files: vec![path.clone()],
+    }
+    .load()
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    assert_eq!(
+        expand_prompt_template(r#"/review 'two words' "" '$2'"#, &snapshot).as_deref(),
+        Some("two words||two words  $2|default| $2|$1")
+    );
+}
+
+#[test]
+fn prompt_template_command_matches_exact_names_in_snapshot_order() {
+    let template = |name: &str, body: &str| PromptTemplate {
+        name: name.into(),
+        description: String::new(),
+        argument_hint: None,
+        body: body.into(),
+        path: Default::default(),
+    };
+    let mut snapshot = [
+        template("review", "${ARGUMENTS:-default}"),
+        template("review", "override $1"),
+        template("review-all", "all"),
+        template("blank", ""),
+        template("", "unreachable"),
+    ];
+
+    for (input, expected) in [
+        ("please review", None),
+        ("/unknown 'two words'", None),
+        ("/rev", None),
+        ("/Review", None),
+        ("/review-all", Some("all")),
+        ("", None),
+        (" \t\n", None),
+        ("/", None),
+        ("/ \t\n", None),
+        ("/ review", None),
+        (" /review", None),
+        ("/review\u{0085}one", None),
+        ("/review", Some("default")),
+        ("/review \t\n", Some("default")),
+        ("/review\u{feff}\t\none\u{00a0}two", Some("one two")),
+        ("/blank", Some("")),
+    ] {
+        assert_eq!(
+            expand_prompt_template(input, &snapshot).as_deref(),
+            expected,
+            "{input:?}"
+        );
+    }
+    snapshot.swap(0, 1);
+    assert_eq!(
+        expand_prompt_template("/review file", &snapshot).as_deref(),
+        Some("override file")
+    );
+}
 
 #[test]
 fn templates_are_explicit_snapshots_with_pi_metadata() {
