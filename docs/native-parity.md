@@ -364,13 +364,24 @@ Truncated compaction and branch summaries are rejected before changing the
 conversation branch.
 Model-generated compaction summaries include Pi-style `read-files` and
 `modified-files` sections for projected `read`, `write`, and `edit` calls in
-the summarized prefix, including native nested calls attached to a visible
-tool result. Modified files are excluded from the read-only list; paths are
-deduplicated and sorted using JavaScript string order. The generated file lists
-are retained as compaction `details` on metadata-capable stores and carried
-forward from earlier model-generated compactions. Extension-provided summaries
-and their details are preserved as supplied. Imported nested-call metadata not
-represented as native operations is not yet included.
+the summarized prefix, including native nested calls and Pi JSONL
+`toolResult.nestedCalls` from verified imports of visible tool results,
+including results kept by a prior compaction, even when a later edit omits
+the compacted-away assistant.
+Only nested calls with a recorded, nonempty string `arguments.path` contribute,
+regardless of the completeness flag or call status. Modified files are
+excluded from the read-only list. Paths are deduplicated and sorted using
+JavaScript string order. Verified nested calls on attributable and
+unattributed Pi tool results contribute file paths as historical metadata.
+Unattributed results keep their historical label. Compaction uses their
+nested paths solely for the file lists. Manual compaction verifies the selected
+import conversions before extension migration for both generated and
+caller-supplied summaries. A Pi session header identifies imported history.
+In a native session, a standalone Pi source beside a native result is
+unverified metadata. The generated file lists are retained as compaction
+`details` on metadata-capable stores and carried forward across compactions.
+Caller-supplied summary text is preserved subject to legacy compaction hooks.
+Extension-provided summaries and their details are preserved as supplied.
 If appending the complete file listing would exceed the native 64 KiB summary
 limit, native omits the listing from the summary but retains it in `details`
 on metadata-capable stores. Generated file details are bounded to at most 4 MiB
@@ -452,8 +463,9 @@ empty, or oversized summary completions before deciding whether they can be
 reused; uncertain work still requires reconciliation rather than a resend.
 Saved silent-overflow recovery runs before checking the current auto-compaction
 setting or model window. A resumed run restores request and output limits from
-its journal; missing or unconfirmed usage reserves the request's full output
-allowance, while a replayed reply or summary is charged once.
+its journal. Missing or unconfirmed usage reserves the request's full output
+allowance, except for unconfirmed failures with a validated response retry
+marker. A replayed reply or summary is charged once.
 If cancellation arrives before silent recovery begins, it returns cancellation
 without delivering queued steering or marking the saved operation complete.
 Overflow recovery remains partial: when an
@@ -2550,7 +2562,9 @@ state on the current branch. When SDK resume finds a pending provider retry, the
 router receives the recorded failed target and failure classification.
 On resume, the SDK counts validated scheduled failures toward the model-request
 limit. For those failures, unconfirmed usage leaves the same output budget as
-an uninterrupted retry. After a recorded optional threshold compaction skip,
+an uninterrupted retry. This also applies after dispatch if the SDK reopens
+a saved length-limited response before compaction. Measured and estimated
+usage still count. After a recorded optional threshold compaction skip,
 SDK resume preserves the pending response retry number for both physical and
 virtual models, including when steering queued during backoff was delivered
 in the same run before the resend. Resume polls steering at the retry request
@@ -5419,9 +5433,13 @@ Pi's treatment of unsuccessful responses.
 Model metadata can retain an optional USD total, preserving old journals that
 omit it. Pi imports preserve the reported total for assistant and tool-result
 messages, standalone usage, compaction and branch summaries. Session statistics
-sum each measured request once across all branches. Missing prices, invalid
-negative prices or unconfirmed usage keep the total unknown instead of implying
-zero cost. An empty session has zero recorded cost.
+sum each measured request once across all branches and exclude duplicate
+imported usage completions before or after their tool result. When a Pi
+source supplies only cost components, statistics recover their sum after
+verifying the conversion against that source with the same duplicate filter.
+Other verified costs remain in the subtotal. Missing prices,
+invalid negative prices or unconfirmed usage keep the total unknown. An empty
+session has zero recorded cost.
 
 Tests verify reported costs across branches and compaction, file reopening,
 missing costs and invalid costs. The same fixture returns USD 0.9375 from both
@@ -7198,8 +7216,18 @@ message identifies manual versus automatic threshold compaction, and aborted
 events omit the error message. Native compaction retains its existing
 preflight, error types, and extension replacement behavior. Manual and threshold
 compaction accept extension-provided summaries before model generation.
-Supported overflow recovery also invokes the hook; ambiguous interrupted
-requests or hooks are not automatically repeated.
+Supported overflow recovery also invokes the hook. Length-stop recovery
+validates the compaction prefix before recording that recovery has started.
+SDK resume with extensions can replay the saved length-stop reply before that
+marker exists. Resume retries unconfirmed usage settlement with the original
+request ID. For a failed run with recorded settlement, SDK resume returns a
+persistent prefix validation error before restarting only when the saved reply
+still qualifies for compact-and-retry under the current limits. Spending the
+remaining run output allowance on the saved reply skips compact-and-retry.
+A saved length reply without tool calls can finish the turn when prior requests
+have used all the model request slots, provided the reply fits the current
+output allowance. Ambiguous interrupted requests or hooks are not automatically
+repeated.
 For host-bound workbench sessions, resource discovery
 uses the state-only API and session transitions require the owning host. The
 state-only `Registry::discover_resources` and `session_transition_cancelled`

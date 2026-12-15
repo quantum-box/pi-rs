@@ -6231,12 +6231,12 @@ fn conversation_entries_since_inner<'a>(
     } else {
         BTreeMap::new()
     };
-    // An explicit edit to an assistant can remove its tool calls. Keep
-    // independently retained results, but exclude results orphaned by that edit.
+    // An edit to an assistant in the retained context can orphan its results.
+    // A result retained independently survives edits to a compacted-away assistant.
     let removed_tool_sources: BTreeSet<_> = if repair {
         BTreeSet::new()
     } else {
-        path.iter().flat_map(|record| {
+        path.iter().filter(|record| record.id >= retain_from).flat_map(|record| {
             let Event::Assistant { invocations, .. } = &record.event else { return Vec::new(); };
             let Some(replacement) = edits.get(&record.id) else { return Vec::new(); };
             invocations.iter().filter_map(|invocation| {

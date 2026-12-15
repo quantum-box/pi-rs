@@ -772,11 +772,13 @@ impl<'agent> Agent<'agent> {
         (matches_model && matches_extensions).then_some(saved)
     }
 
-    pub(crate) fn can_recover_overflow_summary(&self, session: &Session, run_id: Uuid) -> bool {
-        OVERFLOW_MARKERS.iter().any(|marker| {
-            self.saved_overflow_summary(session, run_id, marker)
-                .is_some()
-        })
+    pub(crate) fn can_resume_overflow_recovery(&self, session: &Session, run_id: Uuid) -> bool {
+        let branch = session.branch();
+        unstarted_length_recovery(&branch, run_id).is_some()
+            || OVERFLOW_MARKERS.iter().any(|marker| {
+                self.saved_overflow_summary(session, run_id, marker)
+                    .is_some()
+            })
     }
 
     pub(crate) fn settle_recovery_before_hooks<'a>(
@@ -822,7 +824,7 @@ impl<'agent> Agent<'agent> {
                 .await?;
             return Err(Error::Cancelled);
         }
-        if self.registry.extensions.is_empty() || self.can_recover_overflow_summary(session, run_id)
+        if self.registry.extensions.is_empty() || self.can_resume_overflow_recovery(session, run_id)
         {
             return Ok(false);
         }
@@ -890,6 +892,98 @@ impl<'agent> Agent<'agent> {
         self.limits
             .compaction_tokens
             .unwrap_or_else(|| session.auto_compaction_control().token_settings())
+    }
+
+    fn overflow_recovery_retention(&self, session: &Session) -> Result<RetentionPlan> {
+        configured_retention(
+            session,
+            self.compaction_tokens(session).keep_recent_tokens,
+            1,
+        )
+    }
+
+    fn length_recovery_retention(
+        &self,
+        session: &Session,
+        run_id: Uuid,
+        next_request_index: usize,
+        remaining_output: u32,
+    ) -> Option<RetentionPlan> {
+        if remaining_output == 0
+            || !session.auto_compaction_control().enabled()
+            || next_request_index >= self.limits.model_requests
+            || overflow_recovery_attempted(session, run_id)
+        {
+            return None;
+        }
+        self.overflow_recovery_retention(session)
+            .ok()
+            .filter(|retention| has_summary_prefix(session, retention.boundary))
+    }
+
+    fn revalidate_settled_length_recovery(
+        &self,
+        session: &Session,
+        branch: &[&Record],
+        run_id: Uuid,
+    ) -> Result<()> {
+        let Some((request_id, _, UsageReport::Measured { usage }, reply)) =
+            unstarted_length_recovery(branch, run_id)
+        else {
+            return Ok(());
+        };
+        if !length_reply_settled(branch, run_id, request_id) {
+            // Replay must retry accounting when success was never recorded.
+            return Ok(());
+        }
+
+        // Replay excludes the saved reply from prior usage and consumes one
+        // request slot for it before deciding whether it can retry the turn.
+        let (prior_requests, prior_output) =
+            recovered_request_usage(branch, run_id, &[Some(request_id)]);
+        let budget =
+            u64::from(self.limits.output_tokens_per_run).saturating_sub(prior_output) as u32;
+        let (allowance, output_ceiling) =
+            self.recovered_reply_limits(branch, request_id, &reply, budget);
+        if allowance > 0
+            && usage.output_tokens <= u64::from(allowance)
+            && usage.output_tokens < u64::from(output_ceiling)
+            && let Some(retention) = self.length_recovery_retention(
+                session,
+                run_id,
+                prior_requests.saturating_add(1),
+                budget - usage.output_tokens as u32,
+            )
+        {
+            retention.prepare_summary(session)?;
+        }
+        Ok(())
+    }
+
+    fn recovered_reply_limits(
+        &self,
+        branch: &[&Record],
+        request_id: Uuid,
+        reply: &RecordedReply,
+        budget: u32,
+    ) -> (u32, u32) {
+        let mut limits = self.limits.clone();
+        let ceiling = virtual_model::recorded_route(branch, request_id).map_or(
+            limits.output_tokens_per_request,
+            |route| {
+                route.output_ceiling.unwrap_or_else(|| {
+                    self.registry
+                        .virtual_models
+                        .apply_limits(&route.target, &mut limits);
+                    limits.output_tokens_per_request
+                })
+            },
+        );
+        let allowance = reply
+            .max_output_tokens
+            .min(self.limits.output_tokens_per_request)
+            .min(budget);
+        (allowance, ceiling)
     }
 
     /// A fresh prompt appends a user message. Resume starts from the existing branch.
@@ -1236,19 +1330,28 @@ impl<'agent> Agent<'agent> {
             .any(|record| record.run_id == Some(run_id));
         if recorded {
             let branch = session.branch();
+            let latest_run = branch.iter().rev().find_map(|record| match record.event {
+                Event::Run { state, .. } => Some((record.run_id?, state)),
+                _ => None,
+            });
             let invalid = input.is_some()
                 || session.delivered_on_handoff_descendant(run_id)
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
-                || (branch.iter().rev().find_map(|record| match record.event {
-                    Event::Run { .. } => record.run_id,
-                    _ => None,
-                }) != Some(run_id)
+                || (latest_run.map(|(id, _)| id) != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
                 if let Some(return_to) = handoff {
                     finish_tree_handoff(session, followups, return_to, observer, run_events)?;
                 }
                 return Err(Error::DuplicateRun(run_id));
+            }
+            if run_events.is_some()
+                && handoff.is_none()
+                && pending_boundary.is_none()
+                && pending_preflight.is_none()
+                && latest_run == Some((run_id, RunState::Failed))
+            {
+                self.revalidate_settled_length_recovery(session, &branch, run_id)?;
             }
         }
         let branch_model = handoff
@@ -2687,6 +2790,20 @@ impl<'agent> Agent<'agent> {
             .as_ref()
             .map(|_| session.compaction_status.begin());
         let mut settled = HashSet::new();
+        if let Some((id, metadata, usage, _)) = &pending
+            && metadata.finish_reason.as_deref() == Some("length")
+        {
+            if !length_reply_settled(&session.branch(), run_id, *id) {
+                session
+                    .wait_with_live_model(
+                        observer,
+                        self.recovered_settlement(session, *id, usage, metadata),
+                    )
+                    .await?;
+                mark_length_reply_settled(session, *id, observer)?;
+            }
+            settled.insert(*id);
+        }
         if !settled_previous_pass {
             for (id, usage, metadata) in durable_recovery_usage(session, run_id) {
                 session
@@ -2697,17 +2814,6 @@ impl<'agent> Agent<'agent> {
                     .await?;
                 settled.insert(id);
             }
-        }
-        if let Some((id, metadata, usage, _)) = &pending
-            && metadata.finish_reason.as_deref() == Some("length")
-            && settled.insert(*id)
-        {
-            session
-                .wait_with_live_model(
-                    observer,
-                    self.recovered_settlement(session, *id, usage, metadata),
-                )
-                .await?;
         }
         if let Some(saved) = &saved_summary
             && settled.insert(saved.request_id)
@@ -2727,25 +2833,7 @@ impl<'agent> Agent<'agent> {
         let saved_summary_id = saved_summary.as_ref().map(|saved| saved.request_id);
         let excluded = [pending_id, saved_summary_id];
         let branch = session.branch();
-        // Retry scheduling follows settlement. Count each validated failure
-        // as a request while keeping its unconfirmed output allowance available.
-        let scheduled_retry_requests: HashSet<_> = if scheduled_retry.is_some() {
-            branch
-                .iter()
-                .enumerate()
-                .filter_map(|(index, _)| scheduled_retry_request(&branch, index, run_id))
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        let (requests_used, output_used) = request_usage(
-            branch
-                .iter()
-                .copied()
-                .filter(|record| record.run_id == Some(run_id)),
-            &excluded,
-            &scheduled_retry_requests,
-        );
+        let (requests_used, output_used) = recovered_request_usage(&branch, run_id, &excluded);
         let mut budget = self
             .limits
             .output_tokens_per_run
@@ -2771,14 +2859,20 @@ impl<'agent> Agent<'agent> {
             }));
         }
         let mut route_after_compaction = None;
-        let mut recovery_marker_created_in_run = false;
+        let mut pending_length_recovery = None;
         let lifecycle = crate::lifecycle::enabled(self.registry);
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
         let mut selected = None;
-        while next_request_index < self.limits.model_requests {
+        // A saved length reply without tool calls can finish the turn without
+        // another model request. Keep charging its output against this run.
+        while next_request_index < self.limits.model_requests
+            || pending.as_ref().is_some_and(|(_, metadata, _, reply)| {
+                metadata.finish_reason.as_deref() == Some("length") && reply.invocations.is_empty()
+            })
+        {
             let request_index = next_request_index;
-            next_request_index += 1;
+            next_request_index = next_request_index.saturating_add(1);
             let update = session.wait_with_live_model(observer, async { tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -2800,6 +2894,10 @@ impl<'agent> Agent<'agent> {
             if let Some(control) = session.live_model.clone() {
                 control.commit_pending(session, observer);
             }
+            let length_recovery = pending_length_recovery.take();
+            let recovery = length_recovery
+                .map(OverflowRecoveryState::unstarted)
+                .or_else(|| overflow_recovery_state(session, run_id));
             // Use one adapter and its limits for the entire request and tool
             // dispatch. A selection received during streaming is used only
             // once this turn reaches a new request boundary.
@@ -2811,8 +2909,7 @@ impl<'agent> Agent<'agent> {
                     .as_ref()
                     .is_none_or(|current| !Arc::ptr_eq(current, &next.selection))
                 && pending.is_none()
-                && overflow_recovery_state(session, run_id)
-                    .is_none_or(|recovery| recovery.compacted)
+                && recovery.as_ref().is_none_or(|recovery| recovery.compacted)
             {
                 if !next.journaled {
                     session.apply_live_model_selection(&next.selection, observer)?;
@@ -2839,9 +2936,12 @@ impl<'agent> Agent<'agent> {
             // A recorded provider overflow survives process interruption. The
             // marker is committed before compaction so recovery is attempted at
             // most once, including after reopening the journal.
-            if let Some(recovery) = overflow_recovery_state(session, run_id)
+            if let Some(recovery) = recovery
                 && !recovery.compacted
             {
+                if request_index >= self.limits.model_requests {
+                    return Err(Error::Budget);
+                }
                 if recovery.aborted {
                     return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
                 }
@@ -2852,7 +2952,6 @@ impl<'agent> Agent<'agent> {
                 }
                 if recovery.started
                     && !recovery.summary_started
-                    && !recovery_marker_created_in_run
                     && !active.registry.extensions.is_empty()
                 {
                     // The prior process may have entered a pre-summary hook
@@ -2905,21 +3004,23 @@ impl<'agent> Agent<'agent> {
                         "interrupted overflow summary requires reconciliation".into(),
                     ));
                 }
+                let prefix = active
+                    .overflow_recovery_retention(session)?
+                    .prepare_summary(session)?;
                 if !recovery.started {
+                    let mut entry = serde_json::json!({"requestId": recovery.request_id});
+                    if length_recovery.is_some() {
+                        entry["kind"] = serde_json::json!("length");
+                    }
                     commit(
                         session,
                         Event::SourceEntry {
                             format: "pi-rs:overflow-recovery".into(),
-                            entry: serde_json::json!({"requestId": recovery.request_id}),
+                            entry,
                         },
                         observer,
                     )?;
                 }
-                let retention = configured_retention(
-                    session,
-                    active.compaction_tokens(session).keep_recent_tokens,
-                    1,
-                )?;
                 let summary_limit = if next_request_index < active.limits.model_requests {
                     active
                         .limits
@@ -2935,7 +3036,7 @@ impl<'agent> Agent<'agent> {
                         &states,
                         SummaryScope {
                             prestart: None,
-                            retention,
+                            prefix,
                             instructions: None,
                             output_limit: summary_limit,
                             retry_budget: (
@@ -3011,21 +3112,8 @@ impl<'agent> Agent<'agent> {
                         )
                         .await?;
                 }
-                let mut reply_limits = active.limits.clone();
-                let output_ceiling = virtual_model::recorded_route(&session.branch(), request)
-                    .map_or(reply_limits.output_tokens_per_request, |route| {
-                        route.output_ceiling.unwrap_or_else(|| {
-                            active
-                                .registry
-                                .virtual_models
-                                .apply_limits(&route.target, &mut reply_limits);
-                            reply_limits.output_tokens_per_request
-                        })
-                    });
-                let allowance = recorded
-                    .max_output_tokens
-                    .min(active.limits.output_tokens_per_request)
-                    .min(budget);
+                let (allowance, output_ceiling) =
+                    active.recovered_reply_limits(&session.branch(), request, &recorded, budget);
                 let measured = match usage {
                     UsageReport::Measured { usage } => Some(usage),
                     UsageReport::Estimated { output_tokens }
@@ -3385,6 +3473,7 @@ impl<'agent> Agent<'agent> {
                     } else {
                         0
                     };
+                    let prefix = retention.prepare_summary(session)?;
                     let before_summary = session.records().len();
                     let turn_callback =
                         open_request_callback(session, run_id, RequestPurpose::Turn);
@@ -3404,7 +3493,7 @@ impl<'agent> Agent<'agent> {
                             &states,
                             SummaryScope {
                                 prestart: None,
-                                retention,
+                                prefix,
                                 instructions: None,
                                 output_limit: summary_limit,
                                 retry_budget: (
@@ -3639,27 +3728,17 @@ impl<'agent> Agent<'agent> {
                 && reply.usage.is_some()
                 && output_tokens < u64::from(output_ceiling);
             if recoverable_length
-                && session.auto_compaction_control().enabled()
-                && request_index + 1 < active.limits.model_requests
-                && !overflow_recovery_attempted(session, run_id)
-                && configured_retention(
-                    session,
-                    active.compaction_tokens(session).keep_recent_tokens,
-                    1,
-                )
-                .is_ok_and(|retention| has_summary_prefix(session, retention.boundary))
+                && active
+                    .length_recovery_retention(session, run_id, next_request_index, budget)
+                    .is_some()
             {
-                // The completed attempt is durable in ModelFinished but never
-                // becomes a model-visible assistant/tool message.
-                commit(
-                    session,
-                    Event::SourceEntry {
-                        format: "pi-rs:overflow-recovery".into(),
-                        entry: serde_json::json!({"requestId": reply.request_id, "kind": "length"}),
-                    },
-                    observer,
-                )?;
-                recovery_marker_created_in_run = true;
+                // ModelFinished preserves the truncated reply for replay. The
+                // next iteration validates the prefix before recording recovery.
+                // Checkpoint successful accounting before that validation.
+                if !settled.contains(&reply.request_id) {
+                    mark_length_reply_settled(session, reply.request_id, observer)?;
+                }
+                pending_length_recovery = Some(reply.request_id);
                 continue;
             }
             if recoverable_length
@@ -4000,6 +4079,7 @@ impl<'agent> Agent<'agent> {
             return Ok(false);
         }
 
+        let prefix = retention.prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         commit(
             session,
@@ -4017,7 +4097,7 @@ impl<'agent> Agent<'agent> {
                     history_before,
                     tokens_before,
                 }),
-                retention,
+                prefix,
                 instructions: None,
                 output_limit: if model_summary_available {
                     summary_budget
@@ -4201,6 +4281,7 @@ impl<'agent> Agent<'agent> {
         if !has_summary_prefix(session, retention.boundary) {
             return Ok(());
         }
+        let prefix = retention.prepare_summary(session)?;
         if commit(
             session,
             Event::SourceEntry {
@@ -4230,7 +4311,7 @@ impl<'agent> Agent<'agent> {
                 states,
                 SummaryScope {
                     prestart: None,
-                    retention,
+                    prefix,
                     instructions: None,
                     output_limit,
                     retry_budget: (
@@ -4368,6 +4449,8 @@ impl<'agent> Agent<'agent> {
                 return Err(Error::Cancelled);
             }
             if saved.extension_ids.is_some() {
+                // Validate imported history before recording a non-repeatable hook.
+                saved.retention.prepare_summary(session)?;
                 mark_overflow_compaction_hooks(session, summary_id, observer)?;
             }
             self.commit_compaction_with_host(
@@ -4379,7 +4462,7 @@ impl<'agent> Agent<'agent> {
                 states,
                 saved.billing,
                 Some(saved.retention),
-                None,
+                CompactionSource::Recovered,
                 None,
                 &mut cancellation,
                 observer,
@@ -6586,9 +6669,10 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
-        self.commit_compaction(session, compaction, &states, None, None, observer)
-            .map(|_| ())
+        self.commit_compaction(session, compaction, &states, None, *prefix, observer)
     }
 
     /// Compact a supplied summary while servicing asynchronous extension host calls.
@@ -6600,6 +6684,8 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         let mut cancellation = session.compaction_status.cancellable(cancel);
         self.commit_compaction_with_host::<AgentInput>(
@@ -6608,7 +6694,7 @@ impl<'agent> Agent<'agent> {
             &states,
             None,
             None,
-            None,
+            CompactionSource::Supplied(prefix),
             None,
             &mut cancellation,
             observer,
@@ -6630,6 +6716,8 @@ impl<'agent> Agent<'agent> {
         let mut cancellation = session.compaction_status.cancellable(cancel);
         crate::sdk::ManualCompaction::start(session);
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host(
             session,
@@ -6637,7 +6725,7 @@ impl<'agent> Agent<'agent> {
             &states,
             None,
             None,
-            None,
+            CompactionSource::Supplied(prefix),
             None,
             &mut cancellation,
             observer,
@@ -6655,12 +6743,14 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
-        let states = self.migrate(session, observer)?;
-        let retention = configured_retention(
+        let prefix = configured_retention(
             session,
             self.compaction_tokens(session).keep_recent_tokens,
             1,
-        )?;
+        )?
+        .prepare_summary(session)?;
+        let retention = prefix.retention;
+        let states = self.migrate(session, observer)?;
         self.commit_compaction(
             session,
             Compaction {
@@ -6668,11 +6758,10 @@ impl<'agent> Agent<'agent> {
                 keep_turns: retention.keep_turns,
             },
             &states,
-            None,
             Some(retention),
+            *prefix,
             observer,
         )
-        .map(|_| ())
     }
 
     /// Compact a supplied summary with configured retention and host-aware hooks.
@@ -6684,12 +6773,14 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
-        let states = self.migrate(session, observer)?;
-        let retention = configured_retention(
+        let prefix = configured_retention(
             session,
             self.compaction_tokens(session).keep_recent_tokens,
             1,
-        )?;
+        )?
+        .prepare_summary(session)?;
+        let retention = prefix.retention;
+        let states = self.migrate(session, observer)?;
         let mut cancellation = session.compaction_status.cancellable(cancel);
         self.commit_compaction_with_host::<AgentInput>(
             session,
@@ -6700,7 +6791,7 @@ impl<'agent> Agent<'agent> {
             &states,
             None,
             Some(retention),
-            None,
+            CompactionSource::Supplied(prefix),
             None,
             &mut cancellation,
             observer,
@@ -7401,7 +7492,6 @@ impl<'agent> Agent<'agent> {
         crate::sdk::ManualCompaction::start(session);
         let preparation = (|| {
             ensure_settled(session.operations())?;
-            let states = self.migrate(session, observer)?;
             let retention = match keep_turns {
                 Some(turns) => RetentionPlan::turns(session, turns),
                 None => configured_retention(
@@ -7410,9 +7500,11 @@ impl<'agent> Agent<'agent> {
                     1,
                 )?,
             };
-            Ok((states, retention))
+            let prefix = retention.prepare_summary(session)?;
+            let states = self.migrate(session, observer)?;
+            Ok((states, prefix))
         })();
-        let (states, retention) = match preparation {
+        let (states, prefix) = match preparation {
             Ok(preparation) => preparation,
             Err(error) => {
                 cancellation.close();
@@ -7449,7 +7541,7 @@ impl<'agent> Agent<'agent> {
             &states,
             SummaryScope {
                 prestart: None,
-                retention,
+                prefix,
                 instructions,
                 output_limit: limit,
                 retry_budget: (
@@ -7692,7 +7784,7 @@ impl<'agent> Agent<'agent> {
     ) -> Result<Option<(u32, bool)>> {
         let SummaryScope {
             prestart,
-            retention,
+            prefix,
             instructions,
             output_limit: limit,
             retry_budget,
@@ -7702,6 +7794,7 @@ impl<'agent> Agent<'agent> {
             abort_checkpoint: _,
             skip_without_model,
         } = scope;
+        let SummaryPrefix { retention, files } = *prefix;
         let has_pre_summary_hook = self
             .registry
             .extensions
@@ -7821,7 +7914,7 @@ impl<'agent> Agent<'agent> {
                 states,
                 result.usage.map(|usage| (usage, None)),
                 Some(retained),
-                Some(&result),
+                CompactionSource::Extension(&result),
                 prestart.map(|prior| prior.tokens_before),
                 &mut progress.cancellation,
                 observer,
@@ -8097,7 +8190,7 @@ impl<'agent> Agent<'agent> {
                 states,
                 billing,
                 Some(retention),
-                None,
+                CompactionSource::Generated(files),
                 prestart.map(|prior| prior.tokens_before),
                 &mut progress.cancellation,
                 observer,
@@ -8183,19 +8276,29 @@ impl<'agent> Agent<'agent> {
         states: &ExtensionStates,
         billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         minimum_retention: Option<RetentionPlan>,
-        extension_result: Option<&crate::ExtensionCompaction>,
+        source: CompactionSource<'_>,
         prior_tokens: Option<u64>,
         cancellation: &mut CompactionCancellation,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<bool> {
         let cancel = &cancellation.token;
-        let file_operations = if extension_result.is_none() {
-            minimum_retention.map(|retention| {
-                crate::compaction_files::FileOperations::collect(session, retention.boundary)
-            })
-        } else {
-            None
+        let (file_operations, extension_result, supplied_prefix) = match source {
+            CompactionSource::Recovered => (
+                minimum_retention
+                    .map(|retention| {
+                        crate::compaction_files::FileOperations::collect(
+                            session,
+                            retention.boundary,
+                        )
+                    })
+                    .transpose()?,
+                None,
+                None,
+            ),
+            CompactionSource::Generated(files) => (Some(files), None, None),
+            CompactionSource::Supplied(prefix) => (None, None, Some(prefix)),
+            CompactionSource::Extension(result) => (None, Some(result), None),
         };
         let original_summary = compaction.summary.clone();
         for extension in &self.registry.extensions {
@@ -8263,6 +8366,10 @@ impl<'agent> Agent<'agent> {
             }
             _ => retain_from(&session.branch(), compaction.keep_turns),
         };
+        let file_operations = match supplied_prefix {
+            Some(prefix) => Some(prefix.files_for_boundary(session, retain_from)?),
+            None => file_operations,
+        };
         if extension_result.is_some()
             && retain_from
                 .is_some_and(|boundary| !complete_compaction_boundary(&session.branch(), boundary))
@@ -8302,9 +8409,6 @@ impl<'agent> Agent<'agent> {
             || prior_tokens.unwrap_or_else(|| session.context_usage_estimate().tokens),
             |result| result.tokens_before,
         );
-        let persist_metadata = (from_extension && extension_result.is_some())
-            || (session.supports_record_metadata()
-                && (from_extension || file_operations.is_some()));
         let event = Event::Compacted {
             summary: compaction.summary,
             system_prompt: None,
@@ -8314,51 +8418,33 @@ impl<'agent> Agent<'agent> {
             usage,
             usage_metadata,
         };
-        // First measure the exact envelope without a truncation marker. If
-        // entries must be dropped, account for the marker and select again.
-        let generated_details = if let Some(files) = &file_operations {
-            let budget = session.compaction_details_budget(&event, from_extension, false)?;
-            let details = files.bounded_details(budget);
-            Some(if details.1 {
-                let budget = session.compaction_details_budget(&event, from_extension, true)?;
-                files.bounded_details(budget)
-            } else {
-                details
-            })
-        } else {
-            None
+        let mut prepare_commit = |session: &mut Session,
+                                  event: &Event,
+                                  from_extension,
+                                  file_operations,
+                                  extension_result: Option<&crate::ExtensionCompaction>|
+         -> Result<_> {
+            let metadata = compaction_metadata(
+                session,
+                event,
+                from_extension,
+                file_operations,
+                extension_result,
+            )?;
+            cancellation.check_before_commit()?;
+            if extension_result.is_some() {
+                abandon_turn_request_for_summary(session, observer)?;
+            }
+            Ok(metadata)
         };
-        cancellation.check_before_commit()?;
-        if extension_result.is_some() {
-            abandon_turn_request_for_summary(session, observer)?;
-        }
-        commit_compaction_record(
+        let metadata = prepare_commit(
             session,
-            event,
-            persist_metadata.then(|| {
-                let mut metadata = serde_json::json!({});
-                if from_extension {
-                    metadata["fromExtension"] = true.into();
-                }
-                if from_extension && file_operations.is_some() {
-                    metadata["nativeGeneratedFileDetails"] = true.into();
-                }
-                if generated_details
-                    .as_ref()
-                    .is_some_and(|(_, truncated)| *truncated)
-                {
-                    metadata["nativeFileDetailsTruncated"] = true.into();
-                }
-                if let Some(details) = extension_result
-                    .and_then(|result| result.details.clone())
-                    .or_else(|| generated_details.map(|(details, _)| details))
-                {
-                    metadata["details"] = details;
-                }
-                metadata
-            }),
-            observer,
+            &event,
+            from_extension,
+            file_operations,
+            extension_result,
         )?;
+        commit_compaction_record(session, event, metadata, observer)?;
         Ok(from_extension)
     }
 
@@ -8367,10 +8453,10 @@ impl<'agent> Agent<'agent> {
         session: &mut Session,
         mut compaction: Compaction,
         states: &ExtensionStates,
-        billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         minimum_retention: Option<RetentionPlan>,
+        prefix: SummaryPrefix,
         observer: &mut Observer<'_>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let original_summary = compaction.summary.clone();
         for extension in &self.registry.extensions {
             if let Decision::Deny(reason) = hook(
@@ -8397,6 +8483,7 @@ impl<'agent> Agent<'agent> {
             Some(retention) if retention.keep_turns == compaction.keep_turns => retention.boundary,
             _ => retain_from(&session.branch(), compaction.keep_turns),
         };
+        let files = prefix.files_for_boundary(session, retain_from)?;
         let mut changes = ExtensionStates::new();
         for extension in &self.registry.extensions {
             if let Some(state) = hook(
@@ -8406,26 +8493,18 @@ impl<'agent> Agent<'agent> {
                 changes.insert(extension.id().into(), state);
             }
         }
-        let (usage, usage_metadata) =
-            billing.map_or((None, None), |(usage, metadata)| (Some(usage), metadata));
-        let tokens_before = session.context_usage_estimate().tokens;
         let from_extension = original_summary != compaction.summary;
-        let persist_metadata = from_extension && session.supports_record_metadata();
-        commit_compaction_record(
-            session,
-            Event::Compacted {
-                summary: compaction.summary,
-                system_prompt: None,
-                retain_from,
-                tokens_before: Some(tokens_before),
-                states: changes,
-                usage,
-                usage_metadata,
-            },
-            persist_metadata.then(|| serde_json::json!({"fromExtension": true})),
-            observer,
-        )?;
-        Ok(from_extension)
+        let event = Event::Compacted {
+            summary: compaction.summary,
+            system_prompt: None,
+            retain_from,
+            tokens_before: Some(session.context_usage_estimate().tokens),
+            states: changes,
+            usage: None,
+            usage_metadata: None,
+        };
+        let metadata = compaction_metadata(session, &event, from_extension, Some(files), None)?;
+        commit_compaction_record(session, event, metadata, observer)
     }
 }
 
@@ -8446,6 +8525,18 @@ struct OverflowRecoveryState {
     compacted: bool,
     summary_started: bool,
     aborted: bool,
+}
+
+impl OverflowRecoveryState {
+    fn unstarted(request_id: Uuid) -> Self {
+        Self {
+            request_id,
+            started: false,
+            compacted: false,
+            summary_started: false,
+            aborted: false,
+        }
+    }
 }
 
 const OVERFLOW_RECOVERY_ABORTED_FORMAT: &str = "pi-rs:overflow-recovery-aborted-v1";
@@ -8599,6 +8690,55 @@ pub(crate) fn resolved_overflow_recovery(session: &Session, run_id: Uuid) -> Opt
     })
 }
 
+// A saved length reply can be pending before any compaction hook starts.
+fn unstarted_length_recovery(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
+    let epoch = overflow_recovery_epoch(branch, run_id);
+    if last_overflow_recovery_marker(epoch, run_id).is_some() {
+        return None;
+    }
+    pending_reply_on_branch(branch, run_id)
+        .filter(|(_, metadata, _, _)| metadata.finish_reason.as_deref() == Some("length"))
+}
+
+const LENGTH_REPLY_SETTLED: &str = "pi-rs:length-reply-settled-v1";
+
+fn mark_length_reply_settled(
+    session: &mut Session,
+    request_id: Uuid,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    commit(
+        session,
+        Event::SourceEntry {
+            format: LENGTH_REPLY_SETTLED.into(),
+            entry: serde_json::json!({"requestId": request_id}),
+        },
+        observer,
+    )
+}
+
+fn length_reply_settled(branch: &[&Record], run_id: Uuid, request_id: Uuid) -> bool {
+    // Match a checkpoint after the completion on this branch. ModelFinished
+    // precedes the host call and can survive a failed settlement by itself.
+    let completion = branch.iter().rposition(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::ModelFinished {
+                request_id: id, metadata, reply: Some(_), failure: None, ..
+            } if *id == request_id && metadata.finish_reason.as_deref() == Some("length"))
+    });
+    completion.is_some_and(|index| {
+        let id = request_id.to_string();
+        branch[index + 1..].iter().any(|record| {
+            record.run_id == Some(run_id)
+                && matches!(&record.event, Event::SourceEntry { format, entry }
+                    if format == LENGTH_REPLY_SETTLED && entry["requestId"].as_str() == Some(id.as_str()))
+        })
+    })
+}
+
 fn last_overflow_recovery_marker(branch: &[&Record], run_id: Uuid) -> Option<usize> {
     branch.iter().rposition(|record| {
         record.run_id == Some(run_id) && matches!(&record.event,
@@ -8647,6 +8787,26 @@ fn overflow_recovery_attempted(session: &Session, run_id: Uuid) -> bool {
     let branch = session.branch();
     overflow_recovery_epoch(&branch, run_id).iter().any(|record| record.run_id == Some(run_id)
         && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery"))
+}
+
+fn recovered_request_usage(
+    branch: &[&Record],
+    run_id: Uuid,
+    excluded: &[Option<Uuid>],
+) -> (usize, u64) {
+    // A validated retry marker follows settlement. Even after dispatch, the
+    // failed request counts, but its unconfirmed output allowance stays free.
+    let released = (0..branch.len())
+        .filter_map(|index| scheduled_retry_request(branch, index, run_id))
+        .collect();
+    request_usage(
+        branch
+            .iter()
+            .copied()
+            .filter(|record| record.run_id == Some(run_id)),
+        excluded,
+        &released,
+    )
 }
 
 fn request_usage<'a>(
@@ -8734,6 +8894,7 @@ fn durable_recovery_usage(
         ids.push((id, true));
     }
     ids.into_iter()
+        .filter(|(id, _)| !length_reply_settled(&branch, run_id, *id))
         .filter_map(|(id, unconfirmed)| {
             epoch
                 .iter()
@@ -9255,13 +9416,7 @@ fn overflow_recovery_state_on_branch(
             | Event::ModelFinished { .. } => Some(None),
             _ => None,
         })??;
-    Some(OverflowRecoveryState {
-        request_id,
-        started: false,
-        compacted: false,
-        summary_started: false,
-        aborted: false,
-    })
+    Some(OverflowRecoveryState::unstarted(request_id))
 }
 
 // A cut can occur on an internal record. It must not separate legacy image
@@ -9317,13 +9472,50 @@ fn has_summary_prefix(session: &Session, boundary: Option<u64>) -> bool {
         .any(|(source, _)| boundary.is_none_or(|boundary| *source < boundary))
 }
 
+enum CompactionSource<'a> {
+    /// A summary recovered from a prior model request.
+    Recovered,
+    Generated(crate::compaction_files::FileOperations),
+    Supplied(Box<SummaryPrefix>),
+    Extension(&'a crate::ExtensionCompaction),
+}
+
 #[derive(Clone, Copy)]
 struct RetentionPlan {
     keep_turns: usize,
     boundary: Option<u64>,
     split_turn: bool,
 }
+struct SummaryPrefix {
+    retention: RetentionPlan,
+    files: crate::compaction_files::FileOperations,
+}
+
+impl SummaryPrefix {
+    fn files_for_boundary(
+        self,
+        session: &Session,
+        boundary: Option<u64>,
+    ) -> Result<crate::compaction_files::FileOperations> {
+        // A legacy hook can change keep_turns after the initial validation.
+        if self.retention.boundary == boundary {
+            Ok(self.files)
+        } else {
+            crate::compaction_files::FileOperations::collect(session, boundary)
+        }
+    }
+}
+
 impl RetentionPlan {
+    // Validate imported conversions once, before hooks, markers or summary
+    // requests. An inconsistent journal is not an optional model failure.
+    fn prepare_summary(self, session: &Session) -> Result<Box<SummaryPrefix>> {
+        Ok(Box::new(SummaryPrefix {
+            retention: self,
+            files: crate::compaction_files::FileOperations::collect(session, self.boundary)?,
+        }))
+    }
+
     fn turns(session: &Session, keep_turns: usize) -> Self {
         Self {
             keep_turns,
@@ -9520,7 +9712,7 @@ struct PrestartSummary {
 
 struct SummaryScope<'a> {
     prestart: Option<PrestartSummary>,
-    retention: RetentionPlan,
+    prefix: Box<SummaryPrefix>,
     instructions: Option<&'a str>,
     output_limit: u32,
     retry_budget: (usize, u32),
@@ -11417,6 +11609,43 @@ fn commit(session: &mut Session, event: Event, observer: &mut Observer<'_>) -> R
     Ok(())
 }
 
+fn compaction_metadata(
+    session: &Session,
+    event: &Event,
+    from_extension: bool,
+    file_operations: Option<crate::compaction_files::FileOperations>,
+    extension_result: Option<&crate::ExtensionCompaction>,
+) -> Result<Option<serde_json::Value>> {
+    let persist_metadata = (from_extension && extension_result.is_some())
+        || (session.supports_record_metadata() && (from_extension || file_operations.is_some()));
+    if !persist_metadata {
+        return Ok(None);
+    }
+    let mut metadata = serde_json::json!({});
+    if from_extension {
+        metadata["fromExtension"] = true.into();
+    }
+    if let Some(files) = file_operations {
+        // Measure the exact envelope again if truncation requires a marker.
+        let budget = session.compaction_details_budget(event, from_extension, false)?;
+        let (details, truncated) = files.bounded_details(budget);
+        let details = if truncated {
+            let budget = session.compaction_details_budget(event, from_extension, true)?;
+            metadata["nativeFileDetailsTruncated"] = true.into();
+            files.bounded_details(budget).0
+        } else {
+            details
+        };
+        metadata["details"] = details;
+        if from_extension {
+            metadata["nativeGeneratedFileDetails"] = true.into();
+        }
+    } else if let Some(details) = extension_result.and_then(|result| result.details.clone()) {
+        metadata["details"] = details;
+    }
+    Ok(Some(metadata))
+}
+
 fn notify_commits_since(session: &Session, before: usize, observer: &mut Observer<'_>) {
     for record in &session.records()[before..] {
         observer(Notification::Committed(record));
@@ -12828,6 +13057,7 @@ mod tree_tests {
                     }
                 }
                 let retention = RetentionPlan::turns(&session, 1);
+                let prefix = retention.prepare_summary(&session).unwrap();
                 let before = session.records().len();
                 let token = CancellationToken::new();
                 let result = if matches!(reason, crate::CompactionTrigger::Manual) {
@@ -12842,7 +13072,7 @@ mod tree_tests {
                             &ExtensionStates::new(),
                             SummaryScope {
                                 prestart: None,
-                                retention,
+                                prefix,
                                 instructions: None,
                                 output_limit: 0,
                                 retry_budget: (0, 0),
@@ -13320,7 +13550,8 @@ mod tree_tests {
             })
             .unwrap();
         let inherited =
-            crate::compaction_files::FileOperations::collect(&reopened, Some(reopened.head()));
+            crate::compaction_files::FileOperations::collect(&reopened, Some(reopened.head()))
+                .unwrap();
         assert!(inherited.bounded_details(4 * 1024 * 1024).1);
     }
 
@@ -16903,6 +17134,7 @@ mod tree_tests {
                 })
                 .unwrap();
             let retention = RetentionPlan::turns(&session, 1);
+            let prefix = retention.prepare_summary(&session).unwrap();
             let mut updates = Vec::new();
             let mut observe = |event: AgentEvent<'_>| match event {
                 AgentEvent::AutoCompaction {
@@ -16942,7 +17174,7 @@ mod tree_tests {
                     &ExtensionStates::new(),
                     SummaryScope {
                         prestart: None,
-                        retention,
+                        prefix,
                         instructions: None,
                         output_limit: 16,
                         retry_budget: (0, 0),
@@ -17884,13 +18116,14 @@ mod tree_tests {
                 token.cancel();
             }
             let retention = RetentionPlan::turns(&session, 0);
+            let prefix = retention.prepare_summary(&session).unwrap();
             let result = agent
                 .summarize_prefix::<AgentInput>(
                     &mut session,
                     &ExtensionStates::new(),
                     SummaryScope {
                         prestart: None,
-                        retention,
+                        prefix,
                         instructions: None,
                         output_limit: 0,
                         retry_budget: (0, 0),

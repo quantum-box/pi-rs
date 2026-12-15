@@ -6716,7 +6716,7 @@ impl AgentSession {
             };
             // A checked-out cancelled child still needs the handoff's settle-and-skip path.
             if !crate::agent::is_cancelled_handoff_compaction_recovery(&journal, *run_id)
-                && !agent.can_recover_overflow_summary(&journal, *run_id)
+                && !agent.can_resume_overflow_recovery(&journal, *run_id)
             {
                 let activity = self.control.register_activity(&journal);
                 activity
