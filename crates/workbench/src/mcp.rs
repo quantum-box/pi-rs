@@ -4485,14 +4485,15 @@ for line in sys.stdin:
     fn mcp_auxiliary_names_fit_the_registry_limit() {
         let server = "s".repeat(54);
         let prefix = format!("mcp__{server}__");
+        let reader = mcp_auxiliary_tool_name(&server, &prefix, "read_resource", "_resource", &[]);
+        assert_eq!(reader.logical, format!("{prefix}read_resource"));
         assert_eq!(
-            mcp_auxiliary_tool_name(&server, &prefix, "read_resource", "_resource", &[]),
+            reader.published,
             "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296"
         );
-        assert_eq!(
-            mcp_auxiliary_tool_name("docs", "mcp__docs__", "get_prompt", "_prompt", &[]),
-            "mcp__docs__get_prompt"
-        );
+        let prompt = mcp_auxiliary_tool_name("docs", "mcp__docs__", "get_prompt", "_prompt", &[]);
+        assert_eq!(prompt.logical, "mcp__docs__get_prompt");
+        assert_eq!(prompt.published, prompt.logical);
     }
 
     #[test]
