@@ -443,10 +443,17 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
     else {
         return Ok(());
     };
-    let attempted_compaction = compaction_start.is_some()
-        || (cfg!(not(target_family = "wasm"))
-            && Box::pin(agent.compact_before_start(session, run_id, cancel, observer, inputs))
-                .await?);
+    let attempted_compaction = if compaction_start.is_none() && cfg!(not(target_family = "wasm")) {
+        match Box::pin(agent.compact_before_start(session, run_id, cancel, observer, inputs)).await
+        {
+            Err(Error::Cancelled) => {
+                return cancel_preflight(agent, session, run_id, image_prompt, observer).await;
+            }
+            result => result?,
+        }
+    } else {
+        compaction_start.is_some()
+    };
     if !has_handlers && !attempted_compaction && image_prompt.is_none() {
         return Ok(());
     }
@@ -572,16 +579,7 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
         crate::agent::queue_inputs(session, inputs, observer)?;
     }
     if cancel.is_cancelled() {
-        if let Some(prompt) = image_prompt {
-            Box::pin(agent.commit_starting_image_prompt(
-                session,
-                run_id,
-                Some(ImagePromptSource::Interrupted(prompt)),
-                observer,
-            ))
-            .await?;
-        }
-        return Err(Error::Cancelled);
+        return cancel_preflight(agent, session, run_id, image_prompt, observer).await;
     }
     plan.system_prompt_sections = edits.into_iter().collect();
     plan.prepares_image_prompt = image_prompt.is_some();
@@ -594,6 +592,25 @@ pub(crate) async fn prepare<T: Into<AgentInput> + Send>(
         prepare_image_prompt(session, run_id, prompt, inputs, observer).await?;
     }
     Ok(())
+}
+
+async fn cancel_preflight(
+    agent: &Agent<'_>,
+    session: &mut Session,
+    run_id: Uuid,
+    image_prompt: Option<ImagePrompt>,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    if let Some(prompt) = image_prompt {
+        Box::pin(agent.commit_starting_image_prompt(
+            session,
+            run_id,
+            Some(ImagePromptSource::Interrupted(prompt)),
+            observer,
+        ))
+        .await?;
+    }
+    Err(Error::Cancelled)
 }
 
 async fn prepare_image_prompt<T: Into<AgentInput>>(
@@ -3055,47 +3072,216 @@ mod tests {
         assert_eq!(committed, input);
     }
 
-    #[tokio::test]
-    async fn before_agent_start_reuses_image_plan_across_both_writes() {
-        struct InputUsage;
+    struct InputUsage(Option<&'static str>);
 
-        #[async_trait::async_trait]
-        impl Extension for InputUsage {
-            fn id(&self) -> &str {
-                "image-input-usage"
-            }
-
-            fn handles_input(&self) -> bool {
-                true
-            }
-
-            async fn input_with_host(
-                &self,
-                event: &crate::InputEvent,
-                _: Option<&ExtensionState>,
-                host: Arc<dyn crate::ToolHost>,
-            ) -> ExtensionResult<crate::InputAction> {
-                assert_eq!(event.source, crate::InputSource::Extension);
-                assert_eq!(event.images.len(), 1);
-                host.append_usage(
-                    serde_json::from_value(serde_json::json!({
-                        "kind": "classifier",
-                        "provider": "fixture",
-                        "model": "input-check",
-                        "note": &event.text,
-                        "usage": {
-                            "input": 2, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2,
-                            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
-                        }
-                    }))
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
-                Ok(crate::InputAction::Continue)
-            }
+    #[async_trait::async_trait]
+    impl Extension for InputUsage {
+        fn id(&self) -> &str {
+            "image-input-usage"
         }
 
+        fn handles_input(&self) -> bool {
+            true
+        }
+
+        async fn input_with_host(
+            &self,
+            event: &crate::InputEvent,
+            _: Option<&ExtensionState>,
+            host: Arc<dyn crate::ToolHost>,
+        ) -> ExtensionResult<crate::InputAction> {
+            assert_eq!(event.source, crate::InputSource::Extension);
+            assert_eq!(event.images.len(), 1);
+            host.append_usage(
+                serde_json::from_value(serde_json::json!({
+                    "kind": "classifier",
+                    "provider": "fixture",
+                    "model": "input-check",
+                    "note": &event.text,
+                    "usage": {
+                        "input": 2, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2,
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            Ok(match self.0 {
+                Some(text) => crate::InputAction::Transform {
+                    text: text.into(),
+                    images: None,
+                },
+                None => crate::InputAction::Continue,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn prestart_compaction_cancellation_keeps_the_accepted_image_input() {
+        for (summary, abort_at_request) in [
+            (SummaryOutcome::Success, true),
+            (SummaryOutcome::StreamCancelled, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("session.jsonl");
+            let mut journal = Session::open(&path).unwrap();
+            seed_compaction_history(&mut journal, false);
+            let run_id = Uuid::new_v4();
+            let original = crate::ImageContent {
+                data: "AA==".into(),
+                mime_type: "image/png".into(),
+            };
+            let prepared = crate::ImageContent {
+                data: "AQ==".into(),
+                ..original.clone()
+            };
+            let trace = Arc::new(CompactionTrace(Mutex::default(), summary));
+            let mut registry = Registry::default();
+            registry.register(trace.clone()).unwrap();
+            registry
+                .register(Arc::new(InputUsage(Some("new question"))))
+                .unwrap();
+            let agent = Agent {
+                registry: &registry,
+                model: trace.as_ref(),
+                model_name: "fixture",
+                system_prompt: "base prompt",
+                limits: compaction_limits(),
+            };
+            let cancel = CancellationToken::new();
+            let mut notifications = Vec::new();
+            let input = agent
+                .prepare_extension_user_input_in_session(
+                    &mut journal,
+                    crate::InputEvent {
+                        text: "original question".into(),
+                        images: vec![original],
+                        source: crate::InputSource::Extension,
+                        streaming_behavior: None,
+                    },
+                    &cancel,
+                    &mut |event| {
+                        if let Notification::Committed(record) = event
+                            && matches!(record.event, Event::UsageRecorded { .. })
+                        {
+                            notifications.push("input usage");
+                        }
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+            let result = crate::with_user_image_preparer(
+                {
+                    let trace = trace.clone();
+                    move |text, mut images, delivery| {
+                        let trace = trace.clone();
+                        async move {
+                            assert!(matches!(delivery, crate::UserImagePreparation::Initial(_)));
+                            assert_eq!(text, "new question");
+                            assert_eq!(images[0].data, "AA==");
+                            trace.0.lock().unwrap().push("prepare image");
+                            images[0].data = "AQ==".into();
+                            Ok((text, images))
+                        }
+                    }
+                },
+                agent.run_correlated_with_start_and_images(
+                    &mut journal,
+                    run_id,
+                    Some(input.text),
+                    input.images,
+                    &mut inputs,
+                    &cancel,
+                    &mut |_| panic!("cancelled preflight started a turn"),
+                    &mut |event| match event {
+                        crate::AgentEvent::Notification(Notification::SummaryRequest) => {
+                            if abort_at_request {
+                                cancel.cancel();
+                            }
+                        }
+                        crate::AgentEvent::AutoCompaction {
+                            update: crate::AutoCompactionUpdate::Failed { aborted: true, .. },
+                            ..
+                        } => notifications.push("compaction aborted"),
+                        crate::AgentEvent::Notification(Notification::Committed(record)) => {
+                            match &record.event {
+                                Event::ModelFinished {
+                                    usage: crate::UsageReport::Unconfirmed,
+                                    failure: Some(crate::ModelFailure::Cancelled),
+                                    ..
+                                } => notifications.push("summary finished"),
+                                Event::UserWithImages { input_id, .. } => {
+                                    assert_eq!(*input_id, Some(run_id));
+                                    notifications.push("user");
+                                }
+                                Event::Run {
+                                    state: RunState::Cancelled,
+                                    ..
+                                } => notifications.push("cancelled"),
+                                _ => {}
+                            }
+                        }
+                        crate::AgentEvent::Notification(Notification::RunEnded {
+                            succeeded: false,
+                            ..
+                        }) => notifications.push("end"),
+                        _ => {}
+                    },
+                ),
+            )
+            .await;
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+            let mut expected_trace = vec!["before compaction"];
+            if !abort_at_request {
+                expected_trace.push("summary request");
+            }
+            expected_trace.extend(["settle unconfirmed summary", "prepare image"]);
+            assert_eq!(*trace.0.lock().unwrap(), expected_trace);
+            assert_eq!(
+                notifications,
+                [
+                    "input usage",
+                    "summary finished",
+                    "compaction aborted",
+                    "user",
+                    "cancelled",
+                    "end",
+                ]
+            );
+            drop(journal);
+
+            let reopened = Session::open(&path).unwrap();
+            assert_eq!(reopened.pending_before_agent_start_run(), None);
+            assert!(crate::agent::resumable_compaction_run(&reopened).is_none());
+            let notes: Vec<_> = reopened
+                .records()
+                .iter()
+                .filter_map(|entry| match &entry.event {
+                    Event::UsageRecorded { record } => record.note.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notes, ["original question"]);
+            assert!(matches!(
+                reopened.records().last().unwrap().event,
+                Event::Run {
+                    state: RunState::Cancelled,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                reopened.current_messages().last(),
+                Some(Message::UserWithImages { content, images })
+                    if content == "new question" && images.as_slice() == std::slice::from_ref(&prepared)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn before_agent_start_reuses_image_plan_across_both_writes() {
         for image_saved in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("session.jsonl");
@@ -3117,7 +3303,7 @@ mod tests {
             });
             let mut registry = Registry::default();
             registry.register(hook.clone()).unwrap();
-            registry.register(Arc::new(InputUsage)).unwrap();
+            registry.register(Arc::new(InputUsage(None))).unwrap();
             let agent = Agent {
                 registry: &registry,
                 model: model.as_ref(),
@@ -3199,7 +3385,7 @@ mod tests {
             let mut sdk = SessionBuilder::new(model, "fixture")
                 .extension(hook)
                 .unwrap()
-                .extension(Arc::new(InputUsage))
+                .extension(Arc::new(InputUsage(None)))
                 .unwrap()
                 .open(&path)
                 .unwrap();

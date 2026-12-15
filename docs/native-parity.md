@@ -7032,11 +7032,12 @@ Workbench uses the selected model's resize profile when available and Pi's
 defaults otherwise.
 The saved hook results and prepared input are reused on resume. A later switch
 during `agent_start` can change the model used for the first request while the
-request and transcript keep the prepared images. Cancelling during
-`before_agent_start` prepares the admitted images for the selected model and
-records the result. Cancelling during image preparation takes effect after the
-prepared input is saved and before the first turn request. Cancelling during
-`agent_start` records the prepared input or retains the direct RPC attachment
+request and transcript keep the prepared images. When automatic pre-start
+compaction or `before_agent_start` cancels the run, Workbench prepares the
+admitted images for the selected model and records the result. Cancelling during
+image preparation takes effect after the prepared input is saved and before
+the first turn request. Cancelling during `agent_start` records the prepared
+input or retains the direct RPC attachment
 already in the transcript. For these
 cancelled image prompts, RPC emits
 `agent_start` and `turn_start` before the user message notifications, then sends
@@ -7058,7 +7059,9 @@ For terminal input, command lookup
 trims leading and trailing Pi whitespace. An unmatched draft keeps its
 original whitespace, including indentation and spaces within a path. The same
 delivery modes are available to model-invoked tools through
-`ToolHost::send_user_message` on the native agent. The executable protocol
+`ToolHost::send_user_message` on the native agent. Workbench keeps those queued
+attachments in their original form until delivery, then applies
+`images.autoResize` using the delivery model's profile. The executable protocol
 advertises `active_input_commands`
 and negotiates the tool host call with `has_user_messages`. The browser SDK
 does not load native executable extensions.
@@ -7497,9 +7500,8 @@ cancellation, an explicit adapter budget failure, or a summary that exceeds
 its allowance stops the run. If the cancelled summary was dispatched, usage
 settlement runs before preflight returns cancellation. Journal failures, including
 writes requested by the failed-compaction hook, and usage settlement failures
-also stop it. Cancelling preflight or the native agent-start hook stops the run
-before RPC emits `agent_start`. RPC reports a started prompt after compaction
-and the startup hooks complete,
+also stop it. RPC reports a started prompt after compaction and the startup
+hooks complete,
 following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
 If a run is interrupted during pre-start compaction, recovery settles the latest
 dispatched summary attempt using its recorded usage and metadata. It compares
