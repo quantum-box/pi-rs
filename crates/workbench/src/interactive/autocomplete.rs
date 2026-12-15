@@ -15,6 +15,7 @@ use super::{
     BUILTIN_SLASH_COMPLETIONS, Cli, Editor, Picker, TuiMode, View, Worker, builtin_candidates,
     catalog_candidates,
 };
+use crate::backend::AutocompleteSuggestionFiles;
 use crate::ui::editor::{completion_quotes, completion_separator};
 
 fn token_separator(ch: char) -> bool {
@@ -250,8 +251,17 @@ fn native_edit(
 #[derive(Clone)]
 enum FileCompletion {
     None,
-    NativeSuggestions,
+    Suggestions(AutocompleteSuggestionFiles),
     Selected { start: usize, value: String },
+}
+
+impl FileCompletion {
+    fn suggestion_files(&self) -> Option<AutocompleteSuggestionFiles> {
+        match self {
+            Self::Suggestions(files) => Some(*files),
+            _ => None,
+        }
+    }
 }
 
 struct SuggestionFallback {
@@ -489,7 +499,7 @@ struct Menu {
     prefix: String,
     application: DefaultApplication,
     slash: SlashCompletion,
-    has_native_files: bool,
+    has_files: bool,
 }
 
 enum DefaultApplication {
@@ -591,7 +601,7 @@ impl DynamicAutocomplete {
 
     pub(super) fn has_file_selection(&self) -> bool {
         self.file_confirmation_pending()
-            || self.menu.as_ref().is_some_and(|menu| menu.has_native_files)
+            || self.menu.as_ref().is_some_and(|menu| menu.has_files)
     }
 
     pub(super) fn defer_submit(&mut self, key: KeyEvent) -> bool {
@@ -628,7 +638,7 @@ impl DynamicAutocomplete {
             .send(json!({
                 "type":"autocomplete", "id":id, "providers":self.providers,
                 "call":call, "fallback":provider_fallback,
-                "fallback_is_native_files":matches!(file_completion, FileCompletion::NativeSuggestions),
+                "fallback_files":file_completion.suggestion_files(),
             }))
             .is_err()
         {
@@ -986,9 +996,11 @@ impl View {
         let (range, items) = builtin_candidates(args, editor, &self.resources, slash)?;
         let prefix = draft_text[range].to_owned();
         let file_completion = if prefix.starts_with('@') {
-            FileCompletion::NativeSuggestions
-        } else {
+            FileCompletion::Suggestions(AutocompleteSuggestionFiles::Attachment)
+        } else if slash {
             FileCompletion::None
+        } else {
+            FileCompletion::Suggestions(AutocompleteSuggestionFiles::Path)
         };
         Some(SuggestionFallback {
             reply: AutocompleteReply::Suggestions { prefix, items },
@@ -1120,12 +1132,10 @@ impl View {
             .as_ref()
             .filter(|pending| pending.id == id && self.autocomplete_current(pending.call.draft()))
             .and_then(|_| self.delegated_fallback(args, &call));
-        let native_files = fallback
-            .as_ref()
-            .is_some_and(|(_, native_files)| *native_files);
+        let files = fallback.as_ref().and_then(|(_, files)| *files);
         worker.send(json!({
             "type":"autocomplete_fallback","id":id,"query":query,
-            "reply":fallback.map(|(reply, _)| reply),"native_files":native_files,
+            "reply":fallback.map(|(reply, _)| reply),"files":files,
         }))
     }
 
@@ -1133,7 +1143,7 @@ impl View {
         &self,
         args: &Cli,
         call: &AutocompleteCall,
-    ) -> Option<(AutocompleteReply, bool)> {
+    ) -> Option<(AutocompleteReply, Option<AutocompleteSuggestionFiles>)> {
         if !call.valid_input() {
             return None;
         }
@@ -1159,7 +1169,7 @@ impl View {
                 }
                 Some((
                     fallback.reply,
-                    matches!(fallback.file_completion, FileCompletion::NativeSuggestions),
+                    fallback.file_completion.suggestion_files(),
                 ))
             }
             AutocompleteCall::ApplyCompletion {
@@ -1184,10 +1194,10 @@ impl View {
                     && prefix == original_prefix
                     && &item.value == value
                 {
-                    return Some((edit.clone(), false));
+                    return Some((edit.clone(), None));
                 }
                 self.combined_editor_edit(draft, prefix, item)
-                    .map(|reply| (reply, false))
+                    .map(|reply| (reply, None))
             }
             _ => None,
         }
@@ -1224,8 +1234,9 @@ impl View {
         // there is no native editor fallback to restore.
         let native = override_reply.is_none()
             || (event["native_fallback"] == true && pending.fallback.is_some());
+        let fallback_files = pending.file_completion.suggestion_files();
         let file_source = if native {
-            matches!(pending.file_completion, FileCompletion::NativeSuggestions)
+            (fallback_files == Some(AutocompleteSuggestionFiles::Attachment))
                 .then(|| pending.fallback.clone())
                 .flatten()
         } else {
@@ -1267,8 +1278,8 @@ impl View {
                 };
                 let slash_context =
                     !force && prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor]);
-                let forced_rows: BTreeSet<usize> =
-                    serde_json::from_value(event["forced_slash_rows"].clone()).unwrap_or_default();
+                let path_rows: BTreeSet<usize> =
+                    serde_json::from_value(event["slash_path_rows"].clone()).unwrap_or_default();
                 let command_rows: Vec<_> = items
                     .iter()
                     .enumerate()
@@ -1277,7 +1288,7 @@ impl View {
                             slash.is_command(&item.value)
                         } else {
                             slash_context
-                                && !forced_rows.contains(&index)
+                                && !path_rows.contains(&index)
                                 && (!item.value.starts_with('/')
                                     || self.known_slash_command(args, &item.value))
                         }
@@ -1300,7 +1311,12 @@ impl View {
                         DefaultApplication::Combined
                     },
                     slash,
-                    has_native_files: native_rows.contains(&true),
+                    has_files: native_rows.contains(&true)
+                        || if native {
+                            fallback_files == Some(AutocompleteSuggestionFiles::Path)
+                        } else {
+                            !path_rows.is_empty()
+                        },
                 });
                 if force && items.len() == 1 {
                     self.apply_dynamic_completion(worker, &items[0], native_rows[0]);
@@ -1905,7 +1921,7 @@ mod tests {
         };
         assert_eq!(
             view.delegated_fallback(&args, &replacement),
-            combined_edit(&draft, prefix, &item).map(|reply| (reply, false))
+            combined_edit(&draft, prefix, &item).map(|reply| (reply, None))
         );
     }
 
