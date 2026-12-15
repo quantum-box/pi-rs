@@ -341,6 +341,7 @@ struct Conversation {
     withdrawal_recovery_request: Option<WithdrawalRecoveryRequest>,
     restored_withdrawal: Option<WithdrawalAcknowledgement>,
     withdrawal_ack_pending: bool,
+    withdrawal_in_draft: bool,
     recovery: Option<Recovery>,
     recovered_operations: HashSet<Uuid>,
     recovered_submissions: HashSet<Uuid>,
@@ -622,17 +623,10 @@ impl Conversation {
                         self.tree = None;
                         self.clear_foreground_context(view);
                         self.copy_request = None;
-                        self.withdrawal_recovery_request = None;
-                        self.withdrawal_recovery_notice_pending = false;
-                        self.restored_withdrawal = None;
-                        self.withdrawal_ack_pending = false;
-                        self.deferred_restorations = DeferredRestorations::default();
+                        if command == Some("fork_at_entry") {
+                            self.finish_draft_fork(view);
+                        }
                         view.picker = None;
-                        // A fresh editor also drops undo snapshots from the source session.
-                        view.editor = Editor::default();
-                        view.history_index = None;
-                        view.draft_images.clear();
-                        view.clipboard = None;
                         view.clear_streaming_markdown_cache();
                         view.streaming.clear();
                         self.set_session_identity(view, &event["data"]);
@@ -853,6 +847,7 @@ impl Conversation {
                         } else {
                             restore_draft(view, draft);
                             if let Some(acknowledgement) = acknowledgement {
+                                self.withdrawal_in_draft = true;
                                 self.restored_withdrawal = Some(WithdrawalAcknowledgement {
                                     draft: acknowledgement,
                                     submission: None,
@@ -1049,6 +1044,7 @@ impl Conversation {
         }
         send(&encoded)?;
         let draft = view.draft_message(text);
+        self.withdrawal_in_draft = false;
         view.editor.take();
         view.history_index = None;
         self.submissions.insert(id, draft);
@@ -1308,6 +1304,7 @@ impl Conversation {
             (draft, None)
         };
         restore_draft(view, draft);
+        self.withdrawal_in_draft = true;
         self.restored_withdrawal = Some(WithdrawalAcknowledgement {
             draft: identity,
             submission,
@@ -1321,6 +1318,24 @@ impl Conversation {
         } else {
             view.append("Restored withdrawn inputs to the draft.");
         }
+    }
+
+    fn finish_draft_fork(&mut self, view: &mut View) {
+        self.withdrawal_recovery_request = None;
+        self.withdrawal_recovery_notice_pending = false;
+        self.withdrawal_ack_pending = false;
+        self.deferred_restorations = DeferredRestorations::default();
+        // A withdrawn input belongs to its source conversation. Once sent or
+        // cleared, a later ordinary draft can follow the user into the fork.
+        if std::mem::take(&mut self.withdrawal_in_draft) {
+            view.editor = Editor::default();
+            view.draft_images.clear();
+        } else if self.restored_withdrawal.is_some() {
+            view.editor.forget_session_history();
+        }
+        self.restored_withdrawal = None;
+        view.history_index = None;
+        view.clipboard = None;
     }
 
     fn acknowledge_withdrawal_draft(
@@ -2093,6 +2108,7 @@ impl Conversation {
         }
         send(&encoded)?;
         let input = view.draft_message(text);
+        self.withdrawal_in_draft = false;
         view.editor.take();
         view.history_index = None;
         view.draft_images.clear();
@@ -3143,6 +3159,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         "app.exit" => return Ok(()),
                         "app.message.copy" => conversation.request_copy(&mut worker, true)?,
                         "app.clear" => {
+                            conversation.withdrawal_in_draft = false;
                             view.editor.take();
                             view.draft_images.clear();
                         }
@@ -4663,11 +4680,13 @@ for line in sys.stdin:
         assert_eq!(view.editor.text, restored);
         assert_eq!(view.draft_images.len(), 1);
         assert_eq!(view.draft_images[0].data, "YWJj");
+        let mut confirmed = None;
         c.acknowledge_withdrawal_draft(|ack| {
-            assert_eq!(ack, json!({"type":"durable_ack_withdrawn_compaction_draft",
-                "operationId":operation,"withdrawalId":withdrawal}));
+            confirmed = Some(ack);
             Ok(())
         }).unwrap();
+        assert_eq!(confirmed, Some(json!({"type":"durable_ack_withdrawn_compaction_draft",
+            "operationId":operation,"withdrawalId":withdrawal})));
 
         c.event(&mut view, &mut args, reply);
         assert_eq!(view.editor.text, restored);
@@ -4898,6 +4917,12 @@ for line in sys.stdin:
         assert_eq!(sent["message"], "");
         assert_eq!(sent["images"], json!([legacy["images"][0]]));
         assert!(view.draft_images.is_empty());
+        assert!(!c.withdrawal_in_draft);
+        view.editor.replace("later draft".into());
+        c.finish_draft_fork(&mut view);
+        assert_eq!(view.editor.text, "later draft");
+        view.editor.action("tui.editor.undo");
+        assert_eq!(view.editor.text, "later draft");
     }
 
     #[test]
@@ -6397,7 +6422,11 @@ for line in sys.stdin:
         assert_eq!(view.editor.text, "original draft");
         assert_eq!(view.draft_images[0].data, "aW1hZ2U=");
         view.editor.replace("existing draft".into());
+        conversation.withdrawal_in_draft = true;
+        conversation.withdrawal_ack_pending = true;
         conversation.event(&mut view, &mut args, response);
+        assert!(conversation.withdrawal_in_draft);
+        assert!(conversation.withdrawal_ack_pending);
         assert_eq!(view.editor.text, "existing draft");
         assert_eq!(view.draft_images.len(), 1);
     }

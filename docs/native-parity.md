@@ -4522,8 +4522,10 @@ one input that fits. If even one legacy input exceeds the current request limit,
 an empty editor can open it for editing. Shorten the text to fit. When the text
 field is empty, Backspace (or the configured backward-delete key) removes the
 last attached image. After sending or clearing the draft, run the command again
-for the remaining inputs. A successful fork from the durable TUI session tree
-clears the restored draft. A failed fork keeps it in the source editor. The
+for the remaining inputs. Moving through the same conversation with `/tree`
+keeps unsent text and images. A successful fork clears a withdrawn draft
+that is still in the editor, but preserves an ordinary draft. A failed fork
+keeps the draft and any pending confirmation in the source conversation. The
 companion removes each restored input or the whole draft after the TUI confirms
 receipt.
 A pending draft blocks further recoverable withdrawals until confirmed.

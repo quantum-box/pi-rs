@@ -292,6 +292,15 @@ impl Editor {
         self.typing_word = false;
     }
 
+    /// Keep the current draft and its collapsed pastes, but leave prior
+    /// input and tracked ranges in the source session.
+    pub(crate) fn forget_session_history(&mut self) {
+        self.end_edit();
+        self.undo.clear();
+        self.kills.clear();
+        self.tracked_ranges.clear();
+    }
+
     /// Set a single-line input's value and end the current typing, kill or yank.
     pub(super) fn set_value(&mut self, text: String) {
         if text == self.text {
