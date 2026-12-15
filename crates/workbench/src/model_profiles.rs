@@ -2376,7 +2376,29 @@ impl Profiles {
         id: &str,
         endpoint: &str,
     ) -> Option<ModelMetadata> {
-        let definition = self.definition(provider, id).or_else(|| {
+        self.model_with_definition(
+            provider,
+            id,
+            self.definition_for_endpoint(provider, id, endpoint),
+        )
+    }
+
+    pub(super) fn has_model_definition_for_endpoint(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> bool {
+        self.definition_for_endpoint(provider, id, endpoint).is_some()
+    }
+
+    fn definition_for_endpoint(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> Option<&ConfiguredModel> {
+        self.definition(provider, id).or_else(|| {
             if !super::model_selection::is_qwen_token_plan(provider)
                 || provider.adapter() != Adapter::ChatCompletions
                 || endpoint.is_empty()
@@ -2386,8 +2408,7 @@ impl Profiles {
             }
             let canonical = super::model_selection::retired_builtin_model_id(provider, id)?;
             QWEN_RELAY_MODELS.iter().find(|model| model.id == canonical)
-        });
-        self.model_with_definition(provider, id, definition)
+        })
     }
 
     fn model_with_definition(

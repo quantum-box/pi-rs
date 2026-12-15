@@ -1426,6 +1426,31 @@ impl Cli {
                 .is_some_and(|builtin| !builtin.is_default_endpoint(self.endpoint_for(provider)))
     }
 
+    fn is_retired_qwen_relay_model(&self, provider: &Provider, model: &str) -> bool {
+        model_selection::is_qwen_token_plan(provider)
+            && model_selection::is_unconfigured_retired_builtin_model(
+                &self.model_profiles,
+                provider,
+                model,
+            )
+            && self.model_profiles.has_model_definition_for_endpoint(
+                provider,
+                model,
+                self.model_endpoint_for(provider, Some(model)),
+            )
+    }
+
+    fn advertised_retired_qwen_model(&self, provider: &Provider, model: &str) -> Option<&str> {
+        if !self.is_retired_qwen_relay_model(provider, model) {
+            return None;
+        }
+        self.advertised_models(provider)?
+            .iter()
+            .filter(|id| id.eq_ignore_ascii_case(model))
+            .min_by_key(|id| id.as_str() != model)
+            .map(String::as_str)
+    }
+
     fn include_unconfirmed_qwen_default_in_scope(
         &self,
         provider: &Provider,
@@ -1998,7 +2023,11 @@ impl Cli {
             None
         } else {
             verified_model
-                .map(str::to_owned)
+                .map(|model| {
+                    self.advertised_retired_qwen_model(&provider, model)
+                        .unwrap_or(model)
+                        .to_owned()
+                })
                 .or_else(|| keep_fallback.then(|| fallback.model.clone()))
                 .or_else(|| {
                     let models = preferred_fallback
@@ -3023,8 +3052,17 @@ async fn execute(
     });
     if missing_retired_default {
         args.model.clear();
-    } else if retired_default && has_patterns {
-        args.include_unconfirmed_qwen_default_in_scope(&args.provider, &saved_model, &mut catalogs);
+    } else if retired_default {
+        if let Some(id) = args.advertised_retired_qwen_model(&args.provider, &saved_model) {
+            args.model = id.to_owned();
+            args.model_is_literal = true;
+        } else if has_patterns {
+            args.include_unconfirmed_qwen_default_in_scope(
+                &args.provider,
+                &saved_model,
+                &mut catalogs,
+            );
+        }
     }
     let available = catalogs
         .iter()

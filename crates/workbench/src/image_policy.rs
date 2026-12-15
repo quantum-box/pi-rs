@@ -91,9 +91,7 @@ impl FinalStrictPolicy {
     }
 
     fn support(&self, model: &str) -> Result<bool> {
-        let metadata = self
-            .profiles
-            .model_for_endpoint(&self.provider, model, self.endpoint(model));
+        let endpoint = self.endpoint(model);
         let adapter = self.profiles.model_adapter(&self.provider, model);
         if adapter
             != self
@@ -104,16 +102,17 @@ impl FinalStrictPolicy {
                 "final request model uses a different API route".into(),
             ));
         }
-        if self.endpoint(model) != self.endpoint(&self.selected_model) {
+        if endpoint != self.endpoint(&self.selected_model) {
             return Err(pi_rs::Error::Config(
                 "final request model uses a different endpoint route".into(),
             ));
         }
         if model != self.selected_model
-            && !self.profiles.has_model_definition(&self.provider, model)
+            && !self.profiles.has_model_definition_for_endpoint(&self.provider, model, endpoint)
         {
             return Ok(false);
         }
+        let metadata = self.profiles.model_for_endpoint(&self.provider, model, endpoint);
         Ok(
             if matches!(
                 adapter,
@@ -1826,6 +1825,116 @@ mod final_strict_policy_tests {
                 strict,
                 "{id}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_before_request_rewrite_uses_retired_relay_strict_capability() {
+        use clap::Parser;
+        use pi_rs::Extension;
+
+        struct Rewrite(&'static str);
+
+        #[async_trait::async_trait]
+        impl Extension for Rewrite {
+            fn id(&self) -> &str {
+                "rewrite-model"
+            }
+
+            async fn before_request(
+                &self,
+                request: &mut pi_rs::ContextRequest<'_>,
+                _: pi_rs::RequestPurpose,
+                _: Option<&pi_rs::ExtensionState>,
+            ) -> pi_rs::ExtensionResult<pi_rs::ContextChange> {
+                request.model = self.0.into();
+                Ok(pi_rs::ContextChange::Changed)
+            }
+        }
+
+        let preview = "qwen4-max-preview";
+        for (relay, final_model, overrides, expected) in [
+            (true, preview, json!({}), true),
+            (
+                true,
+                preview,
+                json!({(preview):{"compat":{"supportsStrictMode":false}}}),
+                false,
+            ),
+            (
+                true,
+                "unknown",
+                json!({"unknown":{"compat":{"supportsStrictMode":true}}}),
+                false,
+            ),
+            (
+                false,
+                preview,
+                json!({(preview):{"compat":{"supportsStrictMode":true}}}),
+                false,
+            ),
+        ] {
+            let mut profile = json!({"modelOverrides":overrides});
+            if relay {
+                profile["baseUrl"] = json!("http://127.0.0.1:1234/v1");
+            }
+            let mut args = crate::Cli::parse_from(["pi", "--offline"]);
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers":{"qwen-token-plan-individual":profile}
+            }))
+            .unwrap();
+            args.provider = args
+                .model_profiles
+                .provider("qwen-token-plan-individual")
+                .unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.model = "qwen3.8-max".into();
+            args.api_key = Some("fixture".into());
+            let model = crate::runtime::model_client(&args, false, false).unwrap();
+            let tool = pi_rs::ToolSpec {
+                name: "pick".into(),
+                description: String::new(),
+                parameters: json!({"type":"object","properties":{"name":{"type":"string"}}}),
+            };
+            let declaration = pi_rs::ToolDeclaration {
+                spec: tool.clone(),
+                constrained_sampling: Some(pi_rs::ToolConstraint::JsonSchema {
+                    strict: pi_rs::StrictToolPolicy::Require,
+                }),
+            };
+            let context = pi_rs::ToolDispatchContext {
+                request_id: Uuid::nil(),
+                session_id: Uuid::nil(),
+                external_id: "fixture".into(),
+                summary: false,
+            };
+            let mut request = ModelRequest {
+                model: args.model.clone(),
+                messages: Vec::new(),
+                tools: vec![tool],
+                max_output_tokens: 10,
+            };
+            Rewrite(final_model)
+                .before_request(
+                    &mut pi_rs::ContextRequest::new(&mut request),
+                    pi_rs::RequestPurpose::Turn,
+                    None,
+                )
+                .await
+                .unwrap();
+            let result = model
+                .prepare_tool_dispatch(&request, std::slice::from_ref(&declaration), &context)
+                .await;
+            if expected {
+                let prepared = result.unwrap().unwrap();
+                assert_eq!(prepared.dispatch_request().model, preview);
+                assert!(matches!(
+                    prepared.effective_tools()[0].sampling,
+                    pi_rs::EffectiveToolSampling::StrictJsonSchema { .. }
+                ));
+            } else {
+                assert!(result.is_err(), "{relay} {final_model}");
+            }
         }
     }
 

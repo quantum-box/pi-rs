@@ -109,8 +109,13 @@ pub(super) fn is_unconfigured_retired_builtin_model(
     id: &str,
 ) -> bool {
     retired_builtin_model_id(provider, id).is_some_and(|canonical| {
-        profiles.model(provider, id).is_none()
-            && (canonical == id || profiles.model(provider, canonical).is_none())
+        if is_qwen_token_plan(provider) {
+            // Metadata overrides do not declare a model in the Qwen catalog.
+            configured_retired_model_id(profiles, provider, id).is_none()
+        } else {
+            profiles.model(provider, id).is_none()
+                && (canonical == id || profiles.model(provider, canonical).is_none())
+        }
     })
 }
 

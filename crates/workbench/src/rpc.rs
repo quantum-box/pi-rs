@@ -2366,6 +2366,20 @@ fn command_cancellable(
             {
                 (model_value(args, &provider, model), None)
             } else {
+                // A saved relay model can be selectable locally when discovery
+                // is unavailable. Keep this fallback out of model listings.
+                let retained = args.model_profiles.warning().is_none()
+                    && args.is_retired_qwen_relay_model(&provider, model)
+                    && args.advertised_models(&provider).is_none_or(|ids| {
+                        ids.iter().any(|id| id == model)
+                    })
+                    && (args.model_scope.iter().any(|choice| {
+                        choice.provider == provider && choice.model == model
+                    }) || args.initial_selection.as_ref().is_some_and(|initial| {
+                        initial.provider == provider
+                            && initial.model == model
+                            && initial.endpoint == args.endpoint_for(&provider)
+                    }));
                 let generation = next_model_generation(args);
                 let current = args.clone();
                 let selected = provider.clone();
@@ -2377,13 +2391,15 @@ fn command_cancellable(
                             .model_profiles
                             .llama_router(current.endpoint_for(&selected))
                             .is_some();
+                    let retained = retained
+                        .then(|| (model_value(&current, &selected, &candidate), None));
                     if !probe && !generated_router {
-                        return Ok(None);
+                        return Ok(retained);
                     }
                     let catalog =
                         super::model_selection::catalog(&current, selected, probe).await?;
                     if !catalog.models.contains(&candidate) {
-                        return Ok(None);
+                        return Ok(retained.filter(|_| catalog.advertised_models.is_none()));
                     }
                     let details = catalog
                         .details(std::slice::from_ref(&candidate), &current.model_profiles)

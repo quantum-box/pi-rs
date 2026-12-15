@@ -554,8 +554,11 @@ If a saved default names the retired `qwen4-max-preview`, or a Team model
 removed in this snapshot, startup selects an available model on an official
 endpoint. On a custom relay, retirement requires a model list that omits the
 saved ID. If the catalog lookup fails, either `--models` or `enabledModels`
-can still match the saved ID. Startup and RPC `new_session` prefer the saved ID
-when it matches the scope. A scope that excludes it can select another model.
+can still match the saved ID, including when `modelOverrides` supplies metadata.
+Startup and RPC `new_session` prefer the saved model when it matches the scope
+and use the relay's spelling for a case-insensitive catalog match. A scope that
+excludes it can select another model. When discovery remains unavailable, RPC
+`set_model` can return to a retired relay model retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
 settings. The bundled compatibility metadata adds no entries to model listings.
 An explicit model argument or an entry in the user catalog keeps its configured

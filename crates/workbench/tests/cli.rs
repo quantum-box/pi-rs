@@ -11329,7 +11329,9 @@ fn startup_replaces_only_missing_retired_builtin_defaults() {
             json!({"defaultProvider":"qwen-token-plan-individual","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off",
                 "enabledModels":["qwen-token-plan-individual/qwen4-max*"]}),
             "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
-            json!({}),
+            json!({"providers":{"qwen-token-plan-individual":{"modelOverrides":{
+                "qwen4-max-preview":{"maxTokens":8192}
+            }}}}),
             vec![],
             None,
             ("qwen-token-plan-individual", "qwen4-max", "off"),
@@ -11664,7 +11666,7 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
     let individual = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";
     let current = "qwen4-max";
-    for (provider, saved, advertised, scope, cli_scope, expected) in [
+    let cases = [
         (individual, preview, None, &[][..], None, preview),
         (
             individual,
@@ -11741,8 +11743,47 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             None,
             current,
         ),
-    ] {
+        (
+            "qwen-token-plan",
+            "MiniMax-M2.5",
+            Some("minimax-m2.5"),
+            &[current, "MiniMax-M2.5"],
+            None,
+            "minimax-m2.5",
+        ),
+    ];
+    let override_cases = [
+        (
+            individual,
+            preview,
+            None,
+            &["qwen4-max*"][..],
+            None,
+            preview,
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &[current][..],
+            Some("qwen-token-plan-individual/qwen4-max*"),
+            preview,
+        ),
+    ];
+    for ((provider, saved, advertised, scope, cli_scope, expected), max_override) in
+        cases.into_iter().map(|case| (case, None)).chain(
+            override_cases
+                .into_iter()
+                .map(|case| (case, Some(8192_u64))),
+        )
+    {
         let root = tempfile::tempdir().unwrap();
+        if let Some(max_tokens) = max_override {
+            let profiles = json!({"providers":{(provider):{
+                "modelOverrides":{(saved):{"maxTokens":max_tokens}}
+            }}});
+            std::fs::write(root.path().join("models.json"), profiles.to_string()).unwrap();
+        }
         let mut settings =
             json!({"defaultProvider":provider, "defaultModel":saved, "defaultThinkingLevel":"off"});
         if !scope.is_empty() {
@@ -11811,10 +11852,12 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
         }
 
         let legacy = match expected {
-            "MiniMax-M2.5" => Some((None, 196_608_u64, 32_768_u64)),
+            "MiniMax-M2.5" | "minimax-m2.5" => Some((None, 196_608_u64, 32_768_u64)),
             "kimi-k2.5" => Some((None, 262_144, 98_304)),
             "glm-5" => Some((Some("high"), 202_752, 16_384)),
-            "qwen4-max-preview" => Some((Some("xhigh"), 1_000_000, 393_216)),
+            "qwen4-max-preview" => {
+                Some((Some("xhigh"), 1_000_000, max_override.unwrap_or(393_216)))
+            }
             _ => None,
         };
         if cli_scope.is_some() && legacy.is_some() {
@@ -11834,6 +11877,40 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             }
         }
         let rpc = saved_model_rpc(root.path(), &selection, &[]);
+        if provider == individual
+            && saved == preview
+            && (scope.is_empty() || max_override.is_some() || advertised == Some(current))
+        {
+            let mut commands = Vec::new();
+            for command in [
+                json!({"id":"current", "type":"set_model", "provider":provider, "modelId":current}),
+                json!({"id":"preview", "type":"set_model", "provider":provider, "modelId":preview}),
+                json!({"id":"state", "type":"get_state"}),
+            ] {
+                writeln!(commands, "{command}").unwrap();
+            }
+            let output = relay_fixture_rpc(root.path(), &selection, &[], &commands);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+            assert_eq!(response("current")["success"], true, "{events:?}");
+            assert_eq!(
+                response("preview")["success"],
+                advertised.is_none(),
+                "{events:?}"
+            );
+            if let Some(max_tokens) = max_override {
+                assert_eq!(response("preview")["data"]["maxTokens"], max_tokens);
+            }
+            assert_eq!(response("state")["data"]["model"]["id"], expected);
+        }
         let mut print = relay_fixture_cli(root.path(), false);
         print.args(selection);
         if legacy.is_some() {
@@ -11907,6 +11984,20 @@ fn saved_model_rpc(
     extra: &[&str],
     credentials: &[(&str, &str)],
 ) -> std::process::Output {
+    relay_fixture_rpc(
+        root,
+        extra,
+        credentials,
+        b"{\"id\":\"state\",\"type\":\"get_state\"}\n{\"id\":\"new\",\"type\":\"new_session\"}\n{\"id\":\"after\",\"type\":\"get_state\"}\n",
+    )
+}
+
+fn relay_fixture_rpc(
+    root: &std::path::Path,
+    extra: &[&str],
+    credentials: &[(&str, &str)],
+    requests: &[u8],
+) -> std::process::Output {
     let mut child = relay_fixture_cli(root, false)
         .envs(credentials.iter().copied())
         .args(["--mode", "rpc"])
@@ -11916,9 +12007,7 @@ fn saved_model_rpc(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let write = child.stdin.take().unwrap().write_all(
-        b"{\"id\":\"state\",\"type\":\"get_state\"}\n{\"id\":\"new\",\"type\":\"new_session\"}\n{\"id\":\"after\",\"type\":\"get_state\"}\n",
-    );
+    let write = child.stdin.take().unwrap().write_all(requests);
     let output = child.wait_with_output().unwrap();
     if output.status.success() {
         write.unwrap();
