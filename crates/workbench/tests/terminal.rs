@@ -486,6 +486,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
     const FIRST_TAIL: &str = "SCROLLBACKMARKVISIBLE";
     const SECOND_TAIL: &str = "SCROLLBACKMARKRESOLVED";
     const FINAL_TAIL: &str = "SCROLLBACKMARKCOMPLETE";
+    const RESIZED_COLUMNS: u16 = 96;
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -572,6 +573,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         );
         gate.recv_timeout(Duration::from_secs(15)).unwrap();
         send(&mut socket, &format!("\n\n{FINAL_TAIL}"));
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
         socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n").unwrap();
     });
 
@@ -598,82 +600,112 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         ]);
     set_fixture_intro_seen(&command).unwrap();
     let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("scroll-model"))
-    });
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "scrollback fixture startup",
+        |frame| frame.contains("scroll-model"),
+    );
     master.write_all(b"Render isolated scrollback.\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    let mut streamed_heads = 0;
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the first streamed paragraphs",
+        |frame| {
+            streamed_heads += frame.matches(HEAD).count();
             if !frame.contains(FIRST_TAIL) {
                 return false;
             }
             assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
-            assert_eq!(text.matches(HEAD).count(), 1);
-            true
-        })
-    });
-
-    master.write_all(b"/settings\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("Auto-compact"))
-    });
-    resize_widget_terminal(&master, &process, 18, 96);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if !frame.contains("\x1b[3J") || !frame.contains("Auto-compact") {
-                return false;
-            }
             assert_eq!(
-                frame.matches(HEAD).count(),
-                1,
-                "resize lost the live transcript"
+                streamed_heads, 1,
+                "streaming repeated the prefix: {frame:?}"
             );
             true
-        })
+        },
+    );
+
+    let assert_prefix_absent = |frame: &str| {
+        assert!(
+            !frame.contains(HEAD),
+            "frame repeated the scrolled prefix: {frame:?}"
+        );
+    };
+    master.write_all(b"/settings\r").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to open", |frame| {
+        assert_prefix_absent(frame);
+        frame.contains("Auto-compact")
     });
-    master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if frame.contains("Auto-compact") || !frame.contains(FIRST_TAIL) {
+    resize_widget_terminal(&master, &process, 18, RESIZED_COLUMNS);
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the transcript rebuild on resize",
+        |frame| {
+            let Some((before_clear, replay)) = frame.split_once("\x1b[3J") else {
+                assert_prefix_absent(frame);
                 return false;
-            }
-            assert!(
-                !frame.contains(HEAD),
-                "closing the modal repeated the live prefix"
-            );
+            };
+            assert!(frame.contains("Auto-compact"), "{frame:?}");
+            assert_prefix_absent(before_clear);
+            assert_eq!(replay.matches(HEAD).count(), 1, "{frame:?}");
             true
-        })
+        },
+    );
+    master.write_all(b"\x1b").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to close", |frame| {
+        assert_prefix_absent(frame);
+        !frame.contains("Auto-compact") && frame.contains(FIRST_TAIL)
     });
 
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the reference link repair",
+        |frame| {
             if !frame.contains(SECOND_TAIL) {
                 return false;
             }
-            assert!(
-                frame.contains("\x1b[3J"),
-                "reclassified row was not rewritten"
-            );
-            assert!(frame.contains(HEAD));
+            let (_, replay) = frame
+                .split_once("\x1b[3J")
+                .unwrap_or_else(|| panic!("reclassified row was not rewritten: {frame:?}"));
+            assert_eq!(frame.matches(HEAD).count(), 1, "{frame:?}");
+            assert!(replay.contains(HEAD), "{frame:?}");
             assert!(!completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
             true
-        })
-    });
+        },
+    );
 
+    let assert_prefix_reused = |frame: &str| {
+        assert_prefix_absent(frame);
+        assert!(
+            !frame.contains("\x1b[3J"),
+            "final commit rebuilt an unchanged prefix: {frame:?}"
+        );
+    };
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        assert!(
-            !text.contains(HEAD),
-            "final commit duplicated the streamed prefix"
-        );
-        assert!(
-            !text.contains("\x1b[3J"),
-            "final commit rebuilt an unchanged prefix"
-        );
-        completed_frame(text, |frame| {
-            frame.contains(FINAL_TAIL) && frame.contains("36 tokens")
-        })
+    wait_for_synchronized_frame(&mut master, &mut output, "the final live delta", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+    });
+    advance.send(()).unwrap();
+    let idle_border = "─".repeat(usize::from(RESIZED_COLUMNS));
+    wait_for_synchronized_frame(&mut master, &mut output, "the idle commit", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+            && frame.contains("36 tokens")
+            // Both editor borders are full-width rules once the working label is gone.
+            && completion_terminal_text(frame)
+                .lines()
+                .filter(|line| *line == idle_border.as_str())
+                .count() >= 2
+    });
+    consume_synchronized_frames(&mut output, |frame| {
+        assert_prefix_reused(frame);
+        false
     });
     server.join().unwrap();
 }
@@ -888,8 +920,27 @@ fn read_terminal_until(
     predicate: impl Fn(&str) -> bool,
     diagnostic: impl FnOnce() -> String,
 ) {
-    let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
+    read_terminal_output_until(
+        master,
+        timeout,
+        expected,
+        &mut output,
+        |output| predicate(&String::from_utf8_lossy(output)),
+        diagnostic,
+    );
+}
+
+#[track_caller]
+fn read_terminal_output_until(
+    master: &mut File,
+    timeout: Duration,
+    expected: &str,
+    output: &mut Vec<u8>,
+    mut predicate: impl FnMut(&mut Vec<u8>) -> bool,
+    diagnostic: impl FnOnce() -> String,
+) {
+    let deadline = Instant::now() + timeout;
     let mut buffer = [0; 8192];
     while Instant::now() < deadline {
         match master.read(&mut buffer) {
@@ -898,7 +949,7 @@ fn read_terminal_until(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => panic!("terminal read failed: {error}"),
         }
-        if predicate(&String::from_utf8_lossy(&output)) {
+        if predicate(output) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1133,6 +1184,1021 @@ fn radius_intro_scopes_runtime_key_to_the_radius_route() {
     }
 }
 
+fn package_config_picker_saves_only_the_selected_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = temp.path().join("agent");
+    let workspace = temp.path().join("workspace");
+    let user_themes = temp.path().join("user-package/themes");
+    let project_themes = workspace.join("project-package/themes");
+    for directory in [
+        &agent,
+        &workspace.join(".pi"),
+        &user_themes,
+        &project_themes,
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        user_themes.parent().unwrap().join("package.json"),
+        r#"{"name":"fixture-user-package","pi":{"themes":["themes"]}}"#,
+    )
+    .unwrap();
+    let mut fixture_theme: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/themes/dark.json")).unwrap();
+    fixture_theme["name"] = "fixture-paint".into();
+    fixture_theme["colors"]["success"] = "#19324b".into();
+    let theme = serde_json::to_vec(&fixture_theme).unwrap();
+    for (path, bytes) in [
+        (user_themes.join("fixture-paint.json"), theme.as_slice()),
+        (
+            user_themes.join("theme-a.json"),
+            include_bytes!("../assets/themes/dark.json").as_slice(),
+        ),
+        (
+            user_themes.join("theme-b.json"),
+            include_bytes!("../assets/themes/light.json").as_slice(),
+        ),
+        (
+            project_themes.join("private.json"),
+            include_bytes!("../assets/themes/light.json").as_slice(),
+        ),
+    ] {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let user_path = agent.join("settings.json");
+    let project_path = workspace.join(".pi/settings.json");
+    let trust_path = agent.join("trust.json");
+    let user_original = serde_json::json!({
+        "theme": "fixture-paint",
+        "terminal": {"trueColor": true},
+        "packages": [{
+            "source": "../user-package",
+            "themes": ["themes/*.json", "-themes/theme-b.json"],
+            "prompts": ["!*"],
+            "extra": "keep"
+        }]
+    });
+    let project_original = serde_json::json!({
+        "packages": ["../project-package"],
+        "editorPaddingX": 2
+    });
+    let trust_original = serde_json::to_vec(&std::collections::BTreeMap::from([(
+        workspace.canonicalize().unwrap(),
+        false,
+    )]))
+    .unwrap();
+    std::fs::write(&user_path, serde_json::to_vec(&user_original).unwrap()).unwrap();
+    std::fs::write(
+        &project_path,
+        serde_json::to_vec(&project_original).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&trust_path, &trust_original).unwrap();
+    std::fs::write(
+        agent.join("keybindings.json"),
+        r#"{"tui.select.down":["ctrl+n"]}"#,
+    )
+    .unwrap();
+    std::fs::write(agent.join("models.json"), "{invalid").unwrap();
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let selected_row = |frame: &str, row: &str| {
+        ansi.replace_all(frame, "")
+            .contains(&format!(">     {row}"))
+    };
+    let command = || package_config_command(&workspace, &agent);
+    let read = |path: &std::path::Path| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+
+    let mut process = spawn_package_config(&mut command(), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        frame.contains("Global Resources")
+            && frame.contains("\x1b[38;2;25;50;75m")
+            && frame.contains("theme-b.json")
+            && !frame.contains("private.json")
+            && !frame.contains("switch mode")
+    });
+    master.write_all(b"theme-").unwrap();
+    output_until(master, |frame| {
+        selected_row(frame, "[x] theme-a.json") && frame.contains("> theme-")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| selected_row(frame, "[ ] theme-a.json"));
+    master.write_all(b"\x0e").unwrap(); // Remapped Select Down.
+    output_until(master, |frame| selected_row(frame, "[ ] theme-b.json"));
+    master.write_all(b"\x1b[D").unwrap(); // Cursor movement keeps the selected row.
+    output_until(master, |frame| selected_row(frame, "[ ] theme-b.json"));
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| selected_row(frame, "[x] theme-b.json"));
+    master.write_all(b"\x1b").unwrap();
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
+    wait_package_config_exit(process, true);
+    let mut user_expected = user_original;
+    user_expected["packages"][0]["themes"] = serde_json::json!([
+        "themes/*.json",
+        "-themes/theme-a.json",
+        "+themes/theme-b.json"
+    ]);
+    assert_eq!(read(&user_path), user_expected);
+    assert_eq!(read(&project_path), project_original);
+
+    let mut process = spawn_package_config(command().arg("--local"), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| frame.contains("Project is not trusted"));
+    wait_package_config_exit(process, false);
+
+    let mut project_seeded = project_original.clone();
+    project_seeded["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "source": user_themes.parent().unwrap(),
+            "autoload": false,
+            "themes": ["!themes/theme-b.json"]
+        }));
+    std::fs::write(&project_path, serde_json::to_vec(&project_seeded).unwrap()).unwrap();
+
+    let mut process = spawn_package_config(command().args(["-l", "-a"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        frame.contains("Project Local Resources") && frame.contains("private.json")
+    });
+    master.write_all(b"theme-b").unwrap();
+    output_until(master, |frame| selected_row(frame, "[-] theme-b.json"));
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| selected_row(frame, "[+] theme-b.json"));
+    let project_loaded = read(&project_path);
+    assert_eq!(
+        project_loaded["packages"][1]["themes"],
+        serde_json::json!(["+themes/theme-b.json"])
+    );
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| selected_row(frame, "[x] theme-b.json"));
+    assert_eq!(read(&project_path), project_original);
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| selected_row(frame, "[-] theme-b.json"));
+    let project_unloaded = read(&project_path);
+    let delta = &project_unloaded["packages"][1];
+    assert_eq!(delta["autoload"], false);
+    assert_eq!(delta["themes"], serde_json::json!(["-themes/theme-b.json"]));
+    assert_eq!(read(&user_path), user_expected);
+    master.write_all(b"\r").unwrap();
+    output_until(master, |frame| selected_row(frame, "[+] theme-b.json"));
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| selected_row(frame, "[x] theme-b.json"));
+    master.write_all(b"\t").unwrap();
+    output_until(master, |frame| {
+        frame.contains("Global Resources") && selected_row(frame, "[x] theme-b.json")
+    });
+    master.write_all(b"\x03").unwrap();
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
+    wait_package_config_exit(process, true);
+    assert_eq!(read(&user_path), user_expected);
+    assert_eq!(read(&project_path), project_original);
+    assert_eq!(std::fs::read(trust_path).unwrap(), trust_original);
+    assert!(!agent.join("sessions").exists());
+    assert!(!agent.join("packages/index.json").exists());
+    assert!(!agent.join("auth.json").exists());
+}
+
+fn package_config_picker_saves_only_with_a_visible_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(root.path().join("package/themes")).unwrap();
+    std::fs::write(root.path().join("package/themes/a.json"), "{}").unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let settings = agent.join("settings.json");
+    let original = r#"{"packages":["../package"]}"#;
+    std::fs::write(&settings, original).unwrap();
+
+    let command = || package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(&mut command(), 1, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| frame.contains("Terminal too small"));
+    master.write_all(b" \x03").unwrap();
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
+    wait_package_config_exit(process, true);
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let selected_row = |frame: &str, row: &str| {
+        ansi.replace_all(frame, "")
+            .contains(&format!(">     {row}"))
+    };
+    let mut process = spawn_package_config(&mut command(), 8, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        selected_row(frame, "[x] a.json") && ansi.replace_all(frame, "").contains("Global > ")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(master, |frame| selected_row(frame, "[ ] a.json"));
+    master.write_all(b"\x03").unwrap();
+    output_until(master, |frame| frame.contains("\x1b[?1049l"));
+    wait_package_config_exit(process, true);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+    assert_eq!(
+        saved["packages"][0]["themes"],
+        serde_json::json!(["-themes/a.json"])
+    );
+}
+
+fn package_config_picker_edits_the_winning_package_for_a_shared_path() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let inner = root.path().join("outer/inner");
+    std::fs::create_dir_all(inner.join("themes")).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(inner.join("themes/shared.json"), "{}").unwrap();
+    std::fs::write(
+        root.path().join("outer/package.json"),
+        r#"{"pi":{"themes":["inner/themes/shared.json"]}}"#,
+    )
+    .unwrap();
+    let user_path = agent.join("settings.json");
+    let user_settings = r#"{"packages":["../outer"]}"#;
+    std::fs::write(&user_path, user_settings).unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    std::fs::write(&project_path, r#"{"packages":["../../outer/inner"]}"#).unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    output_until(master, |frame| {
+        let frame = ansi.replace_all(frame, "");
+        frame.contains("../../outer/inner (project)") && frame.contains(">     [x] shared.json")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| {
+        ansi.replace_all(frame, "")
+            .contains(">     [-] shared.json")
+    });
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&project_path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"packages": [{
+            "source": "../../outer/inner",
+            "themes": ["-themes/shared.json"]
+        }]})
+    );
+    assert_eq!(std::fs::read_to_string(&user_path).unwrap(), user_settings);
+    master.write_all(b"\t").unwrap();
+    output_until(master, |frame| {
+        let frame = ansi.replace_all(frame, "");
+        frame.contains("../outer (user)") && frame.contains(">     [x] shared.json")
+    });
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_inherits_global_winner_for_a_shared_path() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let themes = root.path().join("outer/inner/themes");
+    std::fs::create_dir_all(&themes).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(themes.join("shared.json"), "{}").unwrap();
+    std::fs::write(themes.join("aaa.json"), "{}").unwrap();
+    std::fs::write(
+        root.path().join("outer/package.json"),
+        r#"{"pi":{"themes":["inner/themes/aaa.json","inner/themes/shared.json"]}}"#,
+    )
+    .unwrap();
+    let user_path = agent.join("settings.json");
+    let global =
+        r#"{"packages":["../outer",{"source":"../outer/inner","themes":["-themes/shared.json"]}]}"#;
+    std::fs::write(&user_path, global).unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    std::fs::write(
+        &project_path,
+        r#"{"packages":[{"source":"../../outer/inner","autoload":false,"themes":["+themes/shared.json"]}]}"#,
+    )
+    .unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    command.args(["--local", "--approve"]);
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        ansi.replace_all(frame, "")
+            .contains(">     [x] aaa.json · ../outer (user)")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    output_until(master, |frame| {
+        ansi.replace_all(frame, "")
+            .contains(">     [+] shared.json · ../outer/inner (user)")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| {
+        ansi.replace_all(frame, "")
+            .contains(">     [x] shared.json · ../outer (user)")
+    });
+    let read_project = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&project_path).unwrap()).unwrap()
+    };
+    assert_eq!(read_project(), serde_json::json!({"packages": []}));
+
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| {
+        let frame = ansi.replace_all(frame, "");
+        frame.contains(">     [-] shared.json · ../outer (user)") && frame.contains("[x] aaa.json")
+    });
+    let saved = read_project();
+    assert_eq!(saved["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        saved["packages"][0]["source"],
+        dunce::canonicalize(root.path().join("outer"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    assert_eq!(saved["packages"][0]["autoload"], false);
+    assert_eq!(
+        saved["packages"][0]["themes"],
+        serde_json::json!(["-inner/themes/shared.json"])
+    );
+    assert_eq!(std::fs::read_to_string(user_path).unwrap(), global);
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_inherits_direct_extension_in_declaration_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let extension = root.path().join("package/extensions/demo");
+    std::fs::create_dir_all(extension.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(&extension, ui_extension_fixture_script("", "")).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let user_path = agent.join("settings.json");
+    let project_path = workspace.join(".pi/settings.json");
+    let package = serde_json::json!({
+        "source": "../package",
+        "extensions": ["-extensions/demo"]
+    });
+    let direct = serde_json::json!("../package/extensions/demo");
+    let project = serde_json::json!({"packages": [{
+        "source": "../../package",
+        "autoload": false,
+        "extensions": ["+extensions/demo"]
+    }]});
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let read_project = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&project_path).unwrap()).unwrap()
+    };
+    for (direct_wins, packages) in [(true, [&direct, &package]), (false, [&package, &direct])] {
+        std::fs::write(
+            &user_path,
+            serde_json::json!({"packages": packages}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(&project_path, project.to_string()).unwrap();
+        let mut command = package_config_command(&workspace, &agent);
+        let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+        let master = process.master.as_mut().unwrap();
+        output_until(master, |frame| {
+            ansi.replace_all(frame, "").contains(">     [+] demo")
+        });
+
+        master.write_all(b" ").unwrap();
+        if direct_wins {
+            output_until(master, |frame| frame.contains("No resources found"));
+        } else {
+            output_until(master, |frame| {
+                ansi.replace_all(frame, "").contains(">     [-] demo")
+            });
+            assert_eq!(
+                read_project()["packages"][0]["extensions"],
+                serde_json::json!(["-extensions/demo"])
+            );
+            master.write_all(b" ").unwrap();
+            output_until(master, |frame| {
+                ansi.replace_all(frame, "").contains(">     [ ] demo")
+            });
+        }
+        assert_eq!(read_project(), serde_json::json!({"packages": []}));
+        master.write_all(b"\x03").unwrap();
+        wait_package_config_exit(process, true);
+    }
+}
+
+fn package_config_picker_clears_override_without_reactivating_duplicate_source() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let themes = root.path().join("package/themes");
+    for directory in [&agent, &workspace.join(".pi"), &themes] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    for name in ["a.json", "b.json"] {
+        std::fs::write(themes.join(name), "{}").unwrap();
+    }
+    let user_settings = r#"{"packages":["../package"]}"#;
+    let user_path = agent.join("settings.json");
+    std::fs::write(&user_path, user_settings).unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    let shadowed = serde_json::json!({
+        "source": "../.././package",
+        "themes": ["-themes/b.json"]
+    });
+    let project = serde_json::json!({"packages": [&shadowed, {
+        "source": "../../package",
+        "autoload": false,
+        "themes": ["+themes/a.json"]
+    }]});
+    std::fs::write(&project_path, project.to_string()).unwrap();
+    let read_project = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&project_path).unwrap()).unwrap()
+    };
+
+    let mut command = package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    let shows = |frame: &str, selected: &str| {
+        let frame = strip_sgr(frame);
+        frame.contains(&format!(">     {selected} a.json")) && frame.contains("[x] b.json")
+    };
+    output_until(master, |frame| shows(frame, "[+]"));
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| shows(frame, "[x]"));
+    assert_eq!(
+        read_project(),
+        serde_json::json!({"packages": [&shadowed, {
+            "source": "../../package",
+            "autoload": false
+        }]})
+    );
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| shows(frame, "[-]"));
+    assert_eq!(
+        read_project(),
+        serde_json::json!({"packages": [&shadowed, {
+            "source": "../../package",
+            "autoload": false,
+            "themes": ["-themes/a.json"]
+        }]})
+    );
+    assert_eq!(std::fs::read_to_string(user_path).unwrap(), user_settings);
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_resolves_symlinked_resources_by_real_path() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let project_themes = workspace.join("project-package/themes");
+    let alias_themes = root.path().join("z-alias/themes");
+    let fallback_themes = root.path().join("a-fallback/themes");
+    for directory in [
+        &agent,
+        &workspace.join(".pi"),
+        &project_themes,
+        &alias_themes,
+        &fallback_themes,
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let shared = project_themes.join("shared.json");
+    write_package_config_theme(&shared, "shared-fixture", "#19324b");
+    write_package_config_theme(
+        &fallback_themes.join("spare.json"),
+        "shared-fixture",
+        "#385470",
+    );
+    std::os::unix::fs::symlink(&shared, alias_themes.join("alias.json")).unwrap();
+    std::fs::write(
+        root.path().join("z-alias/package.json"),
+        r#"{"pi":{"themes":["themes/alias.json"]}}"#,
+    )
+    .unwrap();
+    let user_path = agent.join("settings.json");
+    let user_settings = r#"{"theme":"shared-fixture","terminal":{"trueColor":true},"packages":["../z-alias","../a-fallback"]}"#;
+    std::fs::write(&user_path, user_settings).unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    let project_settings = |themes: Option<&str>| {
+        let mut package = serde_json::json!({"source":"../project-package","autoload":false});
+        if let Some(pattern) = themes {
+            package["themes"] = serde_json::json!([pattern]);
+        }
+        serde_json::json!({"packages":[package]})
+    };
+    let read_project = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&project_path).unwrap()).unwrap()
+    };
+    std::fs::write(
+        &project_path,
+        project_settings(Some("-themes/shared.json")).to_string(),
+    )
+    .unwrap();
+    let mut command = package_config_command(&workspace, &agent);
+    command.args(["--local", "--approve"]);
+
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] spare.json")
+            && plain.contains("[-] shared.json")
+            && !plain.contains("alias.json")
+            && frame.contains("\x1b[38;2;56;84;112m")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    output_until(master, |frame| {
+        strip_sgr(frame).contains(">     [-] shared.json")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| {
+        strip_sgr(frame).contains(">     [+] shared.json")
+    });
+    assert_eq!(
+        read_project(),
+        project_settings(Some("+themes/shared.json"))
+    );
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        strip_sgr(frame).contains(">     [x] spare.json") && frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    output_until(master, |frame| {
+        strip_sgr(frame).contains(">     [+] shared.json")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] alias.json · ../z-alias (user)") && !plain.contains("shared.json")
+    });
+    assert_eq!(read_project(), project_settings(None));
+    assert_eq!(std::fs::read_to_string(user_path).unwrap(), user_settings);
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_toggles_all_aliases_of_the_selected_theme() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let package = workspace.join("package");
+    let themes = package.join("themes");
+    for directory in [&agent, &workspace.join(".pi"), &themes] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let original = themes.join("a.json");
+    write_package_config_theme(&original, "alias-fixture", "#19324b");
+    std::os::unix::fs::symlink(&original, themes.join("b.json")).unwrap();
+    write_package_config_theme(&themes.join("peer.json"), "alias-fixture", "#385470");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"pi":{"themes":["themes/b.json","themes/a.json","themes/peer.json"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"theme":"alias-fixture","terminal":{"trueColor":true}}"#,
+    )
+    .unwrap();
+    let project = workspace.join(".pi/settings.json");
+    std::fs::write(
+        &project,
+        r#"{"packages":[{"source":"../package","autoload":false,"themes":["+themes/a.json","themes/*.json"]}]}"#,
+    )
+    .unwrap();
+    let patterns = || {
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+        settings["packages"][0]["themes"].clone()
+    };
+
+    let mut command = package_config_command(&workspace, &agent);
+    command.args(["--local", "--approve"]);
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] a.json")
+            && plain.contains("[x] peer.json")
+            && !plain.contains("b.json")
+            && frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b" ").unwrap();
+    let shows_unload = |frame: &str| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [-] b.json")
+            && plain.contains("[x] peer.json")
+            && !plain.contains("a.json")
+    };
+    output_until(master, shows_unload);
+    assert_eq!(
+        patterns(),
+        serde_json::json!(["themes/*.json", "-themes/b.json", "-themes/a.json"])
+    );
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        shows_unload(frame)
+            && frame.contains("\x1b[38;2;56;84;112m")
+            && !frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| {
+        strip_sgr(frame).contains(">     [+] b.json")
+    });
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] b.json") && plain.contains("[x] peer.json")
+    });
+    assert_eq!(patterns(), serde_json::json!(["themes/*.json"]));
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_keeps_disabled_auto_theme_from_loading_through_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let user_themes = agent.join("themes");
+    let workspace = root.path().join("workspace");
+    let project_themes = workspace.join(".pi/themes");
+    let package = root.path().join("package");
+    let package_themes = package.join("themes");
+    for directory in [&user_themes, &project_themes, &package_themes] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let shared = project_themes.join("shared.json");
+    write_package_config_theme(&shared, "auto-alias-fixture", "#19324b");
+    std::os::unix::fs::symlink(&shared, user_themes.join("user-alias.json")).unwrap();
+    std::os::unix::fs::symlink(&shared, package_themes.join("package-alias.json")).unwrap();
+    write_package_config_theme(
+        &package_themes.join("peer.json"),
+        "auto-alias-fixture",
+        "#385470",
+    );
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"pi":{"themes":["themes/package-alias.json","themes/peer.json"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"theme":"auto-alias-fixture","terminal":{"trueColor":true},"packages":["../package"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".pi/settings.json"),
+        r#"{"themes":["-themes/shared.json"]}"#,
+    )
+    .unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(command.arg("--approve"), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains("[x] peer.json")
+            && frame.contains("\x1b[38;2;56;84;112m")
+            && !frame.contains("\x1b[38;2;25;50;75m")
+    });
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_uses_startup_order_for_same_named_themes() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    for (package, file, color) in [
+        ("z-package", "first.json", "#19324b"),
+        ("a-package", "second.json", "#385470"),
+    ] {
+        let themes = root.path().join(package).join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        write_package_config_theme(&themes.join(file), "ordered-fixture", color);
+    }
+    let settings = agent.join("settings.json");
+    let original = r#"{"theme":"ordered-fixture","terminal":{"trueColor":true},"packages":["../z-package","../a-package"]}"#;
+    std::fs::write(&settings, original).unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        let plain = strip_sgr(frame);
+        plain.contains(">     [x] second.json")
+            && plain.contains("[x] first.json")
+            && frame.contains("\x1b[38;2;25;50;75m")
+            && !frame.contains("\x1b[38;2;56;84;112m")
+    });
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), original);
+}
+
+fn write_package_config_theme(path: &std::path::Path, name: &str, text_color: &str) {
+    let mut theme: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/themes/dark.json")).unwrap();
+    theme["name"] = name.into();
+    theme["colors"]["text"] = text_color.into();
+    std::fs::write(path, serde_json::to_vec(&theme).unwrap()).unwrap();
+}
+
+fn package_config_picker_shows_winning_project_pattern() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let themes = root.path().join("package/themes");
+    std::fs::create_dir_all(&themes).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    for name in ["peer.json", "shared.json"] {
+        std::fs::write(themes.join(name), "{}").unwrap();
+    }
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"packages":[{"source":"../package","themes":["-themes/shared.json"]}]}"#,
+    )
+    .unwrap();
+    let project_path = workspace.join(".pi/settings.json");
+    std::fs::write(
+        &project_path,
+        r#"{"packages":[{"source":"../../package","autoload":false,"themes":["-themes/shared.json","themes/*.json"]}]}"#,
+    ).unwrap();
+    let read_rules = || {
+        let project: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&project_path).unwrap()).unwrap();
+        project["packages"][0]["themes"].clone()
+    };
+    let mut command = package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 200);
+    let master = process.master.as_mut().unwrap();
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    output_until(master, |frame| {
+        ansi.replace_all(frame, "").contains(">     [x] peer.json")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    output_until(master, |frame| {
+        let frame = ansi.replace_all(frame, "");
+        frame.contains(">     [x] shared.json") && frame.contains("project filter")
+    });
+    for (checkbox, rules) in [
+        (
+            "[-]",
+            serde_json::json!(["themes/*.json", "-themes/shared.json"]),
+        ),
+        (
+            "[+]",
+            serde_json::json!(["themes/*.json", "+themes/shared.json"]),
+        ),
+        ("[x]", serde_json::json!(["themes/*.json"])),
+    ] {
+        master.write_all(b" ").unwrap();
+        output_until(master, |frame| {
+            let frame = ansi.replace_all(frame, "");
+            frame.contains(&format!(">     {checkbox} shared.json"))
+                && frame.contains("[x] peer.json")
+        });
+        assert_eq!(read_rules(), rules);
+    }
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_inherits_a_project_empty_allowlist() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    let themes = workspace.join("package/themes");
+    std::fs::create_dir_all(&themes).unwrap();
+    std::fs::create_dir(workspace.join(".pi")).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    for name in ["a.json", "b.json"] {
+        std::fs::write(themes.join(name), "{}").unwrap();
+    }
+    let settings = workspace.join(".pi/settings.json");
+    let original = serde_json::json!({"packages": [{
+        "source": "../package",
+        "themes": [],
+        "extra": "keep"
+    }]});
+    std::fs::write(&settings, serde_json::to_vec(&original).unwrap()).unwrap();
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&settings).unwrap()).unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(command.args(["--local", "--approve"]), 32, 110);
+    let master = process.master.as_mut().unwrap();
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let shows = |frame: &str, selected: &str| {
+        let frame = ansi.replace_all(frame, "");
+        frame.contains(&format!(">     {selected} a.json")) && frame.contains("[ ] b.json")
+    };
+    output_until(master, |frame| shows(frame, "[ ]"));
+    for (checkbox, selector) in [("[+]", "+themes/a.json"), ("[-]", "-themes/a.json")] {
+        master.write_all(b" ").unwrap();
+        output_until(master, |frame| shows(frame, checkbox));
+        let filters = read()["packages"][0]["themes"].as_array().unwrap().clone();
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[1], serde_json::json!(selector));
+    }
+    master.write_all(b" ").unwrap();
+    output_until(master, |frame| shows(frame, "[ ]"));
+    assert_eq!(read(), original);
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+
+    std::fs::write(themes.join("c.json"), "{}").unwrap();
+    let mut process = spawn_package_config(&mut command, 32, 110);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        let plain = ansi.replace_all(frame, "");
+        shows(frame, "[ ]") && plain.contains("[ ] c.json")
+    });
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+}
+
+fn package_config_picker_identifies_same_names_on_short_terminals() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    for package in ["package-a", "package-b"] {
+        let themes = root.path().join(package).join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(themes.join("dark.json"), "{}").unwrap();
+    }
+    let settings = agent.join("settings.json");
+    let original = r#"{"packages":["../package-a","../package-b"]}"#;
+    std::fs::write(&settings, original).unwrap();
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+
+    let mut command = package_config_command(&workspace, &agent);
+    let mut process = spawn_package_config(&mut command, 24, 20);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        ansi.replace_all(frame, "").contains(">     [x] dark.json")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(master, |frame| frame.contains("Resize or filter"));
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+
+    let mut process = spawn_package_config(&mut command, 2, 110);
+    let master = process.master.as_mut().unwrap();
+    let shows = |frame: &str, checkbox: &str, package: &str| {
+        ansi.replace_all(frame, "")
+            .contains(&format!(">     {checkbox} dark.json · ../{package} (user)"))
+    };
+    output_until(master, |frame| shows(frame, "[x]", "package-a"));
+    master.write_all(b"\x1b[6~").unwrap(); // Page Down crosses package and kind headings.
+    output_until(master, |frame| shows(frame, "[x]", "package-b"));
+    master.write_all(b"\r").unwrap();
+    output_until(master, |frame| shows(frame, "[ ]", "package-b"));
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"packages": ["../package-a", {
+            "source": "../package-b",
+            "themes": ["-themes/dark.json"]
+        }]})
+    );
+}
+
+fn package_config_picker_identifies_selection_without_group_headings() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let package_a = "package-with-a-long-common-prefix-a";
+    let package_b = "package-with-a-long-common-prefix-b";
+    for package in [package_a, package_b] {
+        let themes = root.path().join(package).join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(themes.join("dark.json"), "{}").unwrap();
+    }
+    let settings = agent.join("settings.json");
+    let first = format!("../{package_a}");
+    let second = format!("../{package_b}");
+    let original = serde_json::json!({"packages": [&first, &second]});
+    let saved = serde_json::json!({"packages": [&first, {
+        "source": &second,
+        "themes": ["-themes/dark.json"]
+    }]});
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let shows = |frame: &str, checkbox: &str, package: &str| {
+        ansi.replace_all(frame, "")
+            .contains(&format!(">     {checkbox} dark.json · {package} (user)"))
+    };
+    let mut command = package_config_command(&workspace, &agent);
+
+    // Across viewport sizes, the selected row identifies its own package.
+    for height in [13, 16, 32] {
+        std::fs::write(&settings, original.to_string()).unwrap();
+        let mut process = spawn_package_config(&mut command, height, 110);
+        let master = process.master.as_mut().unwrap();
+        output_until(master, |frame| shows(frame, "[x]", &first));
+        master.write_all(b"\x1b[B").unwrap();
+        output_until(master, |frame| shows(frame, "[x]", &second));
+        master.write_all(b"\r").unwrap();
+        output_until(master, |frame| shows(frame, "[ ]", &second));
+        master.write_all(b"\x03").unwrap();
+        wait_package_config_exit(process, true);
+
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(document, saved);
+    }
+
+    // At the same height, clipped labels can be ambiguous in the grouped view.
+    std::fs::write(&settings, original.to_string()).unwrap();
+    let mut process = spawn_package_config(&mut command, 13, 48);
+    let master = process.master.as_mut().unwrap();
+    output_until(master, |frame| {
+        ansi.replace_all(frame, "").contains(">     [x] dark.json")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(master, |frame| frame.contains("Resize or filter"));
+    master.write_all(b"\x03").unwrap();
+    wait_package_config_exit(process, true);
+    assert_eq!(
+        std::fs::read_to_string(settings).unwrap(),
+        original.to_string()
+    );
+}
+
+fn package_config_command(workspace: &std::path::Path, agent: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(workspace)
+        .env("PI_RS_HOME", agent)
+        .env_remove("NO_COLOR")
+        .arg("config");
+    // The picker must use this PTY even when the test runner has a controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+fn spawn_package_config(command: &mut Command, rows: u16, columns: u16) -> BoundedProcess {
+    let (master, _slave, child) = spawn_pty_child(command, rows, columns);
+    BoundedProcess {
+        child,
+        master: Some(master),
+    }
+}
+
+fn wait_package_config_exit(mut process: BoundedProcess, success: bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // On macOS a session leader can wait for pending output to drain from
+    // its controlling PTY. Keep reading until it exits, including teardown.
+    let master = process.master.as_mut().unwrap();
+    loop {
+        let mut drain = [0; 8192];
+        let _ = master.read(&mut drain);
+        if let Some(status) = process.child.try_wait().unwrap() {
+            assert_eq!(status.success(), success, "{status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "pi config did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn spawn_child_pty(command: &mut Command) -> (File, File, Process) {
     set_fixture_intro_seen(command).unwrap();
     spawn_child_pty_with_initial_settings(command)
@@ -1147,6 +2213,11 @@ fn spawn_child_pty_with_size(
     rows: u16,
     columns: u16,
 ) -> (File, File, Process) {
+    let (master, slave, child) = spawn_pty_child(command, rows, columns);
+    (master, slave, Process(child))
+}
+
+fn spawn_pty_child(command: &mut Command, rows: u16, columns: u16) -> (File, File, Child) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
@@ -1174,15 +2245,13 @@ fn spawn_child_pty_with_size(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0
     );
-    let process = Process(
-        command
-            .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
-            .unwrap(),
-    );
-    (master, slave, process)
+    let child = command
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    (master, slave, child)
 }
 
 fn regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks() {
@@ -1373,6 +2442,695 @@ for line in sys.stdin:
             })
         });
     }
+}
+
+fn llama_router_terminal_command(root: &std::path::Path, address: std::net::SocketAddr) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root)
+        .env("PI_RS_HOME", root)
+        .env("TERM", "xterm-256color")
+        // A proxied request would reach this fixture as CONNECT and fail its route assertions.
+        .env("HTTP_PROXY", format!("http://{address}"))
+        .env("LLAMA_BASE_URL", "http://127.0.0.1:1/other")
+        .env("LLAMA_API_KEY", "wrong-router-key")
+        .current_dir(root)
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--tui-mode",
+            "regular",
+        ]);
+    command
+}
+
+fn spawn_llama_router_terminal(
+    root: &std::path::Path,
+    address: std::net::SocketAddr,
+) -> (File, File, Process) {
+    spawn_child_pty(&mut llama_router_terminal_command(root, address))
+}
+
+fn llama_status_picker_reads_configured_router_and_cancels_in_flight() {
+    use serde_json::json;
+    use std::net::TcpListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (held, requested) = std::sync::mpsc::channel();
+    let (closed, cancelled) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let catalog = json!({"data":[
+            {"id":"local-cold","source":"models_dir","status":{"value":"unloaded","failed":true}},
+            {"id":"org/chat:q4","source":"cache","status":{"value":"unloaded"}},
+            {"id":"chat-preset","source":"preset","status":{"value":"sleeping","args":["--hf-repo","org/chat"]}},
+            {"id":"local-live","source":"models_dir","status":{"value":"loaded"},
+                "architecture":{"output_modalities":["decisions"]}},
+            {"id":"remote-cache","source":"cache","status":{"value":"loading"}}
+        ]});
+        for index in 0..5 {
+            let (socket, _) = listener.accept().unwrap();
+            prepare_gate(&socket);
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).unwrap();
+            assert_eq!(request.trim_end(), "GET /router/models HTTP/1.1");
+            let headers = (&mut socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert!(
+                headers.iter().any(|line| {
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("authorization")
+                            && value.trim() == "Bearer fixture-router-key"
+                    })
+                }),
+                "{headers:?}"
+            );
+            let (status, extra, body) = match index {
+                0 => (
+                    "307 Temporary Redirect",
+                    "Location: /unexpected\r\n",
+                    String::new(),
+                ),
+                1 => ("200 OK", "", catalog.to_string()),
+                2 => {
+                    socket
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\":")
+                        .unwrap();
+                    held.send(()).unwrap();
+                    let end = socket.read(&mut [0]);
+                    assert!(
+                        matches!(end, Ok(0))
+                            || end
+                                .is_err_and(|error| { error.kind() == ErrorKind::ConnectionReset })
+                    );
+                    closed.send(()).unwrap();
+                    continue;
+                }
+                3 => ("200 OK", "", json!({"data":[]}).to_string()),
+                _ => (
+                    "200 OK",
+                    "",
+                    json!({"data":[{"id":"single-model"}]}).to_string(),
+                ),
+            };
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let (mut master, _slave, mut process) = spawn_llama_router_terminal(root.path(), address);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+
+    master.write_all(b"/lla").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("/llama") && text.contains("Manage llama.cpp router models")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("HTTP 307") && text.contains("Retry")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        let (Some(sleeping), Some(loaded), Some(unloaded)) = (
+            text.find("chat-preset"),
+            text.find("local-live"),
+            text.find("local-cold"),
+        ) else {
+            return false;
+        };
+        text.contains("sleeping")
+            && text.contains("unloaded (failed)")
+            && text.contains("models-dir")
+            && text.contains("loading")
+            && text.contains("hf cache · same repo as chat-preset")
+            && sleeping < loaded
+            && loaded < unloaded
+    });
+    master.write_all(b"remote-cache\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("remote-cache · loading · hf cache")
+    });
+
+    master.write_all(b"/llama\r").unwrap();
+    // Keep reading terminal output until the picker is visible and the request is held.
+    output_until(&mut master, |text| {
+        text.contains("Reading llama.cpp router catalog") && requested.try_recv().is_ok()
+    });
+    master.write_all(b"\x1b").unwrap();
+    // Keep draining the PTY while confirming the stream closes before its timeout.
+    output_until_with_timeout(&mut master, Duration::from_secs(1), |_| {
+        cancelled.try_recv().is_ok()
+    });
+
+    master.write_all(b"/llama\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("No models reported by the router") && text.contains("Refresh status")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("did not return a llama.cpp router catalog") && text.contains("Retry")
+    });
+    // Use the unambiguous Escape encoding before typing the next command.
+    master.write_all(b"\x1b[27u/quit\r").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut output = Vec::new();
+    while process.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        let mut buffer = [0; 8192];
+        if let Ok(count) = master.read(&mut buffer) {
+            output.extend_from_slice(&buffer[..count]);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = process.0.try_wait().unwrap();
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "terminal did not exit cleanly ({status:?}): {}",
+        String::from_utf8_lossy(&output)
+    );
+    server.join().unwrap();
+}
+
+fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
+    use serde_json::{Value, json};
+    use std::net::{TcpListener, TcpStream};
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    fn read_request(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
+        let (socket, _) = listener.accept().unwrap();
+        prepare_gate(&socket);
+        let mut socket = BufReader::new(socket);
+        let mut request = String::new();
+        socket.read_line(&mut request).unwrap();
+        let mut authorization = None;
+        let mut content_type = None;
+        let mut length = 0;
+        for line in (&mut socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+        {
+            let (name, value) = line.split_once(':').unwrap();
+            match name.to_ascii_lowercase().as_str() {
+                "authorization" => authorization = Some(value.trim().to_owned()),
+                "content-type" => content_type = Some(value.trim().to_owned()),
+                "content-length" => length = value.trim().parse::<usize>().unwrap(),
+                _ => {}
+            }
+        }
+        assert_eq!(authorization.as_deref(), Some("Bearer fixture-router-key"));
+        let body = if request.starts_with("POST ") {
+            assert_eq!(content_type.as_deref(), Some("application/json"));
+            let mut bytes = vec![0; length];
+            socket.read_exact(&mut bytes).unwrap();
+            Some(serde_json::from_slice(&bytes).unwrap())
+        } else {
+            assert_eq!(length, 0);
+            None
+        };
+        (socket.into_inner(), request.trim_end().to_owned(), body)
+    }
+
+    fn reply(mut socket: TcpStream, status: &str, content_type: &str, body: &str) {
+        write!(socket,
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+    }
+
+    let server = std::thread::spawn(move || {
+        let catalog = |target: &str, resident: bool, broken: bool, ghost: bool| {
+            let mut rows = vec![
+                json!({"id":"other-live","source":"models_dir","status":{"value":"loaded"}}),
+                json!({"id":"org/chat:q4","source":"cache","status":{"value":target}}),
+                json!({"id":"broken","source":"preset","status":{"value":"unloaded","failed":broken,"exit_code":17}}),
+            ];
+            if resident {
+                rows.push(json!({"id":"resident","source":"preset","status":{"value":"sleeping"}}));
+            }
+            if ghost {
+                rows.push(json!({"id":"ghost","source":"preset","status":{"value":"unloaded"}}));
+            }
+            json!({"data":rows}).to_string()
+        };
+        let get = "GET /router/models HTTP/1.1";
+        let load = "POST /router/models/load HTTP/1.1";
+        let unload = "POST /router/models/unload HTTP/1.1";
+        let ok = "200 OK";
+        let accepted = json!({"success":true}).to_string();
+        let sse = "GET /router/models/sse HTTP/1.1";
+        let mut ghost_attempt = 0;
+        for (request, model, status, body) in [
+            (get, None, ok, catalog("unloaded", true, false, true)),
+            (load, Some("org/chat:q4"), ok, accepted.clone()),
+            (get, None, ok, catalog("sleeping", true, false, true)),
+            (get, None, ok, catalog("loading", true, false, true)),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (unload, Some("resident"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", true, false, true)),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (load, Some("broken"), "409 Conflict", "{}".into()),
+            (get, None, ok, catalog("loaded", false, false, true)),
+            (load, Some("broken"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (load, Some("ghost"), ok, accepted.clone()),
+            (get, None, ok, catalog("loaded", false, true, false)),
+            (get, None, ok, catalog("loaded", false, true, true)),
+            (load, Some("ghost"), ok, accepted),
+            (get, None, ok, catalog("loaded", false, true, false)),
+            (get, None, ok, catalog("loaded", false, true, false)),
+        ] {
+            let mut received = read_request(&listener);
+            if request == load {
+                // Either connection may arrive first. Send both responses before the first poll.
+                let mut watcher = read_request(&listener);
+                if received.1 == sse {
+                    std::mem::swap(&mut received, &mut watcher);
+                }
+                assert_eq!(watcher.1, sse);
+                assert!(watcher.2.is_none());
+                if model == Some("org/chat:q4") {
+                    reply(watcher.0, "404 Not Found", "application/json", "{}");
+                } else {
+                    let event = |model, event, status| {
+                        let payload = json!({"model":model,"event":event,"data":{"status":status}});
+                        format!("data: {payload}\n\n")
+                    };
+                    let mut events = event("other-live", "model_status", "unloaded");
+                    if model == Some("ghost") {
+                        let statuses = if ghost_attempt == 0 {
+                            ["loaded", "unloaded"]
+                        } else {
+                            ["unloaded", "loaded"]
+                        };
+                        ghost_attempt += 1;
+                        events.push_str(&event("ghost", "model_status", statuses[0]));
+                        events.push_str(&event("ghost", "status_change", statuses[1]));
+                    }
+                    reply(watcher.0, ok, "text/event-stream", &events);
+                }
+            }
+            let (socket, actual, payload) = received;
+            assert_eq!(actual, request);
+            assert_eq!(payload, model.map(|model| json!({"model":model})));
+            reply(socket, status, "application/json", &body);
+        }
+    });
+
+    let (mut master, _slave, _process) = spawn_llama_router_terminal(root.path(), address);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/llama\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("unloaded")
+    });
+
+    master.write_all(b"org/chat:q4\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load model? · org/chat:q4")
+            && frame.contains("router limits may evict other models")
+            && frame.contains("Cancel")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("org/chat:q4")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load model? · org/chat:q4")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Loaded org/chat:q4") && frame.contains("other-live")
+    });
+
+    master.write_all(b"resident\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unload model? · resident")
+    });
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status") && frame.contains("resident")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unload model? · resident")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Unloaded resident") && frame.contains("other-live")
+    });
+
+    for message in ["HTTP 409", "model exited with code 17"] {
+        master.write_all(b"broken\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · broken"));
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains(message));
+    }
+
+    master.write_all(b"ghost\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · ghost"));
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp model failed to load") && frame.contains("ghost")
+    });
+
+    master.write_all(b"ghost\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("Load model? · ghost"));
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Load started for ghost")
+            && frame.contains("other-live")
+            && frame.contains("unloaded (failed)")
+    });
+    server.join().unwrap();
+}
+
+#[cfg(debug_assertions)]
+fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target() {
+    use serde_json::{Value, json};
+    use std::net::{TcpListener, TcpStream};
+
+    fn next(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Waiting for llama.cpp fixture request: {error}"),
+            }
+        };
+        prepare_gate(&socket);
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).unwrap();
+        let mut authorization = None;
+        let mut length = 0;
+        for header in (&mut socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+        {
+            let (name, value) = header.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("Authorization") {
+                authorization = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("Content-Length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let expected_auth = (!line.starts_with("GET /hub/")).then_some("Bearer fixture-router-key");
+        assert_eq!(authorization.as_deref(), expected_auth);
+        let mut bytes = vec![0; length];
+        socket.read_exact(&mut bytes).unwrap();
+        let body = (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap());
+        (socket.into_inner(), line.trim_end().to_owned(), body)
+    }
+
+    fn reply(mut socket: TcpStream, mime: &str, body: &str) {
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).unwrap();
+    }
+
+    fn catalog(socket: TcpStream, target: Option<(&str, &str)>) {
+        let mut rows = vec![json!({"id":"other-live","status":{"value":"loaded"}})];
+        if let Some((model, status)) = target {
+            rows.push(json!({"id":model,"status":{"value":status}}));
+        }
+        reply(
+            socket,
+            "application/json",
+            &json!({"data":rows}).to_string(),
+        );
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/router");
+    std::fs::write(
+        root.path().join("auth.json"),
+        json!({"llama.cpp": {
+            "type":"api_key", "key":"fixture-router-key", "endpoint":&url,
+            "env":{"LLAMA_BASE_URL":format!("{url}/v1/")},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let (finish, ready) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let get = "GET /router/models HTTP/1.1";
+        let reload = "GET /router/models?reload=1 HTTP/1.1";
+        let sse = "GET /router/models/sse HTTP/1.1";
+        let start = "POST /router/models HTTP/1.1";
+        let stop = "POST /router/models/unload HTTP/1.1";
+
+        let (socket, route, body) = next(&listener);
+        assert_eq!((route.as_str(), body), (get, None));
+        catalog(socket, None);
+
+        // The first staged download was declined. The next HTTP request is
+        // a public Hub search with neither the router key nor the Hub token.
+        let (socket, route, body) = next(&listener);
+        assert_eq!(
+            route,
+            "GET /hub/api/models?search=public+model&filter=gguf&sort=downloads&direction=-1&limit=20 HTTP/1.1"
+        );
+        assert!(body.is_none());
+        reply(
+            socket,
+            "application/json",
+            r#"[{"id":"org/public-model"},{"id":"org/private-model","private":true},{"id":"bad/../repo"}]"#,
+        );
+
+        for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
+            let (socket, route, body) = next(&listener);
+            assert_eq!((route.as_str(), body), (get, None));
+            catalog(
+                socket,
+                (!complete).then_some(("org/public-model:Q4_K_M", "unloaded")),
+            );
+            let mut watcher = next(&listener);
+            let mut mutation = next(&listener);
+            if watcher.1 == start {
+                std::mem::swap(&mut watcher, &mut mutation);
+            }
+            assert_eq!((watcher.1.as_str(), watcher.2), (sse, None));
+            assert_eq!(
+                (mutation.1.as_str(), mutation.2),
+                (start, Some(json!({"model":model})))
+            );
+            reply(mutation.0, "application/json", "{}");
+            let mut stream = watcher.0;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .unwrap();
+            for (target, done) in [("other-live", 97), (model, 39)] {
+                write!(
+                    stream,
+                    "data: {}\n\n",
+                    json!({
+                        "event":"download_progress", "model":target,
+                        "data":{"progress":{"file":{"done":done,"total":100}}}
+                    })
+                )
+                .unwrap();
+            }
+            let mut published = false;
+            loop {
+                let (socket, route, body) = next(&listener);
+                if complete && !published && ready.try_recv().is_ok() {
+                    write!(
+                        stream,
+                        "data: {}\n\n",
+                        json!({"event":"download_finished","model":model})
+                    )
+                    .unwrap();
+                    published = true;
+                }
+                match route.as_str() {
+                    path if path == get => {
+                        assert!(body.is_none());
+                        catalog(
+                            socket,
+                            Some((model, if published { "unloaded" } else { "downloading" })),
+                        );
+                    }
+                    path if path == reload && complete => {
+                        assert!(published && body.is_none());
+                        catalog(socket, Some((model, "unloaded")));
+                        break;
+                    }
+                    path if path == stop && !complete => {
+                        assert_eq!(body, Some(json!({"model":model})));
+                        write!(
+                            stream,
+                            "data: {}\n\n",
+                            json!({"event":"download_failed","model":model,"data":{"stopped":true}})
+                        )
+                        .unwrap();
+                        reply(socket, "application/json", "{}");
+                        for status in ["downloading", "incomplete"] {
+                            let (socket, route, body) = next(&listener);
+                            assert_eq!((route.as_str(), body), (get, None));
+                            catalog(socket, Some((model, status)));
+                        }
+                        break;
+                    }
+                    _ => panic!("Unexpected download request {route}"),
+                }
+            }
+        }
+    });
+
+    let mut command = llama_router_terminal_command(root.path(), address);
+    command
+        .args(["--model-timeout-secs", "30"])
+        .env("HF_TOKEN", "fixture-hub-read-token")
+        .env("PI_RS_TEST_LLAMA_HUB_URL", format!("http://{address}/hub"));
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/llama\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF by repository")
+    });
+
+    master.write_all(b"Download GGUF by repository\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master
+        .write_all(b"https://example.invalid/org/repo\r")
+        .unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Enter owner/repo or owner/repo:quant")
+    });
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master.write_all(b"org/declined:Q4_K_M\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/declined:Q4_K_M")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("llama.cpp router status")
+    });
+
+    // The catalog picker restores the previous filter after a declined confirmation.
+    let mut search = vec![0x7f; "Download GGUF by repository".len()];
+    search.extend_from_slice(b"Search Hugging Face\r");
+    master.write_all(&search).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Search public Hugging Face")
+    });
+    master.write_all(b"public model\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repositories")
+            && frame.contains("org/public-model")
+            && !frame.contains("org/private-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository") && frame.contains("org/public-model")
+    });
+    master.write_all(b":Q4_K_M\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/public-model:Q4_K_M")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+    finish.send(()).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Downloaded org/public-model:Q4_K_M") && frame.contains("other-live")
+    });
+
+    master.write_all(b"Download GGUF by repository\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Hugging Face GGUF repository")
+    });
+    master.write_all(b"org/stop-model\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Download GGUF? · org/stop-model")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+    master.write_all(b"\x1b[27u").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Stop download? · org/stop-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Downloading org/stop-model")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Stop download? · org/stop-model")
+    });
+    master.write_all(b"\x1b[B\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        frame.contains("Paused download of org/stop-model")
+            && frame.contains("incomplete")
+            && frame.contains("other-live")
+    });
+    server.join().unwrap();
 }
 
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
@@ -1919,6 +3677,78 @@ for line in sys.stdin:
             .iter()
             .any(|r| r["type"] == "abort" || r["type"] == "clear_queue")
     );
+}
+
+fn durable_early_interrupt_restores_legacy_companion_input() {
+    use std::os::unix::fs::PermissionsExt;
+    for tagged in ["yes", "no"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode":"regular","quietStartup":true,"theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r#"#!/usr/bin/env python3
+import json, os, sys, time
+expected = 'held input\n\ndraft'
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+def reply(command, data=None):
+    emit(type='response', command=command, success=True, data=data)
+for command in ('get_state', 'get_messages'):
+    assert json.loads(sys.stdin.readline())['type'] == command
+# A resumed turn may start before the companion answers get_state.
+emit(type='agent_start')
+now = int(time.time() * 1000)
+emit(type='durable_model_retry', window={'from':now, 'at':now+60000, 'attempt':1, 'maxAttempts':3})
+requests = []
+for line in sys.stdin:
+    req = json.loads(line)
+    requests.append(req)
+    if req['type'] == 'abort':
+        break
+reply('get_state', {'isStreaming':True})
+reply('get_messages', {'messages':[]})
+image = {'type':'image', 'mimeType':'image/png', 'data':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}
+if requests == [{'type':'clear_queue','includeContent':True}, {'type':'abort'}]:
+    first = {'content':[{'type':'text','text':'held input'}, image]}
+    if os.environ['TEST_TAGGED_INPUTS']=='yes':
+        reply('clear_queue', {'inputs':[dict(first, inputMode='steer')]})
+    else:
+        expected = 'held input\n\nlater\n\ndraft'
+        later = {'content':[{'type':'text','text':'later'}]}
+        reply('clear_queue', {'inputs':[later, first], 'steering':['held input'], 'followUp':['later']})
+emit(type='agent_end')
+reply('abort')
+prompt = json.loads(sys.stdin.readline())
+if prompt['type'] == 'prompt' and prompt['message'] == expected and prompt['images'] == [image]:
+    reply('get_state', {'sessionId':'restored-image', 'isStreaming':False})
+sys.stdin.read()
+"#).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("TEST_TAGGED_INPUTS", tagged)
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("再試行待ち"));
+        master.write_all(b"draft").unwrap();
+        output_until(&mut master, |text| text.contains("draft"));
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| text.contains("held input"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| text.contains("restored-image"));
+    }
 }
 
 fn durable_empty_snapshot_keeps_overtaking_events() {
@@ -3463,6 +5293,250 @@ fn terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both
     }
 }
 
+fn markdown_show_link_urls_redraws_saved_messages_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let home = workspace.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let settings_path = home.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"terminal":{"hyperlinks":true},"markdown":{"codeBlockIndent":""}}"#,
+        )
+        .unwrap();
+
+        let local = workspace.join("source.md");
+        std::fs::write(&local, "").unwrap();
+        let local_url = reqwest::Url::from_file_path(&local).unwrap();
+        let file_link = format!("\x1b]8;;{local_url}\x1b\\");
+        let session_path = workspace.join("session.jsonl");
+        pi_rs::Session::open(&session_path)
+            .unwrap()
+            .append_user_with_images(
+                "[Local](source.md:23:5) [Missing](missing.md)".into(),
+                vec![],
+                None,
+            )
+            .unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(&workspace)
+                .env("PI_RS_HOME", &home)
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                ])
+                .arg(&session_path),
+        );
+        let shows_target = |text: &str| text.contains(" (source.md:23:5)");
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains(" (missing.md)");
+            if ready {
+                assert!(text.contains(&file_link), "{mode}: {text}");
+                assert!(!shows_target(text), "{mode}: {text}");
+                assert!(!text.contains("\x1b]8;;missing.md"), "{mode}: {text}");
+            }
+            ready
+        });
+
+        master.write_all(b"/settings\r").unwrap();
+        output_until(&mut master, |text| text.contains("Settings"));
+        master.write_all(b"Show link URLs").unwrap();
+        output_until(&mut master, |text| {
+            settings_row_shows(text, "Show link URLs", "false")
+        });
+        master.write_all(b"\r").unwrap();
+        let redrawn = std::cell::Cell::new(false);
+        output_until(&mut master, |text| {
+            redrawn.set(redrawn.get() || (shows_target(text) && text.contains(&file_link)));
+            settings_row_shows(text, "Show link URLs", "true")
+        });
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(saved["markdown"]["showLinkUrls"], true);
+        assert_eq!(saved["markdown"]["codeBlockIndent"], "");
+        master.write_all(b"\x03").unwrap();
+        if !redrawn.get() {
+            output_until(&mut master, |text| {
+                shows_target(text) && text.contains(&file_link)
+            });
+        }
+    }
+}
+
+fn markdown_show_link_urls_respects_trusted_project_override() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let home = workspace.join("home");
+    let project = workspace.join(".pi");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let user_settings = home.join("settings.json");
+    let project_settings = project.join("settings.json");
+    let user_contents =
+        br#"{"radiusIntroShown":true,"terminal":{"hyperlinks":true},"markdown":{"showLinkUrls":true}}"#;
+    let project_contents = br#"{"markdown":{"showLinkUrls":false}}"#;
+    std::fs::write(&user_settings, user_contents).unwrap();
+    std::fs::write(&project_settings, project_contents).unwrap();
+
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--session",
+            ])
+            .arg(workspace.join("session.jsonl")),
+    );
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| text.contains("Settings"));
+    master.write_all(b"Show link URLs").unwrap();
+    output_until(&mut master, |text| {
+        settings_row_shows(text, "Show link URLs", "false (project)")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        strip_sgr(text).contains("Show link URLs is set by the project")
+    });
+    assert_eq!(
+        std::fs::read(user_settings).unwrap().as_slice(),
+        user_contents
+    );
+    assert_eq!(
+        std::fs::read(project_settings).unwrap().as_slice(),
+        project_contents
+    );
+}
+
+fn markdown_links_follow_restored_imported_session_workspaces() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let launch = root.join("launch");
+    let home = root.join("user-home");
+    let agent = root.join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        br#"{"terminal":{"hyperlinks":true}}"#,
+    )
+    .unwrap();
+    let absolute = root.join("absolute");
+    let absolute_with_parent = root.join("missing/../absolute");
+    let actual = root.join("actual");
+    std::fs::create_dir_all(actual.join("sub")).unwrap();
+    std::fs::create_dir(&launch).unwrap();
+    std::os::unix::fs::symlink("../actual/sub", launch.join("ref")).unwrap();
+    std::os::unix::fs::symlink("actual/sub", root.join("alias")).unwrap();
+    std::fs::write(actual.join("notes.md"), "wrong target").unwrap();
+    let cases = [
+        ("../alias", root.join("alias")),
+        ("~/project", home.join("project")),
+        ("~/missing/../project", home.join("project")),
+        ("~/literal", launch.join("~/literal")),
+        ("~literal", launch.join("~literal")),
+        (".", launch.clone()),
+        ("ref/..", actual),
+        ("relative", launch.join("relative")),
+        ("missing/../relative", launch.join("relative")),
+        (absolute.to_str().unwrap(), absolute.clone()),
+        (absolute_with_parent.to_str().unwrap(), absolute.clone()),
+    ];
+    std::fs::create_dir_all(home.join("literal")).unwrap();
+    for (index, (stored_cwd, expected_cwd)) in cases.into_iter().enumerate() {
+        std::fs::create_dir_all(&expected_cwd).unwrap();
+        let (file, href) = if stored_cwd == "../alias" {
+            (root.join("notes.md"), "../notes.md")
+        } else {
+            (expected_cwd.join("source.md"), "source.md:23")
+        };
+        std::fs::write(&file, "").unwrap();
+        let url = reqwest::Url::from_file_path(file).unwrap();
+        let osc_link = format!("\x1b]8;;{url}\x1b\\");
+        let header = json!({"type":"session","version":3,"cwd":stored_cwd});
+        let message = json!({
+            "type":"message", "id":"user", "parentId":null,
+            "message":{"role":"user","content":format!("[Restored source]({href})")},
+        });
+        let source = root.join(format!("upstream-{index}.jsonl"));
+        let directory = root.join(format!("sessions-{index}"));
+        std::fs::create_dir(&directory).unwrap();
+        let session = directory.join("imported.jsonl");
+        std::fs::write(&source, format!("{header}\n{message}\n")).unwrap();
+        super::sessions::import(&source, &session).unwrap();
+        assert_eq!(
+            pi_rs::Session::snapshot(&session)
+                .unwrap()
+                .working_directory(),
+            Some(stored_cwd)
+        );
+
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+            command
+                .current_dir(&launch)
+                .env("HOME", &home)
+                .env("PI_RS_HOME", &agent)
+                .env("TERM", "xterm-256color")
+                .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"]);
+            command
+        };
+        let inspected = |command: &mut Command| {
+            let output = command.arg("inspect").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{stored_cwd}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(stored_cwd));
+        };
+        if stored_cwd == "~/project" || stored_cwd.contains("missing/..") {
+            inspected(command().arg("--session").arg(&session));
+        }
+        if stored_cwd == "~/project" {
+            inspected(
+                command()
+                    .current_dir(&expected_cwd)
+                    .arg("--session-dir")
+                    .arg(&directory)
+                    .arg("--continue"),
+            );
+        }
+        let (mut master, _process) = spawn_capability_test_terminal(
+            command()
+                .args(["--tui-mode", "regular", "--session"])
+                .arg(&session),
+        );
+        output_until(&mut master, |text| {
+            let ready = text.contains("Enter to send") && text.contains("Restored source");
+            if ready {
+                assert!(text.contains(&osc_link), "{stored_cwd}: {text}");
+                assert!(
+                    !text.contains(&format!(" ({href})")),
+                    "{stored_cwd}: {text}"
+                );
+            }
+            ready
+        });
+    }
+}
+
 fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
@@ -3948,6 +6022,87 @@ fn completed_frame(text: &str, check: impl Fn(&str) -> bool) -> bool {
         .skip(1)
         .filter_map(|frame| frame.split_once("\x1b[?2026l"))
         .any(|(frame, _)| check(frame))
+}
+
+#[track_caller]
+fn wait_for_synchronized_frame(
+    master: &mut File,
+    output: &mut Vec<u8>,
+    expected: &str,
+    mut check: impl FnMut(&str) -> bool,
+) {
+    // A previous read may already have received this frame.
+    if consume_synchronized_frames(output, &mut check) {
+        return;
+    }
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(10),
+        expected,
+        output,
+        |output| consume_synchronized_frames(output, &mut check),
+        String::new,
+    );
+}
+
+fn consume_synchronized_frames(output: &mut Vec<u8>, mut check: impl FnMut(&str) -> bool) -> bool {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut consumed = 0;
+    let mut matched = false;
+    while let Some(begin) = output[consumed..]
+        .windows(BEGIN.len())
+        .position(|bytes| bytes == BEGIN)
+    {
+        let start = consumed + begin + BEGIN.len();
+        let Some(end) = output[start..]
+            .windows(END.len())
+            .position(|bytes| bytes == END)
+        else {
+            break;
+        };
+        let end = start + end;
+        consumed = end + END.len();
+        if check(&String::from_utf8_lossy(&output[start..end])) {
+            matched = true;
+            break;
+        }
+    }
+    output.drain(..consumed);
+    matched
+}
+
+fn synchronized_terminal_frames_preserve_unread_bytes() {
+    let wire = concat!(
+        "noise\x1b[?2026hwaiting\x1b[?2026l",
+        "\x1b[?2026h前\x1b[?2026l",
+        "\x1b[?2026hbefore settings\x1b[?2026l",
+        "\x1b[?2026h後\x1b[?2026l\x1b[?20",
+    )
+    .as_bytes();
+    for split in 0..=wire.len() {
+        let mut output = wire[..split].to_vec();
+        let mut seen = Vec::new();
+        let mut first = |frame: &str| {
+            seen.push(frame.to_owned());
+            frame == "前"
+        };
+        let already_read = consume_synchronized_frames(&mut output, &mut first);
+        output.extend_from_slice(&wire[split..]);
+        if !already_read {
+            assert!(consume_synchronized_frames(&mut output, first));
+        }
+        assert!(consume_synchronized_frames(&mut output, |frame| {
+            seen.push(frame.to_owned());
+            frame == "後"
+        }));
+        assert_eq!(
+            seen,
+            ["waiting", "前", "before settings", "後"],
+            "split at {split}"
+        );
+        assert_eq!(output, b"\x1b[?20", "split at {split}");
+    }
 }
 
 #[track_caller]
@@ -4946,6 +7101,56 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
     });
     master.write_all(b"\x1b").unwrap();
     output_until(&mut master, |text| text.contains("Enter to send"));
+}
+
+fn worker_start_custom_entries_preserve_terminal_ui_and_release_the_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let session = root.path().join("startup.jsonl");
+    let mut initial = pi_rs::Session::open(&session).unwrap();
+    initial.set_working_directory(root.path()).unwrap();
+    drop(initial);
+    let script = ui_extension_fixture_script(
+        r#"
+if event['type'] == 'session_start':
+    def call(**request):
+        print(json.dumps(request), flush=True)
+        return json.loads(sys.stdin.readline())['Ok']
+    assert call(type='append_entry',entry={'customType':'fixture','data':'saved'}) is None
+    rows = call(type='list_custom_entries',custom_type='fixture')
+    assert [row['entry']['data'] for row in rows] == ['saved']
+    notify('Entry saved before prompt')
+    import time
+    from pathlib import Path
+    deadline = time.monotonic() + 8
+    while not Path('release-hook').exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    notify('Startup entry released')
+"#,
+        "",
+    );
+    let (mut terminal, _process) = start_ui_extension_script(
+        root.path(),
+        &["--session", session.to_str().unwrap()],
+        &script,
+    );
+    output_until(&mut terminal, |text| {
+        text.contains("Entry saved before prompt")
+    });
+    let journal = pi_rs::Session::open_existing(&session).unwrap();
+    assert_eq!(
+        journal
+            .branch()
+            .iter()
+            .filter(|r| matches!(&r.event, pi_rs::Event::CustomEntry { entry } if entry.custom_type == "fixture"))
+            .count(),
+        1
+    );
+    drop(journal);
+    std::fs::write(root.path().join("release-hook"), "").unwrap();
+    output_until(&mut terminal, |text| {
+        text.contains("Startup entry released")
+    });
 }
 
 fn startup_extension_lists_and_reads_named_theme_palettes() {
@@ -11768,33 +13973,11 @@ fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
     }
 }
 
-fn terminal_runner_exit_order_without_watcher() {
-    if cfg!(libtest_fail_fast) {
-        // Both children have exited when the runner resumes. An unwinding
-        // panic records a timestamp, while abort and process::exit do not.
-        check_terminal_runner_order(
-            None,
-            &std::env::current_exe().unwrap(),
-            &[(true, false, true, true), (true, true, true, true)],
-            true,
-        );
-    }
-}
-
 fn check_terminal_runner_order(
-    native: Option<&str>,
+    native: &str,
     exe: &std::path::Path,
     scenarios: &[(bool, bool, bool, bool)],
-    force_fallback: bool,
 ) {
-    let wait_for = |condition: &dyn Fn() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !condition() {
-            assert!(std::time::Instant::now() < deadline, "fixture timed out");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    };
-
     for &(fail, reverse, failure_first, exit_success) in scenarios {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new(exe);
@@ -11804,41 +13987,18 @@ fn check_terminal_runner_order(
                 "PI_RS_RUNNER_SCENARIO",
                 if reverse { "order-reversed" } else { "order" },
             )
+            .env("PI_RS_TEST_ORDER_POLL_PAUSE", "before")
             .env("RUSTC_BOOTSTRAP", "0")
             .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"]);
-        if force_fallback {
-            command.env("PI_RS_TEST_DISABLE_EXIT_WATCH", "1");
-        }
         if fail {
             command.env("PI_RS_ORDER_FAIL", "1");
-        }
-        if failure_first {
-            command.env("PI_RS_FAILURE_FIRST", "1");
         }
         if exit_success {
             command.env("PI_RS_EXIT_SUCCESS", "1");
         }
         command.stdout(std::process::Stdio::piped());
         let child = command.spawn().unwrap();
-        wait_for(&|| {
-            root.path().join("success_started").exists()
-                && root.path().join("failure_started").exists()
-        });
-        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) }, 0);
-        let runner_pid = child.id().to_string();
-        wait_for(&|| process_has_state(&runner_pid, 'T'));
-        std::fs::write(root.path().join("release"), b"").unwrap();
-        wait_for(&|| {
-            ["success_started", "failure_started"]
-                .into_iter()
-                .all(|name| {
-                    let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
-                    process_has_state(&pid, 'Z')
-                })
-        });
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGCONT);
-        }
+        release_cases_while_poll_paused(root.path(), failure_first);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.success(), !fail);
         assert_eq!(root.path().join("queued").exists(), !fail);
@@ -11849,9 +14009,6 @@ fn check_terminal_runner_order(
         }
         .into_iter()
         .all(|file| root.path().join(file).exists());
-        if force_fallback {
-            assert!(!watched_both);
-        }
         if fail && exit_success {
             let failure_reported_first = if watched_both {
                 failure_first
@@ -11863,12 +14020,14 @@ fn check_terminal_runner_order(
             } else {
                 "1 passed; 1 failed"
             };
-            assert!(String::from_utf8_lossy(&output.stdout).contains(summary));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(summary),
+                "expected {summary}: {output:#?}"
+            );
         } else if fail {
             let root_native = tempfile::tempdir().unwrap();
             std::fs::write(root_native.path().join("release"), b"").unwrap();
-            let mut command =
-                Command::new(native.expect("native libtest for timestamp comparison"));
+            let mut command = Command::new(native);
             command
                 .env("PI_RS_LIBTEST_FIXTURE_DIR", root_native.path())
                 .env("PI_RS_ORDER_FAIL", "1")
@@ -11903,8 +14062,145 @@ fn check_terminal_runner_order(
             } else {
                 summary
             };
-            assert!(String::from_utf8_lossy(&output.stdout).contains(runner_summary));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(runner_summary),
+                "expected {runner_summary}: {output:#?}"
+            );
         }
+    }
+}
+
+fn release_cases_while_poll_paused(root: &std::path::Path, failure_first: bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let paused = root.join("poll_paused");
+    while !paused.exists() {
+        assert!(Instant::now() < deadline, "runner did not pause polling");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut cases = [
+        ("success_started", "release_success"),
+        ("failure_started", "release_failure"),
+    ];
+    if failure_first {
+        cases.reverse();
+    }
+    for (started, release) in cases {
+        let pid = wait_for_case_pid(&root.join(started)).to_string();
+        std::fs::write(root.join(release), b"").unwrap();
+        while !process_has_state(&pid, 'Z') {
+            assert!(
+                Instant::now() < deadline,
+                "{started}: case {pid} did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    std::fs::write(root.join("allow_poll"), b"").unwrap();
+}
+
+fn run_terminal_runner_poll_order(
+    scenario: &str,
+    pause: &str,
+    disable_exit_watch: bool,
+) -> (tempfile::TempDir, std::process::Output) {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env(super::native_libtest::FIXTURE_DIR, root.path())
+        .env("PI_RS_RUNNER_SCENARIO", scenario)
+        .env("PI_RS_TEST_ORDER_POLL_PAUSE", pause)
+        .env("PI_RS_ORDER_FAIL", "1")
+        .env("PI_RS_EXIT_SUCCESS", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .args([
+            "-Z",
+            "unstable-options",
+            "--fail-fast",
+            "--test-threads=2",
+            "--format=json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if disable_exit_watch {
+        command.env("PI_RS_TEST_DISABLE_EXIT_WATCH", "1");
+    }
+    let child = command.spawn().unwrap();
+    release_cases_while_poll_paused(root.path(), true);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "{scenario}, pause {pause}, watcher disabled: {disable_exit_watch}\n{output:#?}"
+    );
+    if disable_exit_watch {
+        assert!(
+            root.path().read_dir().unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("watched-")
+            }),
+            "{scenario} unexpectedly registered an exit watcher"
+        );
+    }
+    (root, output)
+}
+
+fn assert_terminal_runner_poll_order(
+    root: &std::path::Path,
+    output: &std::process::Output,
+    scenario: &str,
+    success_reported: bool,
+) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let (success, failure) = if scenario == "order" {
+        ("a_success", "b_failure")
+    } else {
+        ("b_success", "a_failure")
+    };
+    let completions: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "test" && event["event"] != "started")
+        .map(|event| {
+            (
+                event["name"].as_str().unwrap(),
+                event["event"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = Vec::new();
+    if success_reported {
+        expected.push((success, "ok"));
+    }
+    expected.push((failure, "failed"));
+    assert_eq!(completions, expected, "{scenario}\n{stdout}");
+    let suite = events.last().expect("suite summary");
+    assert_eq!(suite["type"], "suite", "{stdout}");
+    assert_eq!(suite["event"], "failed", "{stdout}");
+    assert_eq!(suite["passed"], u64::from(success_reported), "{stdout}");
+    assert_eq!(suite["failed"], 1, "{stdout}");
+    assert!(
+        !events.iter().any(|event| event["name"] == "c_queued"),
+        "{stdout}"
+    );
+    assert!(!root.join("queued").exists(), "{stdout}");
+}
+
+fn terminal_runner_exit_order_without_watcher() {
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    for scenario in ["order", "order-reversed"] {
+        let (root, output) = run_terminal_runner_poll_order(scenario, "before", true);
+        // Both exits are visible in the same sweep. The untimed success
+        // precedes an unwinding failure. If both are untimed, failure wins.
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, cfg!(panic = "unwind"));
     }
 }
 
@@ -11912,45 +14208,25 @@ fn terminal_runner_rechecks_exits_observed_during_poll() {
     if !cfg!(libtest_fail_fast) {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .env(super::native_libtest::FIXTURE_DIR, root.path())
-        .env("PI_RS_RUNNER_SCENARIO", "order-reversed")
-        .env("PI_RS_TEST_PAUSE_AFTER_POLL", "1")
-        .env("PI_RS_ORDER_FAIL", "1")
-        .env("PI_RS_FAILURE_FIRST", "1")
-        .env("PI_RS_EXIT_SUCCESS", "1")
-        .env("RUSTC_BOOTSTRAP", "0")
-        .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let failure = wait_for_case_pid(&root.path().join("failure_started")).to_string();
-    let success = wait_for_case_pid(&root.path().join("success_started")).to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !root.path().join("first_polled").exists() {
-        assert!(Instant::now() < deadline, "first case was not polled");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("release"), b"").unwrap();
-    while !process_has_state(&failure, 'Z') {
-        assert!(Instant::now() < deadline, "failing case did not exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("release_success"), b"").unwrap();
-    while !process_has_state(&success, 'Z') {
-        assert!(Instant::now() < deadline, "successful case did not exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("allow_poll"), b"").unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(101));
+    let scenario = "order-reversed";
+    let (root, output) = run_terminal_runner_poll_order(scenario, "after-first", false);
     if ["watched-a_failure", "watched-b_success"]
         .into_iter()
         .all(|file| root.path().join(file).exists())
     {
-        assert!(!root.path().join("queued").exists());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("0 passed; 1 failed"));
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, false);
+    }
+}
+
+fn terminal_runner_rechecks_unwatched_exits_during_poll() {
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    for scenario in ["order", "order-reversed"] {
+        let (root, output) = run_terminal_runner_poll_order(scenario, "after-first", true);
+        // The first case was polled while alive. Both cases have exited by
+        // the time the runner can report a result or release another slot.
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, cfg!(panic = "unwind"));
     }
 }
 
@@ -11978,7 +14254,7 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     check_terminal_runner_order(
-        Some(native),
+        native,
         exe,
         &[
             (true, false, false, false),
@@ -11992,7 +14268,6 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
             (true, false, false, true),
             (true, true, false, true),
         ],
-        false,
     );
 
     for fail_fast in [false, true] {
@@ -12098,8 +14373,10 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_runner_preserves_group_and_ignored_signals,
         terminal_runner_reaps_cases_on_broken_pipe,
         terminal_runner_rechecks_exits_observed_during_poll,
+        terminal_runner_rechecks_unwatched_exits_during_poll,
         terminal_runner_preserves_interrupt_during_fail_fast,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
+        synchronized_terminal_frames_preserve_unread_bytes,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
         fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
@@ -12114,10 +14391,29 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
+        durable_early_interrupt_restores_legacy_companion_input,
         durable_empty_snapshot_keeps_overtaking_events,
         durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
+        package_config_picker_saves_only_the_selected_scope,
+        package_config_picker_saves_only_with_a_visible_selection,
+        package_config_picker_edits_the_winning_package_for_a_shared_path,
+        package_config_picker_inherits_global_winner_for_a_shared_path,
+        package_config_picker_inherits_direct_extension_in_declaration_order,
+        package_config_picker_clears_override_without_reactivating_duplicate_source,
+        package_config_picker_resolves_symlinked_resources_by_real_path,
+        package_config_picker_uses_startup_order_for_same_named_themes,
+        package_config_picker_toggles_all_aliases_of_the_selected_theme,
+        package_config_picker_keeps_disabled_auto_theme_from_loading_through_aliases,
+        package_config_picker_shows_winning_project_pattern,
+        package_config_picker_inherits_a_project_empty_allowlist,
+        package_config_picker_identifies_same_names_on_short_terminals,
+        package_config_picker_identifies_selection_without_group_headings,
+        llama_status_picker_reads_configured_router_and_cancels_in_flight,
+        llama_model_changes_require_confirmation_and_wait_for_the_selected_model,
+        #[cfg(debug_assertions)]
+        llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
         google_ai_ultra_login_validates_loopback_and_masks_manual_redirect,
@@ -12135,6 +14431,9 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         model_command_preserves_qualified_literal_and_unlisted_routes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
+        markdown_show_link_urls_redraws_saved_messages_in_both_modes,
+        markdown_show_link_urls_respects_trusted_project_override,
+        markdown_links_follow_restored_imported_session_workspaces,
         terminal_reports_persistent_resume_command_and_keeps_token_out_of_children,
         terminal_resume_prompts_again_for_a_shared_workspace,
         terminal_resume_prompts_again_for_shared_project_configuration,
@@ -12153,6 +14452,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         editor_component_edits_then_restores_native_keys_in_both_modes,
         delayed_color_reply_does_not_type_tail_or_open_editor,
         debug_command_and_global_shortcut_write_session_snapshots,
+        worker_start_custom_entries_preserve_terminal_ui_and_release_the_journal,
         startup_extension_lists_and_reads_named_theme_palettes,
         terminal_probe_reply_is_sent_after_raw_mode,
         native_autocomplete_renders_and_applies_in_both_terminal_modes,

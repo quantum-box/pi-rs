@@ -2141,11 +2141,7 @@ async fn parked_summary_kill_child() {
     scheduler
         .submit(conversation, None, "queued".into())
         .unwrap();
-    std::fs::write(
-        dir.join("ready"),
-        format!("{conversation} {operation} {child}"),
-    )
-    .unwrap();
+    publish_kill_ids(&dir, format!("{conversation} {operation} {child}"));
     std::future::pending::<()>().await;
 }
 #[tokio::test]
@@ -2165,7 +2161,7 @@ async fn killed_parked_summary_recovers_without_reinvoking_hook() {
     let ready = dir.path().join("ready");
     let found = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            if let Ok(value) = std::fs::read_to_string(&ready) {
+            if let Some(value) = kill_ids::<3>(&ready) {
                 break value;
             }
             if let Some(status) = child.try_wait().unwrap() {
@@ -2182,10 +2178,6 @@ async fn killed_parked_summary_recovers_without_reinvoking_hook() {
     let ids = found.unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    let ids: Vec<uuid::Uuid> = ids
-        .split_whitespace()
-        .map(|s| uuid::Uuid::parse_str(s).unwrap())
-        .collect();
     let calls = Arc::new(AtomicUsize::new(0));
     let event = GenerationEvent::OnYield;
     let (extensions, tasks) = parked_registries(event, calls.clone(), parked_handler(event));
@@ -2844,37 +2836,50 @@ async fn aftertools_summary_kill_child() {
     scheduler
         .submit(conversation, None, "queued".into())
         .unwrap();
-    std::fs::write(
-        dir.join("ready.tmp"),
-        format!("{conversation} {operation} {child}"),
-    )
-    .unwrap();
-    std::fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
+    publish_kill_ids(&dir, format!("{conversation} {operation} {child}"));
     std::future::pending::<()>().await;
 }
 
-fn aftertools_kill_ids(path: &std::path::Path) -> Option<[uuid::Uuid; 3]> {
+fn publish_kill_ids(dir: &std::path::Path, contents: String) {
+    // The parent kills the child once the marker is visible. Publish only
+    // after the last byte of the last UUID has been written.
+    std::fs::write(dir.join("ready.tmp"), contents).unwrap();
+    std::fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
+}
+
+fn kill_ids<const N: usize>(path: &std::path::Path) -> Option<[uuid::Uuid; N]> {
     let value = std::fs::read_to_string(path).ok()?;
     let mut ids = value.split_whitespace().map(uuid::Uuid::parse_str);
-    let result = [ids.next()?.ok()?, ids.next()?.ok()?, ids.next()?.ok()?];
+    let mut result = [uuid::Uuid::nil(); N];
+    for id in &mut result {
+        *id = ids.next()?.ok()?;
+    }
     ids.next().is_none().then_some(result)
 }
 
 #[test]
-fn aftertools_kill_ready_requires_all_three_ids() {
+fn kill_ready_requires_exactly_the_expected_ids() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ready");
-    let ids = [
+    let [a, b, c] = [
         uuid::Uuid::new_v4(),
         uuid::Uuid::new_v4(),
         uuid::Uuid::new_v4(),
     ];
-    std::fs::write(&path, "").unwrap();
-    assert!(aftertools_kill_ids(&path).is_none());
-    std::fs::write(&path, format!("{} {}", ids[0], ids[1])).unwrap();
-    assert!(aftertools_kill_ids(&path).is_none());
-    std::fs::write(&path, format!("{} {} {}", ids[0], ids[1], ids[2])).unwrap();
-    assert_eq!(aftertools_kill_ids(&path), Some(ids));
+    assert!(kill_ids::<2>(&path).is_none());
+    for partial in [String::new(), a.to_string(), format!("{a} invalid")] {
+        std::fs::write(&path, partial).unwrap();
+        assert!(kill_ids::<2>(&path).is_none());
+        assert!(kill_ids::<3>(&path).is_none());
+    }
+    std::fs::remove_file(&path).unwrap();
+    publish_kill_ids(dir.path(), format!("{a} {b}"));
+    assert_eq!(kill_ids::<2>(&path), Some([a, b]));
+    assert!(kill_ids::<3>(&path).is_none());
+    std::fs::remove_file(&path).unwrap();
+    publish_kill_ids(dir.path(), format!("{a} {b} {c}"));
+    assert!(kill_ids::<2>(&path).is_none());
+    assert_eq!(kill_ids::<3>(&path), Some([a, b, c]));
 }
 
 #[tokio::test]
@@ -2894,7 +2899,7 @@ async fn killed_aftertools_summary_recovers_without_repeating_tool_or_hook() {
     let ready = dir.path().join("ready");
     let found = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            if let Some(value) = aftertools_kill_ids(&ready) {
+            if let Some(value) = kill_ids::<3>(&ready) {
                 break value;
             }
             if let Some(status) = child.try_wait().unwrap() {
@@ -3414,7 +3419,7 @@ async fn direct_aftertools_kill_child() {
         .submit(conversation, None, "queued".into())
         .unwrap();
     admit_direct_summary(&mut scheduler, &model, operation).await;
-    std::fs::write(dir.join("ready"), format!("{conversation} {operation}")).unwrap();
+    publish_kill_ids(&dir, format!("{conversation} {operation}"));
     std::future::pending::<()>().await;
 }
 #[tokio::test]
@@ -3433,7 +3438,7 @@ async fn killed_direct_aftertools_hook_replays_memo_without_repeating_tool() {
     let ready = dir.path().join("ready");
     let found = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            if let Ok(value) = std::fs::read_to_string(&ready) {
+            if let Some(value) = kill_ids::<2>(&ready) {
                 break value;
             }
             if let Some(status) = child.try_wait().unwrap() {
@@ -3450,10 +3455,6 @@ async fn killed_direct_aftertools_hook_replays_memo_without_repeating_tool() {
     let ids = found.unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    let ids: Vec<uuid::Uuid> = ids
-        .split_whitespace()
-        .map(|s| uuid::Uuid::parse_str(s).unwrap())
-        .collect();
     let calls = Arc::new(AtomicUsize::new(0));
     let hook = direct_aftertools_gate(false);
     hook.release.add_permits(1);
