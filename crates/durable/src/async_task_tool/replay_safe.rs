@@ -1518,7 +1518,7 @@ impl DurableTaskHost for Host<'_, '_> {
         let ids: Vec<_> = calls.iter().map(AsyncTaskCall::task_id).collect();
         self.docs
             .lock()
-            .map_err(|error| error.to_string())?
+            .await?
             .settled_children_in_commit_order(&ids)
     }
 
