@@ -896,7 +896,7 @@ impl WorkbenchModel {
         if let Some(catalog) = &self.mcp_catalog {
             catalog.project_model_results(&mut request);
         } else {
-            super::mcp_model_content::project_tool_results(&mut request, []);
+            super::mcp_model_content::project_tool_results(&mut request, [], &Default::default());
         }
         if self.block_images {
             remove_images(&mut request.messages, BLOCKED_IMAGE, BLOCKED_IMAGE);
