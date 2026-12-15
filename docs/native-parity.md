@@ -4504,7 +4504,9 @@ whose withdrawal the companion confirms for the current connection. With
 deferred inputs enabled, queue editing requires a companion that advertises
 protection for activated deferred inputs. After a reconnect, companions that
 preview deferred inputs show those pending inputs as read-only. The current
-companion preserves activated deferred inputs when clearing the queue.
+companion preserves activated deferred inputs when clearing the queue. The
+TUI and companion reject a mixed withdrawal if its combined draft would exceed
+the 4 MiB RPC request limit, preserving the queue and editor draft.
 `/recover-deferred` is a TUI command when launched with
 `--resume-deferred-compaction-inputs`.
 When both sides support withdrawal recovery, the opted-in TUI requests that the

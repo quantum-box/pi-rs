@@ -30098,6 +30098,26 @@ impl Scheduler {
         submissions: &HashSet<Uuid>,
         withdrawal_id: Option<Uuid>,
     ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        self.clear_input_queue_with_pending_compaction_recovery_checked(
+            authority,
+            operation,
+            submissions,
+            withdrawal_id,
+            |_| Ok(()),
+        )
+    }
+
+    /// Validate the ordinary inputs from the same snapshot used for withdrawal.
+    /// Run the check again if a concurrent commit changes that snapshot.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_pending_compaction_recovery_checked(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+        withdrawal_id: Option<Uuid>,
+        check_ordinary: impl Fn(&[WithdrawnInput]) -> Result<(), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
         if withdrawal_id.is_some_and(|id| id.is_nil()) {
             return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
         }
@@ -30105,6 +30125,7 @@ impl Scheduler {
             authority.conversation,
             false,
             |harness, state, ordinary| {
+                check_ordinary(ordinary)?;
                 harness.prepare_deferred_compaction_withdrawal(
                     state,
                     authority,
