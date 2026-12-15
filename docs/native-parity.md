@@ -8508,19 +8508,13 @@ absolute path, including a root-level file such as `/report.txt` or
 delegation and stays in the editor after confirmation. In a command-name
 lookup, catalog entries for known commands are passed to callbacks without
 the leading slash and keep supported arguments. Enter also runs known
-slash-led commands returned by a callback in this context. A literal value
-returned from a forced lookup stays in the editor after confirmation, even
-when the callback saves it and makes another lookup. A later normal
-lookup can supply an executable command with the same value, including
-when the callback restores the command's leading slash. The terminal
-tracks each returned row using its value, label, and description. When
-a callback carries state into another delegated lookup, it can relabel
-either the file or the command. The protocol has no stable row identity.
-Enter keeps all rows with the saved absolute path editable, regardless of
-their label or order. Return the bare command name to make that row
-executable. Asking for `Next` discards the earlier delegation state, so
-a fresh command lookup can restore its slash and run normally. Tab inserts
-the selected completion, and Escape keeps the original draft.
+slash-led commands returned by a callback in this context. While a path
+from a forced lookup remains in the menu, Enter keeps every row with the
+same slash-prefixed value editable, regardless of lookup order, row order,
+or label. Return the bare command name to make that row executable.
+`Next` discards the origins from that callback's earlier lookups. A fresh
+command lookup can restore its slash and run normally. Tab inserts the
+selected completion, and Escape keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a
@@ -8561,7 +8555,9 @@ native file behavior by delegating for the same text and cursor and keeping
 the native value and token prefix. The editor tracks the candidates actually
 returned by that fallback, including files that appear during the request
 and candidates kept across repeated delegation. Only calls on the original
-draft and caret can contribute built-in file candidates.
+draft and caret can contribute built-in file candidates. When a callback
+returns `Next`, the next provider and its nested lookups can supply new
+native origins for the returned rows.
 For a tracked built-in file selection, the editor uses the native edit range
 when the reply produces the same text and keeps the caret from the reply.
 This works when `AfterDelegate` returns the edit or returns `null` to pass it
