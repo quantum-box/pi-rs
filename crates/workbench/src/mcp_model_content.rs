@@ -185,8 +185,11 @@ pub(super) fn project_tool_results<'a>(
                 let recorded_read = recorded_resource_read(response)
                     && match is_structured {
                         None => is_legacy_resource_read(name),
-                        Some(true) => serde_json::from_str::<Value>(&call.arguments)
-                            .is_ok_and(|args| args["uri"].is_string()),
+                        Some(true) => {
+                            historical_read_name(name)
+                                && serde_json::from_str::<Value>(&call.arguments)
+                                    .is_ok_and(|args| args["uri"].is_string())
+                        }
                         Some(false) => false,
                     };
                 let Some(mut owner) =
@@ -227,11 +230,26 @@ pub(super) fn project_tool_results<'a>(
     }
 }
 
+fn historical_read_name(name: &str) -> bool {
+    // A long synthetic reader can lose even the member separator during
+    // shortening. A plain mcp__ prefix is not sufficient evidence.
+    is_legacy_resource_read(name)
+        || (name.len() == 64
+            && name.rsplit_once('_').is_some_and(|(_, hash)| {
+                hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+            }))
+}
+
 fn recorded_resource_read(response: &Value) -> bool {
-    response["contents"].is_array()
-        && response.get("content").is_none()
-        && response.get("structuredContent").is_none()
-        && response.get("isError").is_none()
+    response.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|field| matches!(field.as_str(), "contents" | "_meta"))
+    }) && response["contents"].as_array().is_some_and(|items| {
+        items.iter().all(|item| {
+            item["uri"].is_string() && (item["text"].is_string() || item["blob"].is_string())
+        })
+    })
 }
 
 fn historical_tool_origin<'a>(
@@ -901,9 +919,15 @@ mod tests {
         *content = tool_content(json!({
             "contents":[{"text":"entry","id":42}], "nextCursor":"page2"
         }));
-        let original = request.messages.clone();
-        project_tool_results(&mut request, [], &McpToolNames::default());
-        assert_eq!(request.messages, original);
+        for arguments in ["{}", r#"{"uri":"mock://archive"}"#] {
+            let Message::Assistant { calls, .. } = &mut request.messages[0] else {
+                unreachable!();
+            };
+            calls[0].arguments = arguments.into();
+            let original = request.messages.clone();
+            project_tool_results(&mut request, [], &McpToolNames::default());
+            assert_eq!(request.messages, original);
+        }
     }
 
     #[test]
