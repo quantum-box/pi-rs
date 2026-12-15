@@ -13,10 +13,25 @@ use uuid::Uuid;
 
 pub(crate) const PREFIX: &[u8] = b"durable/task/";
 pub(crate) const CALLBACK_START_PREFIX: &[u8] = b"durable/task-callback-start/";
+const CHILD_COMPLETION_PREFIX: &[u8] = b"durable/child-completion/";
 const SIGNAL_PREFIX: &[u8] = b"durable/signal/";
 const SIGNAL_REVISION_PREFIX: &[u8] = b"durable/signal-revision/";
 const SUBMISSION_SETTLED_NAME: &str = "pi.submission-settled";
 const SUBMISSION_SETTLED_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+enum ChildCompletion {
+    ThisCommit,
+    // Existing terminal records can only preserve the commit of the version
+    // currently visible when they are first rewritten by this implementation.
+    Legacy(Option<u64>),
+}
+
+fn child_completion_key(id: Uuid) -> Vec<u8> {
+    let mut key = CHILD_COMPLETION_PREFIX.to_vec();
+    key.extend_from_slice(id.as_bytes());
+    key
+}
 
 fn is_submission_settled(token: &SignalToken) -> bool {
     token.name() == SUBMISSION_SETTLED_NAME && token.version() == SUBMISSION_SETTLED_VERSION
@@ -60,6 +75,10 @@ pub enum Error {
     SignalKeyConsumed,
     #[error("wait contains a missing, duplicate, or non-child task")]
     InvalidChild,
+    #[error("the parent attempt has stopped or changed")]
+    InactiveParentAttempt,
+    #[error("a settled child has no recorded commit sequence")]
+    MissingChildCompletionCommit,
     #[error("task is not waiting")]
     NotWaiting,
     #[error("signal target was not found")]
@@ -407,6 +426,62 @@ impl<'a> TaskStore<'a> {
             .transpose()
     }
 
+    /// Filter owned children to the ones that settled at one storage boundary.
+    /// Equal commit sequences retain the caller's call order.
+    pub(crate) fn settled_children_in_commit_order(
+        &self,
+        parent: &Task,
+        children: &[Uuid],
+    ) -> Result<Vec<Uuid>, Error> {
+        if children.len() > 256 {
+            return Err(Error::InvalidChild);
+        }
+        self.store.with_read_snapshot(|snapshot| {
+            let parent_key = key(parent.id());
+            let (entry, _) = snapshot
+                .get_with_commit(&parent_key)?
+                .ok_or(Error::InactiveParentAttempt)?;
+            let stored = decode(&parent_key, entry)?;
+            if stored.task != *parent
+                || parent.state() != &crate::task::TaskState::Running
+                || parent.attempt_id().is_none()
+                || parent.abort_requested()
+            {
+                return Err(Error::InactiveParentAttempt);
+            }
+
+            let mut seen = std::collections::HashSet::with_capacity(children.len());
+            let mut ended = Vec::new();
+            for &id in children {
+                if !seen.insert(id) {
+                    return Err(Error::InvalidChild);
+                }
+                let child_key = key(id);
+                let (entry, sequence) = snapshot
+                    .get_with_commit(&child_key)?
+                    .ok_or(Error::InvalidChild)?;
+                let child = decode(&child_key, entry)?;
+                if child.task.owner() != &crate::task::TaskOwner::Task(parent.id()) {
+                    return Err(Error::InvalidChild);
+                }
+                if child.task.is_terminal() {
+                    let completed_at = match snapshot.get_with_commit(&child_completion_key(id))? {
+                        Some((marker, marker_commit)) => {
+                            match serde_json::from_slice(&marker.value)? {
+                                ChildCompletion::ThisCommit => marker_commit,
+                                ChildCompletion::Legacy(commit) => commit,
+                            }
+                        }
+                        None => sequence,
+                    };
+                    ended.push((completed_at.ok_or(Error::MissingChildCompletionCommit)?, id));
+                }
+            }
+            ended.sort_by_key(|&(sequence, _)| sequence);
+            Ok(ended.into_iter().map(|(_, id)| id).collect())
+        })
+    }
+
     /// Returns a snapshot; its versions can become stale immediately.
     pub fn list(&self) -> Result<Vec<StoredTask>, Error> {
         self.store
@@ -458,16 +533,19 @@ impl<'a> TaskStore<'a> {
             checks.extend(self.check_create_ownership(task, &created)?);
         }
         for save in tasks {
-            let (task, expected) = match save {
-                Save::Create(task) => (*task, Expected::Missing),
+            let (task, expected, previous) = match save {
+                Save::Create(task) => (*task, Expected::Missing, None),
                 Save::Update(stored) => {
-                    if let Some(current) = self.load(stored.task.id())?
-                        && current.version == stored.version
-                        && current.task.owner() != stored.task.owner()
+                    let current = self
+                        .load(stored.task.id())?
+                        .filter(|current| current.version == stored.version);
+                    if current
+                        .as_ref()
+                        .is_some_and(|current| current.task.owner() != stored.task.owner())
                     {
                         return Err(Error::OwnerChanged);
                     }
-                    (&stored.task, Expected::Version(stored.version))
+                    (&stored.task, Expected::Version(stored.version), current)
                 }
             };
             let wait_keys: &[SignalKey] = match task.state() {
@@ -499,6 +577,25 @@ impl<'a> TaskStore<'a> {
                 key: key.clone(),
                 expected,
             });
+            if task.is_terminal() && matches!(task.owner(), TaskOwner::Task(_)) {
+                let completion_key = child_completion_key(task.id());
+                if self.store.get(&completion_key)?.is_none() {
+                    let completion = match previous.filter(|item| item.task.is_terminal()) {
+                        Some(item) => ChildCompletion::Legacy(
+                            self.store.commit_for_version(&key, item.version)?,
+                        ),
+                        None => ChildCompletion::ThisCommit,
+                    };
+                    checks.push(Check {
+                        key: completion_key.clone(),
+                        expected: Expected::Missing,
+                    });
+                    mutations.push(Mutation::Put {
+                        key: completion_key,
+                        value: serde_json::to_vec(&completion)?,
+                    });
+                }
+            }
             mutations.push(Mutation::Put {
                 key,
                 value: serde_json::to_vec(task)?,
@@ -2364,6 +2461,114 @@ mod tests {
     use super::*;
     use crate::task::{Checkpoint, TaskOwner, TaskState, WaitFor};
     use serde_json::json;
+
+    #[test]
+    fn settled_child_order_uses_commits_and_breaks_ties_by_call_order_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.sqlite");
+        let store = Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        let mut parent = task(1, 3);
+        parent.start_attempt(Uuid::new_v4()).unwrap();
+        let foreign = task(6, 3);
+        let children: Vec<_> = (2..=5)
+            .map(|id| {
+                Task::new(
+                    Uuid::from_u128(id),
+                    TaskOwner::Task(parent.id()),
+                    parent.checkpoint().clone(),
+                    3,
+                )
+                .unwrap()
+            })
+            .collect();
+        tasks
+            .save(&[Save::Create(&parent), Save::Create(&foreign)])
+            .unwrap();
+        let admissions: Vec<_> = children.iter().map(Save::Create).collect();
+        tasks.save(&admissions).unwrap();
+        let ids: Vec<_> = children.iter().map(Task::id).collect();
+        assert!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap()
+                .is_empty()
+        );
+
+        let terminal = |id| {
+            let ready = tasks.load(id).unwrap().unwrap();
+            tasks.reserve(&ready).unwrap();
+            let mut running = tasks.load(id).unwrap().unwrap();
+            running.task.succeed(json!("done")).unwrap();
+            running
+        };
+        let second = terminal(ids[1]);
+        tasks.save(&[Save::Update(&second)]).unwrap();
+        // Simulate a terminal task written before completion markers existed.
+        let legacy = terminal(ids[3]);
+        let legacy_key = key(ids[3]);
+        store
+            .commit(
+                &[Check {
+                    key: legacy_key.clone(),
+                    expected: Expected::Version(legacy.version),
+                }],
+                &[Mutation::Put {
+                    key: legacy_key,
+                    value: serde_json::to_vec(&legacy.task).unwrap(),
+                }],
+            )
+            .unwrap();
+        let first = terminal(ids[0]);
+        let third = terminal(ids[2]);
+        // Store writes in reverse order within one transaction.
+        tasks
+            .save(&[Save::Update(&third), Save::Update(&first)])
+            .unwrap();
+        let expected = [ids[1], ids[3], ids[0], ids[2]];
+        assert_eq!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap(),
+            expected
+        );
+        // Rewriting either terminal task must not turn its new put into its
+        // completion time. The legacy task uses its pre-rewrite version.
+        for id in [ids[1], ids[3], ids[0]] {
+            let stored = tasks.load(id).unwrap().unwrap();
+            tasks.save(&[Save::Update(&stored)]).unwrap();
+        }
+        assert_eq!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap(),
+            expected
+        );
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        assert_eq!(
+            tasks
+                .settled_children_in_commit_order(&parent, &ids)
+                .unwrap(),
+            expected
+        );
+        assert!(matches!(
+            tasks.settled_children_in_commit_order(&parent, &[ids[0], foreign.id()]),
+            Err(Error::InvalidChild)
+        ));
+        assert!(matches!(
+            tasks.settled_children_in_commit_order(&parent, &[ids[1], ids[1]]),
+            Err(Error::InvalidChild)
+        ));
+        let latest = tasks.load(parent.id()).unwrap().unwrap();
+        tasks.update(&latest, Task::request_abort).unwrap();
+        assert!(matches!(
+            tasks.settled_children_in_commit_order(&parent, &ids),
+            Err(Error::InactiveParentAttempt)
+        ));
+    }
 
     #[test]
     fn wall_clock_is_refreshed_after_delivery_conflict() {
