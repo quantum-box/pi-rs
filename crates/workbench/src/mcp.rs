@@ -1540,12 +1540,12 @@ fn relocate_mcp_output_refs(schema: &mut Value) {
     }
 }
 
-fn with_reader_origin(mut data: Value, name: &str) -> Value {
+fn with_reader_origin(mut data: Value, name: &str, logical: &str) -> Value {
     // A shortened name can lose even the server/member separator. Keep
     // enough evidence to recognize a saved read if the server disappears.
     if let Some(fields) = data.as_object_mut() {
         fields.shift_remove("piRsResourceReader");
-        if name.len() == MAX_MCP_TOOL_NAME_LENGTH {
+        if name != logical || name.len() == MAX_MCP_TOOL_NAME_LENGTH {
             fields.insert("piRsResourceReader".to_owned(), json!(name));
         }
     }
@@ -1945,7 +1945,7 @@ impl McpTool {
                         Err(error) => return Outcome::Failed(error.to_string()),
                     }
                 } else if self.remote_name == "read_resource" {
-                    with_reader_origin(data, &self.spec.name)
+                    with_reader_origin(data, &self.spec.name, &self.logical_name)
                 } else {
                     data
                 };
@@ -4306,11 +4306,22 @@ for line in sys.stdin:
         let body = json!({"contents":[{"uri":"mock://notes","text":"notes"}]});
         let mut supplied = body.clone();
         supplied["piRsResourceReader"] = json!("other");
-        let recorded = with_reader_origin(supplied.clone(), &name);
+        let recorded = with_reader_origin(
+            supplied.clone(),
+            &name,
+            &format!("mcp__{server}__read_resource"),
+        );
+        let alias = shortened_mcp_tool_name("docs", "read_resource", |_| false);
+        let renamed = with_reader_origin(supplied.clone(), &alias, "mcp__docs__read_resource");
+        assert_eq!(renamed["piRsResourceReader"], alias);
         assert_eq!(recorded["piRsResourceReader"], name);
         assert_eq!(recorded["contents"], body["contents"]);
         assert_eq!(
-            with_reader_origin(supplied.clone(), "mcp__example__read_resource"),
+            with_reader_origin(
+                supplied.clone(),
+                "mcp__example__read_resource",
+                "mcp__example__read_resource"
+            ),
             body
         );
         let Outcome::Structured { data, .. } = mcp_tool_outcome(supplied, "example", "lookup")

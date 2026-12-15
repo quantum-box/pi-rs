@@ -237,9 +237,7 @@ fn split_alias(name: &str) -> Option<&str> {
 }
 
 fn historical_read_name(name: &str, response: &Value) -> bool {
-    is_legacy_resource_read(name)
-        || split_alias(name).is_some_and(is_legacy_resource_read)
-        || response["piRsResourceReader"].as_str() == Some(name)
+    is_legacy_resource_read(name) || response["piRsResourceReader"].as_str() == Some(name)
 }
 
 fn recorded_tool_result(response: &Value) -> bool {
@@ -956,6 +954,10 @@ mod tests {
                 json!({"content":[{"type":"text","text":"first"}], "nextCursor":"next"}),
             ),
             (
+                "mcp__docs__read_resource_deadbeef".to_owned(),
+                json!({"contents":[{"uri":"mock://entry","text":"entry"}]}),
+            ),
+            (
                 format!("mcp__{}_1234abcd", "s".repeat(50)),
                 json!({"contents":[{"uri":"mock://entry","text":"entry"}]}),
             ),
@@ -1068,7 +1070,7 @@ mod tests {
             let image = json!({"uri":"mock://image","mimeType":"image/png","blob":"YQ=="});
             let data = if embedded {
                 json!({"content":[{"type":"resource","resource":image}]})
-            } else if name == short {
+            } else if name == short || name == "mcp__docs__read_resource_05b6ccda" {
                 json!({"contents":[image],"piRsResourceReader":name})
             } else {
                 json!({"contents":[image]})
