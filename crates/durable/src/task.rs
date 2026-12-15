@@ -40,6 +40,7 @@ impl Task {
             state: TaskState::Ready,
             attempt_id: None,
             nested_tool_subject: None,
+            nested_cancel_subject: None,
             retired_attempt_id: None,
             restarts: 0,
             restart_limit,
@@ -100,6 +101,27 @@ impl Task {
             return None;
         }
         self.nested_tool_subject.as_ref()
+    }
+
+    pub(crate) fn set_nested_cancel_subject(
+        &mut self,
+        subject: Option<pi_rs_core::NestedToolSubject>,
+    ) {
+        debug_assert!(matches!(
+            self.state,
+            TaskState::Cancelled | TaskState::Failed(_)
+        ));
+        self.nested_cancel_subject = subject;
+    }
+
+    pub(crate) fn nested_cancel_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
+        if !self.abort_requested
+            || !matches!(self.state, TaskState::Cancelled | TaskState::Failed(_))
+            || !matches!(self.owner, TaskOwner::Task(_))
+        {
+            return None;
+        }
+        self.nested_cancel_subject.as_ref()
     }
 
     pub(crate) fn retain_task_children_on_success(mut self) -> Self {
@@ -175,6 +197,7 @@ impl Task {
             && self.restarts == 0
             && self.attempt_id.is_none()
             && self.nested_tool_subject.is_none()
+            && self.nested_cancel_subject.is_none()
             && self.retired_attempt_id.is_none()
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()

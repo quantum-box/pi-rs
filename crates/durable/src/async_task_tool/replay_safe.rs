@@ -1627,13 +1627,25 @@ impl DurableTaskHost for Host<'_, '_> {
         if !child.belongs_to(self.task.id()) {
             return Err("child belongs to another parent".into());
         }
-        Ok(self
+        let task = self
             .docs
             .lock()
             .map_err(|error| error.to_string())?
-            .get_owned_child(child.task_id())?
-            .nested_tool_subject()
-            .cloned())
+            .get_owned_child(child.task_id())?;
+        if let Some(subject) = task.nested_cancel_subject() {
+            if task.woken_interrupted_attempt().is_some() {
+                let after = self.child_result_with_after(child).await?;
+                return Ok(after
+                    .is_some_and(|(_, after)| after.is_some())
+                    .then(|| subject.clone()));
+            }
+            return self
+                .docs
+                .lock()
+                .map_err(|error| error.to_string())?
+                .read_nested_park_cancel_subject(child.task_id());
+        }
+        Ok(task.nested_tool_subject().cloned())
     }
 
     async fn wait_child_result(
@@ -2213,6 +2225,33 @@ impl Executor {
             data,
         }))
     }
+    fn nested_subject(
+        &self,
+        task: &Task,
+        arguments: &serde_json::Value,
+    ) -> Option<pi_rs_core::NestedToolSubject> {
+        if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
+            return None;
+        }
+        Some(
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.tool.nested_call_subject(arguments)
+            })) {
+                Ok(Ok(None)) => return None,
+                Ok(Ok(Some(subject))) => match serde_json::to_string(&subject) {
+                    Ok(json) if json.encode_utf16().count() <= 1024 => Ok(subject),
+                    Ok(_) => Err("tool subject exceeded 1,024 UTF-16 code units".into()),
+                    Err(_) => Err("tool subject could not be encoded as JSON".into()),
+                },
+                Ok(Err(reason)) => Err(bounded_diagnostic(&reason)),
+                Err(payload) => {
+                    crate::extension::discard_panic_payload(payload);
+                    Err("tool subject callback panicked".into())
+                }
+            },
+        )
+    }
+
     fn stage_nested_subject(
         &self,
         task: &Task,
@@ -2221,28 +2260,12 @@ impl Executor {
         admission: &AdmissionHandle<'_>,
         cancel: &pi_rs_core::CancellationToken,
     ) {
-        if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
-            return;
-        }
-        let subject = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.tool.nested_call_subject(arguments)
-        })) {
-            Ok(Ok(None)) => return,
-            Ok(Ok(Some(subject))) => match serde_json::to_string(&subject) {
-                Ok(json) if json.encode_utf16().count() <= 1024 => Ok(subject),
-                Ok(_) => Err("tool subject exceeded 1,024 UTF-16 code units".into()),
-                Err(_) => Err("tool subject could not be encoded as JSON".into()),
-            },
-            Ok(Err(reason)) => Err(bounded_diagnostic(&reason)),
-            Err(payload) => {
-                crate::extension::discard_panic_payload(payload);
-                Err("tool subject callback panicked".into())
+        if let Some(subject) = self.nested_subject(task, arguments) {
+            if let Err(reason) = &subject {
+                admission.report_checkpointable_subject(cancel, &self.identity.spec.name, reason);
             }
-        };
-        if let Err(reason) = &subject {
-            admission.report_checkpointable_subject(cancel, &self.identity.spec.name, reason);
+            docs.stage_nested_tool_subject(subject);
         }
-        docs.stage_nested_tool_subject(subject);
     }
 
     fn after_blocks(
@@ -2878,6 +2901,7 @@ impl Handler for Executor {
                                 _ => None,
                             }),
                             after_result,
+                            nested_subject: None,
                         };
                         if let Some(check) = check.as_ref() {
                             admission
@@ -3046,7 +3070,7 @@ impl Handler for Executor {
                             };
                             self.conversation_cancel_after_result(
                                 task,
-                                after_arguments,
+                                after_arguments.clone(),
                                 snapshot,
                                 &memo,
                             )
@@ -3067,6 +3091,11 @@ impl Handler for Executor {
                             durable_store::Expected::Version(v) => Some(v),
                             _ => None,
                         }),
+                        nested_subject: if after_result.is_some() {
+                            self.nested_subject(task, &after_arguments)
+                        } else {
+                            None
+                        },
                         after_result,
                     };
                     let saved = match snapshot.as_ref() {
@@ -3242,6 +3271,7 @@ impl Handler for Executor {
                         claim,
                         result: result.into(),
                         after_result,
+                        nested_subject: None,
                     };
                     if let Some(check) = snapshot_check.as_ref() {
                         if admission
@@ -3321,6 +3351,7 @@ impl Handler for Executor {
                             claim: _claim.clone(),
                             result: "test evidence only".into(),
                             after_result: None,
+                            nested_subject: None,
                         };
                         // A substituted marker must not write a receipt or remove either marker.
                         if admission
@@ -3381,6 +3412,7 @@ impl Handler for Executor {
                         claim: _claim.clone(),
                         result: "test evidence only".into(),
                         after_result: None,
+                        nested_subject: None,
                     };
                     if admission
                         .read_live_conversation_cancel_receipt(
@@ -3566,7 +3598,7 @@ impl Handler for Executor {
                         };
                         self.conversation_cancel_after_result(
                             task,
-                            after_arguments,
+                            after_arguments.clone(),
                             snapshot,
                             &memo,
                         )
@@ -3580,6 +3612,7 @@ impl Handler for Executor {
                                 claim: _claim.clone(),
                                 result: "callback returned".into(),
                                 after_result: None,
+                                nested_subject: None,
                             };
                             let saved = if nested {
                                 admission.store_nested_conversation_cancel_receipt_and_retire(
@@ -3627,6 +3660,11 @@ impl Handler for Executor {
                     version: if after_result.is_some() { 2 } else { 1 },
                     claim: _claim,
                     result: "callback returned".into(),
+                    nested_subject: if after_result.is_some() {
+                        self.nested_subject(task, &after_arguments)
+                    } else {
+                        None
+                    },
                     after_result,
                 };
                 let saved = match (nested, snapshot_check.as_ref()) {
@@ -3694,6 +3732,7 @@ impl Handler for Executor {
                         claim: receipt.claim.clone(),
                         result: "callback returned".into(),
                         after_result: None,
+                        nested_subject: None,
                     };
                     let known = if nested {
                         admission.store_nested_conversation_cancel_receipt_and_retire(

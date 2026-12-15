@@ -155,6 +155,9 @@ macro_rules! declare_task_schema {
             /// Presentation metadata retained atomically with a nested tool result.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             nested_tool_subject: Option<Result<serde_json::Map<String, Value>, String>>,
+            /// Metadata from a proven cancellation, separate from held success.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            nested_cancel_subject: Option<Result<serde_json::Map<String, Value>, String>>,
             /// Last scheduler attempt whose handler returned and whose transition committed.
             /// This is storage evidence only, not proof that detached work has stopped.
             #[serde(default, skip_serializing_if = "Option::is_none")]
