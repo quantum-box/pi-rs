@@ -8409,7 +8409,10 @@ fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
                 (mode, "distinct", 0, false),
                 (mode, "distinct", 1, true),
                 (mode, "identical", 0, false),
-                (mode, "identical", 1, true),
+                (mode, "identical", 1, false),
+                (mode, "identical-reversed", 0, false),
+                (mode, "identical-reversed", 1, false),
+                (mode, "saved-alone", 0, false),
                 (mode, "command-first", 0, true),
                 (mode, "command-first", 1, false),
             ]
@@ -8455,12 +8458,14 @@ def autocomplete(request):
             saved = call['state']
             path = saved['items'][0]
             assert path['label'] == command['label'] == 'Catalog quit path'
+            if variant == 'saved-alone':
+                return saved
             if variant != 'bare':
                 command['value'] = '/' + command['value']
                 assert path['value'] == command['value'] == '/quit'
             if variant in ('distinct', 'command-first'):
                 path['label'] = 'Retained quit path'
-            if variant == 'command-first':
+            if variant in ('command-first', 'identical-reversed'):
                 saved['items'].insert(0, command)
             else:
                 saved['items'].append(command)
@@ -8482,7 +8487,10 @@ def autocomplete(request):
             b"\x1b[200~/qu\x1b[201~i"
         };
         master.write_all(draft).unwrap();
-        let label = if matches!(variant, "bare" | "identical") {
+        let label = if matches!(
+            variant,
+            "bare" | "identical" | "identical-reversed" | "saved-alone"
+        ) {
             "Catalog quit path"
         } else {
             "Retained quit path"
