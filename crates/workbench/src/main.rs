@@ -1411,8 +1411,16 @@ impl Cli {
         thinking::ant_ling_default(self).unwrap_or_else(|| "medium".into())
     }
 
-    fn custom_together_endpoint(&self, provider: &Provider) -> bool {
-        provider.id() == "together" && self.endpoint_for(provider) != provider.default_endpoint()
+    fn retirement_requires_relay_catalog(&self, provider: &Provider) -> bool {
+        matches!(
+            provider.id(),
+            "together"
+                | "qwen-token-plan"
+                | "qwen-token-plan-cn"
+                | "qwen-token-plan-individual"
+                | "qwen-token-plan-individual-cn"
+        ) && builtin_chat::find(provider.id())
+            .is_some_and(|builtin| !builtin.is_default_endpoint(self.endpoint_for(provider)))
     }
 
     fn advertised_models(&self, provider: &Provider) -> Option<&[String]> {
@@ -1432,7 +1440,7 @@ impl Cli {
         ) {
             return false;
         }
-        if self.custom_together_endpoint(provider) {
+        if self.retirement_requires_relay_catalog(provider) {
             return self
                 .advertised_models(provider)
                 .is_some_and(|models| !models.iter().any(|id| id.eq_ignore_ascii_case(model)));
@@ -1443,12 +1451,12 @@ impl Cli {
             .any(|(id, discovered)| id == provider.id() && model.eq_ignore_ascii_case(discovered))
     }
 
-    fn custom_together_fallback_models(
+    fn relay_fallback_models(
         &self,
         provider: &Provider,
         include_bundled: bool,
     ) -> Option<Vec<String>> {
-        if !self.custom_together_endpoint(provider) {
+        if !self.retirement_requires_relay_catalog(provider) {
             return None;
         }
         let advertised = self.advertised_models(provider)?;
@@ -1513,7 +1521,7 @@ impl Cli {
                     &provider,
                     &model,
                 );
-                if retired && self.custom_together_endpoint(&provider) {
+                if retired && self.retirement_requires_relay_catalog(&provider) {
                     return self.retired_model_is_missing(&provider, &model);
                 }
                 let endpoint = self.endpoint_for(&provider);
@@ -1727,7 +1735,7 @@ impl Cli {
         // The saved ID can only be retired on a relay once its catalog has
         // been checked, even if no scoped models need discovery.
         let retired_relay_default = self.cli_selection.is_none()
-            && self.custom_together_endpoint(&provider)
+            && self.retirement_requires_relay_catalog(&provider)
             && configured_model.is_some_and(|model| {
                 model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
@@ -1913,10 +1921,10 @@ impl Cli {
             && configured_model
                 .is_some_and(|model| self.retired_model_is_missing(&provider, model));
         let custom_fallback = missing_retired_default
-            .then(|| self.custom_together_fallback_models(&provider, true))
+            .then(|| self.relay_fallback_models(&provider, true))
             .flatten();
         let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
-            self.custom_together_fallback_models(&provider, false)
+            self.relay_fallback_models(&provider, false)
                 .filter(|models| !models.is_empty())
         });
         let requested_provider = &provider;
@@ -2943,7 +2951,7 @@ async fn execute(
             Err(error)
                 if retired_default
                     && can_select_automatically
-                    && !args.custom_together_endpoint(&args.provider) =>
+                    && !args.retirement_requires_relay_catalog(&args.provider) =>
             {
                 retired_catalog_error = Some(error);
                 Vec::new()
@@ -2982,10 +2990,10 @@ async fn execute(
     let missing_retired_default =
         retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
     let custom_fallback = missing_retired_default
-        .then(|| args.custom_together_fallback_models(&args.provider, true))
+        .then(|| args.relay_fallback_models(&args.provider, true))
         .flatten();
     let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
-        args.custom_together_fallback_models(&args.provider, false)
+        args.relay_fallback_models(&args.provider, false)
             .filter(|models| !models.is_empty())
     });
     if missing_retired_default {

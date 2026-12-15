@@ -551,8 +551,10 @@ The four Qwen Token Plan catalogs follow [Pi's selection rules](https://github.c
 with the December 15, 2026 models.dev v2 snapshot. Each Team region lists
 19 chat models and each Individual region lists 13, including `qwen4-max`.
 If a saved default names the retired `qwen4-max-preview`, or a Team model
-removed in this snapshot, startup selects an available model. An explicit
-model argument or an entry in the user catalog keeps its configured ID. The
+removed in this snapshot, startup selects an available model on an official
+endpoint. A custom relay keeps the saved ID unless its own model list confirms
+it is missing. A failed lookup preserves the saved ID. An explicit model
+argument or an entry in the user catalog keeps its configured ID. The
 international providers default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
 when explicitly configured. An API key saved with an endpoint stays scoped to

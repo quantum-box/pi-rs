@@ -2009,7 +2009,7 @@ mod tests {
             args.complete_catalogs =
                 vec![("together".into(), args.endpoint.clone(), advertised.clone())];
             let models = args
-                .custom_together_fallback_models(&args.provider, true)
+                .relay_fallback_models(&args.provider, true)
                 .unwrap();
             assert!(
                 !models
@@ -2035,7 +2035,7 @@ mod tests {
                     .any(|id| id == "separate" || id == "Qwen/Qwen4-Max")
             );
             let preferred = args
-                .custom_together_fallback_models(&args.provider, false)
+                .relay_fallback_models(&args.provider, false)
                 .unwrap();
             assert!(
                 !preferred
@@ -2045,7 +2045,7 @@ mod tests {
         }
         args.complete_catalogs.clear();
         assert!(
-            args.custom_together_fallback_models(&args.provider, true)
+            args.relay_fallback_models(&args.provider, true)
                 .is_none()
         );
     }

@@ -11638,7 +11638,102 @@ fn startup_replaces_only_missing_retired_builtin_defaults() {
     }
 }
 
-fn together_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {
+#[test]
+fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation() {
+    for (provider, saved, advertised, expected) in [
+        (
+            "qwen-token-plan-individual",
+            "qwen4-max-preview",
+            None,
+            "qwen4-max-preview",
+        ),
+        ("qwen-token-plan-cn", "MiniMax-M2.5", None, "MiniMax-M2.5"),
+        (
+            "qwen-token-plan-individual-cn",
+            "qwen4-max-preview",
+            Some("qwen4-max-preview"),
+            "qwen4-max-preview",
+        ),
+        ("qwen-token-plan", "glm-5", Some("qwen4-max"), "qwen4-max"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let saved_settings =
+            json!({"defaultProvider":provider, "defaultModel":saved, "defaultThinkingLevel":"off"})
+                .to_string();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, &saved_settings).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.is_empty() || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if first.starts_with("GET /v1/models ") {
+                    listed = true;
+                    let (status, body) = if let Some(id) = advertised {
+                        ("200 OK", json!({"data":[{"id":id}]}).to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    return None;
+                }
+                if first.starts_with("GET /api/ps ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return None;
+                }
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut data = vec![0; length];
+                reader.read_exact(&mut data).unwrap();
+                let body: Value = serde_json::from_slice(&data).unwrap();
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some((listed, body["model"].clone()))
+            })
+        });
+        let output = relay_fixture_cli(root.path(), false)
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--api-key",
+                "fixture",
+                "--print",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{provider}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (listed, sent_model) = server.join().unwrap();
+        assert!(listed, "{provider}");
+        assert_eq!(sent_model, expected, "{provider}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), saved_settings);
+    }
+}
+
+fn relay_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "HOME", "USERPROFILE", "TEMP", "TMP"] {
@@ -11660,7 +11755,7 @@ fn together_saved_model_rpc(
     extra: &[&str],
     credentials: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut child = together_fixture_cli(root, false)
+    let mut child = relay_fixture_cli(root, false)
         .envs(credentials.iter().copied())
         .args(["--mode", "rpc"])
         .args(extra)
@@ -11937,7 +12032,7 @@ fn check_together_workspace_catalogue_refresh(initial_catalogue: Value, initial_
         }
     });
 
-    let mut child = together_fixture_cli(root.path(), false)
+    let mut child = relay_fixture_cli(root.path(), false)
         .args(["--mode", "rpc", "--workspace"])
         .arg(&launch)
         .stdin(Stdio::piped())
@@ -12020,7 +12115,7 @@ fn explicit_catalog_read_keeps_the_proxy_for_remote_routes_in_offline_mode() {
         });
     });
 
-    let mut child = together_fixture_cli(root.path(), false)
+    let mut child = relay_fixture_cli(root.path(), false)
         .args([
             "--mode",
             "rpc",
@@ -12219,7 +12314,7 @@ fn together_workspace_discovery_is_direct_and_replacement_inference_uses_the_pro
         }
     });
 
-    let mut child = together_fixture_cli(root.path(), true)
+    let mut child = relay_fixture_cli(root.path(), true)
         .args([
             "--no-tools",
             "--no-skills",
@@ -12372,7 +12467,7 @@ fn together_saved_retired_id_uses_the_configured_case_and_model_route() {
         let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
     });
-    let output = together_fixture_cli(root.path(), false)
+    let output = relay_fixture_cli(root.path(), false)
         .args(["--api-key", "inline-fixture", "--print", "fixture prompt"])
         .output()
         .unwrap();
