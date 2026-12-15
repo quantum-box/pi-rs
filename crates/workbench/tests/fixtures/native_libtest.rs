@@ -45,21 +45,27 @@ fn fail_fast_worker() {
     record_completion();
 }
 
+fn wait_for_order_release(case: &str) -> bool {
+    let separate_release = std::env::var_os("PI_RS_TEST_ORDER_POLL_PAUSE").is_some();
+    let release = directory().join(if separate_release { case } else { "release" });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !release.exists() {
+        assert!(
+            !separate_release || Instant::now() < deadline,
+            "release file {release:?} was not written"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    separate_release
+}
+
 pub(crate) fn ordered_success() {
     std::fs::write(
         directory().join("success_started"),
         std::process::id().to_string(),
     )
     .unwrap();
-    let separate_release = std::env::var_os("PI_RS_TEST_PAUSE_AFTER_POLL").is_some();
-    let release_file = if separate_release {
-        "release_success"
-    } else {
-        "release"
-    };
-    while !directory().join(release_file).exists() {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let separate_release = wait_for_order_release("release_success");
     if !separate_release && std::env::var_os("PI_RS_FAILURE_FIRST").is_some() {
         while !directory().join("failure_complete").exists() {
             std::thread::sleep(Duration::from_millis(2));
@@ -77,13 +83,11 @@ pub(crate) fn ordered_failure() {
         std::process::id().to_string(),
     )
     .unwrap();
-    while !directory().join("release").exists() {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let separate_release = wait_for_order_release("release_failure");
     if std::env::var_os("PI_RS_ORDER_FAIL").is_some() {
         if std::env::var_os("PI_RS_FAILURE_FIRST").is_some() {
             std::fs::write(directory().join("failure_complete"), b"").unwrap();
-        } else {
+        } else if !separate_release {
             while !directory().join("success_complete").exists() {
                 std::thread::sleep(Duration::from_millis(2));
             }

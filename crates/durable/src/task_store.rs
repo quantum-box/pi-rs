@@ -379,11 +379,20 @@ pub(crate) fn report_callback_wake_blocked(id: Uuid) {
 
 pub struct TaskStore<'a> {
     store: &'a Store,
+    registry_epoch: Option<Uuid>,
 }
 
 impl<'a> TaskStore<'a> {
     pub fn new(store: &'a Store) -> Self {
-        Self { store }
+        Self {
+            store,
+            registry_epoch: None,
+        }
+    }
+
+    pub(crate) fn at_registry_epoch(mut self, epoch: Uuid) -> Self {
+        self.registry_epoch = Some(epoch);
+        self
     }
 
     pub(crate) fn store(&self) -> &Store {
@@ -1415,11 +1424,28 @@ impl<'a> TaskStore<'a> {
         let mut mutations = Vec::new();
         let mut delivered = None;
         let mut ended_children = None;
+        let mut registry_wake = None;
         match condition {
             WaitFor::DeadlineMillis(deadline) => {
                 if now_millis < *deadline {
                     return Ok(WakeResult::Pending);
                 }
+            }
+            WaitFor::RegistryChange {
+                observed,
+                until_millis,
+            } => {
+                use crate::task::RegistryWake;
+                registry_wake = Some(if now_millis >= *until_millis {
+                    RegistryWake::Deadline
+                } else if self
+                    .registry_epoch
+                    .is_some_and(|current| current != *observed)
+                {
+                    RegistryWake::Published
+                } else {
+                    return Ok(WakeResult::Pending);
+                });
             }
             WaitFor::Signal(name) => {
                 let prefix = signal_task_prefix(snapshot.task.id());
@@ -1662,6 +1688,9 @@ impl<'a> TaskStore<'a> {
         .map_err(Error::Transition)?;
         if let Some((on, ended)) = ended_children {
             next.set_child_wake(on, ended);
+        }
+        if let Some(wake) = registry_wake {
+            next.set_registry_wake(wake);
         }
         if let WaitFor::TypedSleep { signals, .. } = condition {
             let wake = match &delivered {
