@@ -1060,12 +1060,16 @@ struct StartupDrain {
     failed: bool,
 }
 
-// Session defaults can depend on an in-flight Qwen relay listing.
+// A transition clones the catalogs before resolving its model scope and defaults.
 fn waits_for_model_catalog(args: &Cli, request: &Value) -> bool {
     matches!(
         request["type"].as_str(),
         Some("new_session" | "switch_session")
-    ) && args.model_profiles.providers().any(|provider| keeps_relay_catalog(args, &provider))
+    ) && (args.ollama_catalog_scope().is_some()
+        || args
+            .model_profiles
+            .providers()
+            .any(|provider| keeps_relay_catalog(args, &provider)))
 }
 
 fn bypasses_deferred(request: &Value) -> bool {
@@ -2422,9 +2426,9 @@ fn command_cancellable(
                     let catalog =
                         super::model_selection::catalog(&current, selected, probe).await?;
                     let retained = retained.filter(|_| catalog.advertised_models.is_none());
-                    let relay_catalog = rpc_relay_catalog(&current, &catalog, generation);
+                    let restore_catalog = rpc_restore_catalog(&current, &catalog, generation);
                     if !catalog.models.contains(&candidate) {
-                        return Ok((retained, relay_catalog));
+                        return Ok((retained, restore_catalog));
                     }
                     let details = catalog
                         .details(std::slice::from_ref(&candidate), &current)
@@ -2455,11 +2459,11 @@ fn command_cancellable(
                             model_with_input_details(model, details.get(&candidate)),
                             catalog.llama_chat,
                         )),
-                        relay_catalog,
+                        restore_catalog,
                     ))
                 });
-                let (selection, relay_catalog) = discovered?;
-                if let Some(catalog) = relay_catalog {
+                let (selection, restore_catalog) = discovered?;
+                if let Some(catalog) = restore_catalog {
                     args.remember_advertised_models(catalog);
                 }
                 selection.ok_or_else(not_found)?
@@ -3030,26 +3034,31 @@ fn keeps_relay_catalog(args: &Cli, provider: &Provider) -> bool {
         && args.retirement_requires_relay_catalog(provider)
 }
 
-fn rpc_relay_catalog(
+fn rpc_restore_catalog(
     args: &Cli,
     catalog: &super::model_selection::Catalog,
     generation: u64,
 ) -> Option<CompleteCatalog> {
-    keeps_relay_catalog(args, &catalog.provider)
-        .then(|| args.complete_catalog(catalog, generation))
-        .flatten()
+    if catalog.provider == Provider::Ollama {
+        args.complete_catalog(catalog, generation)
+            .filter(|complete| complete.ollama_scope.is_some())
+    } else {
+        keeps_relay_catalog(args, &catalog.provider)
+            .then(|| args.complete_catalog(catalog, generation))
+            .flatten()
+    }
 }
 
 #[derive(Default)]
 struct AvailableModels {
     choices: Vec<super::model_selection::ScopedChoice>,
     rows: Vec<Value>,
-    relay_catalogs: Vec<CompleteCatalog>,
+    restore_catalogs: Vec<CompleteCatalog>,
 }
 
 impl AvailableModels {
     fn list_response(self, args: &mut Cli) -> Value {
-        for catalog in self.relay_catalogs {
+        for catalog in self.restore_catalogs {
             args.remember_advertised_models(catalog);
         }
         json!({"models":self.rows})
@@ -3103,8 +3112,8 @@ fn available_models_at(
             if include_details && catalog.advertised_models.is_some() {
                 complete_model_catalog(&args, &catalog.provider, &catalog.models, generation);
                 available
-                    .relay_catalogs
-                    .extend(rpc_relay_catalog(&args, &catalog, generation));
+                    .restore_catalogs
+                    .extend(rpc_restore_catalog(&args, &catalog, generation));
             }
             for model in catalog.models {
                 if include_details {
@@ -5632,6 +5641,59 @@ mod tests {
     }
 
     #[test]
+    fn ollama_restore_catalog_ignores_late_rpc_results() {
+        let provider = Provider::Ollama;
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let profiles = |key| {
+            super::super::model_profiles::Profiles::parse(&json!({
+                "providers":{"ollama":{"baseUrl":"http://127.0.0.1:1/v1","apiKey":key}}
+            }))
+            .unwrap()
+        };
+        args.apply_model_profiles(profiles("first-fixture")).unwrap();
+        let listing = |args: &Cli, models: &[&str]| {
+            let mut catalog = super::super::model_selection::Catalog::static_models(
+                args,
+                provider.clone(),
+                Vec::new(),
+            );
+            catalog.advertised_models = Some(models.iter().map(|id| (*id).into()).collect());
+            AvailableModels {
+                restore_catalogs: vec![
+                    rpc_restore_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                ],
+                ..Default::default()
+            }
+        };
+        let is_empty_catalog = |args: &Cli| {
+            args.advertised_models(&provider)
+                .is_some_and(|models| models.is_empty())
+        };
+
+        let old = listing(&args, &["relay-beta"]);
+        let new = listing(&args, &[]);
+        new.list_response(&mut args);
+        old.list_response(&mut args);
+        assert!(is_empty_catalog(&args));
+
+        let old_credential = listing(&args, &["relay-beta"]);
+        args.apply_model_profiles(profiles("second-fixture")).unwrap();
+        assert!(args.advertised_models(&provider).is_none());
+        old_credential.list_response(&mut args);
+        args.apply_model_profiles(profiles("first-fixture")).unwrap();
+        assert!(is_empty_catalog(&args));
+
+        let old_endpoint = listing(&args, &["relay-beta"]);
+        let endpoint = std::mem::replace(
+            &mut args.endpoint,
+            "http://127.0.0.1:2/v1/chat/completions".into(),
+        );
+        old_endpoint.list_response(&mut args);
+        args.endpoint = endpoint;
+        assert!(is_empty_catalog(&args));
+    }
+
+    #[test]
     fn workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route() {
         use std::io::BufReader;
         use std::net::TcpListener;
@@ -5647,6 +5709,7 @@ mod tests {
 
         let alpha = "relay-fixture-alpha";
         let beta = "relay-fixture-beta";
+        let gamma = "relay-fixture-gamma";
         for (reply, same_endpoint, same_profile, keep_scope) in [
             (ConnectionRefused, true, true, true),
             (CloseBeforeHeaders, true, true, true),
@@ -5667,6 +5730,7 @@ mod tests {
             let (listener_closed, wait_for_close) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
                 let initial = json!({"data":[{"id":alpha},{"id":beta}]}).to_string();
+                let updated = json!({"data":[{"id":alpha},{"id":gamma}]}).to_string();
                 let path = if same_endpoint {
                     "/v1/models"
                 } else {
@@ -5674,6 +5738,7 @@ mod tests {
                 };
                 for (path, reply, body) in [
                     ("/v1/models", Http("200 OK"), initial.as_str()),
+                    ("/v1/models", Http("200 OK"), updated.as_str()),
                     (path, reply, r#"{"data":[]}"#),
                 ] {
                     if matches!(reply, ConnectionRefused) {
@@ -5681,18 +5746,28 @@ mod tests {
                         listener_closed.send(()).unwrap();
                         return;
                     }
-                    let (mut socket, _) = listener.accept().unwrap();
-                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                    let mut reader = BufReader::new(&socket);
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    assert!(line.starts_with(&format!("GET {path} ")), "{line}");
-                    loop {
-                        line.clear();
-                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                            break;
+                    let mut socket = loop {
+                        let (mut socket, _) = listener.accept().unwrap();
+                        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                        let mut reader = BufReader::new(&socket);
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        let native_probe = line.starts_with("GET /api/ps ");
+                        assert!(native_probe || line.starts_with(&format!("GET {path} ")), "{line}");
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                                break;
+                            }
                         }
-                    }
+                        if native_probe {
+                            socket
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .unwrap();
+                        } else {
+                            break socket;
+                        }
+                    };
                     let (status, content_length) = match reply {
                         CloseBeforeHeaders => continue,
                         CloseDuringBody => ("200 OK", body.len() + 1),
@@ -5712,7 +5787,7 @@ mod tests {
                 "--offline",
                 "--no-trust",
                 "--models",
-                "ollama/relay-fixture-alpha,ollama/relay-fixture-beta",
+                "ollama/relay-fixture-*",
             ])
             .unwrap();
             let profiles = |key| {
@@ -5728,7 +5803,24 @@ mod tests {
             args.remember_initial_selection();
             args.selection_discovery_pending = true;
             args.refresh_workspace_selection().unwrap();
-            assert_eq!(args.model_scope.len(), 2);
+            let scope = |args: &Cli| {
+                args.model_scope
+                    .iter()
+                    .map(|choice| choice.model.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(scope(&args), [alpha, beta]);
+            let listing = command(&json!({"type":"get_available_models"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            let listed: Vec<_> = listing["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["provider"] == "ollama")
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(listed, [alpha, gamma]);
             if matches!(reply, ConnectionRefused) {
                 wait_for_close.recv_timeout(Duration::from_secs(3)).unwrap();
             }
@@ -5751,8 +5843,8 @@ mod tests {
             );
             let advertised = args.advertised_models(&Provider::Ollama);
             if keep_scope {
-                assert!(advertised.is_some(), "{reply:?}");
-                for id in [beta, alpha] {
+                assert_eq!(scope(&args), [alpha, gamma], "{reply:?}");
+                for id in [gamma, alpha] {
                     let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
                         .unwrap()
                         .unwrap();

@@ -1510,11 +1510,27 @@ impl Cli {
         }
     }
 
+    fn ollama_catalog_scope(&self) -> Option<rpc::ModelCacheScope> {
+        if self.model_profiles.warning().is_some() {
+            return None;
+        }
+        rpc::model_cache_scope(self, &Provider::Ollama, None)
+    }
+
     fn advertised_models(&self, provider: &Provider) -> Option<&[String]> {
         let endpoint = self.endpoint_for(provider);
+        let ollama_scope = if *provider == Provider::Ollama {
+            Some(self.ollama_catalog_scope()?)
+        } else {
+            None
+        };
         self.complete_catalogs
             .iter()
-            .find(|catalog| &catalog.provider == provider && catalog.endpoint == endpoint)
+            .find(|catalog| {
+                &catalog.provider == provider
+                    && catalog.endpoint == endpoint
+                    && catalog.ollama_scope == ollama_scope
+            })
             .map(|catalog| catalog.models.as_slice())
     }
 
@@ -1527,7 +1543,7 @@ impl Cli {
             provider: catalog.provider.clone(),
             endpoint: self.endpoint_for(&catalog.provider).to_owned(),
             ollama_scope: if catalog.provider == Provider::Ollama {
-                rpc::model_cache_scope(self, &catalog.provider, None)
+                self.ollama_catalog_scope()
             } else {
                 None
             },
@@ -1537,7 +1553,10 @@ impl Cli {
     }
 
     fn remember_advertised_models(&mut self, catalog: CompleteCatalog) {
-        if catalog.endpoint != self.endpoint_for(&catalog.provider) {
+        if catalog.endpoint != self.endpoint_for(&catalog.provider)
+            || (catalog.provider == Provider::Ollama
+                && catalog.ollama_scope != self.ollama_catalog_scope())
+        {
             return;
         }
         if let Some(previous) = self.complete_catalogs.iter_mut().find(|previous| {
@@ -1715,6 +1734,26 @@ impl Cli {
         }
     }
 
+    fn saved_qwen_relay_provider(
+        &self,
+        saved_model: Option<(&str, &str)>,
+        connection_provider: &Provider,
+    ) -> Option<Provider> {
+        let (id, model) = saved_model?;
+        if self.model_profiles.warning().is_some() || self.model_explicit {
+            return None;
+        }
+        let provider = self.model_profiles.provider(id)?;
+        let endpoint = self.endpoint_for(&provider);
+        ((!self.connection_explicit || &provider == connection_provider)
+            && self.retirement_requires_relay_catalog(&provider)
+            && self.is_retired_qwen_relay_model(&provider, model)
+            && self.model_endpoint_for(&provider, Some(model)) == endpoint
+            && self.allow_endpoint_probes(endpoint)
+            && self.advertised_models(&provider).is_none())
+        .then_some(provider)
+    }
+
     fn restore_session_model(&mut self, session: &Session) -> Result<()> {
         self.restore_session_model_with_refresh(session, false)
     }
@@ -1739,17 +1778,34 @@ impl Cli {
         let native_model = matches!(&selection, Some(BranchSelection::Native))
             .then(|| session.model_selection())
             .flatten();
+        let saved_model = match &selection {
+            Some(BranchSelection::Native) => native_model
+                .as_ref()
+                .map(|(model, _)| (session.model_provider().unwrap_or("ollama"), model.as_str())),
+            Some(BranchSelection::Selected {
+                provider, model, ..
+            }) => Some((provider.as_str(), model.as_str())),
+            _ => None,
+        };
+        let timeout = Duration::from_secs(15);
         if refresh_workspace {
-            let saved_model = match &selection {
-                Some(BranchSelection::Native) => native_model.as_ref().map(|(model, _)| {
-                    (session.model_provider().unwrap_or("ollama"), model.as_str())
-                }),
-                Some(BranchSelection::Selected {
-                    provider, model, ..
-                }) => Some((provider.as_str(), model.as_str())),
-                _ => None,
-            };
-            self.refresh_workspace_selection_with_timeout(Duration::from_secs(15), saved_model)?;
+            self.refresh_workspace_selection_with_timeout(timeout, saved_model)?;
+        } else if let Some(provider) = self.saved_qwen_relay_provider(saved_model, &self.provider) {
+            let args = self.clone();
+            let generation = rpc::next_model_generation(self);
+            let catalog = model_selection::discover_models(move || async move {
+                tokio::time::timeout(
+                    timeout,
+                    model_selection::workspace_relay_catalog(&args, provider),
+                )
+                .await
+                .map_err(|_| Error::Config("model discovery timed out".into()))?
+            });
+            if let Ok(catalog) = catalog
+                && let Some(complete) = self.complete_catalog(&catalog, generation)
+            {
+                self.remember_advertised_models(complete);
+            }
         }
 
         let Some(selection) = selection else {
@@ -1863,13 +1919,11 @@ impl Cli {
                 && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
                     (Ok(previous), Ok(current)) if previous == current)
         });
-        let ollama_scope = rpc::model_cache_scope(self, &Provider::Ollama, None);
+        let ollama_scope = self.ollama_catalog_scope();
         let mut discarded_ollama_catalog = false;
         self.complete_catalogs.retain(|catalog| {
             if catalog.provider == Provider::Ollama {
-                let keep = !degraded
-                    && ollama_scope.is_some()
-                    && catalog.ollama_scope == ollama_scope;
+                let keep = ollama_scope.is_some() && catalog.ollama_scope == ollama_scope;
                 discarded_ollama_catalog |= !keep;
                 keep
             } else {
@@ -1963,19 +2017,7 @@ impl Cli {
             });
         // History can require a relay catalog even when the current default and
         // scope resolve locally. Reuse a complete catalog for the same route.
-        let saved_relay_provider = saved_model
-            .filter(|_| !degraded && !self.model_explicit)
-            .and_then(|(id, model)| {
-                let saved_provider = self.model_profiles.provider(id)?;
-                let endpoint = self.endpoint_for(&saved_provider);
-                ((!self.connection_explicit || saved_provider == provider)
-                    && self.retirement_requires_relay_catalog(&saved_provider)
-                    && self.is_retired_qwen_relay_model(&saved_provider, model)
-                    && self.model_endpoint_for(&saved_provider, Some(model)) == endpoint
-                    && self.allow_endpoint_probes(endpoint)
-                    && self.advertised_models(&saved_provider).is_none())
-                .then_some(saved_provider)
-            });
+        let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
         let refresh_workspace_catalogs = self.selection_discovery_pending || workspace_changed;
         if !degraded && (refresh_workspace_catalogs || saved_relay_provider.is_some()) {
             let generation = rpc::next_model_generation(self);

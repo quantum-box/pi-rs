@@ -559,11 +559,11 @@ Startup and RPC `new_session` prefer the saved model when it matches the scope
 and use the relay's spelling for a case-insensitive catalog match. If the
 advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
-Restoring a session with conversation history checks the relay catalog for a
-retired model saved in that history when the route has no complete catalog
-and endpoint probes are allowed. If the saved ID still matches, restoration
-uses the relay's advertised spelling. Explicit RPC selection uses the
-advertised ID's own settings. A scope that
+Restoring a session with conversation history in print, interactive, or RPC
+mode checks the relay catalog for a retired model saved in that history when
+the route has no complete catalog and endpoint probes are allowed. If the
+saved ID still matches, restoration uses the relay's advertised spelling.
+Explicit RPC selection uses the advertised ID's own settings. A scope that
 excludes the saved model can select another model. RPC `new_session` uses
 the latest successful relay catalog discovered by `set_model` or
 `get_available_models` within the same workspace and route.
@@ -5895,10 +5895,10 @@ Direct startup without a catalog uses the existing suffix syntax and makes no
 discovery request. Resolved IDs are passed literally to the hidden worker, so
 a tag or namespace is interpreted only once. When changing workspaces,
 a transient Ollama discovery failure, including a disconnect before headers
-or during the response body, can preserve scoped IDs from the last successful
-list on the same endpoint and connection profile. An authentication failure
-discards the prior list. A successful response replaces it, including an
-empty model list.
+or during the response body, can preserve scoped IDs from the latest successful
+list for the same endpoint and connection profile, including lists fetched
+through RPC. An authentication failure discards the prior list. A successful
+response replaces it, including an empty model list.
 
 CLI and RPC loopback checks cover provider validation, qualified discovery,
 thinking suffixes, and literal tagged IDs through a worker. Workspace tests

@@ -7084,7 +7084,7 @@ fn slash(
             if let Some(directory) = next.session.parent() {
                 std::fs::create_dir_all(directory)?;
             }
-            initialize_session(&mut next)?;
+            initialize_session(&mut next, true)?;
             view.restore(&next)?;
             view.clear_extension_chrome();
             next.session_transition = Some(pi_rs::SessionStartReason::New);
@@ -12959,7 +12959,7 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
         if let Some(directory) = next.session.parent() {
             std::fs::create_dir_all(directory)?;
         }
-        initialize_session(&mut next)?;
+        initialize_session(&mut next, true)?;
     }
     view.restore(&next)?;
     view.clear_extension_chrome();
@@ -12983,7 +12983,7 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
         args.restore_session_model(&session)?;
         args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
             .await;
-        initialize_open_session(&mut args, &mut session)?;
+        initialize_open_session(&mut args, &mut session, false)?;
         return Ok(args);
     }
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -12997,7 +12997,7 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
         .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
     args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
         .await;
-    initialize_session(&mut args)?;
+    initialize_session(&mut args, false)?;
     Ok(args)
 }
 
@@ -13032,15 +13032,19 @@ pub(super) fn restore_workspace_cancellable(
 #[cfg(test)]
 fn prepare_initial_session(args: &mut Cli) -> Result<()> {
     restore_workspace(args)?;
-    initialize_session(args)
+    initialize_session(args, false)
 }
 
-fn initialize_session(args: &mut Cli) -> Result<()> {
+fn initialize_session(args: &mut Cli, restore_selection: bool) -> Result<()> {
     let mut session = args.open_session()?;
-    initialize_open_session(args, &mut session)
+    initialize_open_session(args, &mut session, restore_selection)
 }
 
-fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> {
+fn initialize_open_session(
+    args: &mut Cli,
+    session: &mut Session,
+    restore_selection: bool,
+) -> Result<()> {
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "a managed session must be opened by its host".into(),
@@ -13052,7 +13056,9 @@ fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> 
     if let Some(name) = &args.name {
         session.set_name(name)?;
     }
-    args.restore_session_model(session)?;
+    if restore_selection {
+        args.restore_session_model(session)?;
+    }
     super::thinking::adjust(args);
     args.record_automatic_model_selection(session)?;
     Ok(())

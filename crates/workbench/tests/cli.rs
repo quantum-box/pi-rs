@@ -12183,6 +12183,114 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
 }
 
 #[test]
+fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model() {
+    let provider = "qwen-token-plan-individual";
+    let saved = "qwen4-max-preview";
+    let advertised = "QWEN4-MAX-PREVIEW";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":provider, "defaultModel":"qwen4-max"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers":{(provider):{"modelOverrides":{(saved):{"maxTokens":8192}}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut session = Session::open(&workspace.join("history.jsonl")).unwrap();
+    session.set_working_directory(&workspace).unwrap();
+    session
+        .select_provider_model(Some(provider), saved, Some("high"))
+        .unwrap();
+    session
+        .append_user_with_images("saved conversation".into(), vec![], None)
+        .unwrap();
+    drop(session);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let mut listings = 0;
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            if first.starts_with("GET /v1/models ") {
+                listings += 1;
+                let body = json!({"data":[{"id":advertised}]}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                return None;
+            }
+            if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let events = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+            Some((listings, serde_json::from_slice::<Value>(&body).unwrap()))
+        })
+    });
+    let output = isolated_cli_command(&workspace)
+        .args([
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture",
+            "--max-output-tokens",
+            "20000",
+            "--output-budget",
+            "20000",
+            "--print",
+            "--resume=history.jsonl",
+            "続けて",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
+    let (listings, body) = server.join().unwrap();
+    assert_eq!(listings, 1);
+    assert_eq!(body["model"], advertised, "{body}");
+    assert_eq!(body["max_tokens"], 8192, "{body}");
+    assert_eq!(body["enable_thinking"], true, "{body}");
+}
+
+#[test]
 fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
     let provider = "qwen-token-plan-individual";
     let saved = "qwen4-max-preview";
