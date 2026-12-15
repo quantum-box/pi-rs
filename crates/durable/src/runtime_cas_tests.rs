@@ -1138,6 +1138,45 @@ fn session_tree_keeps_writes_from_coalesced_text_resets() {
 }
 
 #[test]
+fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound() {
+    let text = |id: u128, call: &str, with_blocks: bool| SessionMessageEntry {
+        history: MessageHistory {
+            id: Uuid::from_u128(id),
+            commit: 2,
+            origin: Uuid::nil(),
+            commit_boundary: true,
+        },
+        message: Message::Tool {
+            call_id: call.into(),
+            content: String::new(),
+            is_error: false,
+            is_structured: None,
+        },
+        blocks: with_blocks.then(Vec::new),
+        context_replacement: false,
+        compaction: None,
+    };
+    let earlier = serde_json::json!({"call_id":"shared","operation_id":"old","is_error":true});
+    let messages = [
+        text(1, "shared", false),
+        text(2, "shared", true),
+        text(3, "unknown", false),
+        text(4, "ambiguous", false),
+        text(5, "ambiguous", false),
+    ];
+    let current = [
+        earlier.clone(),
+        serde_json::json!({"call_id":"shared","operation_id":"new","is_error":false}),
+        serde_json::json!({"call_id":"shared","operation_id":"block","content_block_id":Uuid::from_u128(2),"is_error":true}),
+        serde_json::json!({"call_id":"ambiguous","operation_id":"unbound","is_error":true}),
+    ];
+    assert_eq!(
+        session_observation_tool_errors(&messages, &[earlier], &current),
+        HashMap::from([(Uuid::from_u128(1), false), (Uuid::from_u128(2), true)]),
+    );
+}
+
+#[test]
 fn interrupted_recovery_retries_racing_stream_append() {
     for initial in [None, Some("first")] {
         let dir = tempfile::tempdir().unwrap();
@@ -4975,6 +5014,18 @@ async fn repeated_compaction_retains_original_provenance() {
             .iter()
             .any(|m| matches!(m, Message::User { content } if content == "kept"))
     );
+    drop(h);
+    let reopened = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let restored = reopened
+        .session_tree(&reopened.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(restored, tree);
+    let SessionEntry::Message(summary) = &restored.entries[4].entry else {
+        panic!("expected compaction summary");
+    };
+    let compaction = summary.compaction.as_ref().unwrap();
+    assert_eq!(compaction.summary, "summary");
+    assert_eq!(compaction.first_kept_entry_id, Some(history.id));
 }
 
 #[tokio::test]
