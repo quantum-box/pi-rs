@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
-use pi_rs_core::{CancellationToken, Error, Model, ModelEvent, ModelRequest, ModelStream};
+use pi_rs_core::{CancellationToken, Error, Model, ModelEvent, ModelRequest, ModelStream, Outcome};
 use pi_rs_durable::{
     images::{ImageLimits, ImageProcessor, ModelImageProfile, PreparedImage, UserImageAdmission},
     model::{DurableRequest, ProviderAdapter, ProviderAttempt},
@@ -642,9 +642,17 @@ fn image_block() -> Value {
     json!({"type":"image","data":"aGk=","mimeType":"image/png"})
 }
 
+const IMAGE_HOST_FAILURE: &str = "fixture failure after staging";
+
+enum ImageHostCompletion {
+    Success,
+    ToolFailure,
+    HostError,
+}
+
 struct ImageHostTool {
     admission: Arc<UserImageAdmission>,
-    fail_after_staging: bool,
+    completion: ImageHostCompletion,
     target: Arc<std::sync::Mutex<Option<Uuid>>>,
     entered: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -706,12 +714,12 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
             host.submit_fitted_user_blocks(request()),
             host.submit_fitted_user_blocks(request())
         )?;
-        if self.fail_after_staging {
-            return Err("fixture failure after staging".into());
-        }
-        Ok(DurableToolStep::Complete(pi_rs_core::Outcome::Succeeded(
-            "staged".into(),
-        )))
+        let outcome = match self.completion {
+            ImageHostCompletion::Success => Outcome::Succeeded("staged".into()),
+            ImageHostCompletion::ToolFailure => Outcome::Failed(IMAGE_HOST_FAILURE.into()),
+            ImageHostCompletion::HostError => return Err(IMAGE_HOST_FAILURE.into()),
+        };
+        Ok(DurableToolStep::Complete(outcome))
     }
 }
 
@@ -768,7 +776,7 @@ fn checkpointable_image_recovery_setup(
     };
     let base = ImageHostTool {
         admission: Arc::new(UserImageAdmission::new(processor)),
-        fail_after_staging: false,
+        completion: ImageHostCompletion::Success,
         target: Arc::default(),
         entered: Arc::default(),
     };
@@ -1173,7 +1181,7 @@ async fn checkpointable_tool_stages_concurrent_duplicate_image_input_once() {
             admission: Arc::new(UserImageAdmission::new(Arc::new(YieldingImageProcessor(
                 processor.clone(),
             )))),
-            fail_after_staging: false,
+            completion: ImageHostCompletion::Success,
             target: Arc::default(),
             entered: Arc::default(),
         }),
@@ -1299,7 +1307,7 @@ async fn checkpointable_tool_image_target_requires_same_session() {
             &mut registry,
             Arc::new(ImageHostTool {
                 admission: Arc::new(UserImageAdmission::new(processor.clone())),
-                fail_after_staging: false,
+                completion: ImageHostCompletion::Success,
                 target: target.clone(),
                 entered: entered.clone(),
             }),
@@ -1349,74 +1357,105 @@ async fn checkpointable_tool_image_target_requires_same_session() {
 }
 
 #[tokio::test]
-async fn checkpointable_tool_failure_discards_staged_image_input() {
+async fn checkpointable_tool_error_result_commits_images_but_execution_error_rolls_back() {
     use pi_rs_durable::async_task_tool::{
         ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
     };
     use pi_rs_durable::runtime::Scheduler;
-    use pi_rs_durable::task_scheduler::Registry;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let processor = Arc::new(Processor::default());
-    let mut registry = Registry::default();
-    let tool = register_conversation_replay_safe_durable_tool(
-        &mut registry,
-        Arc::new(ImageHostTool {
-            admission: Arc::new(UserImageAdmission::new(processor.clone())),
-            fail_after_staging: true,
-            target: Arc::default(),
-            entered: Arc::default(),
-        }),
-        "image-host-v1",
-        1,
-        vec![],
-        ReplaySafeAuthorization::host_attests_replay_safe(),
-    )
-    .unwrap();
-    let mut opts = options();
-    opts.tools.push(tool.register());
-    let adapter = Arc::new(ImageHostAdapter {
-        calls: 0.into(),
-        inner: Adapter::default(),
-    });
-    let mut scheduler =
-        Scheduler::open_with_provider_adapter(&path, opts, Default::default(), adapter).unwrap();
-    let driver = scheduler.start_tasks(registry).unwrap();
-    let id = scheduler.create_conversation(config("first")).unwrap();
-    scheduler.select_provider_adapter(id, true).unwrap();
-    scheduler.submit(id, None, "start".into()).unwrap();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(15), scheduler.wait(id))
-        .await
-        .expect("failed tool must settle");
-    assert!(
-        !processor.0.lock().unwrap().is_empty(),
-        "tool never fitted the image"
-    );
-    assert!(
-        !scheduler
-            .conversation(id)
-            .unwrap()
-            .submissions
-            .iter()
-            .any(|input| { input.request_id.as_deref() == Some("image-from-tool") })
-    );
-    driver.shutdown().unwrap();
-    scheduler.shutdown().await.unwrap();
-    let reopened = Scheduler::open_with_provider_adapter(
-        &path,
-        options(),
-        Default::default(),
-        Arc::new(Adapter::default()),
-    )
-    .unwrap();
-    assert!(
-        !reopened
-            .conversation(id)
-            .unwrap()
-            .submissions
-            .iter()
-            .any(|input| { input.request_id.as_deref() == Some("image-from-tool") })
-    );
+    use pi_rs_durable::session_membership::SessionMembership;
+    use pi_rs_durable::task::{TaskOwner, TaskState, scheduler::Registry};
+    use pi_rs_durable::task_store::TaskStore;
+
+    for completion in [
+        ImageHostCompletion::ToolFailure,
+        ImageHostCompletion::HostError,
+    ] {
+        let commits_input = matches!(completion, ImageHostCompletion::ToolFailure);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let processor = Arc::new(Processor::default());
+        let target = Arc::new(Mutex::new(None));
+        let mut registry = Registry::default();
+        let tool = register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            Arc::new(ImageHostTool {
+                admission: Arc::new(UserImageAdmission::new(processor.clone())),
+                completion,
+                target: target.clone(),
+                entered: Arc::default(),
+            }),
+            "image-host-v1",
+            1,
+            vec![],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+        .unwrap();
+        let mut opts = options();
+        opts.tools.push(tool.register());
+        let adapter = Arc::new(ImageHostAdapter {
+            calls: 0.into(),
+            inner: Adapter::default(),
+        });
+        let mut scheduler =
+            Scheduler::open_with_provider_adapter(&path, opts, Default::default(), adapter)
+                .unwrap();
+        let driver = scheduler.start_tasks(registry).unwrap();
+        let owner = scheduler.create_conversation(config("first")).unwrap();
+        let other = scheduler.create_conversation(config("first")).unwrap();
+        scheduler.select_provider_adapter(owner, true).unwrap();
+        scheduler.select_provider_adapter(other, true).unwrap();
+        *target.lock().unwrap() = Some(other);
+        let store = durable_store::Store::open(&path).unwrap();
+        let membership = SessionMembership::new(&store);
+        let session = membership.create().unwrap();
+        membership.enroll(session, owner).unwrap();
+        membership.enroll(session, other).unwrap();
+
+        scheduler.submit(owner, None, "start".into()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), scheduler.wait(owner))
+            .await
+            .expect("tool must settle")
+            .unwrap();
+        assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
+        if commits_input {
+            let source = scheduler.conversation(owner).unwrap();
+            assert!(
+                source
+                    .tool_results
+                    .iter()
+                    .any(|result| result.call_id == "image-call" && result.is_error)
+            );
+        }
+        let before_reopen = scheduler.conversation(other).unwrap();
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+
+        let reopened = Harness::open_paused(&path, options()).unwrap();
+        let after_reopen = reopened.conversation(other).unwrap();
+        let tasks = TaskStore::new(&store).list().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task.owner(), &TaskOwner::Conversation(owner));
+        let expected_task_state = if commits_input {
+            TaskState::Succeeded(
+                serde_json::to_value(Outcome::Failed(IMAGE_HOST_FAILURE.into())).unwrap(),
+            )
+        } else {
+            TaskState::Failed(IMAGE_HOST_FAILURE.into())
+        };
+        assert_eq!(tasks[0].task.state(), &expected_task_state);
+        for state in [&before_reopen, &after_reopen] {
+            assert_eq!(state.submissions.len(), usize::from(commits_input));
+            if let Some(input) = state.submissions.first() {
+                assert_eq!(input.request_id.as_deref(), Some("image-from-tool"));
+                let blocks = input.input_blocks.as_ref().unwrap();
+                let binding = input.input_entry.as_ref().unwrap();
+                assert_eq!(blocks.blocks[0]["data"], "bmV3");
+                assert_eq!(binding.message_id, blocks.message_id);
+                assert_eq!(binding.entry.kind, "app.host-image");
+                assert_eq!(binding.entry.data, Some(json!(null)));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1437,7 +1476,7 @@ async fn abort_cancels_checkpointable_tool_image_preparation_and_waiter() {
                 started,
                 dropped: dropped.clone(),
             }))),
-            fail_after_staging: false,
+            completion: ImageHostCompletion::Success,
             target: Arc::default(),
             entered: Arc::default(),
         }),

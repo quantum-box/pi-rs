@@ -1147,6 +1147,10 @@ pub trait DurableAsyncTool: Tool {
         }
     }
 
+    /// Run one durable attempt. Returning a completed `Outcome::Failed` result
+    /// marks the tool result as an error and uses the normal task commit for
+    /// effects staged in this step. Returning `Err` fails the task and
+    /// discards effects staged in this step.
     async fn execute_durable(
         &self,
         arguments: serde_json::Value,
