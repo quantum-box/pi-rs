@@ -3104,7 +3104,10 @@ Each namespace segment prefers the exact spelling even when a script mixes
 `docsv2` exist, `tools.mcp.DocsV2` reports the ambiguity before any tool runs.
 For example, `tools.mcp.docs_v2__Lookup()` uses the same server as
 `tools.mcp.docs_v2.Lookup()`. An exact flat key from `ALL_TOOLS` calls
-the tool registered under that key.
+the tool registered under that key. Server selection includes registered
+servers whose tools all have shortened names. If the selected server has no
+published member at that path, use the exact key shown by its namespace
+declarations.
 Namespaces are frozen views and do not add entries to `ALL_TOOLS` or to
 membership checks. A missing or ambiguous member reports suggestions before
 dispatch. pi-rs retains exact registered keys and rejects an ambiguous
