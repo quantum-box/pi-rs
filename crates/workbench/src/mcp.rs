@@ -549,6 +549,15 @@ impl Connection {
         replacement.close().await;
         Ok(())
     }
+
+    async fn close_transport(&self) {
+        let _ = self
+            .service
+            .lock()
+            .await
+            .close_with_timeout(Duration::from_secs(5))
+            .await;
+    }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -591,6 +600,16 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
         signal.listening.store(false, Ordering::SeqCst);
         signal.changed();
     });
+}
+
+/// An initialized HTTP connection whose first tool catalog is still being discovered.
+#[doc(hidden)]
+pub struct McpStartupConnection(Arc<Connection>);
+
+impl McpStartupConnection {
+    pub async fn close(self) {
+        self.0.close_transport().await;
+    }
 }
 
 #[derive(Clone)]
@@ -684,6 +703,28 @@ impl McpExtension {
         provider_token: Option<TokenResolver>,
         http_options: Option<HttpOptionsWithProxyHosts>,
         owned_stdio: Option<&Children>,
+    ) -> Result<Self> {
+        Self::connect_with_startup_tracking(
+            name,
+            config,
+            workspace,
+            provider_token,
+            http_options,
+            owned_stdio,
+            None,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn connect_with_startup_tracking(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &Path,
+        provider_token: Option<TokenResolver>,
+        http_options: Option<HttpOptionsWithProxyHosts>,
+        owned_stdio: Option<&Children>,
+        initialized: Option<tokio::sync::oneshot::Sender<McpStartupConnection>>,
     ) -> Result<Self> {
         if name.is_empty()
             || !name
@@ -947,6 +988,11 @@ impl McpExtension {
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
+        if config.command.is_none()
+            && let Some(initialized) = initialized
+        {
+            let _ = initialized.send(McpStartupConnection(connection.clone()));
+        }
         Self::discover(connection, config.exposure.clone()).await
     }
 
@@ -1316,13 +1362,7 @@ impl McpExtension {
 
     pub async fn close(&self) {
         self.retire();
-        let _ = self
-            .connection
-            .service
-            .lock()
-            .await
-            .close_with_timeout(Duration::from_secs(5))
-            .await;
+        self.connection.close_transport().await;
     }
     pub fn tool_count(&self) -> usize {
         self.tools.len()
@@ -1512,12 +1552,25 @@ fn relocate_mcp_output_refs(schema: &mut Value) {
     }
 }
 
+fn with_reader_origin(mut data: Value, name: &str) -> Value {
+    // A shortened name can lose even the server/member separator. Keep
+    // enough evidence to recognize a saved read if the server disappears.
+    if let Some(fields) = data.as_object_mut() {
+        fields.shift_remove("piRsResourceReader");
+        if name.len() == MAX_MCP_TOOL_NAME_LENGTH {
+            fields.insert("piRsResourceReader".to_owned(), json!(name));
+        }
+    }
+    data
+}
+
 fn mcp_tool_outcome(mut data: Value, server: &str, member: &str) -> Outcome {
     if let Some(fields) = data.as_object_mut() {
         fields.shift_remove("_meta");
         // The public tool name may describe a different server on replay.
         // Only the local connection can supply the origin used for link hints.
         fields.shift_remove("piRsLinkSource");
+        fields.shift_remove("piRsResourceReader");
         if fields
             .get("content")
             .and_then(Value::as_array)
@@ -1903,6 +1956,8 @@ impl McpTool {
                         Ok(data) => data,
                         Err(error) => return Outcome::Failed(error.to_string()),
                     }
+                } else if self.remote_name == "read_resource" {
+                    with_reader_origin(data, &self.spec.name)
                 } else {
                     data
                 };
@@ -4247,6 +4302,27 @@ for line in sys.stdin:
             .finalize();
         assert_eq!(relative, absolute);
     }
+    #[test]
+    fn shortened_reader_records_the_published_alias_without_trusting_server_fields() {
+        let server = "s".repeat(90);
+        let name = shortened_mcp_tool_name(&server, "read_resource", |_| false);
+        let body = json!({"contents":[{"uri":"mock://notes","text":"notes"}]});
+        let mut supplied = body.clone();
+        supplied["piRsResourceReader"] = json!("other");
+        let recorded = with_reader_origin(supplied.clone(), &name);
+        assert_eq!(recorded["piRsResourceReader"], name);
+        assert_eq!(recorded["contents"], body["contents"]);
+        assert_eq!(
+            with_reader_origin(supplied.clone(), "mcp__example__read_resource"),
+            body
+        );
+        let Outcome::Structured { data, .. } = mcp_tool_outcome(supplied, "example", "lookup")
+        else {
+            unreachable!()
+        };
+        assert_eq!(data, body);
+    }
+
     #[test]
     fn mcp_link_source_always_comes_from_the_connection() {
         let block = json!({"type":"resource_link", "uri":"mock://notes", "name":"Notes"});

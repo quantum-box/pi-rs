@@ -1714,7 +1714,7 @@ impl LiveMcpCatalog {
         startups.failed.remove(name);
         startups.deferred_polls.remove(name);
         if let Some(mut attempt) = startups.pending.remove(name) {
-            let task = attempt.abort();
+            let task = attempt.cancel();
             self.spawn_close_task(name.into(), async move {
                 let _ = task.await;
                 if let Some(Ok(server)) = attempt.result() {
@@ -2402,6 +2402,7 @@ impl LiveMcpCatalog {
                 false,
                 None,
                 self.allow_background,
+                |name| self.wait_for_close(name),
             )
             .await?;
             let mut pending = PendingMcpConnections {
@@ -2792,6 +2793,7 @@ async fn configure_after(
             interactive_mcp,
             share_services,
             share_services.is_none(),
+            |_| std::future::ready(Ok(())),
         )
         .await?;
         discovered.sign_in.extend(extra.sign_in);

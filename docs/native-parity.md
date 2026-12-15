@@ -3264,7 +3264,13 @@ When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
 image policy. Saved resource reads and tools with embedded image resources
 retain their images after a server is removed or a public name changes owner.
-This also applies to shortened names. For a reused name, a saved resource
+This also applies to collision aliases. For a 64-byte name the client records
+`piRsResourceReader` on a successful read because shortening may remove the
+entire member name. A server cannot choose this field. An older result whose
+name no longer identifies a reader and whose assignment is unavailable stays
+in its original structured form. Unrecognized results with extra fields, such
+as an extension's pagination cursor, retain those fields.
+For a reused name, a saved resource
 request with a URI and a matching resource response shape take precedence
 over the current tool kind. If the saved result predates the structured flag,
 a legacy resource-read name and matching response shape restore its contents.
@@ -7233,8 +7239,9 @@ order. An executable negotiates this access through
 `mcp_registry_host_calls` and the duplex capability advertisement. SDK forks
 have their own snapshot of the active MCP registrations.
 Workbench reconciles these declarations at its next catalog refresh, before
-preparing the next model request. It reconnects changed definitions and
-retires the connections and tools for removed ones. A model reply keeps
+preparing the next model request. Workbench waits for the previous connection's
+cleanup before starting a replacement for a changed definition. It
+retires the connections and tools for removed declarations. A model reply keeps
 the tool identities advertised to its request. A retired endpoint cannot
 receive a queued call, and its replacement appears on the next request.
 MCP inspection shows
