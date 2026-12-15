@@ -1169,7 +1169,11 @@ fn install_globals(
     globals.set(
         "__call_tool",
         Func::from(Async(
-            move |name: String, arguments: String, owner: Option<String>, flat: bool| {
+            move |name: String,
+                  arguments: String,
+                  owner: Option<String>,
+                  flat: bool,
+                  exact: bool| {
                 let host = host.clone();
                 let catalog = catalog.clone();
                 let output = tool_output.clone();
@@ -1208,6 +1212,7 @@ fn install_globals(
                                             &name,
                                             &owner,
                                             flat,
+                                            exact,
                                             parsed,
                                             cancellation.clone(),
                                         )

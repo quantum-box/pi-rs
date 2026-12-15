@@ -181,8 +181,7 @@ impl Discovery {
                 registered_owner = Some(owner);
             }
         }
-        registered_owner
-            .ok_or_else(|| format!("ambiguous namespace for {name}: use an exact flat tool name"))
+        registered_owner.ok_or_else(|| format!("no callable tool named {name}"))
     }
 
     pub(super) async fn call_pending(
@@ -190,45 +189,38 @@ impl Discovery {
         name: &str,
         owner: &str,
         flat: bool,
+        exact: bool,
         args: Value,
         cancellation: CancellationToken,
     ) -> pi_rs_core::Outcome {
         if cancellation.is_cancelled() || self.cancellation.is_cancelled() {
             return pi_rs_core::Outcome::Skipped("cancelled before nested dispatch".into());
         }
+        let Some(handle) = self.pending.iter().find(|ns| ns.name == owner) else {
+            return pi_rs_core::Outcome::Skipped("unknown pending tool namespace".into());
+        };
+        if exact {
+            return self
+                .host
+                .call_pending_tool_exact(handle, name, args, cancellation)
+                .await;
+        }
+        let Some(member) = tool_member(name, &handle.name) else {
+            return pi_rs_core::Outcome::Skipped("unknown pending tool alias".into());
+        };
+        // Compare candidate catalogs only for unresolved flat paths.
         let owners: Vec<_> = self
             .pending
             .iter()
             .filter(|ns| tool_member(name, &ns.name).is_some())
             .collect();
-        let Some(handle) = self.pending.iter().find(|ns| ns.name == owner) else {
-            return pi_rs_core::Outcome::Skipped("unknown pending tool namespace".into());
-        };
-        if !owners.contains(&handle) {
-            if !flat
-                || !self
-                    .host
-                    .ready_tool_namespace(handle)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|catalog| catalog.detached_names.contains(name))
-            {
-                return pi_rs_core::Outcome::Skipped("unknown pending tool alias".into());
-            }
-            return self
-                .host
-                .call_pending_tool(handle, name, args, cancellation)
-                .await;
-        }
-        // Dotted access and published exact names already have an owner.
-        // Compare candidate catalogs only for unresolved flat paths.
         if flat && owners.len() > 1 {
             let resolve = async {
                 let handle = self.flat_owner(name, &owners, &cancellation).await?;
                 if cancellation.is_cancelled() || self.cancellation.is_cancelled() {
                     return Err("cancelled before nested dispatch".into());
                 }
-                Ok((handle, &name[handle.name.len() + 2..]))
+                Ok((handle, name))
             };
             return self
                 .host
@@ -238,7 +230,6 @@ impl Discovery {
         if cancellation.is_cancelled() || self.cancellation.is_cancelled() {
             return pi_rs_core::Outcome::Skipped("cancelled before nested dispatch".into());
         }
-        let member = &name[handle.name.len() + 2..];
         self.host
             .call_pending_tool(handle, member, args, cancellation)
             .await
@@ -952,24 +943,67 @@ mod tests {
             args: Value,
             cancel: CancellationToken,
         ) -> Outcome {
+            self.call_pending(ns, member, false, args, cancel).await
+        }
+        async fn call_pending_tool_exact(
+            &self,
+            ns: &PendingToolNamespace,
+            name: &str,
+            args: Value,
+            cancel: CancellationToken,
+        ) -> Outcome {
+            self.call_pending(ns, name, true, args, cancel).await
+        }
+        async fn call(&self, name: &str, args: Value) -> Outcome {
+            assert!(name == "read" || self.ready_tool.is_some_and(|(tool, _)| tool == name));
+            if name == "read"
+                && let Some(owner) = args["arrive"].as_str()
+            {
+                *self.arrived_on_read.lock().unwrap() = Some(owner.to_owned());
+            }
+            Outcome::TextResult {
+                output: "static".into(),
+                details: None,
+                is_error: false,
+            }
+        }
+    }
+
+    impl Late {
+        async fn call_pending(
+            &self,
+            ns: &PendingToolNamespace,
+            member: &str,
+            exact: bool,
+            args: Value,
+            cancel: CancellationToken,
+        ) -> Outcome {
             let catalog = match self.wait_for_tool_namespace(ns, cancel).await {
                 Ok(catalog) => catalog,
                 Err(error) => return Outcome::Skipped(error),
             };
-            let resolved = pi_rs_core::resolve_script_tool_member(
-                &ns.name,
-                member,
-                catalog.tools.iter().map(|tool| {
-                    (
-                        tool.name.as_str(),
-                        catalog
-                            .pre_registration_names
-                            .get(&tool.name)
-                            .map(String::as_str),
-                        tool,
-                    )
-                }),
-            );
+            let resolved = if exact {
+                Ok(catalog.tools.iter().find(|tool| {
+                    tool.name == member
+                        && (tool_member(member, &ns.name).is_some()
+                            || catalog.detached_names.contains(member))
+                }))
+            } else {
+                pi_rs_core::resolve_script_tool_member(
+                    &ns.name,
+                    member,
+                    catalog.tools.iter().map(|tool| {
+                        (
+                            tool.name.as_str(),
+                            catalog
+                                .pre_registration_names
+                                .get(&tool.name)
+                                .map(String::as_str),
+                            tool,
+                        )
+                    }),
+                )
+            };
             let tool = match resolved {
                 Ok(Some(tool)) => tool,
                 Ok(None) => return Outcome::Skipped("member unavailable".into()),
@@ -981,6 +1015,11 @@ mod tests {
                 "arrived".into()
             };
             let fails = args["fail"] == true;
+            let member = if exact {
+                tool_member(member, &ns.name).unwrap_or(member)
+            } else {
+                member
+            };
             self.calls
                 .lock()
                 .unwrap()
@@ -990,19 +1029,6 @@ mod tests {
             }
             Outcome::TextResult {
                 output,
-                details: None,
-                is_error: false,
-            }
-        }
-        async fn call(&self, name: &str, args: Value) -> Outcome {
-            assert!(name == "read" || self.ready_tool.is_some_and(|(tool, _)| tool == name));
-            if name == "read"
-                && let Some(owner) = args["arrive"].as_str()
-            {
-                *self.arrived_on_read.lock().unwrap() = Some(owner.to_owned());
-            }
-            Outcome::TextResult {
-                output: "static".into(),
                 details: None,
                 is_error: false,
             }

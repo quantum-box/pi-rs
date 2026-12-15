@@ -25,13 +25,27 @@ FAILURE_CANARY = "fixture-secret-in-mcp-error"
 RECONNECT_CANARY = "fixture-secret-in-reconnect-error"
 AUTH_CANARY = "fixture-secret-in-auth-challenge"
 LONG_MCP_MEMBER = "a" * 60
+DOCS_LONG_MEMBER = f"v2__{LONG_MCP_MEMBER}"
+
+
+def shortened_mcp_name(server, member):
+    logical = f"mcp__{server}__{member}"
+    digest = hashlib.sha256(server.encode() + b"\0" + member.encode()).hexdigest()[:8]
+    return f"{logical[:55]}_{digest}"
+
+
+DOCS_CASE_VARIANT = (
+    shortened_mcp_name("docs", DOCS_LONG_MEMBER)
+    .removeprefix("mcp__docs__")
+    .replace("v2__", "V2__", 1)
+)
 
 
 def stdio(root, mode):
-    tool_name = {
-        "long-name-first": f"v2__{LONG_MCP_MEMBER}",
-        "long-name-second": LONG_MCP_MEMBER,
-    }.get(mode, "hello")
+    tool_names = {
+        "long-name-first": [DOCS_LONG_MEMBER, DOCS_CASE_VARIANT],
+        "long-name-second": [LONG_MCP_MEMBER],
+    }.get(mode, ["hello"])
     gate = {
         "ready": None,
         "list": "tools/list",
@@ -64,11 +78,14 @@ def stdio(root, mode):
                 "instructions": "Fixture server summary.",
             }
         elif method == "tools/list":
-            result = {"tools": [{
-                "name": tool_name,
-                "description": "Get the fixture greeting",
-                "inputSchema": {"type": "object"},
-            }]}
+            result = {"tools": [
+                {
+                    "name": tool_name,
+                    "description": "Get the fixture greeting",
+                    "inputSchema": {"type": "object"},
+                }
+                for tool_name in tool_names
+            ]}
         elif method == "tools/call":
             with (root / "called").open("a") as calls:
                 calls.write(request["params"]["name"] + "\n")
@@ -449,16 +466,12 @@ def check_codemode_late_name_collision(cli):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         later = root / "docs__v2"
-        first_member = f"v2__{LONG_MCP_MEMBER}"
-        logical = f"mcp__docs__{first_member}"
-
-        def published(server, member):
-            digest = hashlib.sha256(server.encode() + b"\0" + member.encode()).hexdigest()[:8]
-            return f"{logical[:55]}_{digest}"
-
-        first_key = published("docs", first_member)
-        late_key = published("docs__v2", LONG_MCP_MEMBER)
-        assert first_key != late_key
+        logical = f"mcp__docs__{DOCS_LONG_MEMBER}"
+        first_key = shortened_mcp_name("docs", DOCS_LONG_MEMBER)
+        late_key = shortened_mcp_name("docs__v2", LONG_MCP_MEMBER)
+        case_key = f"mcp__docs__{DOCS_CASE_VARIANT}"
+        assert len({first_key, late_key, case_key}) == 3
+        assert first_key.lower() == case_key.lower()
         configure(
             root,
             mode="long-name-first",
@@ -472,38 +485,45 @@ def check_codemode_late_name_collision(cli):
             ("codemode", {"code": f"""
 const firstKey = {json.dumps(first_key)};
 const lateKey = {json.dumps(late_key)};
+const caseKey = {json.dumps(case_key)};
 await tools.write({{path: "release", content: "release docs"}});
 const docs = await describeNamespace("mcp__docs");
-if (docs?.tools.length !== 1 || docs.tools[0].name !== firstKey) throw Error(JSON.stringify(docs));
+const names = docs?.tools.map(tool => tool.name).sort();
+if (JSON.stringify(names) !== JSON.stringify([firstKey, caseKey].sort())) throw Error(JSON.stringify(docs));
 if ((await describeTool(firstKey))?.name !== firstKey) throw Error("missing docs declaration");
 const callFirst = tools[firstKey];
 if ((await callFirst({{}})).content[0].text !== "late MCP greeting") throw Error("wrong docs result");
 
 await tools.write({{path: "docs__v2/release", content: "release docs__v2"}});
 const late = await describeNamespace("mcp__docs__v2");
-const rejected = async call => {{
-    try {{ await call(); }} catch {{ return true; }}
-    return false;
-}};
-const lateRejected = await rejected(() => tools[lateKey]({{}}));
-const cachedRejected = await rejected(() => callFirst({{}}));
 const first = await describeTool(firstKey);
 const hits = await searchTools("fixture greeting", {{namespace: "mcp__docs"}});
-if (late !== undefined || first !== undefined || hits.length || !lateRejected || !cachedRejected)
-    throw Error(JSON.stringify({{late, first, hits, lateRejected, cachedRejected}}));
+if (late !== undefined || first !== undefined || hits.length !== 1 || hits[0].name !== caseKey)
+    throw Error(JSON.stringify({{late, first, hits}}));
+const rejection = async call => {{
+    try {{ await call(); }} catch (error) {{ return error.message; }}
+    return "";
+}};
+const lateError = await rejection(() => tools[lateKey]({{}}));
+const cachedError = await rejection(() => callFirst({{}}));
+if (!lateError.includes("no callable tool named " + lateKey) ||
+    !cachedError.includes("no callable tool named " + firstKey))
+    throw Error(JSON.stringify({{lateError, cachedError}}));
+if ((await tools[caseKey]({{}})).content[0].text !== "late MCP greeting") throw Error("wrong case variant result");
 if ((await describeTool("write"))?.name !== "write") throw Error("missing write declaration");
-return "ambiguous late and cached calls rejected";
+return "withdrawn calls rejected and case variant callable";
 """}),
-            ("codemode", {"code": """
-if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__")))
-    throw Error("ambiguous tools entered the next script's startup catalog");
-return "ambiguous tools absent from startup catalog";
+            ("codemode", {"code": f"""
+const mcp = ALL_TOOLS.filter(tool => tool.name.startsWith("mcp__"));
+if (mcp.length !== 1 || mcp[0].name !== {json.dumps(case_key)})
+    throw Error(JSON.stringify(mcp));
+return "only the case variant in the startup catalog";
 """}),
         ]
         with model_fixture(root, calls, stdio_gates=[root / "gated", later / "gated"]) as model:
             endpoint, requests, *_ = model
             args = command(cli, root, endpoint) + [
-                "--tools", f"codemode,write,{logical}", "--no-session",
+                "--tools", f"codemode,write,{logical},{case_key}", "--no-session",
                 "-p", "Give a short fixture answer",
             ]
             try:
@@ -519,10 +539,12 @@ return "ambiguous tools absent from startup catalog";
                 assert not first_released and second_released, requests
                 assert "codemode" in offered(first), first
                 assert_script_results(second, 0, [
-                    "ambiguous late and cached calls rejected",
-                    "ambiguous tools absent from startup catalog",
+                    "withdrawn calls rejected and case variant callable",
+                    "only the case variant in the startup catalog",
                 ])
-                assert (root / "called").read_text().splitlines() == [first_member]
+                assert (root / "called").read_text().splitlines() == [
+                    DOCS_LONG_MEMBER, DOCS_CASE_VARIANT,
+                ]
                 assert (later / "listed").exists()
                 assert not (later / "called").exists()
             finally:

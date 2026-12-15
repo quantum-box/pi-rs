@@ -1925,7 +1925,8 @@ An exact tool name listed in `ALL_TOOLS` or returned by discovery routes to its
 registered owner without waiting for other possible owners. `describeTool` and
 `api` can also look up that exact name without waiting for another server.
 Later discovery replies omit late-arriving tools that a new publication makes
-unavailable.
+unavailable. A callable bound to a published name still requires that exact
+name in its captured owner's callable catalog.
 The exact name takes precedence over generated and loose aliases in flat
 lookups and within the selected owner in dotted lookups. A loose dotted member
 also prefers a unique discovered tool from that owner over a loose startup

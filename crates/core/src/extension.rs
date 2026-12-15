@@ -896,8 +896,20 @@ pub trait ToolHost: Send + Sync {
     ) -> Outcome {
         Outcome::Skipped("pending tool namespaces are unavailable".into())
     }
-    /// Check argument size before polling namespace resolution. Hosts with a
-    /// shared attempt budget must admit the call once before polling.
+    /// Dispatch a full published name from the given attempt's current catalog.
+    /// The host must check exact spelling and ownership in the dispatch registry.
+    #[doc(hidden)]
+    async fn call_pending_tool_exact(
+        &self,
+        _namespace: &PendingToolNamespace,
+        _name: &str,
+        _arguments: Value,
+        _cancellation: CancellationToken,
+    ) -> Outcome {
+        Outcome::Skipped("exact pending tool dispatch is unavailable".into())
+    }
+    /// Resolve a namespace and a full published name before exact dispatch.
+    /// Hosts with a shared attempt budget must admit the call once before polling.
     #[doc(hidden)]
     async fn call_pending_tool_with_resolution<'a>(
         &self,
@@ -909,8 +921,8 @@ pub trait ToolHost: Send + Sync {
             return Outcome::Skipped(NESTED_ARGUMENT_SIZE_ERROR.into());
         }
         match resolve.await {
-            Ok((namespace, member)) => {
-                self.call_pending_tool(namespace, member, arguments, cancellation)
+            Ok((namespace, name)) => {
+                self.call_pending_tool_exact(namespace, name, arguments, cancellation)
                     .await
             }
             Err(error) => Outcome::Skipped(error),

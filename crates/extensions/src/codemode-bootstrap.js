@@ -60,8 +60,8 @@
     const pendingByLength = [...pending].sort((a, b) => b.length - a.length);
     const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
     const embeddedServers = new Set();
-    const invoke = async (name, args, owner = null, flat = false) => {
-        const result = JSON.parse(await __call_tool(name, JSON.stringify(args), owner, flat));
+    const invoke = async (name, args, owner = null, flat = false, exact = false) => {
+        const result = JSON.parse(await __call_tool(name, JSON.stringify(args), owner, flat, exact));
         if (!result.ok) throw new Error(result.error);
         return result.value;
     };
@@ -85,12 +85,11 @@
         if (selectedOwner !== undefined && owner !== selectedOwner) return undefined;
         return owner !== undefined && (flat || name.startsWith(owner + "__")) ? owner : undefined;
     };
-    const routedTool = (name, owner, flat) => memberPath((args = {}) => {
-        // Discovery can bind a cached flat path. A dotted path already chose a server.
-        const published = publishedOwner(name, flat, flat ? undefined : owner);
-        if (published === undefined) return invoke(name, args, owner, flat);
-        // Detached names still need the host's provider-shortened name check.
-        return invoke(name, args, published, !name.startsWith(published + "__"));
+    const routedTool = (name, owner, flat, boundOwner) => memberPath((args = {}) => {
+        // Discovery can bind a cached path. Keep that owner once bound.
+        boundOwner ??= publishedOwner(name, flat, flat ? undefined : owner);
+        if (boundOwner === undefined) return invoke(name, args, owner, flat);
+        return invoke(name, args, boundOwner, false, true);
     }, key => {
         if (flat) return flatMember(name, key);
         if (namespaces.has(name)) return namespace(name)[key];
@@ -98,7 +97,7 @@
     });
     const publishedTool = (name, flat, selectedOwner) => {
         const owner = publishedOwner(name, flat, selectedOwner);
-        return owner === undefined ? undefined : routedTool(name, owner, flat);
+        return owner === undefined ? undefined : routedTool(name, owner, flat, owner);
     };
     const pendingTool = (name, owner, flat = false) => {
         // Reading a member must not start discovery, make a call, or create

@@ -10796,6 +10796,7 @@ impl NestedHost {
         arguments: serde_json::Value,
         cancellation: CancellationToken,
         resolve: F,
+        exact: bool,
     ) -> Outcome
     where
         F: Future<Output = crate::ExtensionResult<(&'a PendingToolNamespace, &'a str)>> + Send,
@@ -10816,17 +10817,21 @@ impl NestedHost {
                 .wait(namespace, &self.cancellation, &cancellation)
                 .await?;
             let tools = scope.tools(&resolved);
-            let tool = crate::resolve_script_tool_member(
-                &namespace.name,
-                member,
-                tools.iter().map(|tool| {
-                    (
-                        tool.spec.name.as_str(),
-                        tool.tool.script_pre_registration_name(),
-                        tool,
-                    )
-                }),
-            )?
+            let tool = if exact {
+                tools.iter().find(|tool| tool.spec.name == member)
+            } else {
+                crate::resolve_script_tool_member(
+                    &namespace.name,
+                    member,
+                    tools.iter().map(|tool| {
+                        (
+                            tool.spec.name.as_str(),
+                            tool.tool.script_pre_registration_name(),
+                            tool,
+                        )
+                    }),
+                )?
+            }
             .ok_or_else(|| format!("{} has no callable tool named {member}", namespace.name))?;
             let name = tool.spec.name.clone();
             Ok::<_, String>((name, resolved.registry))
@@ -10978,6 +10983,22 @@ impl ToolHost for NestedHost {
             arguments,
             cancellation,
             std::future::ready(Ok((namespace, member))),
+            false,
+        )
+        .await
+    }
+    async fn call_pending_tool_exact(
+        &self,
+        namespace: &PendingToolNamespace,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: CancellationToken,
+    ) -> Outcome {
+        self.call_pending(
+            arguments,
+            cancellation,
+            std::future::ready(Ok((namespace, name))),
+            true,
         )
         .await
     }
@@ -10987,7 +11008,8 @@ impl ToolHost for NestedHost {
         cancellation: CancellationToken,
         resolve: PendingToolResolution<'a>,
     ) -> Outcome {
-        self.call_pending(arguments, cancellation, resolve).await
+        self.call_pending(arguments, cancellation, resolve, true)
+            .await
     }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
@@ -19070,7 +19092,7 @@ mod nested_host_tests {
         let pending = host.call_pending_tool_with_resolution(
             serde_json::json!({}),
             invocation.clone(),
-            Box::pin(std::future::ready(Ok((&namespace, "work")))),
+            Box::pin(std::future::ready(Ok((&namespace, "mcp__slow__work")))),
         );
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
