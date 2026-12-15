@@ -124,9 +124,7 @@ pub(super) fn run(
         if transition.is_some() {
             let boundary = accepted.load(Ordering::Acquire);
             while received < boundary {
-                let Ok(line) = receiver.recv() else {
-                    break;
-                };
+                let Ok(line) = receiver.recv() else { break; };
                 received += 1;
                 let request = match parse_request(&line?) {
                     Ok(request) => request,
@@ -160,40 +158,35 @@ pub(super) fn run(
             };
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
-                let result = result.and_then(
-                    |PreparedTransition {
-                         mut next,
-                         resume_id,
-                     }| {
-                        let (reason, session_id) = match resume_id {
-                            Some(id) => (pi_rs::SessionStartReason::Resume, id),
-                            None => {
-                                let parent = request["parentSession"]
-                                    .as_str()
-                                    .filter(|path| !path.is_empty());
-                                (
-                                    pi_rs::SessionStartReason::New,
-                                    finish_new_session(&mut next, parent)?,
-                                )
-                            }
-                        };
-                        let replaced = Worker::transition_rpc(
-                            &mut worker,
-                            &args,
-                            &next,
-                            reason,
+                let result = result.and_then(|PreparedTransition { mut next, resume_id }| {
+                    let (reason, session_id) = match resume_id {
+                        Some(id) => (pi_rs::SessionStartReason::Resume, id),
+                        None => {
+                            let parent = request["parentSession"]
+                                .as_str()
+                                .filter(|path| !path.is_empty());
+                            (
+                                pi_rs::SessionStartReason::New,
+                                finish_new_session(&mut next, parent)?,
+                            )
+                        }
+                    };
+                    let replaced = Worker::transition_rpc(
+                        &mut worker,
+                        &args,
+                        &next,
+                        reason,
+                        Some(session_id),
+                    )?;
+                    if !replaced {
+                        super::backend::check_startup_session(
+                            &Session::snapshot(&next.session)?,
                             Some(session_id),
                         )?;
-                        if !replaced {
-                            super::backend::check_startup_session(
-                                &Session::snapshot(&next.session)?,
-                                Some(session_id),
-                            )?;
-                        }
-                        let previous = std::mem::replace(&mut args, next);
-                        Ok((replaced, previous))
-                    },
-                );
+                    }
+                    let previous = std::mem::replace(&mut args, next);
+                    Ok((replaced, previous))
+                });
                 match result {
                     Ok((replaced, previous)) => {
                         let start = PendingStart::Replacement {
@@ -489,7 +482,7 @@ pub(super) fn run(
                 Ok(line) => {
                     received += 1;
                     line?
-                }
+                },
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
@@ -1077,11 +1070,7 @@ pub(super) fn run(
                 )?);
             }
             (Some(previous), Ok(data)) if replaced => {
-                pending_start = Some(PendingStart::Replacement {
-                    request,
-                    data,
-                    previous,
-                });
+                pending_start = Some(PendingStart::Replacement { request, data, previous });
             }
             (_, result) => response(&request, result)?,
         }
@@ -1325,9 +1314,7 @@ fn cancel_startup_operations(
 
 fn emit_thinking_change(previous: &Cli, args: &Cli) -> Result<()> {
     if previous.thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
-        emit(
-            json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}),
-        )?;
+        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
     }
     Ok(())
 }
@@ -3792,15 +3779,9 @@ mod tests {
         assert_eq!(stats["cost"], 0.125);
         let summary = super::super::sessions::summary(&path, &session);
         let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
-        assert_eq!(
-            serde_json::to_value(breakdown).unwrap(),
-            json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}])
-        );
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}]));
         assert_eq!(summary.total_tokens, 9);
-        assert_eq!(
-            serde_json::to_value(summary.operation_usage).unwrap(),
-            usage
-        );
+        assert_eq!(serde_json::to_value(summary.operation_usage).unwrap(), usage);
         assert_eq!(summary.output_tokens, 3);
         let (messages, _) = super::super::rpc_messages::snapshot(&session);
         let results: Vec<_> = messages
@@ -5539,8 +5520,14 @@ mod tests {
         session
             .append_user_with_images("fixture".into(), vec![], None)
             .unwrap();
-        let created_id =
-            sessions::fork(&session, &source, session.head(), &destination, root.path()).unwrap();
+        let created_id = sessions::fork(
+            &session,
+            &source,
+            session.head(),
+            &destination,
+            root.path(),
+        )
+        .unwrap();
         drop(session);
 
         let replacement = Session::open(&replacement_path).unwrap();
@@ -5552,9 +5539,7 @@ mod tests {
         std::fs::rename(&replacement_path, &destination).unwrap();
 
         let error = switch_session_with_id(&mut args, &destination, Some(created_id)).unwrap_err();
-        assert!(
-            matches!(error, Error::Session(message) if message == "journal session ID changed")
-        );
+        assert!(matches!(error, Error::Session(message) if message == "journal session ID changed"));
         assert_eq!(args.session, source);
         assert_eq!(std::fs::read(&destination).unwrap(), replacement_bytes);
         assert_eq!(Session::snapshot(&moved).unwrap().session_id(), created_id);

@@ -952,10 +952,7 @@ impl Worker {
             .extensions
             .iter()
             .any(|extension| !super::resource_paths::named_extension(extension));
-        Ok(explicit
-            || !super::resources::Resources::load(args)?
-                .extensions
-                .is_empty())
+        Ok(explicit || !super::resources::Resources::load(args)?.extensions.is_empty())
     }
 
     pub(super) fn transition_rpc(
