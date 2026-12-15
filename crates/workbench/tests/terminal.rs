@@ -3204,6 +3204,186 @@ sys.stdin.read()
     }
 }
 
+// This cross-package case is registered only by the explicit CI invocation.
+// Workbench alone does not build pi-rs-durable; enabling the case without a
+// companion is an error, not a skipped test.
+fn durable_real_companion_tree_fork_preserves_regular_scrollback() {
+    durable_real_companion_tree_fork(false);
+}
+
+fn durable_real_companion_tree_fork_preserves_image() {
+    durable_real_companion_tree_fork(true);
+}
+
+fn durable_real_companion_tree_fork(with_image: bool) {
+    use base64::Engine;
+    use serde_json::{Value, json};
+    use std::sync::mpsc;
+
+    let companion = std::env::var_os("PI_RS_TEST_DURABLE_BIN")
+        .expect("PI_RS_TEST_DURABLE_BIN must name the built pi-rs-durable binary");
+    assert!(
+        std::path::Path::new(&companion).is_file(),
+        "PI_RS_TEST_DURABLE_BIN does not exist"
+    );
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        json!({"tuiMode":"regular","quietStartup":true,"theme":"dark","terminal":{"images":if with_image { json!("kitty") } else { json!(false) },"showImages":true}})
+            .to_string(),
+    )
+    .unwrap();
+    let front = root.path().join("pi");
+    let local_companion = root.path().join("pi-rs-durable");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &front).unwrap();
+    std::fs::copy(companion, &local_companion).unwrap();
+    let db = root.path().join("history.sqlite");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for answer in ["ANSWER_1", "ANSWER_2"] {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let (mut socket, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("provider accept: {error}"),
+                }
+            };
+            prepare_gate(&socket);
+            let mut input = BufReader::new(&mut socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; length];
+            input.read_exact(&mut request).unwrap();
+            let delta =
+                json!({"type":"response.output_text.delta","output_index":0,"delta":answer});
+            let complete = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}],"usage":{"input_tokens":1,"output_tokens":1}}});
+            let body = format!("data: {delta}\n\ndata: {complete}\n\n");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut seed = Process(
+        Command::new(&local_companion)
+            .args(["--db"])
+            .arg(&db)
+            .args(["--endpoint", &endpoint, "--model", "fixture", "--rpc"])
+            .env("OPENAI_API_KEY", "fixture-key")
+            .env("PI_RS_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = seed.0.stdin.take().unwrap();
+    let stdout = seed.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                break;
+            };
+            if tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let next = |predicate: &dyn Fn(&Value) -> bool| loop {
+        let frame = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("seed RPC response timed out");
+        if predicate(&frame) {
+            break frame;
+        }
+    };
+    writeln!(stdin, "{}", json!({"type":"get_state","id":"state"})).unwrap();
+    let state = next(&|frame| frame["id"] == "state");
+    let session = state["data"]["sessionId"].as_str().unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(201, 101)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = json!({"type":"image","mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(png.into_inner())});
+    for prompt in ["COMMON_ANCESTOR", "SECOND_PROMPT"] {
+        let images = if with_image && prompt == "COMMON_ANCESTOR" {
+            vec![image.clone()]
+        } else {
+            vec![]
+        };
+        writeln!(
+            stdin,
+            "{}",
+            json!({"type":"prompt","message":prompt,"images":images})
+        )
+        .unwrap();
+        assert_eq!(next(&|frame| frame["type"] == "agent_end")["success"], true);
+    }
+    drop(stdin);
+    assert!(seed.0.wait().unwrap().success());
+    server.join().unwrap();
+    let mut command = Command::new(front);
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("OPENAI_API_KEY", "fixture-key")
+        .args(["--durable", "--tui", "--db"])
+        .arg(&db)
+        .args(["--endpoint", &endpoint, "--conversation", session]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| {
+        text.contains("ANSWER_2") && (!with_image || text.contains(KITTY_IMAGE))
+    });
+    master.write_all(b"/tree\r").unwrap();
+    output_until(&mut master, |text| text.contains("Session tree"));
+    master.write_all(b"\x1b[A\r").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
+        if !text.contains("Forked to new session") || (with_image && !text.contains(KITTY_IMAGE)) {
+            return false;
+        }
+        let boundary = text
+            .rfind("Durable session ID")
+            .expect("fork session boundary");
+        let fork = &text[boundary..];
+        for value in ["COMMON_ANCESTOR", "ANSWER_1", "SECOND_PROMPT"] {
+            assert_eq!(fork.matches(value).count(), 1, "{value}: {fork:?}");
+        }
+        assert!(fork.find("COMMON_ANCESTOR") < fork.find("ANSWER_1"));
+        assert!(fork.find("ANSWER_1") < fork.find("SECOND_PROMPT"));
+        assert!(!fork.contains("ANSWER_2"));
+        if with_image {
+            assert!(
+                fork.contains("1 attached image(s)"),
+                "image attachment missing: {fork:?}"
+            );
+            assert!(
+                fork.contains(KITTY_IMAGE),
+                "kitty payload missing from fork: {fork:?}"
+            );
+        }
+        true
+    });
+}
+
 fn durable_delayed_history_preserves_messages_and_startup_warning() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -14143,7 +14323,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         };
     }
 
-    terminal_trials! {
+    let mut cases: Vec<super::terminal_runner::Case> = terminal_trials! {
         terminal_runner_cli_compatibility,
         terminal_runner_exit_order_without_watcher,
         terminal_runner_preserves_group_and_ignored_signals,
@@ -14296,5 +14476,16 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_editor_timeout_disconnects_reparented_terminal_reader,
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
+    };
+    if std::env::var_os("PI_RS_RUN_DURABLE_PTY").is_some() {
+        cases.push((
+            "durable_real_companion_tree_fork_preserves_regular_scrollback",
+            durable_real_companion_tree_fork_preserves_regular_scrollback,
+        ));
+        cases.push((
+            "durable_real_companion_tree_fork_preserves_image",
+            durable_real_companion_tree_fork_preserves_image,
+        ));
     }
+    cases
 }
