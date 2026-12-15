@@ -1023,7 +1023,6 @@ impl Conversation {
                             "Wait for the current turn before changing the session position".into(),
                         ));
                     } else if matches!(self.tree_action, TreeAction::Checkout)
-                        && Some(row.id) != tree.leaf
                         && args.settings.value()["branchSummary"]["skipPrompt"] != true
                     {
                         view.picker = Some(tree_summary_picker(record));
@@ -3692,6 +3691,62 @@ for line in sys.stdin:
         assert_eq!(tree.row(1).unwrap().id, first);
         assert_eq!(tree.row(1).unwrap().text, "Earlier prompt");
         assert!(matches!(picker.selected(), Some(Selection::Checkout(1))));
+    }
+
+    #[test]
+    fn durable_tree_offers_to_summarize_the_current_user_leaf() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        std::fs::write(&settings, r#"{"branchSummary":{"skipPrompt":false}}"#).unwrap();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings).unwrap();
+
+        let parent = Uuid::from_u128(1);
+        let user = Uuid::from_u128(2);
+        let snapshot = json!({"success":true,"data":{"leafId":user,"entries":[
+            {"id":parent,"parentId":null,"type":"message","message":{
+                "role":"assistant","content":[{"type":"text","text":"Earlier reply"}]
+            }},
+            {"id":user,"parentId":parent,"type":"message","message":{
+                "role":"user","content":[{"type":"text","text":"Pending prompt"}]
+            }}
+        ]}});
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        conversation.show_tree(&mut view, &args, &snapshot, None);
+        let mut requests = Vec::new();
+        let keys = Keys::default();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(
+            conversation
+                .pick_tree(&mut view, &args, Some(enter), &keys, |request| {
+                    requests.push(request);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert!(requests.is_empty());
+        assert!(matches!(
+            view.picker.as_ref().and_then(Picker::selected),
+            Some(Selection::CheckoutWithoutSummary(2))
+        ));
+
+        for key in [down, enter] {
+            assert!(
+                conversation
+                    .pick_tree(&mut view, &args, Some(key), &keys, |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        }
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["type"], "navigate_entry");
+        assert_eq!(requests[0]["entryId"], json!(user));
+        assert_eq!(requests[0]["summarize"], true);
     }
 
     #[test]
