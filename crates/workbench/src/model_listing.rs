@@ -8,7 +8,7 @@ use super::{Cli, OutputMode, model_selection, output};
 pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
     let mut catalogs = if args.connection_explicit {
         vec![
-            model_selection::catalog(
+            model_selection::listing_catalog(
                 args,
                 args.provider.clone(),
                 args.allow_model_probes()
@@ -18,9 +18,13 @@ pub(super) async fn list(args: &Cli, search: &str) -> Result<()> {
             .await?,
         ]
     } else {
-        model_selection::catalogs(args, true)
-            .await
-            .unwrap_or_default()
+        model_selection::listing_catalogs(
+            args,
+            true,
+            super::operation_models::LlamaCachePolicy::ReadWrite,
+        )
+        .await
+        .unwrap_or_default()
     };
     let json_mode = args.mode == Some(OutputMode::Json);
     let collator = if json_mode {

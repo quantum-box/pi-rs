@@ -1,5 +1,7 @@
 //! JSONL control over the same subprocess and journal as the terminal UI.
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -9,6 +11,11 @@ use pi_rs::{Error, Result, Session, json_syntax_diagnostic};
 use serde_json::{Value, json};
 
 use super::{Cli, interactive, process::Worker, sessions};
+
+struct PreparedTransition {
+    next: Cli,
+    resume_id: Option<uuid::Uuid>,
+}
 
 pub(super) fn run(
     mut args: Cli,
@@ -59,12 +66,15 @@ pub(super) fn run(
         }
     }
     let (sender, receiver) = mpsc::channel();
+    let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+    let input_count = accepted.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
         loop {
             match read_rpc_line(&mut input) {
                 Ok(Some(line)) => {
+                    input_count.fetch_add(1, Ordering::Release);
                     if sender.send(Ok(line)).is_err() {
                         break;
                     }
@@ -84,16 +94,22 @@ pub(super) fn run(
     let mut pending_queries: Vec<Value> = Vec::new();
     let mut pending_inputs: Vec<Value> = Vec::new();
     let mut pending_modes: Vec<PendingMode> = Vec::new();
+    // Subscribe before an extension can append entries, even if the first
+    // command will be a read that normally never starts a worker.
+    let _ = Worker::extension_worker(&mut worker, &args)?;
+    let mut pending_start = None;
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
     let mut pending_shutdown = None;
     let mut shutdown_waiting = false;
-    let mut mode_worker_pid = None;
+    let mut worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
-    let mut transition: Option<(Value, mpsc::Receiver<Result<Cli>>)> = None;
-    let mut deferred = std::collections::VecDeque::<Value>::new();
+    let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
+    let mut deferred = VecDeque::<Value>::new();
+    let mut received = 0usize;
+    let mut startup_drain = None;
     let mut stream = super::rpc_events::Stream::default();
-    'run: loop {
+    let shutdown = 'run: loop {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(active) = &mut worker {
                 active.interrupt_shutdown();
@@ -101,9 +117,12 @@ pub(super) fn run(
             return Err(Error::Cancelled);
         }
         // Drain accepted input before committing a completed transition. This
-        // gives abort/shutdown priority over prompts queued while it was pending.
+        // lets cancellation controls overtake commands queued during preparation.
         if transition.is_some() {
-            while let Ok(line) = receiver.try_recv() {
+            let boundary = accepted.load(Ordering::Acquire);
+            while received < boundary {
+                let Ok(line) = receiver.recv() else { break; };
+                received += 1;
                 let request = match parse_request(&line?) {
                     Ok(request) => request,
                     Err(error) => {
@@ -115,23 +134,12 @@ pub(super) fn run(
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
                     if request["type"] == "shutdown" {
-                        drop(worker.take());
-                        response(&request, Ok(None))?;
-                        break 'run;
+                        break 'run Some(request);
                     }
                     response(&request, Ok(None))?;
                     continue 'run;
                 }
-                if deferred.len() >= 256 {
-                    response(
-                        &request,
-                        Err(Error::Config(
-                            "too many commands waiting for session transition".into(),
-                        )),
-                    )?;
-                } else {
-                    deferred.push_back(request);
-                }
+                defer_transition_request(request, &mut deferred)?;
             }
         }
         if let Some((_, receiver)) = &transition {
@@ -144,20 +152,58 @@ pub(super) fn run(
             };
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
-                let result = result.and_then(|mut next| {
-                    let previous_thinking = args.thinking.clone();
-                    let reason = if request["type"] == "new_session" { pi_rs::SessionStartReason::New } else { pi_rs::SessionStartReason::Resume };
-                    if request["type"] == "new_session" {
-                        finish_new_session(&mut next, request["parentSession"].as_str().filter(|path| !path.is_empty()))?;
+                let result = result.and_then(|PreparedTransition { mut next, resume_id }| {
+                    let (reason, session_id) = match resume_id {
+                        Some(id) => (pi_rs::SessionStartReason::Resume, id),
+                        None => {
+                            let parent = request["parentSession"]
+                                .as_str()
+                                .filter(|path| !path.is_empty());
+                            (
+                                pi_rs::SessionStartReason::New,
+                                finish_new_session(&mut next, parent)?,
+                            )
+                        }
+                    };
+                    let replaced = Worker::transition_rpc(
+                        &mut worker,
+                        &args,
+                        &next,
+                        reason,
+                        Some(session_id),
+                    )?;
+                    if !replaced {
+                        super::backend::check_startup_session(
+                            &Session::snapshot(&next.session)?,
+                            Some(session_id),
+                        )?;
                     }
-                    Worker::transition(&mut worker, &next, reason)?;
-                    args = next;
-                    if previous_thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
-                        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
-                    }
-                    Ok(Some(json!({"cancelled":false})))
+                    let previous = std::mem::replace(&mut args, next);
+                    Ok((replaced, previous))
                 });
-                response(&request, result)?;
+                match result {
+                    Ok((replaced, previous)) => {
+                        let start = PendingStart::Replacement {
+                            request,
+                            data: Some(json!({"cancelled":false})),
+                            previous: Box::new(previous),
+                        };
+                        if replaced {
+                            pending_start = Some(start);
+                        } else {
+                            startup_drain = Some(start.complete(&args, &accepted, response)?);
+                        }
+                    }
+                    Err(error) => {
+                        startup_drain = Some(fail_transition(
+                            &request,
+                            error,
+                            &accepted,
+                            &mut deferred,
+                            &mut pending_shutdown,
+                        )?);
+                    }
+                }
             }
         }
         let mut index = 0;
@@ -177,8 +223,17 @@ pub(super) fn run(
                 Err(mpsc::TryRecvError::Empty) => index += 1,
             }
         }
+        if startup_drain
+            .as_ref()
+            .is_some_and(|drain| !drain.contains(received))
+        {
+            startup_drain = None;
+        }
         if let Some(active) = &mut worker {
-            if mode_worker_pid != Some(active.child.id()) {
+            if worker_pid != Some(active.child.id()) {
+                // Any command that needs a worker can start one. Track its
+                // readiness before processing events or dispatching more input.
+                pending_start.get_or_insert(PendingStart::Current);
                 if let Ok(session) = Session::snapshot(&args.session) {
                     reconcile_worker_queue_modes(
                         &session,
@@ -186,10 +241,17 @@ pub(super) fn run(
                         &mut active.follow_up_mode,
                     );
                 }
-                mode_worker_pid = Some(active.child.id());
+                worker_pid = Some(active.child.id());
             }
             for mut event in active.drain_events() {
-                if live_thinking_event(&mut pending_thinking, &mut args, &event)?
+                if session_start_event(
+                    &mut pending_start,
+                    &mut startup_drain,
+                    &accepted,
+                    &event,
+                    active.child.id(),
+                    &args,
+                )? || live_thinking_event(&mut pending_thinking, &mut args, &event)?
                     || mode_event(&mut pending_modes, active, &mut event)
                 {
                     continue;
@@ -238,13 +300,21 @@ pub(super) fn run(
                 }
             }
             if let Some(status) = active.child.try_wait()? {
+                worker_pid = None;
                 live_prompt = false;
                 let mut finished = worker.take().expect("active worker");
                 for reader in finished.readers.drain(..) {
                     let _ = reader.join();
                 }
                 for mut event in finished.drain_events() {
-                    if live_thinking_event(&mut pending_thinking, &mut args, &event)?
+                    if session_start_event(
+                        &mut pending_start,
+                        &mut startup_drain,
+                        &accepted,
+                        &event,
+                        finished.child.id(),
+                        &args,
+                    )? || live_thinking_event(&mut pending_thinking, &mut args, &event)?
                         || mode_event(&mut pending_modes, &mut finished, &mut event)
                     {
                         continue;
@@ -260,6 +330,19 @@ pub(super) fn run(
                         &mut stream,
                         &args,
                     )?;
+                }
+                if let Some(start) = pending_start.take() {
+                    // The final event drain has confirmed that this worker
+                    // exited without reporting readiness.
+                    let boundary = accepted.load(Ordering::Acquire);
+                    startup_drain = Some(fail_startup(
+                        start,
+                        &mut args,
+                        boundary,
+                        &mut deferred,
+                        &mut pending_shutdown,
+                        response,
+                    )?);
                 }
                 if pending_thinking
                     .as_ref()
@@ -328,13 +411,18 @@ pub(super) fn run(
                     )?;
                 }
             }
+        } else {
+            worker_pid = None;
         }
-        if pending_aborts.is_empty()
+        // Check the fixed stdin boundary before sending any deferred command.
+        let draining = startup_drain
+            .as_ref()
+            .filter(|drain| drain.contains(received));
+        if draining.is_none()
+            && pending_aborts.is_empty()
             && let Some(request) = pending_shutdown.take()
         {
-            drop(worker.take());
-            response(&request, Ok(None))?;
-            break;
+            break Some(request);
         }
         // Keep a following session change from replacing the discovery worker.
         if !pending_queries.is_empty() {
@@ -351,7 +439,9 @@ pub(super) fn run(
         {
             deferred.push_front(pending_thinking.take().expect("pending thinking").request);
         }
-        let from_deferred = transition.is_none()
+        let from_deferred = draining.is_none()
+            && transition.is_none()
+            && pending_start.is_none()
             && pending_thinking.is_none()
             && !pending_modes.iter().any(|pending| !pending.applied)
             && (pending_modes.is_empty()
@@ -363,17 +453,21 @@ pub(super) fn run(
             deferred.pop_front().expect("deferred request")
         } else {
             let line = match receiver.recv_timeout(Duration::from_millis(20)) {
-                Ok(line) => line?,
+                Ok(line) => {
+                    received += 1;
+                    line?
+                },
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
                         && transition.is_none()
+                        && pending_start.is_none()
                         && deferred.is_empty()
                         && pending_modes.is_empty()
                         && pending_thinking.is_none()
                         && pending_aborts.is_empty() =>
                 {
-                    break;
+                    break None;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     // Do not drop accepted model-list requests when a batch client
@@ -392,10 +486,8 @@ pub(super) fn run(
         };
         if shutdown_waiting
             && !from_deferred
-            && !matches!(
-                request["type"].as_str(),
-                Some("abort" | "abort_bash" | "abort_retry" | "extension_ui_response")
-            )
+            && !bypasses_deferred(&request)
+            && !draining.is_some_and(|drain| drain.failed)
         {
             response(
                 &request,
@@ -403,35 +495,49 @@ pub(super) fn run(
             )?;
             continue;
         }
+        let request = if let Some(drain) = draining {
+            let Some(request) = drain.route(
+                request,
+                &mut deferred,
+                &mut pending_shutdown,
+                &mut shutdown_waiting,
+                response,
+            )?
+            else {
+                continue;
+            };
+            request
+        } else {
+            request
+        };
+        if pending_start.is_some() {
+            cancel_startup_operations(&request, &mut deferred, response)?;
+        }
         if transition.is_none()
-            && (pending_thinking.is_some()
+            && (pending_start
+                .as_ref()
+                .is_some_and(|start| start.blocks(&request))
+                || pending_thinking.is_some()
                 || pending_modes.iter().any(|pending| !pending.applied)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
                 || (!from_deferred && !deferred.is_empty()))
-            && !matches!(
-                request["type"].as_str(),
-                Some("abort" | "abort_bash" | "abort_retry" | "extension_ui_response")
-            )
+            && !bypasses_deferred(&request)
         {
-            if deferred.len() >= 256 {
-                response(
-                    &request,
-                    Err(Error::Config(
-                        "too many commands waiting for mode application".into(),
-                    )),
-                )?;
+            let shutdown = request["type"] == "shutdown";
+            let limit_error = if pending_start.is_some() {
+                "too many commands waiting for session startup"
             } else {
-                if request["type"] == "shutdown" {
-                    shutdown_waiting = true;
-                    // Cancel the operation while retaining FIFO acknowledgement:
-                    // the worker drains any accepted selection at settlement.
-                    if pending_thinking.is_some()
-                        && let Some(active) = &mut worker
-                    {
-                        let _ = active.send(json!({"type":"cancel"}));
-                    }
+                "too many commands waiting for mode application"
+            };
+            if defer_request(request, &mut deferred, limit_error, response)? && shutdown {
+                shutdown_waiting = true;
+                // Cancel the operation while retaining FIFO acknowledgement:
+                // the worker drains any accepted selection at settlement.
+                if pending_thinking.is_some()
+                    && let Some(active) = &mut worker
+                {
+                    let _ = active.send(json!({"type":"cancel"}));
                 }
-                deferred.push_back(request);
             }
             continue;
         }
@@ -439,24 +545,13 @@ pub(super) fn run(
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
             if request["type"] == "shutdown" {
-                drop(worker.take());
-                response(&request, Ok(None))?;
-                break;
+                break Some(request);
             }
             response(&request, Ok(None))?;
             continue;
         }
         if transition.is_some() {
-            if deferred.len() >= 256 {
-                response(
-                    &request,
-                    Err(Error::Config(
-                        "too many commands waiting for session transition".into(),
-                    )),
-                )?;
-            } else {
-                deferred.push_back(request);
-            }
+            defer_transition_request(request, &mut deferred)?;
             continue;
         }
         if request["type"] == "get_available_models" {
@@ -524,11 +619,11 @@ pub(super) fn run(
                 let (sender, receiver) = mpsc::channel();
                 std::thread::spawn(move || {
                     let result = if let Some(path) = path {
-                        switch_session(&mut next, &path)
+                        switch_session(&mut next, &path).map(Some)
                     } else {
-                        prepare_new_session_draft(&mut next)
+                        prepare_new_session_draft(&mut next).map(|()| None)
                     }
-                    .map(|()| next);
+                    .map(|resume_id| PreparedTransition { next, resume_id });
                     let _ = sender.send(result);
                 });
                 Ok(Some(receiver))
@@ -536,7 +631,15 @@ pub(super) fn run(
             match prepared {
                 Ok(Some(receiver)) => transition = Some((request, receiver)),
                 Ok(None) => response(&request, Ok(Some(json!({"cancelled":true}))))?,
-                Err(error) => response(&request, Err(error))?,
+                Err(error) => {
+                    startup_drain = Some(fail_transition(
+                        &request,
+                        error,
+                        &accepted,
+                        &mut deferred,
+                        &mut pending_shutdown,
+                    )?);
+                }
             }
             continue;
         }
@@ -637,6 +740,13 @@ pub(super) fn run(
         }
         if request["type"] == "set_auto_retry" || request["type"] == "abort_retry" {
             let result = (|| {
+                if request["type"] == "abort_retry" && draining.is_some_and(|drain| drain.failed) {
+                    // Cancellation at the failure boundary can only reach a surviving worker.
+                    return worker
+                        .as_mut()
+                        .ok_or_else(|| Error::Config("session startup failed".into()))?
+                        .send(request.clone());
+                }
                 let mut control = request.clone();
                 if request["type"] == "set_auto_retry" {
                     let enabled = request["enabled"]
@@ -768,9 +878,7 @@ pub(super) fn run(
                 pending_shutdown = Some(request);
                 continue;
             }
-            drop(worker.take());
-            response(&request, Ok(None))?;
-            break;
+            break Some(request);
         }
         if busy(&worker) && snapshot_command(request["type"].as_str().unwrap_or_default()) {
             let state = state_flags(&args, &worker)?;
@@ -811,18 +919,26 @@ pub(super) fn run(
         } else {
             None
         };
+        let previous = matches!(request["type"].as_str(), Some("fork" | "clone"))
+            .then(|| Box::new(args.clone()));
+        let mut replaced = false;
         let mut result = command_cancellable(&request, &mut args, &mut worker, Some(&cancelled))
-            .and_then(|data| {
-                if data.as_ref().is_some_and(|data| data["cancelled"] == true) {
-                    return Ok(data);
+            .and_then(|(data, fork_session_id)| {
+                if let (Some(prior), Some(session_id)) = (&previous, fork_session_id) {
+                    replaced = Worker::transition_rpc(
+                        &mut worker,
+                        prior,
+                        &args,
+                        pi_rs::SessionStartReason::Fork,
+                        Some(session_id),
+                    )?;
+                    if !replaced {
+                        super::backend::check_startup_session(
+                            &Session::snapshot(&args.session)?,
+                            Some(session_id),
+                        )?;
+                    }
                 }
-                let reason = match request["type"].as_str() {
-                    Some("new_session") => pi_rs::SessionStartReason::New,
-                    Some("switch_session") => pi_rs::SessionStartReason::Resume,
-                    Some("fork" | "clone") => pi_rs::SessionStartReason::Fork,
-                    _ => return Ok(data),
-                };
-                Worker::transition(&mut worker, &args, reason)?;
                 Ok(data)
             });
         if result.is_ok()
@@ -834,6 +950,7 @@ pub(super) fn run(
             }
         }
         if result.is_ok()
+            && !replaced
             && previous_thinking.as_deref().unwrap_or("off")
                 != args.thinking.as_deref().unwrap_or("off")
         {
@@ -852,10 +969,289 @@ pub(super) fn run(
                 }
             }
         }
-        response(&request, result)?;
+        match (previous, result) {
+            (Some(prior), Err(error)) => {
+                args = *prior;
+                startup_drain = Some(fail_transition(
+                    &request,
+                    error,
+                    &accepted,
+                    &mut deferred,
+                    &mut pending_shutdown,
+                )?);
+            }
+            (Some(previous), Ok(data)) if replaced => {
+                pending_start = Some(PendingStart::Replacement { request, data, previous });
+            }
+            (_, result) => response(&request, result)?,
+        }
+    };
+    if let Some(worker) = worker {
+        // The worker handles retry cancellation before the following shutdown
+        // on its stdin. Forward replies that arrived after the last event drain.
+        for event in worker.shutdown_responses("abort_retry") {
+            emit(event)?;
+        }
     }
-    drop(worker);
+    if let Some(request) = shutdown {
+        response(&request, Ok(None))?;
+    }
     Ok(())
+}
+
+enum PendingStart {
+    Current,
+    Replacement {
+        request: Value,
+        data: Option<Value>,
+        previous: Box<Cli>,
+    },
+}
+
+impl PendingStart {
+    fn blocks(&self, request: &Value) -> bool {
+        // Keep reserving operations during discovery for the current session
+        // so active prompts and compactions can be aborted before it ends.
+        let name = request["type"].as_str().unwrap_or_default();
+        matches!(self, Self::Replacement { .. })
+            || name == "export_html"
+            || snapshot_command(name)
+            || requires_idle(name)
+    }
+
+    fn complete(
+        self,
+        args: &Cli,
+        accepted: &AtomicUsize,
+        respond: impl FnOnce(&Value, Result<Option<Value>>) -> Result<()>,
+    ) -> Result<StartupDrain> {
+        // Include stdin accepted during completion, even if no worker was
+        // started and no command has been deferred yet.
+        let drain = StartupDrain {
+            boundary: accepted.load(Ordering::Acquire),
+            failed: false,
+        };
+        if let Self::Replacement {
+            request,
+            data,
+            previous,
+        } = self
+        {
+            emit_thinking_change(&previous, args)?;
+            respond(&request, Ok(data))?;
+        }
+        Ok(drain)
+    }
+}
+
+struct StartupDrain {
+    boundary: usize,
+    failed: bool,
+}
+
+fn bypasses_deferred(request: &Value) -> bool {
+    matches!(
+        request["type"].as_str(),
+        Some("abort" | "abort_bash" | "abort_retry" | "extension_ui_response")
+    )
+}
+
+impl StartupDrain {
+    fn contains(&self, received: usize) -> bool {
+        received < self.boundary
+    }
+
+    // Requests accepted at startup still use the startup ordering, including
+    // the controls that can overtake deferred work.
+    fn route(
+        &self,
+        request: Value,
+        deferred: &mut VecDeque<Value>,
+        pending_shutdown: &mut Option<Value>,
+        shutdown_waiting: &mut bool,
+        mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+    ) -> Result<Option<Value>> {
+        if self.failed {
+            // The destination's queued operations are rejected. Cancellation
+            // can still reach an operation already running in the source.
+            if matches!(
+                request["type"].as_str(),
+                Some("abort" | "abort_bash" | "abort_retry")
+            ) {
+                return Ok(Some(request));
+            }
+            reject_failed_startup_request(request, pending_shutdown, respond)?;
+            return Ok(None);
+        }
+        let shutdown = request["type"] == "shutdown";
+        cancel_startup_operations(&request, deferred, &mut respond)?;
+        if bypasses_deferred(&request) {
+            return Ok(Some(request));
+        }
+        if defer_request(
+            request,
+            deferred,
+            "too many commands waiting for session startup",
+            respond,
+        )? && shutdown
+        {
+            *shutdown_waiting = true;
+        }
+        Ok(None)
+    }
+}
+
+fn defer_transition_request(request: Value, deferred: &mut VecDeque<Value>) -> Result<()> {
+    if request["type"] == "abort_bash" {
+        // Transitions start from idle, so only buffered shells can be cancelled.
+        cancel_startup_operations(&request, deferred, response)?;
+        return response(&request, Ok(None));
+    }
+    defer_request(
+        request,
+        deferred,
+        "too many commands waiting for session transition",
+        response,
+    )?;
+    Ok(())
+}
+
+fn defer_request(
+    request: Value,
+    deferred: &mut VecDeque<Value>,
+    limit_error: &str,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<bool> {
+    if deferred.len() >= 256 {
+        respond(&request, Err(Error::Config(limit_error.into())))?;
+        return Ok(false);
+    }
+    deferred.push_back(request);
+    Ok(true)
+}
+
+fn fail_startup(
+    start: PendingStart,
+    args: &mut Cli,
+    boundary: usize,
+    deferred: &mut VecDeque<Value>,
+    pending_shutdown: &mut Option<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<StartupDrain> {
+    if let PendingStart::Replacement {
+        request, previous, ..
+    } = start
+    {
+        *args = *previous;
+        respond(
+            &request,
+            Err(Error::Config(
+                "session worker exited before completing session_start".into(),
+            )),
+        )?;
+    }
+    reject_failed_startup(boundary, deferred, pending_shutdown, respond)
+}
+
+fn fail_transition(
+    request: &Value,
+    error: Error,
+    accepted: &AtomicUsize,
+    deferred: &mut VecDeque<Value>,
+    pending_shutdown: &mut Option<Value>,
+) -> Result<StartupDrain> {
+    let boundary = accepted.load(Ordering::Acquire);
+    response(request, Err(error))?;
+    reject_failed_startup(boundary, deferred, pending_shutdown, response)
+}
+
+fn reject_failed_startup(
+    boundary: usize,
+    deferred: &mut VecDeque<Value>,
+    pending_shutdown: &mut Option<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<StartupDrain> {
+    for queued in deferred.drain(..) {
+        reject_failed_startup_request(queued, pending_shutdown, &mut respond)?;
+    }
+    Ok(StartupDrain {
+        boundary,
+        failed: true,
+    })
+}
+
+fn reject_failed_startup_request(
+    request: Value,
+    pending_shutdown: &mut Option<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<()> {
+    match request["type"].as_str() {
+        Some("shutdown") if pending_shutdown.is_none() => {
+            *pending_shutdown = Some(request);
+            Ok(())
+        }
+        Some("extension_ui_response") => Ok(()),
+        Some("abort" | "abort_bash") => respond(&request, Ok(None)),
+        _ => respond(
+            &request,
+            Err(Error::Config("session startup failed".into())),
+        ),
+    }
+}
+
+fn cancel_startup_operations(
+    control: &Value,
+    deferred: &mut VecDeque<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<()> {
+    let cancelled: &[&str] = match control["type"].as_str() {
+        Some("abort" | "shutdown") => &["prompt", "compact"],
+        Some("abort_bash") => &["bash"],
+        _ => return Ok(()),
+    };
+    for _ in 0..deferred.len() {
+        let request = deferred.pop_front().expect("buffered command");
+        if request["type"]
+            .as_str()
+            .is_some_and(|name| cancelled.contains(&name))
+        {
+            respond(&request, Err(Error::Cancelled))?;
+        } else {
+            deferred.push_back(request);
+        }
+    }
+    Ok(())
+}
+
+fn emit_thinking_change(previous: &Cli, args: &Cli) -> Result<()> {
+    if previous.thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
+        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
+    }
+    Ok(())
+}
+
+fn session_start_event(
+    pending: &mut Option<PendingStart>,
+    startup_drain: &mut Option<StartupDrain>,
+    accepted: &AtomicUsize,
+    event: &Value,
+    pid: u32,
+    args: &Cli,
+) -> Result<bool> {
+    if event["type"] != "worker_session_started" {
+        return Ok(false);
+    }
+    if event["pid"] == pid
+        && let Some(start) = pending.take()
+    {
+        let drain = start.complete(args, accepted, response)?;
+        // A source worker started by a transition check can report ready
+        // after preparation fails. Preserve the outstanding rejection boundary.
+        if startup_drain.as_ref().is_none_or(|pending| !pending.failed) {
+            *startup_drain = Some(drain);
+        }
+    }
+    Ok(true)
 }
 
 struct PendingThinking {
@@ -1755,21 +2151,21 @@ fn requires_idle(name: &str) -> bool {
 
 #[cfg(test)]
 fn command(request: &Value, args: &mut Cli, worker: &mut Option<Worker>) -> Result<Option<Value>> {
-    command_cancellable(request, args, worker, None)
+    command_cancellable(request, args, worker, None).map(|(data, _)| data)
 }
 fn command_cancellable(
     request: &Value,
     args: &mut Cli,
     worker: &mut Option<Worker>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Option<Value>> {
+) -> Result<(Option<Value>, Option<uuid::Uuid>)> {
     let name = request["type"].as_str().unwrap_or_default();
     if requires_idle(name) && busy(worker) {
         return Err(Error::Config(format!(
             "command {name:?} is unavailable in the current state"
         )));
     }
-    match name {
+    let data: Result<Option<Value>> = match name {
         "abort" | "abort_bash" => Ok(None),
         name if snapshot_command(name) => {
             let session = Session::snapshot(&args.session)?;
@@ -1789,7 +2185,7 @@ fn command_cancellable(
         "cycle_model" => {
             let (available, _) = available_models(args, false)?;
             let Some(next) = super::model_selection::next_model(args, &available, false) else {
-                return Ok(Some(Value::Null));
+                return Ok((Some(Value::Null), None));
             };
             args.change_model(
                 next.provider,
@@ -1829,7 +2225,7 @@ fn command_cancellable(
                     target_session_file: Some(path.clone()),
                 },
             )? {
-                return Ok(Some(json!({"cancelled":true})));
+                return Ok((Some(json!({"cancelled":true})), None));
             }
             switch_session(args, &path)?;
             Ok(Some(json!({"cancelled":false})))
@@ -1882,7 +2278,7 @@ fn command_cancellable(
                 args,
                 pi_rs::BeforeSessionTransition::Fork { entry_id, position },
             )? {
-                return Ok(Some(json!({"cancelled":true})));
+                return Ok((Some(json!({"cancelled":true})), None));
             }
             let destination = if args.no_session {
                 args.session
@@ -1890,7 +2286,7 @@ fn command_cancellable(
             } else {
                 interactive::session_path(&args.workspace, args.session_dir.as_deref())
             };
-            sessions::fork(
+            let session_id = sessions::fork(
                 &session,
                 &args.session,
                 target,
@@ -1900,7 +2296,7 @@ fn command_cancellable(
             drop(session);
             let retry_discovery = args.selection_discovery_pending;
             args.selection_discovery_pending = false;
-            let switched = switch_session(args, &destination);
+            let switched = switch_session_with_id(args, &destination, Some(session_id));
             args.selection_discovery_pending = retry_discovery;
             switched?;
             let mut data = json!({"cancelled":false});
@@ -1910,7 +2306,7 @@ fn command_cancellable(
             if request["includeNative"] == true {
                 data["sessionFile"] = json!(args.session);
             }
-            Ok(Some(data))
+            return Ok((Some(data), Some(session_id)));
         }
 
         "new_session" => {
@@ -1928,7 +2324,7 @@ fn command_cancellable(
                     target_session_file: None,
                 },
             )? {
-                return Ok(Some(json!({"cancelled":true})));
+                return Ok((Some(json!({"cancelled":true})), None));
             }
             prepare_new_session(args, parent)?;
             Ok(Some(json!({"cancelled":false})))
@@ -2099,7 +2495,8 @@ fn command_cancellable(
             };
             Err(Error::Config(format!("Unknown command: {command}")))
         }
-    }
+    };
+    Ok((data?, None))
 }
 
 // The upstream diagnostic interpolates the unvalidated JSON value in a JS
@@ -2589,12 +2986,12 @@ fn available_models_at(
     }
     let args = args.clone();
     super::model_selection::discover_models(move || async move {
-        let mut catalogs = super::model_selection::catalogs_with_llama_cache(
-            &args,
-            false,
-            super::operation_models::LlamaCachePolicy::ReadOnly,
-        )
-        .await?;
+        let cache = super::operation_models::LlamaCachePolicy::ReadOnly;
+        let mut catalogs = if include_details {
+            super::model_selection::listing_catalogs(&args, false, cache).await?
+        } else {
+            super::model_selection::catalogs_with_llama_cache(&args, false, cache).await?
+        };
         if !include_details {
             catalogs.sort_by_key(|catalog| {
                 args.model_profiles
@@ -2708,7 +3105,7 @@ fn prepare_new_session_draft(args: &mut Cli) -> Result<()> {
     Ok(())
 }
 
-fn finish_new_session(args: &mut Cli, parent: Option<&str>) -> Result<()> {
+fn finish_new_session(args: &mut Cli, parent: Option<&str>) -> Result<uuid::Uuid> {
     if let Some(directory) = args.session.parent() {
         std::fs::create_dir_all(directory)?;
     }
@@ -2726,29 +3123,46 @@ fn finish_new_session(args: &mut Cli, parent: Option<&str>) -> Result<()> {
     args.restore_session_model(&session)?;
     super::thinking::adjust(args);
     args.record_automatic_model_selection(&mut session)?;
-    Ok(())
+    Ok(session.session_id())
 }
 
-fn switch_session(args: &mut Cli, path: &std::path::Path) -> Result<()> {
+fn switch_session(args: &mut Cli, path: &std::path::Path) -> Result<uuid::Uuid> {
+    switch_session_with_id(args, path, None)
+}
+
+fn switch_session_with_id(
+    args: &mut Cli,
+    path: &std::path::Path,
+    expected_id: Option<uuid::Uuid>,
+) -> Result<uuid::Uuid> {
     if !path.is_file() {
         return Err(Error::Config("session file not found".into()));
     }
-    let session = Session::open(path)?;
+    let session = if expected_id.is_some() {
+        Session::open_existing_with_id(path, expected_id)?
+    } else {
+        Session::open(path)?
+    };
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "a managed session must be opened by its host".into(),
         ));
     }
-    drop(session);
+    let session_id = session.session_id();
     let mut next = args.clone();
     next.settings.fork_worker_history();
     next.session = path.to_path_buf();
-    interactive::restore_workspace(&mut next)?;
+    if expected_id.is_some() {
+        interactive::restore_workspace_from_session(&mut next, session)?;
+    } else {
+        drop(session);
+        interactive::restore_workspace(&mut next)?;
+    }
     for warning in next.settings.diagnostics() {
         eprintln!("{warning}");
     }
     *args = next;
-    Ok(())
+    Ok(session_id)
 }
 
 fn session_tree(session: &Session) -> Vec<Value> {
@@ -3288,6 +3702,285 @@ mod tests {
         );
         assert!(deferred.is_empty());
         assert!(!shutdown_waiting);
+    }
+
+    #[test]
+    fn startup_ready_checks_unread_abort_before_dispatching_prompts() {
+        let args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let (send, recv) = mpsc::channel();
+        let accepted = AtomicUsize::new(0);
+        for command in [
+            "get_entries",
+            "prompt",
+            "compact",
+            "abort",
+            "extension_ui_response",
+        ] {
+            accepted.fetch_add(1, Ordering::Release);
+            send.send(json!({"type":command,"id":command})).unwrap();
+        }
+        let mut deferred = VecDeque::new();
+        let mut drain = None;
+        let mut pending = Some(PendingStart::Current);
+        assert!(
+            session_start_event(
+                &mut pending,
+                &mut drain,
+                &accepted,
+                &json!({"type":"worker_session_started","pid":42}),
+                42,
+                &args,
+            )
+            .unwrap()
+        );
+        assert!(pending.is_none());
+        let drain = drain.unwrap();
+
+        // This request was accepted after readiness, while the backlog was
+        // still unread. It must not extend the startup boundary.
+        accepted.fetch_add(1, Ordering::Release);
+        let later = json!({"type":"get_state","id":"after-start"});
+        send.send(later.clone()).unwrap();
+
+        let mut received = 0;
+        let mut sent = Vec::new();
+        let mut responses = Vec::new();
+        let mut pending_shutdown = None;
+        let mut shutdown_waiting = false;
+        while drain.contains(received) {
+            let request = recv.try_recv().unwrap();
+            received += 1;
+            if let Some(request) = drain
+                .route(
+                    request,
+                    &mut deferred,
+                    &mut pending_shutdown,
+                    &mut shutdown_waiting,
+                    |request, result| {
+                        responses.push(response_value(request, result));
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            {
+                sent.push(request["type"].clone());
+            }
+        }
+        assert_eq!(sent, vec![json!("abort"), json!("extension_ui_response")]);
+        assert_eq!(responses.len(), 2, "{responses:?}");
+        for (event, command) in responses.iter().zip(["prompt", "compact"]) {
+            assert_eq!(
+                event,
+                &response_value(&json!({"type":command,"id":command}), Err(Error::Cancelled))
+            );
+        }
+        assert_eq!(deferred.pop_front().unwrap()["type"], "get_entries");
+        assert!(deferred.is_empty());
+        assert_eq!(recv.try_recv().unwrap(), later);
+    }
+
+    #[test]
+    fn workerless_new_session_drains_unread_abort_bash_before_dispatch() {
+        let previous = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let mut args = previous.clone();
+        args.session = "new.jsonl".into();
+        let shell = json!({
+            "type":"bash",
+            "id":"shell",
+            "command":"printf ran > startup-shell-ran",
+        });
+        let mut deferred = VecDeque::from([shell.clone()]);
+        let accepted = AtomicUsize::new(1);
+        let mut received = accepted.load(Ordering::Acquire);
+
+        // The reader accepts abort_bash after the last preparation drain.
+        let abort = json!({"type":"abort_bash","id":"abort"});
+        accepted.fetch_add(1, Ordering::Release);
+        let mut responses = Vec::new();
+        let mut respond = |request: &Value, result| {
+            responses.push(response_value(request, result));
+            Ok(())
+        };
+        let new_session = json!({"type":"new_session","id":"new"});
+        let data = Some(json!({"cancelled":false}));
+        let drain = PendingStart::Replacement {
+            request: new_session.clone(),
+            data: data.clone(),
+            previous: Box::new(previous),
+        }
+        .complete(&args, &accepted, &mut respond)
+        .unwrap();
+
+        assert!(drain.contains(received));
+        let mut pending_shutdown = None;
+        let mut shutdown_waiting = false;
+        let routed = drain
+            .route(
+                abort.clone(),
+                &mut deferred,
+                &mut pending_shutdown,
+                &mut shutdown_waiting,
+                &mut respond,
+            )
+            .unwrap();
+        received += 1;
+        assert!(!drain.contains(received));
+        assert_eq!(routed, Some(abort));
+        assert!(deferred.is_empty());
+        assert_eq!(
+            responses,
+            [
+                response_value(&new_session, Ok(data)),
+                response_value(&shell, Err(Error::Cancelled)),
+            ],
+        );
+    }
+
+    #[test]
+    fn failed_transition_routes_unread_cancellation_to_source() {
+        let commands = [
+            ("bash", false),
+            ("abort_bash", true),
+            ("prompt", false),
+            ("abort", true),
+            ("set_auto_retry", false),
+            ("abort_retry", true),
+            ("shutdown", false),
+        ];
+        // The reader has already accepted the whole batch when the switch fails.
+        let drain = StartupDrain {
+            boundary: commands.len(),
+            failed: true,
+        };
+        let mut deferred = VecDeque::new();
+        let mut pending_shutdown = None;
+        let mut shutdown_waiting = false;
+        for (received, (command, cancel)) in commands.into_iter().enumerate() {
+            let request = json!({"type":command,"id":received});
+            let mut responses = Vec::new();
+            assert!(drain.contains(received));
+            let routed = drain
+                .route(
+                    request.clone(),
+                    &mut deferred,
+                    &mut pending_shutdown,
+                    &mut shutdown_waiting,
+                    |request, result| {
+                        responses.push(response_value(request, result));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            if cancel {
+                assert_eq!(routed, Some(request));
+                assert!(responses.is_empty());
+            } else if command == "shutdown" {
+                assert!(routed.is_none());
+                assert!(responses.is_empty());
+                assert_eq!(pending_shutdown.as_ref(), Some(&request));
+            } else {
+                assert!(routed.is_none());
+                assert_eq!(
+                    responses,
+                    [response_value(
+                        &request,
+                        Err(Error::Config("session startup failed".into())),
+                    )],
+                );
+            }
+        }
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn startup_failure_rejects_unread_writes_before_dispatch_to_source() {
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = "source.jsonl".into();
+        let previous = Box::new(args.clone());
+        args.session = "target.jsonl".into();
+        let (send, recv) = mpsc::channel();
+        let accepted = AtomicUsize::new(0);
+        for request in [
+            json!({"type":"prompt","message":"target only","id":"prompt"}),
+            json!({"type":"set_session_name","name":"target only","id":"name"}),
+            json!({"type":"extension_ui_response","id":"dialog","value":"target only"}),
+            json!({"type":"shutdown","id":"stop"}),
+        ] {
+            accepted.fetch_add(1, Ordering::Release);
+            send.send(request).unwrap();
+        }
+        let mut deferred = VecDeque::new();
+        let mut pending_shutdown = None;
+        let mut shutdown_waiting = false;
+        let mut responses = Vec::new();
+        let mut respond = |request: &Value, result| {
+            responses.push(response_value(request, result));
+            Ok(())
+        };
+        let mut drain = Some(
+            fail_startup(
+                PendingStart::Replacement {
+                    request: json!({"type":"switch_session","id":"switch"}),
+                    data: None,
+                    previous,
+                },
+                &mut args,
+                accepted.load(Ordering::Acquire),
+                &mut deferred,
+                &mut pending_shutdown,
+                &mut respond,
+            )
+            .unwrap(),
+        );
+        assert_eq!(args.session.as_path(), std::path::Path::new("source.jsonl"));
+
+        // Readiness from a newly started source worker must preserve the
+        // failed transition's cutoff for commands already accepted.
+        let later = json!({"type":"get_state","id":"after-failure"});
+        accepted.fetch_add(1, Ordering::Release);
+        send.send(later.clone()).unwrap();
+        let mut pending = Some(PendingStart::Current);
+        assert!(
+            session_start_event(
+                &mut pending,
+                &mut drain,
+                &accepted,
+                &json!({"type":"worker_session_started","pid":42}),
+                42,
+                &args,
+            )
+            .unwrap()
+        );
+        assert!(pending.is_none());
+        let drain = drain.unwrap();
+        let mut received = 0;
+        while drain.contains(received) {
+            let request = recv.try_recv().unwrap();
+            received += 1;
+            assert!(
+                drain
+                    .route(
+                        request,
+                        &mut deferred,
+                        &mut pending_shutdown,
+                        &mut shutdown_waiting,
+                        &mut respond,
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(deferred.is_empty());
+        assert_eq!(recv.try_recv().unwrap(), later);
+        assert_eq!(pending_shutdown.unwrap()["id"], "stop");
+        assert_eq!(responses.len(), 3, "{responses:?}");
+        for (event, id) in responses.iter().zip(["switch", "prompt", "name"]) {
+            assert_eq!(event["id"], id);
+            assert_eq!(event["success"], false);
+            if id != "switch" {
+                assert_eq!(event["error"], "session startup failed");
+            }
+        }
     }
 
     #[test]
@@ -4671,6 +5364,47 @@ mod tests {
         assert!(matches!(error, Error::Config(message)
             if message == "Cannot clone session: no current entry selected"));
         assert_eq!(args.session, original);
+    }
+
+    #[test]
+    fn fork_destination_replaced_before_first_reopen_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.jsonl");
+        let destination = root.path().join("fork.jsonl");
+        let moved = root.path().join("moved.jsonl");
+        let replacement_path = root.path().join("replacement.jsonl");
+        let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+        args.workspace = root.path().to_path_buf();
+        args.session = source.clone();
+
+        let mut session = Session::open(&source).unwrap();
+        session.set_working_directory(root.path()).unwrap();
+        session
+            .append_user_with_images("fixture".into(), vec![], None)
+            .unwrap();
+        let created_id = sessions::fork(
+            &session,
+            &source,
+            session.head(),
+            &destination,
+            root.path(),
+        )
+        .unwrap();
+        drop(session);
+
+        let replacement = Session::open(&replacement_path).unwrap();
+        assert_ne!(replacement.session_id(), created_id);
+        drop(replacement);
+        let replacement_bytes = std::fs::read(&replacement_path).unwrap();
+        // Swap after publication, before any session open of the fork destination.
+        std::fs::rename(&destination, &moved).unwrap();
+        std::fs::rename(&replacement_path, &destination).unwrap();
+
+        let error = switch_session_with_id(&mut args, &destination, Some(created_id)).unwrap_err();
+        assert!(matches!(error, Error::Session(message) if message == "journal session ID changed"));
+        assert_eq!(args.session, source);
+        assert_eq!(std::fs::read(&destination).unwrap(), replacement_bytes);
+        assert_eq!(Session::snapshot(&moved).unwrap().session_id(), created_id);
     }
 
     #[test]
