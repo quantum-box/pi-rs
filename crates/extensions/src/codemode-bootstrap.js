@@ -125,6 +125,12 @@
                 const serverPath = prefix === "mcp__" && (split !== -1 || mcpServerKeys.has(wanted));
                 const mcpPath = prefix === "" && split !== -1 && mcpServers.size > 0 &&
                     comparable(key.slice(0, split)) === "mcp";
+                // After an MCP server was selected, a known child namespace
+                // owns the rest of a mixed path just as it does a dotted one.
+                if (prefix?.startsWith("mcp__") && prefix !== "mcp__" && split > 0 && !key.includes("___")) {
+                    const child = namespace(prefix + key.slice(0, split));
+                    if (child) return child[key.slice(split + 2)];
+                }
                 // A flat tool such as web-search may be spelled Web__Search.
                 // Resolve that spelling before traversing a coincidental web
                 // namespace, but never choose between two matching tools.
