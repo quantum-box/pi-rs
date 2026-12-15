@@ -2016,14 +2016,31 @@ fn deferred_reads_respond_in_order_without_delaying_clear() {
 }
 
 #[cfg(unix)]
+#[test]
+fn consecutive_modes_do_not_delay_reads_and_clear_past_queue_resume() {
+    clear_after_modes_before_queue_resume(
+        &[
+            json!({"type":"get_messages","includeNative":true}),
+            json!({"type":"get_state"}),
+        ],
+        true,
+    );
+}
+
+#[cfg(unix)]
 fn clear_after_mode_before_queue_resume(reads: &[Value]) {
+    clear_after_modes_before_queue_resume(reads, false);
+}
+
+#[cfg(unix)]
+fn clear_after_modes_before_queue_resume(reads: &[Value], change_steering: bool) {
     use pi_rs::{Event, Session};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(
         root.join("settings.json"),
-        r#"{"followUpMode":"one-at-a-time"}"#,
+        r#"{"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time"}"#,
     )
     .unwrap();
     let (mut rpc, requests, server) = command_boundary_fixture(root, "late_prompt", false, 1);
@@ -2034,6 +2051,9 @@ fn clear_after_mode_before_queue_resume(reads: &[Value]) {
         "type":"prompt","id":"late","message":"follow-up","streamingBehavior":"followUp"
     }));
     wait_for_callback_file(root, "input", "follow-up-started", Duration::from_secs(20));
+    if change_steering {
+        rpc.send(json!({"type":"set_steering_mode","id":"steer-mode","mode":"all"}));
+    }
     rpc.send(json!({"type":"set_follow_up_mode","id":"mode","mode":"all"}));
     for request in reads {
         let mut request = request.clone();
@@ -2045,7 +2065,10 @@ fn clear_after_mode_before_queue_resume(reads: &[Value]) {
     loop {
         let event = rpc.next();
         assert!(
-            !matches!(event["id"].as_str(), Some("mode" | "read" | "clear")),
+            !matches!(
+                event["id"].as_str(),
+                Some("steer-mode" | "mode" | "read" | "clear")
+            ),
             "{event}"
         );
         if event["id"] == "barrier" {
@@ -2094,11 +2117,17 @@ fn clear_after_mode_before_queue_resume(reads: &[Value]) {
     drop(paused);
 
     let (mut mode, mut late, mut clear) = (false, false, false);
+    let mut steering_applied = !change_steering;
     let mut remaining_reads = reads.iter();
-    while !(mode && late && clear) {
+    while !(steering_applied && mode && late && clear) {
         let event = rpc.next();
         assert_ne!(event["type"], "agent_start", "{event}");
         match event["id"].as_str() {
+            Some("steer-mode") => {
+                assert!(!steering_applied, "{event}");
+                assert_eq!(event["success"], true, "{event}");
+                steering_applied = true;
+            }
             Some("mode") => {
                 assert_eq!(event["success"], true, "{event}");
                 mode = true;
@@ -2149,6 +2178,9 @@ fn clear_after_mode_before_queue_resume(reads: &[Value]) {
                         assert_eq!(data["contextUsage"]["contextWindow"], 32_768, "{event}");
                     }
                     "get_state" => {
+                        if change_steering {
+                            assert_eq!(data["steeringMode"], "all", "{event}");
+                        }
                         assert_eq!(data["followUpMode"], "all", "{event}");
                         assert_eq!(data["pendingMessageCount"], 1, "{event}");
                         assert_eq!(data["isStreaming"], false, "{event}");

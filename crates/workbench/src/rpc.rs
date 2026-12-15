@@ -1581,9 +1581,13 @@ fn reconcile_worker_queue_modes(
 }
 
 fn mode_blocks_dispatch(request: &Value, application_pending: bool) -> bool {
-    // The worker orders a clear behind the mode in its queue dispatcher.
-    // Reserve the clear there before the journal owner can resume queued input.
-    application_pending && request["type"] != "clear_queue"
+    // Each mode and clear reserves its place in the worker's FIFO. Forward
+    // consecutive changes now, or a later clear can miss the resume boundary.
+    application_pending
+        && !matches!(
+            request["type"].as_str(),
+            Some("set_steering_mode" | "set_follow_up_mode" | "clear_queue")
+        )
 }
 
 fn mode_waits_for_settings(request: &Value, worker: &Option<Worker>) -> bool {
