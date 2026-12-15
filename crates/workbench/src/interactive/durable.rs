@@ -1211,6 +1211,7 @@ impl Conversation {
             return;
         }
         let partial = data["partialAcknowledgement"] == true;
+        let mut edit_only = false;
         let (draft, submission) = if request.single {
             if !partial {
                 view.append("This companion does not support recovering withdrawn inputs one at a time.");
@@ -1218,12 +1219,23 @@ impl Conversation {
             }
             let mut ordered: Vec<_> = inputs.iter().collect();
             ordered.sort_by_key(|input| input["followUp"] == true);
+            // An older sender could omit fields that the TUI adds on submission.
+            // Prefer a sendable input, but allow a single legacy input to be edited
+            // without combining it with anything the user has typed in the meantime.
+            let mut legacy = None;
             let next = ordered.into_iter().find_map(|input| {
                 let id = entry_id(&input["submissionId"])?;
                 let draft = decode_withdrawal_draft(view, std::slice::from_ref(input))?;
-                self.withdrawal_fits(view, &draft).then_some((draft, id))
+                if self.withdrawal_fits(view, &draft) {
+                    return Some((draft, id));
+                }
+                if legacy.is_none() && view.editor.text.is_empty() && view.draft_images.is_empty() {
+                    legacy = Some((draft, id));
+                }
+                None
             });
-            let Some((draft, id)) = next else {
+            edit_only = next.is_none() && legacy.is_some();
+            let Some((draft, id)) = next.or(legacy) else {
                 view.append("No saved withdrawn input can fit in the current draft. The saved inputs were preserved.");
                 return;
             };
@@ -1250,7 +1262,9 @@ impl Conversation {
             submission,
         });
         self.withdrawal_ack_pending = true;
-        view.append(if submission.is_some() {
+        view.append(if edit_only {
+            "Restored one withdrawn input for editing. Shorten it or remove an image before sending (4 MiB RPC limit)."
+        } else if submission.is_some() {
             "Restored one withdrawn input to the draft."
         } else {
             "Restored withdrawn inputs to the draft."
@@ -4320,6 +4334,28 @@ for line in sys.stdin:
         recover(&mut c, &mut view, "/recover-withdrawn next", &saved[..1], true);
         check_ack(&mut c, follow_up);
         submit(&mut c, &mut view, "follow-up", &saved[0]);
+
+        // This fits the legacy follow_up shape but not the TUI envelope.
+        let text = "x".repeat(MAX_RPC_REQUEST_BYTES - 50);
+        let legacy = json!({"type":"follow_up","message":text});
+        assert!(serde_json::to_vec(&legacy).unwrap().len() < MAX_RPC_REQUEST_BYTES);
+        let id = Uuid::new_v4();
+        let last = [json!({"submissionId":id,"followUp":true,
+            "content":[{"type":"text","text":text}]})];
+        recover(&mut c, &mut view, "/recover-withdrawn next", &last, true);
+        assert_eq!(view.editor.text, text);
+        check_ack(&mut c, id);
+        c.submit(&mut view, false, |_| panic!("the unedited input is too large"))
+            .unwrap();
+        assert_eq!(view.editor.text, text);
+        view.editor.replace("shortened".into());
+        c.submit(&mut view, false, |bytes| {
+            let request: Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(request["message"], "shortened");
+            Ok(())
+        })
+        .unwrap();
+        assert!(view.editor.text.is_empty());
     }
 
     #[test]
