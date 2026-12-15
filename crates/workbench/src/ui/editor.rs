@@ -228,7 +228,7 @@ const UNDO_LIMIT: usize = 1_000;
 
 #[derive(Clone)]
 struct Snapshot {
-    session_bound: bool,
+    session_bound: Vec<Range<usize>>,
     text: String,
     cursor: usize,
     collapsed: Vec<CollapsedPaste>,
@@ -238,13 +238,7 @@ struct Snapshot {
 #[derive(Clone)]
 struct Kill {
     text: String,
-    session_bound: bool,
-}
-
-struct Yank {
-    range: Range<usize>,
-    // The draft's origin before the first insertion, independent of ring rotation.
-    draft_session_bound: bool,
+    session_bound: Vec<Range<usize>>,
 }
 
 /// A byte range that follows edits until an edit overlaps it or replaces the draft.
@@ -263,9 +257,8 @@ fn shift_source_range(source: &mut Range<usize>, edit: &Range<usize>, delta: isi
 
 #[derive(Default)]
 pub struct Editor {
-    /// This text was withdrawn from the current session. Undo must restore
-    /// its origin along with the text so it cannot follow a fork.
-    pub(crate) session_bound: bool,
+    // Byte ranges of the current text withdrawn from the source session.
+    session_bound: Vec<Range<usize>>,
     pub text: String,
     pub cursor: usize,
     undo: VecDeque<Snapshot>,
@@ -274,7 +267,7 @@ pub struct Editor {
     typing_word: bool,
     kills: Vec<Kill>,
     last_kill: bool,
-    yank: Option<Yank>,
+    yank: Option<Range<usize>>,
     preferred_column: Option<usize>,
     scroll_offset: usize,
     jump_forward: Option<bool>,
@@ -293,7 +286,7 @@ impl Editor {
             self.undo.pop_front();
         }
         self.undo.push_back(Snapshot {
-            session_bound: self.session_bound,
+            session_bound: self.session_bound.clone(),
             text: self.text.clone(),
             cursor: self.cursor,
             collapsed: self.collapsed.clone(),
@@ -331,12 +324,26 @@ impl Editor {
 
     pub fn replace(&mut self, text: String) {
         self.remember();
-        self.session_bound = false;
+        self.session_bound.clear();
         self.text = text;
         self.cursor = self.text.len();
         self.collapsed.clear();
         self.tracked_ranges.clear();
         self.paste_count = 0;
+    }
+
+    pub(crate) fn has_session_bound_text(&self) -> bool {
+        !self.session_bound.is_empty()
+    }
+
+    /// Prepend restored text and its separator as one undo step. Only the
+    /// initial withdrawn bytes in the prefix belong to the source session.
+    pub(crate) fn prepend_draft(&mut self, prefix: &str, withdrawn_len: usize) {
+        self.replace_range(0..0, prefix);
+        if withdrawn_len != 0 {
+            self.session_bound.push(0..withdrawn_len);
+        }
+        self.cursor = self.text.len();
     }
 
     /// Apply a group of edits as one undo step.
@@ -353,9 +360,29 @@ impl Editor {
             .retain_mut(|paste| shift_source_range(&mut paste.source, &range, delta));
         self.tracked_ranges
             .retain(|_, source| shift_source_range(source, &range, delta));
+        if self.has_session_bound_text() {
+            // Preserve the bytes on either side of an edit, including when
+            // ordinary text is inserted inside a withdrawn span.
+            let mut surviving = Vec::with_capacity(self.session_bound.len());
+            for mut source in self.session_bound.drain(..) {
+                if shift_source_range(&mut source, &range, delta) {
+                    surviving.push(source);
+                } else {
+                    if source.start < range.start {
+                        surviving.push(source.start..range.start);
+                    }
+                    if range.end < source.end {
+                        surviving.push(
+                            range.start + replacement.len()
+                                ..source.end.saturating_add_signed(delta),
+                        );
+                    }
+                }
+            }
+            self.session_bound = surviving;
+        }
         self.text.replace_range(range, replacement);
         if self.text.is_empty() {
-            self.session_bound = false;
             self.tracked_ranges.clear();
         }
     }
@@ -707,20 +734,38 @@ impl Editor {
         self.remember();
         if let Some(backward) = kill {
             let removed = &self.text[range.clone()];
+            let mut session_bound: Vec<_> = self
+                .session_bound
+                .iter()
+                .filter_map(|source| {
+                    let start = source.start.max(range.start);
+                    let end = source.end.min(range.end);
+                    (start < end).then(|| start - range.start..end - range.start)
+                })
+                .collect();
             if accumulate && !self.kills.is_empty() {
                 let entry = &mut self.kills[0];
                 if backward {
                     entry.text.insert_str(0, removed);
+                    for source in &mut entry.session_bound {
+                        source.start += removed.len();
+                        source.end += removed.len();
+                    }
                 } else {
+                    let offset = entry.text.len();
                     entry.text.push_str(removed);
+                    for source in &mut session_bound {
+                        source.start += offset;
+                        source.end += offset;
+                    }
                 }
-                entry.session_bound |= self.session_bound;
+                entry.session_bound.extend(session_bound);
             } else {
                 self.kills.insert(
                     0,
                     Kill {
                         text: removed.into(),
-                        session_bound: self.session_bound,
+                        session_bound,
                     },
                 );
                 self.kills.truncate(30);
@@ -744,13 +789,31 @@ impl Editor {
         self.cursor = start;
         self.remove(start..end, None);
     }
+    fn record_yank(&mut self, start: usize, entry: Kill) {
+        let inserted = start..self.cursor;
+        if !entry.session_bound.is_empty() && !inserted.is_empty() {
+            if &self.text[inserted.clone()] == entry.text.as_str() {
+                self.session_bound.extend(
+                    entry
+                        .session_bound
+                        .into_iter()
+                        .map(|range| start + range.start..start + range.end),
+                );
+            } else {
+                // Sanitized input may change byte offsets.
+                self.session_bound.push(inserted.clone());
+            }
+        }
+        self.yank = Some(inserted);
+    }
+
     pub fn take(&mut self) -> String {
         self.remember();
         self.cursor = 0;
         self.collapsed.clear();
         self.tracked_ranges.clear();
         self.paste_count = 0;
-        self.session_bound = false;
+        self.session_bound.clear();
         std::mem::take(&mut self.text)
     }
     /// Returns false at the first/last logical line so the caller can browse history.
@@ -966,29 +1029,23 @@ impl Editor {
             "tui.editor.yank" => {
                 if let Some(entry) = self.kills.first().cloned() {
                     let start = self.cursor;
-                    let draft_session_bound = self.session_bound;
                     match mode {
                         InputMode::Text => self.insert(&entry.text),
                         InputMode::TranscriptSearch => self.insert_search(&entry.text),
                         InputMode::SettingsSearch => self.insert_settings_search(&entry.text),
                     }
-                    self.session_bound |= entry.session_bound && self.cursor > start;
-                    self.yank = Some(Yank {
-                        range: start..self.cursor,
-                        draft_session_bound,
-                    });
+                    self.record_yank(start, entry);
                 }
             }
             "tui.editor.yankPop" => {
-                if let Some(mut yank) = self.yank.take().filter(|_| self.kills.len() > 1) {
+                if let Some(range) = self.yank.take().filter(|_| self.kills.len() > 1) {
                     self.remember();
                     self.kills.rotate_left(1);
                     let entry = self.kills[0].clone();
-                    self.edit(yank.range.clone(), &entry.text);
-                    self.cursor = yank.range.start + entry.text.len();
-                    self.session_bound = yank.draft_session_bound || entry.session_bound;
-                    yank.range.end = self.cursor;
-                    self.yank = Some(yank);
+                    let start = range.start;
+                    self.edit(range, &entry.text);
+                    self.cursor = start + entry.text.len();
+                    self.record_yank(start, entry);
                 }
             }
             "tui.editor.undo" => {
@@ -1343,7 +1400,10 @@ mod tests {
                 Editor::insert as fn(&mut Editor, &str),
                 Editor::action as fn(&mut Editor, &str) -> bool,
             ),
-            (Editor::insert_settings_search, Editor::settings_search_action),
+            (
+                Editor::insert_settings_search,
+                Editor::settings_search_action,
+            ),
         ] {
             let mut editor = Editor::default();
             for _ in 0..1_005 {
@@ -1522,40 +1582,61 @@ mod tests {
         let mut editor = Editor::default();
         editor.replace("ordinary".into());
         editor.action("tui.editor.deleteToLineStart");
-        editor.replace("withdrawn text".into());
-        editor.session_bound = true;
+        editor.prepend_draft("withdrawn text", "withdrawn text".len());
         editor.action("tui.editor.deleteWordBackward");
         editor.action("tui.editor.deleteWordBackward");
         assert!(editor.text.is_empty());
-        assert!(!editor.session_bound);
+        assert!(!editor.has_session_bound_text());
 
         editor.insert("prefix ");
         editor.action("tui.editor.yank");
         assert_eq!(editor.text, "prefix withdrawn text");
-        assert!(editor.session_bound);
+        assert!(editor.has_session_bound_text());
         editor.action("tui.editor.yankPop");
         assert_eq!(editor.text, "prefix ordinary");
-        assert!(!editor.session_bound);
+        assert!(!editor.has_session_bound_text());
         editor.action("tui.editor.yankPop");
         assert_eq!(editor.text, "prefix withdrawn text");
-        assert!(editor.session_bound);
+        assert!(editor.has_session_bound_text());
 
         editor.action("tui.editor.undo");
         assert_eq!(editor.text, "prefix ordinary");
-        assert!(!editor.session_bound);
+        assert!(!editor.has_session_bound_text());
         editor.action("tui.editor.undo");
         assert_eq!(editor.text, "prefix withdrawn text");
-        assert!(editor.session_bound);
+        assert!(editor.has_session_bound_text());
         editor.action("tui.editor.undo");
         assert_eq!(editor.text, "prefix ");
-        assert!(!editor.session_bound);
+        assert!(!editor.has_session_bound_text());
 
-        editor.replace("withdrawn prefix ".into());
-        editor.session_bound = true;
+        editor.replace("prefix ".into());
+        editor.prepend_draft("withdrawn ", "withdrawn ".len());
         editor.action("tui.editor.yank");
         editor.action("tui.editor.yankPop");
         assert_eq!(editor.text, "withdrawn prefix ordinary");
-        assert!(editor.session_bound);
+        assert!(editor.has_session_bound_text());
+    }
+
+    #[test]
+    fn mixed_kills_keep_only_the_withdrawn_bytes_bound_after_yank() {
+        let mut editor = Editor::default();
+        editor.prepend_draft("猫犬", "猫犬".len());
+        editor.replace_range("猫".len().."猫".len(), "ordinary");
+        editor.action("tui.editor.cursorLineEnd");
+        editor.action("tui.editor.deleteToLineStart");
+        editor.action("tui.editor.yank");
+        assert_eq!(editor.text, "猫ordinary犬");
+
+        editor.backspace();
+        assert!(editor.has_session_bound_text());
+        editor.action("tui.editor.cursorLineStart");
+        editor.delete();
+        assert_eq!(editor.text, "ordinary");
+        assert!(!editor.has_session_bound_text());
+
+        editor.action("tui.editor.undo");
+        assert_eq!(editor.text, "猫ordinary");
+        assert!(editor.has_session_bound_text());
     }
 
     #[test]

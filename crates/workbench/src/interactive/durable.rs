@@ -698,7 +698,7 @@ impl Conversation {
                         self.finish_history(view, args, None, None);
                     }
                     if let Some(pending) = pending {
-                        restore_draft(view, pending);
+                        restore_draft(view, pending, false);
                     }
                     view.append(event["error"].as_str().unwrap_or("Durable request failed"));
                     return;
@@ -863,11 +863,9 @@ impl Conversation {
                                 "The restored draft would exceed the 4 MiB RPC limit. Use /recover-withdrawn to recover the saved inputs after sending the current draft.",
                             );
                         } else {
-                            let bound_text = !draft.input.content.is_empty();
                             let bound_images = !draft.images.is_empty();
-                            restore_draft(view, draft);
+                            restore_draft(view, draft, acknowledgement.is_some());
                             if let Some(acknowledgement) = acknowledgement {
-                                view.editor.session_bound |= bound_text;
                                 self.withdrawal_images |= bound_images;
                                 self.restored_withdrawal = Some(WithdrawalAcknowledgement {
                                     draft: acknowledgement,
@@ -1324,10 +1322,8 @@ impl Conversation {
             }
             (draft, None)
         };
-        let bound_text = !draft.input.content.is_empty();
         self.withdrawal_images |= !draft.images.is_empty();
-        restore_draft(view, draft);
-        view.editor.session_bound |= bound_text;
+        restore_draft(view, draft, true);
         self.restored_withdrawal = Some(WithdrawalAcknowledgement {
             draft: identity,
             submission,
@@ -1351,7 +1347,7 @@ impl Conversation {
         // A withdrawn input belongs to its source conversation. Once sent or
         // cleared, a later ordinary draft can follow the user into the fork.
         let bound_images = std::mem::take(&mut self.withdrawal_images);
-        if view.editor.session_bound || (bound_images && !view.draft_images.is_empty()) {
+        if view.editor.has_session_bound_text() || (bound_images && !view.draft_images.is_empty()) {
             view.editor = Editor::default();
             view.draft_images.clear();
         } else if self.restored_withdrawal.is_some() {
@@ -1692,10 +1688,10 @@ impl Conversation {
                     }
                     let operation = *operation;
                     let mut text = recovery.texts.join(DRAFT_SEPARATOR);
-                    let has_restored_text = !text.is_empty();
-                    if has_restored_text && !view.editor.text.is_empty() {
+                    if !text.is_empty() && !view.editor.text.is_empty() {
                         text.push_str(DRAFT_SEPARATOR);
                     }
+                    let prefix_len = text.len();
                     text.push_str(&view.editor.text);
                     let images = recovery.images.iter().chain(&view.draft_images);
                     // The placeholder UUID occupies the same bytes as a new request ID.
@@ -1717,9 +1713,8 @@ impl Conversation {
                         }
                         return;
                     }
-                    if has_restored_text {
-                        view.editor.take();
-                        view.editor.replace(text);
+                    if prefix_len != 0 {
+                        view.editor.prepend_draft(&text[..prefix_len], 0);
                     }
                     recovery.images.append(&mut view.draft_images);
                     view.draft_images = recovery.images;
@@ -2847,17 +2842,14 @@ fn show_oversized_draft_edit_hint(view: &mut View) {
     }
 }
 
-fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
-    if !input.input.content.is_empty() {
-        let bound_text = view.editor.session_bound;
-        let existing = view.editor.take();
-        let content = [input.input.content, existing]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        view.editor.replace(content);
-        view.editor.session_bound = bound_text;
+fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage, withdrawn: bool) {
+    let text = &mut input.input.content;
+    if !text.is_empty() {
+        let withdrawn_len = if withdrawn { text.len() } else { 0 };
+        if !view.editor.text.is_empty() {
+            text.push_str(DRAFT_SEPARATOR);
+        }
+        view.editor.prepend_draft(text, withdrawn_len);
     }
     input.images.append(&mut view.draft_images);
     view.draft_images = input.images;
@@ -4962,10 +4954,9 @@ for line in sys.stdin:
     fn fork_distinguishes_undone_withdrawals_from_later_drafts() {
         let mut c = Conversation::default();
         let mut view = View::default();
-        view.editor.replace("withdrawn".into());
-        view.editor.session_bound = true;
+        view.editor.prepend_draft("withdrawn", "withdrawn".len());
         view.editor.take();
-        assert!(!view.editor.session_bound);
+        assert!(!view.editor.has_session_bound_text());
         view.editor.action("tui.editor.undo");
         assert_eq!(view.editor.text, "withdrawn");
         c.finish_draft_fork(&mut view);
@@ -4995,7 +4986,11 @@ for line in sys.stdin:
             assert!(view.draft_editor_action(keys.action(key, empty).unwrap(), key));
         };
 
-        for cycle_to_ordinary in [false, true] {
+        for (cycle_to_ordinary, delete_withdrawn, expected) in [
+            (false, false, ""),
+            (true, false, "ordinary draft"),
+            (false, true, "ordinary "),
+        ] {
             let mut args = Cli::try_parse_from(["pi"]).unwrap();
             let session = Uuid::new_v4();
             let mut view = View::default();
@@ -5026,22 +5021,32 @@ for line in sys.stdin:
                         "withdrawalId": Uuid::new_v4(),
                         "inputs": [{
                             "submissionId": Uuid::new_v4(), "followUp": true,
-                            "content": [{"type": "text", "text": "withdrawn draft"}]
+                            "content": [{"type": "text", "text": "secret"}]
                         }]
                     }
                 }),
             );
-            assert_eq!(view.editor.text, "withdrawn draft");
+            assert_eq!(view.editor.text, "secret");
             assert!(view.draft_images.is_empty());
 
             press(&mut view, 'u', KeyModifiers::CONTROL);
             assert!(view.editor.text.is_empty());
+            if delete_withdrawn {
+                view.editor.insert("ordinary ");
+            }
             press(&mut view, 'y', KeyModifiers::CONTROL);
-            assert_eq!(view.editor.text, "withdrawn draft");
+            assert!(view.editor.text.ends_with("secret"));
+            if delete_withdrawn {
+                press(&mut view, 'w', KeyModifiers::CONTROL);
+                assert_eq!(view.editor.text, "ordinary ");
+                assert!(!view.editor.has_session_bound_text());
+            }
 
             if cycle_to_ordinary {
                 press(&mut view, 'y', KeyModifiers::ALT);
                 assert_eq!(view.editor.text, "ordinary draft");
+            }
+            if !expected.is_empty() {
                 view.draft_images.push(pi_rs::ImageContent {
                     mime_type: "image/png".into(),
                     data: "YWJj".into(),
@@ -5054,21 +5059,90 @@ for line in sys.stdin:
                 json!({"type":"response","command":"fork_at_entry","success":true,
                     "data":{"sessionId":Uuid::new_v4(),"messages":[]}}),
             );
-            let expected = if cycle_to_ordinary {
-                "ordinary draft"
-            } else {
-                ""
-            };
             assert_eq!(view.editor.text, expected);
             assert_eq!(
                 view.draft_images.first().map(|image| image.data.as_str()),
-                cycle_to_ordinary.then_some("YWJj"),
+                (!expected.is_empty()).then_some("YWJj"),
             );
             view.editor.action("tui.editor.undo");
             assert_eq!(view.editor.text, expected);
             press(&mut view, 'y', KeyModifiers::CONTROL);
             assert_eq!(view.editor.text, expected);
         }
+    }
+
+    #[test]
+    fn detached_recovery_preserves_withdrawn_origin_until_fork() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let session = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let submission = Uuid::new_v4();
+        let mut c = Conversation {
+            session_id: Some(session.to_string()),
+            detached_recovery_capability: true,
+            withdrawal_recovery_capability: true,
+            ..Default::default()
+        };
+        let mut view = View::default();
+        view.editor
+            .replace(format!("/recover-deferred {operation}"));
+        assert!(c.start_recovery(&mut view));
+
+        let status = json!({
+            "operationId": operation, "disposition": "detached", "submissionIds": [submission]
+        });
+        let mut detached_reply = |c: &mut Conversation, view: &mut View, data: Value| {
+            let mut request = Value::Null;
+            c.poll_recovery(|value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap();
+            assert_ne!(request, Value::Null);
+            c.event(
+                view,
+                &mut args,
+                json!({"type":"response","id":request["id"],"command":request["type"],
+                    "success":true,"data":data}),
+            );
+        };
+        detached_reply(&mut c, &mut view, status.clone());
+        detached_reply(
+            &mut c,
+            &mut view,
+            json!({"operationId":operation,"submissionId":submission,
+                "payload":{"type":"text","content":"detached"}}),
+        );
+
+        view.editor.replace("/recover-withdrawn".into());
+        let mut request = Value::Null;
+        assert!(
+            c.start_withdrawal_recovery(&mut view, |value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap()
+        );
+        c.receive_withdrawal_recovery(
+            &mut view,
+            &json!({"id":request["id"],"success":true,"data":{
+                "conversationId":session,"operationId":Uuid::new_v4(),"withdrawalId":Uuid::new_v4(),
+                "inputs":[{"submissionId":Uuid::new_v4(),"followUp":true,
+                    "content":[{"type":"text","text":"withdrawn"}]}]
+            }}),
+        );
+        assert_eq!(view.editor.text, "withdrawn");
+        detached_reply(&mut c, &mut view, status);
+        assert_eq!(view.editor.text, "detached\n\nwithdrawn");
+        assert!(view.editor.has_session_bound_text());
+
+        c.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":true,
+                "data":{"sessionId":Uuid::new_v4(),"messages":[]}}),
+        );
+        assert!(view.editor.text.is_empty());
     }
 
     #[test]
@@ -6636,11 +6710,12 @@ for line in sys.stdin:
         assert_eq!(view.session_name.as_deref(), Some("Earlier title"));
         assert_eq!(view.editor.text, "original draft");
         assert_eq!(view.draft_images[0].data, "aW1hZ2U=");
-        view.editor.replace("existing draft".into());
-        view.editor.session_bound = true;
+        view.editor.take();
+        view.editor
+            .prepend_draft("existing draft", "existing draft".len());
         conversation.withdrawal_ack_pending = true;
         conversation.event(&mut view, &mut args, response);
-        assert!(view.editor.session_bound);
+        assert!(view.editor.has_session_bound_text());
         assert!(conversation.withdrawal_ack_pending);
         assert_eq!(view.editor.text, "existing draft");
         assert_eq!(view.draft_images.len(), 1);
