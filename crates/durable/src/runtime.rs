@@ -3230,6 +3230,28 @@ impl Conversation {
         })
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn accepts_deferred_compaction_inputs(&self, operation: Uuid) -> bool {
+        !self.abort_requested
+            && self.active_manual_compaction == Some(operation)
+            && matches!(
+                self.phase,
+                Phase::CompactionHook { .. }
+                    | Phase::CompactionReady { .. }
+                    | Phase::CompactionRunning { .. }
+                    | Phase::CompactionAbandoned { .. }
+                    | Phase::CompactionRetryAccounting { .. }
+                    | Phase::CompactionRetryWait { .. }
+                    | Phase::CompactionAccounting { .. }
+                    | Phase::CompactionPlacement { .. }
+            )
+            && self.manual_compactions.iter().any(|op| {
+                op.id == operation
+                    && op.status.has_deferred_fence()
+                    && *op.status.outcome() == ManualCompactionStatus::Running
+            })
+    }
+
     /// Current model request identity for a submission placed in this run.
     pub fn model_request_id(&self, submission: Uuid) -> Option<Uuid> {
         match self.phase {
@@ -18540,19 +18562,7 @@ impl Harness {
                 ));
             }
             let (state, version) = self.load(input.conversation)?;
-            if state.abort_requested
-                || state.active_manual_compaction != Some(input.operation)
-                || !matches!(
-                    state.phase,
-                    Phase::CompactionHook { .. }
-                        | Phase::CompactionReady { .. }
-                        | Phase::CompactionRunning { .. }
-                        | Phase::CompactionAbandoned { .. }
-                        | Phase::CompactionRetryAccounting { .. }
-                        | Phase::CompactionRetryWait { .. }
-                        | Phase::CompactionAccounting { .. }
-                        | Phase::CompactionPlacement { .. }
-                )
+            if !state.accepts_deferred_compaction_inputs(input.operation)
                 || state
                     .submissions
                     .iter()
@@ -18561,11 +18571,6 @@ impl Harness {
                     .application_writes
                     .iter()
                     .any(|write| write.id == input.id)
-                || !state.manual_compactions.iter().any(|op| {
-                    op.id == input.operation
-                        && op.status.has_deferred_fence()
-                        && *op.status.outcome() == ManualCompactionStatus::Running
-                })
                 || state.config.model != input.model
                 || state.provider_adapter != input.provider_adapter
             {
@@ -18649,10 +18654,7 @@ impl Harness {
         {
             return Err(Error::Invalid("foreground authority has expired".into()));
         }
-        if submissions.is_empty()
-            || state.abort_requested
-            || state.deferred_input_compaction() != Some(operation)
-        {
+        if submissions.is_empty() || !state.accepts_deferred_compaction_inputs(operation) {
             return Ok((Vec::new(), None));
         }
         self.owner.store().with_read_snapshot(|snapshot| {
