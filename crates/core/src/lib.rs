@@ -40,6 +40,7 @@ mod tool_transcript;
 mod types;
 mod ui;
 mod ui_prompt;
+mod virtual_model;
 
 pub use agent::*;
 pub use autocomplete::*;
@@ -67,7 +68,7 @@ pub use lifecycle::{
     notify_filtered_with_ui as notify_extension_lifecycle_filtered_with_ui,
     notify_in_session as notify_extension_lifecycle_in_session, notify_session_start_with_entries,
     notify_with_outcome as notify_extension_lifecycle_with_outcome,
-    notify_with_usage as notify_extension_lifecycle_with_usage,
+    notify_with_usage as notify_extension_lifecycle_with_usage, notify_worker_session_start,
 };
 pub use live_model::{LiveModelControl, LiveModelSelection, observed_request_thinking};
 pub use mcp_registration::{
@@ -113,3 +114,7 @@ pub use tool_transcript::{
 pub use types::*;
 pub use ui::*;
 pub use ui_prompt::{UiPromptKind, UiPromptReason};
+pub use virtual_model::{
+    FailedModelRoute, ModelRoute, ModelRouteReason, ModelRouteRequest, ModelRouteTarget,
+    VirtualModel, VirtualModelInfo, VirtualModelRouter,
+};

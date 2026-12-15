@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub(crate) const COMPACTION_FORMAT: &str = "pi-rs:prestart-compaction-v1";
-const PLAN_FORMAT: &str = "pi-rs:before-agent-start-v1";
+pub(crate) const PLAN_FORMAT: &str = "pi-rs:before-agent-start-v1";
 const IMAGE_PROMPT_FORMAT: &str = "pi-rs:prestart-image-prompt-v1";
 const ORIGINAL_IMAGE_PROMPT_METADATA: &str = "prestartImagePrompt";
 const ORIGINAL_IMAGE_PROMPT_FORMAT: &str = "pi-rs:original-image-prompt-v1";
