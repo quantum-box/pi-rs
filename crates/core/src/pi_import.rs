@@ -84,6 +84,11 @@ pub(crate) fn legacy_imported_completion_cost(
         ("usage" | "compaction" | "branch_summary", _) => &entry["usage"],
         _ => return None,
     };
+    Some((parent, legacy_usage_cost(usage)?))
+}
+
+/// Recover a cost from components in a validated legacy Pi usage entry.
+fn legacy_usage_cost(usage: &Value) -> Option<f64> {
     let cost = usage.get("cost")?;
     if cost.get("total").is_some()
         || !["input", "output", "cacheRead", "cacheWrite"]
@@ -92,10 +97,9 @@ pub(crate) fn legacy_imported_completion_cost(
     {
         return None;
     }
-    let cost = crate::UsageCostBreakdown::from_value(cost)?
+    crate::UsageCostBreakdown::from_value(cost)?
         .total()?
-        .as_f64()?;
-    Some((parent, cost))
+        .as_f64()
 }
 
 fn append_imported_usage(events: &mut Vec<Event>, value: &Value) -> Option<Usage> {
@@ -128,6 +132,91 @@ fn append_imported_usage(events: &mut Vec<Event>, value: &Value) -> Option<Usage
         reply: None,
     });
     Some(usage)
+}
+
+fn is_duplicate_imported_tool_usage(records: &[crate::Record], record: &crate::Record) -> bool {
+    // Conversion validation stops at the first invalid completion.
+    duplicate_usage_source(records, record, &BTreeMap::new()).is_some()
+}
+
+/// Statistics remain available for damaged imports. Resolve every extra
+/// completion to the original in one forward pass, including siblings and
+/// chains of duplicates on either side of the same tool result.
+pub(crate) fn duplicate_imported_tool_usage<'a>(
+    all: &[crate::Record],
+    selected: impl Iterator<Item = &'a crate::Record>,
+) -> BTreeMap<u64, u64> {
+    let mut duplicates = BTreeMap::new();
+    for record in selected {
+        if let Some(original) = duplicate_usage_source(all, record, &duplicates) {
+            duplicates.insert(record.id, original);
+        }
+    }
+    duplicates
+}
+
+/// Tool-result usage belongs to the first synthetic completion following the Pi source.
+/// A real request interrupts this sequence even when it reports the same usage.
+fn duplicate_usage_source(
+    records: &[crate::Record],
+    candidate: &crate::Record,
+    duplicates: &BTreeMap<u64, u64>,
+) -> Option<u64> {
+    if candidate.run_id.is_some()
+        || !matches!(&candidate.event, Event::ModelFinished {
+            usage: crate::UsageReport::Measured { .. }, failure: None, reply: None, partial, ..
+        } if partial.is_empty())
+    {
+        return None;
+    }
+    let previous = |record: &crate::Record| {
+        let parent = record.parent?;
+        let id = duplicates.get(&parent).copied().unwrap_or(parent);
+        records.get(id.checked_sub(1)? as usize)
+    };
+    let parent = previous(candidate)?;
+    if parent.run_id.is_some() || parent.timestamp != candidate.timestamp {
+        return None;
+    }
+    let original = match parent.event {
+        Event::ModelFinished { .. } => parent,
+        Event::ToolFinished { .. } | Event::ImportedUnattributedToolResult { .. }
+            if parent.parent == parent.id.checked_sub(1) =>
+        {
+            previous(parent).filter(|original| {
+                original.run_id.is_none()
+                    && original.timestamp == parent.timestamp
+                    && matches!(original.event, Event::ModelFinished { .. })
+            })?
+        }
+        _ => return None,
+    };
+    let source = previous(original).filter(|source| {
+        source.id + 1 == original.id
+            && source.run_id.is_none()
+            && source.timestamp == original.timestamp
+    })?;
+    let Event::SourceEntry { format, entry } = &source.event else {
+        return None;
+    };
+    if format != "pi" || entry["type"] != "message" || entry["message"]["role"] != "toolResult" {
+        return None;
+    }
+    let mut events = Vec::new();
+    append_imported_usage(&mut events, &entry["message"]["usage"]);
+    let expected = events.first()?;
+    [original, candidate]
+        .into_iter()
+        .all(|record| {
+            conversion_equal(
+                expected,
+                &record.event,
+                &mut PersistentMap::new(),
+                &mut PersistentMap::new(),
+            )
+            .unwrap_or(false)
+        })
+        .then_some(original.id)
 }
 
 fn summary_usage_metadata(events: &[Event]) -> Option<Box<crate::SummaryUsageMetadata>> {
@@ -371,7 +460,8 @@ pub fn conversion_count_hint(entry: &Value) -> Option<u64> {
 
 /// Compare an imported conversion with a replay of the same source entry.
 /// Importer-generated request and operation UUIDs use a bijective mapping
-/// shared across the whole replay. Older imports may omit OpenAI diagnostics.
+/// shared across the whole replay. Older imports may omit OpenAI diagnostics
+/// or the reasoning-token breakdown already included in total output usage.
 fn conversion_equal(
     expected: &Event,
     actual: &Event,
@@ -428,6 +518,20 @@ fn conversion_equal(
             (None, None) => {}
             _ => return Ok(false),
         }
+    }
+    // Imports before #661 retained usage.reasoning in the source only.
+    // Accept its absence, never a different value or a changed token total.
+    let metadata = match kind.as_str() {
+        "model_finished" => Some("/metadata"),
+        "compacted" | "branch_summary" => Some("/usage_metadata/metadata"),
+        _ => None,
+    };
+    if let Some(path) = metadata
+        && let Some(stored) = actual.pointer(path).and_then(Value::as_object)
+        && !stored.contains_key("reasoning_output_tokens")
+        && let Some(replayed) = expected.pointer_mut(path).and_then(Value::as_object_mut)
+    {
+        replayed.remove("reasoning_output_tokens");
     }
     if kind == "model_finished"
         && let Some(diagnostics) = expected
@@ -596,6 +700,11 @@ impl StreamVerifier {
         }
         while self.processed < records.len() {
             let record = &records[self.processed];
+            if is_duplicate_imported_tool_usage(records, record) {
+                return Err(Error::Session(
+                    "invalid imported Pi conversion provenance: duplicate tool result usage".into(),
+                ));
+            }
             if let Some(parent) = record.parent
                 && record.id != parent + 1
                 && let Some((expected, timestamp)) = self.legacy_candidates.get(&parent)
@@ -890,7 +999,25 @@ pub(crate) fn validate_conversions(
     session: &crate::Session,
     relevant: &std::collections::HashSet<u64>,
 ) -> Result<BTreeMap<u64, u64>> {
+    validate_conversions_inner(session, relevant, None)
+}
+
+/// Replay with the same duplicate tool usage that statistics excludes.
+pub(crate) fn validate_conversions_for_cost_recovery(
+    session: &crate::Session,
+    relevant: &std::collections::HashSet<u64>,
+    duplicates: &BTreeMap<u64, u64>,
+) -> Result<BTreeMap<u64, u64>> {
+    validate_conversions_inner(session, relevant, Some(duplicates))
+}
+
+fn validate_conversions_inner(
+    session: &crate::Session,
+    relevant: &std::collections::HashSet<u64>,
+    duplicates: Option<&BTreeMap<u64, u64>>,
+) -> Result<BTreeMap<u64, u64>> {
     let records = session.records();
+    let duplicate_of = |id| duplicates.and_then(|ids| ids.get(&id)).copied();
     let sources: Vec<_> = records
         .iter()
         .filter(
@@ -1219,11 +1346,26 @@ pub(crate) fn validate_conversions(
             |ancestor, parent| is_ancestor(ancestor as u64, parent as u64),
         )?;
         let mut count = events.len() as u64;
+        // A tool-result conversion can have duplicate usage completions between
+        // its original usage and its typed result. Keep physical IDs for the
+        // result and all subsequent source references.
+        let usage_id = record.id + 1;
+        let extra_usage = records
+            .get(usage_id as usize..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|actual| duplicate_of(actual.id) == Some(usage_id))
+            .count() as u64;
+        let conversion_id = |offset: usize| {
+            record.id + offset as u64 + 1 + if offset == 0 { 0 } else { extra_usage }
+        };
+        let conversion_parent =
+            |actual: &crate::Record| actual.parent.map(|id| duplicate_of(id).unwrap_or(id));
         if marker.is_none() {
             let mut local_ids = PersistentMap::new();
             let mut local_reverse = PersistentMap::new();
             let mut parent = record.id;
-            let mut matches = count <= records.len() as u64 - record.id;
+            let mut matches = count + extra_usage <= records.len() as u64 - record.id;
             for (offset, event) in
                 events
                     .iter()
@@ -1238,8 +1380,8 @@ pub(crate) fn validate_conversions(
                     matches = false;
                     break;
                 }
-                let actual = &records[record.id as usize + offset];
-                if actual.parent != Some(parent)
+                let actual = &records[(conversion_id(offset) - 1) as usize];
+                if conversion_parent(actual) != Some(parent)
                     || actual.timestamp != record.timestamp
                     || actual.run_id.is_some()
                     || matches!(
@@ -1294,7 +1436,7 @@ pub(crate) fn validate_conversions(
                 // append a timestamp-distinct native selection directly.
                 count = 0;
                 verified.insert(record.id, 0);
-            } else if relevant.contains(&record.id) {
+            } else if relevant.contains(&record.id) || extra_usage != 0 {
                 return Err(Error::Session(
                     "ambiguous legacy imported Pi conversion provenance".into(),
                 ));
@@ -1303,7 +1445,9 @@ pub(crate) fn validate_conversions(
         if needed.contains(&record.id)
             && let Some(marker) = marker
         {
-            if marker.as_u64() != Some(count) || count > records.len() as u64 - record.id {
+            if marker.as_u64() != Some(count)
+                || count + extra_usage > records.len() as u64 - record.id
+            {
                 return Err(Error::Session(
                     "invalid imported Pi conversion provenance".into(),
                 ));
@@ -1318,8 +1462,8 @@ pub(crate) fn validate_conversions(
                         "cannot verify imported Pi tool operation identity".into(),
                     ));
                 }
-                let actual = &records[record.id as usize + offset];
-                if actual.parent != Some(parent)
+                let actual = &records[(conversion_id(offset) - 1) as usize];
+                if conversion_parent(actual) != Some(parent)
                     || actual.timestamp != record.timestamp
                     || actual.run_id.is_some()
                     || matches!(
@@ -1337,6 +1481,21 @@ pub(crate) fn validate_conversions(
             }
             verified.insert(record.id, count);
         }
+        if duplicates.is_none()
+            && entry["type"] == "message"
+            && entry["message"]["role"] == "toolResult"
+            && entry["message"]["usage"].is_object()
+            && verified.get(&record.id) == Some(&count)
+            && direct_children
+                .get(&(record.id + count))
+                .into_iter()
+                .flatten()
+                .any(|id| is_duplicate_imported_tool_usage(records, &records[(*id - 1) as usize]))
+        {
+            return Err(Error::Session(
+                "invalid imported Pi conversion provenance: duplicate tool result usage".into(),
+            ));
+        }
         branch.entry_start = record.id + u64::from(count != 0);
         branch.context_target = None;
         for (offset, event) in events.iter().enumerate() {
@@ -1350,10 +1509,10 @@ pub(crate) fn validate_conversions(
                     | Event::ToolReconciled { .. }
                     | Event::ImportedUnattributedToolResult { .. }
             ) {
-                branch.context_target = Some(record.id + offset as u64 + 1);
+                branch.context_target = Some(conversion_id(offset));
             }
         }
-        branch.head = record.id + count;
+        branch.head = record.id + count + extra_usage;
         branch.ancestry_index = record.id as usize;
         if let Some(name) = source_names.get(&record.id) {
             branches.insert(

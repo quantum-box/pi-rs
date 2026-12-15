@@ -128,6 +128,7 @@ impl UserMessageRequest {
         registry: crate::Registry,
         states: crate::ExtensionStates,
         timeout: std::time::Duration,
+        host: std::sync::Arc<dyn crate::ToolHost>,
     ) -> Option<PreparedUserMessage> {
         let kind = self
             .input
@@ -138,7 +139,7 @@ impl UserMessageRequest {
             biased;
             _ = self.reply.closed() => return None,
             _ = self.cancellation.cancelled() => return None,
-            result = crate::runtime::time::timeout(timeout, registry.prepare_input(self.input, &states)) => result,
+            result = crate::runtime::time::timeout(timeout, registry.prepare_input_with_host_scoped(self.input, &states, host, &self.cancellation)) => result,
         };
         match prepared {
             Ok(Ok(Some(input))) => {
