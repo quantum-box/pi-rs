@@ -133,6 +133,8 @@ struct Cli {
     #[arg(skip)]
     model_keys: model_auth::Keys,
     #[arg(skip)]
+    copilot_listing_snapshot: model_auth::CopilotListingSnapshot,
+    #[arg(skip)]
     extension_flags: cli_compat::ExtensionFlags,
     #[arg(skip)]
     extension_flag_order: Vec<String>,
@@ -2052,6 +2054,12 @@ enum Command {
     Serve,
     #[command(flatten)]
     Package(packages::PackageCommand),
+    /// Enable or disable resources from configured packages.
+    Config {
+        /// Open the project-local package settings.
+        #[arg(short = 'l', long)]
+        local: bool,
+    },
     Mcp {
         #[command(subcommand)]
         command: Box<mcp_config::McpCommand>,
@@ -2411,6 +2419,11 @@ async fn run_cli(
                 result = auth_cli::run(args, command) => result.map(|code| { cli_exit_code = code; }),
                 _ = &mut signal_rx => Err(Error::Cancelled),
             };
+        }
+        if let Some(Command::Config { local }) = args.command {
+            return tokio::task::spawn_blocking(move || packages::package_config::run(args, local))
+                .await
+                .map_err(|_| Error::Config("package configuration picker stopped".into()))?;
         }
         let decision = args.project_trust()?;
         args.trusted = decision.unwrap_or(false);
@@ -3568,7 +3581,7 @@ async fn execute(
         let mut extension_input = None;
         if let Command::Extension { extension_id, command: extension_command, arguments } = &command {
             if let Some(run_id) = args.run_id
-                && session.records().iter().any(|record| record.run_id == Some(run_id))
+                && cli_prompt_is_recorded(&session, run_id)
             {
                 return Err(Error::DuplicateRun(run_id));
             }
@@ -3769,9 +3782,9 @@ async fn execute(
             if index == Some(0) && skip_initial_prompt {
                 continue;
             }
-            if index == Some(0) && prompt.starts_with('/')
+            if index == Some(0)
                 && let Some(run_id) = args.run_id
-                && session.records().iter().any(|record| record.run_id == Some(run_id))
+                && cli_prompt_is_recorded(&session, run_id)
             {
                 return Err(Error::DuplicateRun(run_id));
             }
@@ -3839,7 +3852,7 @@ async fn execute(
         let image_record = if images.is_empty() {
             None
         } else {
-            if session.records().iter().any(|record| record.run_id == Some(run_id) || matches!(record.event, Event::UserWithImages { input_id: Some(id), .. } if id == run_id)) {
+            if cli_prompt_is_recorded(&session, run_id) {
                 return Err(Error::DuplicateRun(run_id));
             }
             agent.append_prompt_with_images(&mut session, input.take().unwrap_or_default(), images, run_id, &cancel, &mut observer).await?;
@@ -4051,6 +4064,13 @@ fn observe_with_stream(event: Notification<'_>, trace: bool, json_stream: bool) 
         }
         _ => {}
     }
+}
+
+fn cli_prompt_is_recorded(session: &Session, run_id: Uuid) -> bool {
+    session.records().iter().any(|record| {
+        record.run_id == Some(run_id)
+            || matches!(record.event, Event::UserWithImages { input_id: Some(id), .. } if id == run_id)
+    })
 }
 
 fn pending_cli_trigger(args: &Cli, session: &Session) -> Option<Uuid> {

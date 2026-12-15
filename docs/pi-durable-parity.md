@@ -381,6 +381,29 @@ original audit table below remains a historical baseline.
 
 A companion observing a manual compaction admitted by a foreground SDK host reads the underlying status. The storage fence is never an RPC status. A pending retry keeps the operation tracked until settlement or worker failure.
 
+**Foreground inputs during compaction.** With both `text-cli` and
+`experimental-compaction-deferred` enabled, start the Durable RPC host with
+`--rpc --resume-deferred-compaction-inputs`. Check
+`get_state.data.durableDeferredCompactionInputs` before sending inputs.
+Only an authorized provider adapter exposes version 1. An interrupted text
+CLI run resumes on its saved route before an adapter can be selected. During
+that recovery the capability is absent. If the text route has no supported
+adapter, the run can still finish and ordinary text prompts continue to work
+after reopening the conversation. The capability stays absent and deferred
+requests report that the foreground provider route is unavailable. A saved
+adapter or deferred batch still requires its matching route.
+
+Use `durable_compact_with_retry` to start a foreground operation,
+`durable_defer_compaction_input` to queue input for it and
+`durable_get_deferred_compaction_status` to check its status.
+`durable_compaction_end` can also carry `deferredInputs`. It precedes the
+start of the deferred turn. A failure of that turn does not change an
+applied compaction into a failed one.
+Use `durable_list_detached_compaction_batches` and
+`durable_get_detached_compaction_input` to inspect detached inputs.
+Withdrawing the last selected input clears the selection once none is
+running. Older inputs held for a different selection stay held.
+
 **Manual compaction provider retry:** SDK hosts can opt in per operation with `request_manual_compaction_with_provider_retry`. Before a retry, the runtime records unconfirmed usage for the failed request and persists the retry window. Reopening with the SDK scheduler preserves the window and uses a new request ID for the same summary preparation. A final provider failure still returns through the existing recovery path, with abandoned request accounting on reopen. The companion `get_state` exposes the waiting window as `durableCompactionRetry` with epoch milliseconds in `from` and `at`. The companion RPC extension `durable_compact_with_retry` explicitly admits an operation and returns its `operationId` (or null when there is nothing to compact); it emits `durable_compaction_end` with that ID, status and any worker error. On reopening a paused conversation, an already pending retry-enabled standalone compaction resumes automatically and produces the same completion event. `isCompacting` covers that operation. This asynchronous extension differs from upstream’s completion-response `compact` command. Settle an opted-in operation before opening the store with an older version, or restore a backup made before admission. Older versions reject the versioned preparation while the operation remains active; historical downgrade compatibility is not generally established.
 
 On the connected Durable RPC stream, a subsequent compaction admitted before
