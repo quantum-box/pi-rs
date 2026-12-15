@@ -2247,7 +2247,7 @@ impl FieldHeading {
     }
 }
 
-struct InputText {
+pub(super) struct InputText {
     text: String,
     cursor: usize,
     grapheme_width: usize,
@@ -2256,7 +2256,7 @@ struct InputText {
 }
 
 impl InputText {
-    fn new(editor: &Editor) -> Self {
+    pub(super) fn new(editor: &Editor) -> Self {
         let text = super::render::clean(&editor.text);
         let offset = super::render::clean(&editor.text[..editor.cursor]).len();
         let mut graphemes = text
@@ -2299,7 +2299,7 @@ impl InputText {
         }
     }
 
-    fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
+    pub(super) fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
         let prefix_width = text_width(prefix);
         let available = width.saturating_sub(prefix_width);
         if available == 0 {
@@ -2335,7 +2335,7 @@ impl InputText {
     }
 }
 
-fn edit_input(editor: &mut Editor, key: KeyEvent, keys: &Keys) {
+pub(super) fn edit_input(editor: &mut Editor, key: KeyEvent, keys: &Keys) {
     if let Some(action) = keys.editor_action(key) {
         editor.settings_search_action(action);
     } else if let KeyCode::Char(character) = key.code
@@ -2895,7 +2895,7 @@ fn trim_input_whitespace(text: &str) -> &str {
     text.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
 }
 
-fn clip_completion(text: &str, width: usize) -> String {
+pub(super) fn clip_completion(text: &str, width: usize) -> String {
     let mut result = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {

@@ -536,6 +536,12 @@ impl ToolHost for SessionEntryHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
+    fn has_ui(&self) -> bool {
+        self.messages.has_ui()
+    }
+    async fn ui(&self, request: crate::UiRequest) -> ExtensionResult<crate::UiResponse> {
+        self.messages.ui(request).await
+    }
     async fn call(&self, name: &str, arguments: Value) -> Outcome {
         self.messages.call(name, arguments).await
     }
@@ -1633,6 +1639,11 @@ pub trait Extension: Send + Sync {
 
     fn id(&self) -> &str;
 
+    /// Declare selectable virtual models when this native extension is registered.
+    fn virtual_models(&self) -> Vec<crate::VirtualModel> {
+        Vec::new()
+    }
+
     fn dependencies(&self) -> &[&str] {
         &[]
     }
@@ -1980,6 +1991,16 @@ pub trait Extension: Send + Sync {
         _options: &crate::CustomMessageRenderOptions,
     ) -> ExtensionResult<Option<crate::RenderedCustomMessage>> {
         Ok(None)
+    }
+
+    /// Render a displayed message with its journal timestamp when available.
+    /// By default this calls the existing layout-only renderer.
+    async fn render_custom_message_with_context(
+        &self,
+        message: &CustomMessage,
+        context: &crate::CustomMessageRenderContext<'_>,
+    ) -> ExtensionResult<Option<crate::RenderedCustomMessage>> {
+        self.render_custom_message(message, context.options).await
     }
 
     /// Observe when an extension starts and stops waiting on a native UI prompt.
@@ -2642,6 +2663,7 @@ pub struct Registry {
     pub(crate) publish_tool_attempts: bool,
     pub(crate) authorized_tool_preview: Option<Arc<dyn AuthorizedToolPreview>>,
     branch_models: Arc<RwLock<BranchModels>>,
+    pub(crate) virtual_models: crate::virtual_model::VirtualModels,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) host_system_prompt: Option<Arc<crate::journal::HostSystemPrompt>>,
@@ -2671,6 +2693,8 @@ impl Registry {
         self.isolate_tool_runtime();
         self.branch_models = current.branch_models.clone();
         self.branch_reservations = current.branch_reservations.clone();
+        self.virtual_models.catalog = current.virtual_models.catalog.clone();
+        self.virtual_models.thinking = current.virtual_models.thinking.clone();
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
@@ -3016,6 +3040,11 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        let virtual_client = self
+            .virtual_models
+            .get(provider, name)
+            .cloned()
+            .map(|client| client as Arc<dyn crate::Model>);
         let key = (Some(session_id), Some(provider.to_owned()), name.to_owned());
         let reservation_key = (session_id, provider.to_owned(), name.to_owned());
         {
@@ -3024,10 +3053,12 @@ impl Registry {
                 .write()
                 .expect("branch reservations");
             let models = self.branch_models.read().expect("branch models");
-            let existing = models.named.get(&key);
+            let existing = virtual_client
+                .as_ref()
+                .or_else(|| models.named.get(&key).map(|(client, _)| client));
             if reservations.contains_key(&reservation_key)
                 || reservations.contains_key(&(session_id, String::new(), String::new()))
-                || existing.is_some_and(|(existing, _)| !Arc::ptr_eq(existing, &model))
+                || existing.is_some_and(|existing| !Arc::ptr_eq(existing, &model))
                 || (require_existing && existing.is_none())
             {
                 return Err(Error::Config(format!(
@@ -3046,7 +3077,7 @@ impl Registry {
             .read()
             .expect("branch reservations");
         let revoked = reservations.get(&_reservation.key) == Some(&true);
-        if !revoked {
+        if !revoked && virtual_client.is_none() {
             self.branch_models
                 .write()
                 .expect("branch models")
@@ -3126,6 +3157,11 @@ impl Registry {
             name.trim().is_empty() || provider.as_ref().is_some_and(|p| p.trim().is_empty())
         }) {
             return Err(Error::Config("provider or model name is empty".into()));
+        }
+        for (provider, name, _) in &bindings {
+            if let Some(provider) = provider {
+                self.ensure_physical_identity(provider, name)?;
+            }
         }
         let session_id = reservation.key.0;
         if let Some((provider, name, client)) = guarded
@@ -3231,6 +3267,13 @@ impl Registry {
         Ok((result, revoked))
     }
 
+    fn ensure_physical_identity(&self, provider: &str, name: &str) -> Result<()> {
+        if self.virtual_models.get(provider, name).is_some() {
+            return Err(Error::Config(format!("duplicate model {provider}/{name}")));
+        }
+        Ok(())
+    }
+
     /// Register a session-specific provider client and its effective run limits.
     pub fn register_session_provider_model_with_limits(
         &self,
@@ -3243,6 +3286,7 @@ impl Registry {
         if provider.trim().is_empty() || name.trim().is_empty() {
             return Err(Error::Config("provider or model name is empty".into()));
         }
+        self.ensure_physical_identity(provider, name)?;
         let reservations = self
             .branch_reservations
             .read()
@@ -3268,6 +3312,11 @@ impl Registry {
         provider: &str,
         name: &str,
     ) -> Option<(Arc<dyn crate::Model>, Option<crate::Limits>)> {
+        // Older registry snapshots can still update the shared physical map.
+        // A virtual declaration is authoritative in the current snapshot.
+        if let Some(model) = self.virtual_models.get(provider, name) {
+            return Some((model.clone(), None));
+        }
         self.branch_models
             .read()
             .expect("branch models")
@@ -3853,6 +3902,7 @@ impl Registry {
             input: inputs,
             session_id: Some(session_id),
             custom_messages: false,
+            branch_input: None,
             run: run.clone(),
             callback: None,
         });
@@ -3876,7 +3926,7 @@ impl Registry {
         host: Arc<dyn ToolHost>,
         parent: &CancellationToken,
     ) -> Result<Option<InputEvent>> {
-        prepare_input_inner(&self.extensions, event, states, Some(host), Some(parent)).await
+        prepare_input_with_host_scoped(&self.extensions, event, states, host, parent).await
     }
 
     pub fn set_refresher(&mut self, refresher: Arc<dyn RegistryRefresher>) {
@@ -4247,6 +4297,7 @@ impl Registry {
             publish_tool_attempts: self.publish_tool_attempts,
             authorized_tool_preview: self.authorized_tool_preview.clone(),
             branch_models: self.branch_models.clone(),
+            virtual_models: self.virtual_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
             classifier: None,
             host_system_prompt: None,
@@ -4281,6 +4332,7 @@ impl Registry {
             )));
         }
         self.extensions.remove(index);
+        self.virtual_models.remove(id);
         self.remove_owned_tools(id);
         self.prune_active_tools();
         if self
@@ -4307,6 +4359,7 @@ impl Registry {
         };
         let mut candidate = self.clone();
         candidate.extensions.remove(index);
+        candidate.virtual_models.remove(extension.id());
         if candidate
             .registered_mcp_servers()
             .iter()
@@ -4328,6 +4381,7 @@ impl Registry {
     /// Remove an extension and its declarations. The caller owns its shutdown.
     pub fn unregister(&mut self, id: &str) {
         self.extensions.retain(|extension| extension.id() != id);
+        self.virtual_models.remove(id);
         self.remove_owned_tools(id);
         self.prune_active_tools();
     }
@@ -4384,6 +4438,10 @@ impl Registry {
             }
             tools.insert(name.clone(), Arc::new(registered));
         }
+        let mut virtual_models = self.virtual_models.clone();
+        for model in extension.virtual_models() {
+            virtual_models.register(id, model)?;
+        }
         if !self.omit_mcp_declarations {
             let servers = extension.mcp_server_declarations();
             if !servers.is_empty() {
@@ -4401,6 +4459,7 @@ impl Registry {
         if !tools.is_empty() {
             Arc::make_mut(&mut self.tools).edit(|current| current.extend(tools));
         }
+        self.virtual_models = virtual_models;
         self.extensions.push(extension);
         Ok(())
     }
@@ -4421,6 +4480,16 @@ pub(crate) async fn prepare_input_with_host(
     host: Arc<dyn ToolHost>,
 ) -> Result<Option<InputEvent>> {
     prepare_input_inner(extensions, event, states, Some(host), None).await
+}
+
+pub(crate) async fn prepare_input_with_host_scoped(
+    extensions: &[Arc<dyn Extension>],
+    event: InputEvent,
+    states: &ExtensionStates,
+    host: Arc<dyn ToolHost>,
+    parent: &CancellationToken,
+) -> Result<Option<InputEvent>> {
+    prepare_input_inner(extensions, event, states, Some(host), Some(parent)).await
 }
 
 async fn prepare_input_inner(

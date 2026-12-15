@@ -33,6 +33,7 @@ use pi_rs_core::{
     ToolSpec, UsageReport,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -2014,6 +2015,65 @@ fn record_tool_result(
     Ok(())
 }
 
+/// Match block results by occurrence ID. For legacy text in this observation,
+/// only pair new operation metadata with a complete batch of matching calls.
+fn session_observation_tool_errors(
+    messages: &[SessionMessageEntry],
+    previous: &[Value],
+    results: &[Value],
+) -> HashMap<Uuid, bool> {
+    let prior: HashSet<_> = previous
+        .iter()
+        .filter_map(|result| result["operation_id"].as_str())
+        .collect();
+    let mut block_status = HashMap::<(Uuid, &str), Option<bool>>::new();
+    let mut new_text_status = HashMap::<&str, Vec<bool>>::new();
+    for result in results {
+        let (Some(call), Some(status)) = (result["call_id"].as_str(), result["is_error"].as_bool())
+        else {
+            continue;
+        };
+        if let Some(block) = result["content_block_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+        {
+            block_status
+                .entry((block, call))
+                .and_modify(|old| *old = None)
+                .or_insert(Some(status));
+        } else if result["content_block_id"].is_null()
+            && result["operation_id"]
+                .as_str()
+                .is_some_and(|id| !prior.contains(id))
+        {
+            new_text_status.entry(call).or_default().push(status);
+        }
+    }
+    let mut errors = HashMap::new();
+    let mut text_ids = HashMap::<&str, Vec<Uuid>>::new();
+    for entry in messages {
+        let Message::Tool { call_id, .. } = &entry.message else {
+            continue;
+        };
+        let id = entry.history.id;
+        if entry.blocks.is_some() {
+            if let Some(Some(status)) = block_status.get(&(id, call_id.as_str())) {
+                errors.insert(id, *status);
+            }
+        } else {
+            text_ids.entry(call_id).or_default().push(id);
+        }
+    }
+    for (call, ids) in text_ids {
+        if let Some(statuses) = new_text_status.remove(call)
+            && statuses.len() == ids.len()
+        {
+            errors.extend(ids.into_iter().zip(statuses));
+        }
+    }
+    errors
+}
+
 /// Resolve statuses only when one committed occurrence can be proved. Unknown
 /// legacy statuses remain absent; ambiguous reused IDs never acquire a guess.
 fn tool_error_bindings(c: &Conversation) -> Result<std::collections::BTreeMap<usize, bool>, Error> {
@@ -3476,6 +3536,14 @@ pub struct SessionMessageEntry {
     pub blocks: Option<Vec<serde_json::Value>>,
     /// Posted as part of a context replacement instead of an ordinary append.
     pub context_replacement: bool,
+    /// The summary and first retained identity for a recorded compaction.
+    pub compaction: Option<SessionCompaction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCompaction {
+    pub summary: String,
+    pub first_kept_entry_id: Option<Uuid>,
 }
 
 pub struct SessionMessagePage {
@@ -3539,6 +3607,31 @@ pub struct SessionEntryCursor(SessionMessageCursor);
 pub struct SessionEntryPage {
     pub entries: Vec<SessionEntry>,
     pub older: Option<SessionEntryCursor>,
+}
+
+/// One entry and its parent in chronological order. A context replacement
+/// starts a new root and retains earlier roots for navigation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTreeEntry {
+    pub entry: SessionEntry,
+    pub parent_id: Option<Uuid>,
+    pub label: Option<SessionLabelEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTree {
+    pub entries: Vec<SessionTreeEntry>,
+    pub leaf_id: Option<Uuid>,
+}
+
+enum SessionTreeEvent {
+    ContextStart,
+    Entry(SessionEntry),
+}
+
+struct SessionMessageBatch {
+    starts_context: bool,
+    entries: Vec<SessionMessageEntry>,
 }
 
 #[derive(Default)]
@@ -5965,6 +6058,12 @@ pub(crate) fn validate_task_submissions(
     cross_conversation: bool,
 ) -> Result<(), crate::document::Error> {
     let state: Conversation = serde_json::from_slice(bytes)?;
+    #[cfg(feature = "experimental-compaction-deferred")]
+    let state = {
+        let mut state = state;
+        normalize_selective_run(&mut state).map_err(task_input_admission_error)?;
+        state
+    };
     let mut tx = crate::session_transaction::SessionTransaction::new(
         store,
         state,
@@ -7464,33 +7563,7 @@ impl Harness {
             return Err(Error::Invalid("nested deferred compaction fence".into()));
         }
         #[cfg(feature = "experimental-compaction-deferred")]
-        if let Some(scope) = &state.selective_run {
-            let unique: HashSet<_> = scope.ids.iter().copied().collect();
-            if scope.run.is_nil()
-                || scope.operation.is_nil()
-                || scope.ids.is_empty()
-                || scope.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
-                || unique.len() != scope.ids.len()
-                || unique.contains(&Uuid::nil())
-                || scope.ids.iter().any(|id| {
-                    let mut matches = state.submissions.iter().filter(|s| s.id == *id);
-                    !matches.next().is_some_and(|s| {
-                        s.kind
-                            == SubmissionKind::DeferredCompactionInputV1 {
-                                run: scope.run,
-                                operation: scope.operation,
-                            }
-                    }) || matches.next().is_some()
-                })
-                || state.active.is_some_and(|id| !unique.contains(&id))
-                || state
-                    .submissions
-                    .iter()
-                    .any(|s| s.status == Status::Running && !unique.contains(&s.id))
-            {
-                return Err(Error::Invalid("invalid selective run scope".into()));
-            }
-        }
+        normalize_selective_run(state)?;
         if let Phase::ToolFinished { operation_id, .. } = &state.phase {
             let key = format!("runtime/tool-result-pending/{}/{}", state.id, operation_id);
             state.pending_tool_result = self
@@ -8326,6 +8399,10 @@ impl Harness {
                             .iter()
                             .any(|s| s.id == *id && s.status == Status::Queued)
                     });
+                    #[cfg(feature = "experimental-compaction-deferred")]
+                    if base.selective_run.is_some() && latest.selective_run.is_none() {
+                        clear_exhausted_selective_run(&mut state);
+                    }
                     if base.abort_requested
                         && !state.abort_requested
                         && matches!(state.phase, Phase::Idle | Phase::FailedIdle)
@@ -11721,6 +11798,107 @@ impl Harness {
         })
     }
 
+    /// Read the archived roots and active leaf at a captured session position.
+    /// Pass a fresh capture or a saved capture made by `session_entries_start`.
+    pub fn session_tree(&self, capture: &SessionEntryCursor) -> Result<SessionTree, Error> {
+        if capture.0.consumed != 0
+            || capture.0.source != capture.0.conversation
+            || capture.0.cutoff.is_some()
+        {
+            return Err(crate::fork::Error::InvalidCursor.into());
+        }
+        let mut cursor = Some(capture.0.clone());
+        let mut events = Vec::new();
+        while let Some(position) = cursor {
+            let (page, older) = self.session_history_page(
+                &position,
+                std::num::NonZeroUsize::new(128).unwrap(),
+                true,
+                |source, observation, skip_seed_entries, cutoff| {
+                    self.session_tree_events(
+                        source,
+                        observation,
+                        skip_seed_entries,
+                        capture.0.include_custom_entries,
+                        cutoff,
+                    )
+                },
+            )?;
+            events.extend(page);
+            cursor = older;
+        }
+        let mut tree = SessionTree {
+            entries: Vec::new(),
+            leaf_id: None,
+        };
+        let mut latest_labels = HashMap::new();
+        for event in events.into_iter().rev() {
+            let SessionTreeEvent::Entry(entry) = event else {
+                tree.leaf_id = None;
+                continue;
+            };
+            if let SessionEntry::Label { entry, .. } = &entry {
+                latest_labels.insert(entry.target_id, entry.clone());
+            }
+            let parent_id = tree.leaf_id.replace(entry.id());
+            tree.entries.push(SessionTreeEntry {
+                entry,
+                parent_id,
+                label: None,
+            });
+        }
+        for node in &mut tree.entries {
+            node.label = latest_labels
+                .remove(&node.entry.id())
+                .filter(|label| label.label.is_some());
+        }
+        Ok(tree)
+    }
+
+    /// Read result statuses at their original observations, even when the
+    /// active conversation no longer contains those entries after compaction.
+    fn session_tree_tool_errors(&self, tree: &SessionTree) -> Result<HashMap<Uuid, bool>, Error> {
+        let mut visited = HashSet::new();
+        let mut errors = HashMap::new();
+        for node in &tree.entries {
+            let SessionEntry::Message(entry) = &node.entry else {
+                continue;
+            };
+            let history = &entry.history;
+            if !matches!(&entry.message, Message::Tool { .. })
+                || !visited.insert((history.origin, history.commit))
+            {
+                continue;
+            }
+            let record = self.session_observation(history.origin, history.commit)?;
+            let Some(results) = record.value.get("tool_results").and_then(Value::as_array) else {
+                continue;
+            };
+            if results.is_empty() {
+                continue;
+            }
+            let messages = self.session_messages_from_record(history.origin, &record)?;
+            let needs_previous = messages.iter().any(|entry| {
+                entry.blocks.is_none() && matches!(entry.message, Message::Tool { .. })
+            });
+            let previous = if needs_previous && history.commit > 1 {
+                self.session_observation(history.origin, history.commit - 1)?
+                    .value
+            } else {
+                Value::Null
+            };
+            let previous = previous
+                .get("tool_results")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            errors.extend(session_observation_tool_errors(
+                &messages, previous, results,
+            ));
+        }
+        Ok(errors)
+    }
+
     /// Resolve the active bookmarks in this captured session history.
     pub fn session_labels(
         &self,
@@ -11991,17 +12169,35 @@ impl Harness {
         cutoff: Option<Uuid>,
     ) -> Result<Vec<SessionEntry>, Error> {
         let record = self.session_observation(source, observation)?;
-        let mut entries = Vec::new();
-        if !skip_seed_entries {
-            entries.extend(
-                self.session_messages_from_record(source, &record)?
-                    .into_iter()
-                    .map(SessionEntry::Message),
-            );
-            if include_custom_entries {
-                entries.extend(self.session_custom_entries(source, &record)?);
-            }
+        let messages = if skip_seed_entries {
+            Vec::new()
+        } else {
+            self.session_messages_from_record(source, &record)?
+        };
+        self.session_entries_from_record(
+            source,
+            &record,
+            messages,
+            skip_seed_entries,
+            include_custom_entries,
+            cutoff,
+        )
+    }
+
+    fn session_entries_from_record(
+        &self,
+        source: Uuid,
+        record: &crate::observer::Record,
+        messages: Vec<SessionMessageEntry>,
+        skip_seed_entries: bool,
+        include_custom_entries: bool,
+        cutoff: Option<Uuid>,
+    ) -> Result<Vec<SessionEntry>, Error> {
+        let mut entries: Vec<_> = messages.into_iter().map(SessionEntry::Message).collect();
+        if !skip_seed_entries && include_custom_entries {
+            entries.extend(self.session_custom_entries(source, record)?);
         }
+        let observation = record.cursor.0;
         if let Some(info) = record.value.get("session_info") {
             self.authenticate_fork_anchor(source, observation)?;
             entries.push(SessionEntry::SessionInfo {
@@ -12027,7 +12223,7 @@ impl Harness {
             let mut tail = entries.split_off(index + 1);
             if let SessionEntry::Message(message) = &entries[index] {
                 tail.retain(|entry| matches!(entry, SessionEntry::Custom { .. }));
-                self.retain_message_cut_writes(source, &record, message, &mut tail)?;
+                self.retain_message_cut_writes(source, record, message, &mut tail)?;
                 entries.extend(tail);
             }
         }
@@ -12062,6 +12258,138 @@ impl Harness {
             writes.retain(|entry| retained.contains(&entry.id()));
         }
         Ok(())
+    }
+
+    fn session_tree_events(
+        &self,
+        source: Uuid,
+        observation: u64,
+        skip_seed_entries: bool,
+        include_custom_entries: bool,
+        cutoff: Option<Uuid>,
+    ) -> Result<Vec<SessionTreeEvent>, Error> {
+        let record = self.session_observation(source, observation)?;
+        let batches = if skip_seed_entries {
+            Vec::new()
+        } else {
+            self.session_message_batches(source, &record)?
+        };
+        let layout: Vec<_> = batches
+            .iter()
+            .map(|batch| (batch.starts_context, batch.entries.len()))
+            .collect();
+        let entries = self.session_entries_from_record(
+            source,
+            &record,
+            batches
+                .into_iter()
+                .flat_map(|batch| batch.entries)
+                .collect(),
+            skip_seed_entries,
+            include_custom_entries,
+            cutoff,
+        )?;
+        let (messages, metadata): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|entry| matches!(entry, SessionEntry::Message(_)));
+        let replacement_count = layout
+            .iter()
+            .filter(|(starts_context, _)| *starts_context)
+            .count();
+        let resets = if replacement_count > 0
+            && metadata
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::Custom { .. }))
+        {
+            self.session_placed_resets(source, &record)?
+        } else {
+            Vec::new()
+        };
+        // Text-only resets can coalesce into one replacement. Block-bearing
+        // resets with retained cuts have one replacement per reset.
+        if replacement_count > 1 && !resets.is_empty() && resets.len() != replacement_count {
+            return Err(crate::fork::Error::InvalidSnapshot.into());
+        }
+        let reset_positions: HashMap<_, _> = resets
+            .into_iter()
+            .enumerate()
+            .map(|(index, reset)| (reset, if replacement_count == 1 { 0 } else { index }))
+            .collect();
+        let mut writes_by_replacement = HashMap::<_, Vec<_>>::new();
+        let mut tail = Vec::new();
+        for entry in metadata {
+            if let SessionEntry::Custom { entry: write, .. } = &entry
+                && let Some(reset) = write.after_reset
+                && let Some(index) = reset_positions.get(&reset)
+            {
+                writes_by_replacement.entry(*index).or_default().push(entry);
+            } else {
+                tail.push(entry);
+            }
+        }
+        let message_cutoff = cutoff.is_some_and(|id| messages.iter().any(|entry| entry.id() == id));
+        let mut messages = messages.into_iter();
+        let mut events = Vec::new();
+        let mut replacement_index = 0;
+        for (starts_context, len) in layout {
+            if starts_context {
+                events.push(SessionTreeEvent::ContextStart);
+            }
+            for entry in messages.by_ref().take(len) {
+                events.push(SessionTreeEvent::Entry(entry));
+            }
+            if starts_context {
+                if let Some(writes) = writes_by_replacement.remove(&replacement_index) {
+                    events.extend(writes.into_iter().map(SessionTreeEvent::Entry));
+                }
+                replacement_index += 1;
+            }
+            if message_cutoff && messages.len() == 0 {
+                break;
+            }
+        }
+        if messages.len() > 0 || !writes_by_replacement.is_empty() {
+            return Err(crate::fork::Error::InvalidSnapshot.into());
+        }
+        events.extend(tail.into_iter().map(SessionTreeEvent::Entry));
+        Ok(events)
+    }
+
+    fn session_placed_resets(
+        &self,
+        source: Uuid,
+        record: &crate::observer::Record,
+    ) -> Result<Vec<Uuid>, Error> {
+        let Some(resets) = record
+            .value
+            .get("resets")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Ok(Vec::new());
+        };
+        if resets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let previous_count = if record.cursor.0 > 1 {
+            let prior = self.session_observation(source, record.cursor.0 - 1)?;
+            prior
+                .value
+                .get("resets")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len)
+        } else {
+            0
+        };
+        resets
+            .get(previous_count..)
+            .ok_or(crate::fork::Error::InvalidSnapshot)?
+            .iter()
+            .map(|reset| {
+                Ok(serde_json::from_value(
+                    reset.get("id").cloned().unwrap_or_default(),
+                )?)
+            })
+            .collect()
     }
 
     fn session_custom_entries(
@@ -12123,6 +12451,18 @@ impl Harness {
         source: Uuid,
         record: &crate::observer::Record,
     ) -> Result<Vec<SessionMessageEntry>, Error> {
+        Ok(self
+            .session_message_batches(source, record)?
+            .into_iter()
+            .flat_map(|batch| batch.entries)
+            .collect())
+    }
+
+    fn session_message_batches(
+        &self,
+        source: Uuid,
+        record: &crate::observer::Record,
+    ) -> Result<Vec<SessionMessageBatch>, Error> {
         let observation = record.cursor.0;
         let Some(mut position): Option<crate::transcript::Cursor> =
             serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?
@@ -12139,6 +12479,7 @@ impl Harness {
                 .first()
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
             let change: TranscriptChange = serde_json::from_value(record.value.clone())?;
+            let starts_context = matches!(&change, TranscriptChange::ReplaceV2 { .. });
             let blocks_for = |id| {
                 record
                     .content_blocks
@@ -12162,6 +12503,9 @@ impl Harness {
                 let histories = change
                     .compacted_histories()?
                     .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                let Message::User { content } = &messages[*system_end] else {
+                    return Err(crate::fork::Error::InvalidSnapshot.into());
+                };
                 vec![SessionMessageEntry {
                     history: histories[*system_end]
                         .clone()
@@ -12169,6 +12513,15 @@ impl Harness {
                     message: messages[*system_end].clone(),
                     blocks: blocks_for(*summary_id),
                     context_replacement: true,
+                    compaction: Some(SessionCompaction {
+                        summary: crate::compact::summary_text(content)
+                            .unwrap_or(content)
+                            .to_owned(),
+                        first_kept_entry_id: histories
+                            .get(system_end + 1)
+                            .and_then(Option::as_ref)
+                            .map(|history| history.id),
+                    }),
                 }]
             } else {
                 let (messages, base, metadata) = change.parts()?;
@@ -12193,10 +12546,14 @@ impl Harness {
                         message,
                         blocks: blocks_for(id),
                         context_replacement: base,
+                        compaction: None,
                     })
                     .collect()
             };
-            batches.push(entries);
+            batches.push(SessionMessageBatch {
+                starts_context,
+                entries,
+            });
             if !page.has_more {
                 break;
             }
@@ -12205,7 +12562,8 @@ impl Harness {
         if !batches.is_empty() {
             self.authenticate_fork_anchor(source, observation)?;
         }
-        Ok(batches.into_iter().rev().flatten().collect())
+        batches.reverse();
+        Ok(batches)
     }
 
     /// Fork at a bookmark change, session-info entry, placed custom entry or original message.
@@ -19638,7 +19996,9 @@ impl Harness {
                     Status::Queued => {
                         item.status = Status::Unanswered {
                             reason: "aborted".into(),
-                        }
+                        };
+                        #[cfg(feature = "experimental-compaction-deferred")]
+                        clear_exhausted_selective_run(&mut c);
                     }
                     Status::Running => return Ok(WithdrawResult::AlreadyPlaced),
                     _ => return Ok(WithdrawResult::Settled),
@@ -19696,6 +20056,8 @@ impl Harness {
             if withdrawn.is_empty() {
                 return Ok(withdrawn);
             }
+            #[cfg(feature = "experimental-compaction-deferred")]
+            clear_exhausted_selective_run(&mut state);
             let merge = self.merge_admissions;
             self.merge_admissions = false;
             let result = self.save(&state, Expected::Version(version));
@@ -28113,6 +28475,20 @@ impl Scheduler {
     pub fn session_entries_start(&self, id: Uuid) -> Result<SessionEntryCursor, Error> {
         self.harness.session_entries_start(id)
     }
+    pub fn session_tree(&self, capture: &SessionEntryCursor) -> Result<SessionTree, Error> {
+        self.harness.session_tree(capture)
+    }
+
+    /// The history tree and statuses for its uniquely matched tool results.
+    #[doc(hidden)]
+    pub fn session_tree_with_tool_errors(
+        &self,
+        capture: &SessionEntryCursor,
+    ) -> Result<(SessionTree, HashMap<Uuid, bool>), Error> {
+        let tree = self.harness.session_tree(capture)?;
+        let errors = self.harness.session_tree_tool_errors(&tree)?;
+        Ok((tree, errors))
+    }
 
     pub fn session_entries(
         &self,
@@ -31895,6 +32271,24 @@ fn summary_progress_only(base: &Conversation, latest: &Conversation) -> Result<b
 fn admission_only(base: &Conversation, latest: &Conversation) -> Result<bool, Error> {
     let mut old = serde_json::to_value(base)?;
     let mut new = serde_json::to_value(latest)?;
+    // A withdrawal can retire the scope while an after-run hook is in flight.
+    // Still check the individual submission transitions below.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    if base.selective_run.as_ref().is_some_and(|scope| {
+        latest.selective_run.is_none()
+            && selective_scope_exhausted(latest, scope)
+            && latest
+                .selective_protected_held
+                .iter()
+                .eq(base.selective_protected_held.union(&latest.held_inputs))
+    }) {
+        old.as_object_mut().and_then(|v| v.remove("selective_run"));
+        for state in [&mut old, &mut new] {
+            state
+                .as_object_mut()
+                .and_then(|v| v.remove("selective_protected_held"));
+        }
+    }
     old.as_object_mut()
         .and_then(|v| v.remove("submission_notifications"));
     new.as_object_mut()
@@ -32481,14 +32875,71 @@ fn finish_answer(c: &mut Conversation, answer: String) {
     }
     c.phase = Phase::Idle;
     #[cfg(feature = "experimental-compaction-deferred")]
-    if c.selective_run.as_ref().is_some_and(|scope| {
-        !c.submissions
-            .iter()
-            .any(|s| s.status == Status::Queued && scope.ids.contains(&s.id))
-    }) {
+    if c.selective_run
+        .as_ref()
+        .is_some_and(|scope| selective_scope_exhausted(c, scope))
+    {
         c.selective_run = None;
     }
 }
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn normalize_selective_run(state: &mut Conversation) -> Result<(), Error> {
+    if let Some(scope) = &state.selective_run {
+        let unique: HashSet<_> = scope.ids.iter().copied().collect();
+        if scope.run.is_nil()
+            || scope.operation.is_nil()
+            || scope.ids.is_empty()
+            || scope.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            || unique.len() != scope.ids.len()
+            || unique.contains(&Uuid::nil())
+            || scope.ids.iter().any(|id| {
+                let mut matches = state.submissions.iter().filter(|s| s.id == *id);
+                !matches.next().is_some_and(|s| {
+                    s.kind
+                        == SubmissionKind::DeferredCompactionInputV1 {
+                            run: scope.run,
+                            operation: scope.operation,
+                        }
+                }) || matches.next().is_some()
+            })
+            || state.active.is_some_and(|id| !unique.contains(&id))
+            || state
+                .submissions
+                .iter()
+                .any(|s| s.status == Status::Running && !unique.contains(&s.id))
+        {
+            return Err(Error::Invalid("invalid selective run scope".into()));
+        }
+    }
+    // Older withdrawals could settle the last selected input without
+    // releasing its scope. A pending abort will settle its own scope.
+    if !state.abort_requested {
+        clear_exhausted_selective_run(state);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn selective_scope_exhausted(c: &Conversation, scope: &SelectiveRunScope) -> bool {
+    c.active.is_none()
+        && !c.submissions.iter().any(|s| {
+            matches!(s.status, Status::Queued | Status::Running) && scope.ids.contains(&s.id)
+        })
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn clear_exhausted_selective_run(c: &mut Conversation) {
+    if c.selective_run
+        .as_ref()
+        .is_some_and(|scope| selective_scope_exhausted(c, scope))
+    {
+        // As at an answer boundary, protect older held inputs from automatic
+        // successor runs.
+        park_selective_run(c);
+    }
+}
+
 fn clear_ordinary_held_inputs(c: &mut Conversation) {
     #[cfg(feature = "experimental-compaction-deferred")]
     c.held_inputs.retain(|id| {
@@ -32847,6 +33298,356 @@ mod scheduler_tests {
             ids: vec![selected],
         });
         (c, held_steer, held_follow, selected)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn add_selected_follow_up(c: &mut Conversation) -> Uuid {
+        let scope = c.selective_run.as_mut().unwrap();
+        let mut input = c
+            .submissions
+            .iter()
+            .find(|s| s.id == scope.ids[0])
+            .unwrap()
+            .clone();
+        let id = Uuid::new_v4();
+        input.id = id;
+        input.content = "second selected".into();
+        c.submissions.push(input);
+        c.input_modes.insert(id, InputMode::FollowUp);
+        scope.ids.push(id);
+        id
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn persist_selective_fixture(h: &mut Harness, mut c: Conversation) -> Uuid {
+        let id = h.create_conversation(config()).unwrap();
+        let (_, version) = h.load(id).unwrap();
+        c.id = id;
+        h.save(&c, Expected::Version(version)).unwrap();
+        id
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn persisted_selective_fixture(h: &Harness, id: Uuid) -> Conversation {
+        let entry = h.owner.store().get(&Harness::key(id)).unwrap().unwrap();
+        serde_json::from_slice(&entry.value).unwrap()
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn assert_selective_scope_retired_on_disk(h: &Harness, id: Uuid) {
+        assert!(persisted_selective_fixture(h, id).selective_run.is_none());
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn clearing_unplaced_selective_queue_allows_continue_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        let second = add_selected_follow_up(&mut c);
+        let id = persist_selective_fixture(&mut h, c);
+
+        let withdrawn = h.clear_input_queue(id).unwrap();
+        assert_eq!(
+            withdrawn
+                .iter()
+                .map(|input| input.submission.id)
+                .collect::<Vec<_>>(),
+            [steer, follow, selected, second]
+        );
+        assert_selective_scope_retired_on_disk(&h, id);
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(!c.has_runnable_input());
+        assert!(c.held_inputs.is_empty());
+        assert!(c.submissions.iter().all(|s| {
+            matches!(&s.status, Status::Unanswered { reason } if reason == "aborted")
+        }));
+        assert!(h.clear_input_queue(id).unwrap().is_empty());
+        h.submit_continue(id, None).unwrap();
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn withdrawing_all_selected_inputs_resumes_ordinary_work_but_keeps_older_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = placement_model();
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let (mut c, steer, follow, selected) = selective_fixture();
+        let second = add_selected_follow_up(&mut c);
+        let id = persist_selective_fixture(&mut h, c);
+        let ordinary = h.submit(id, None, "ordinary queued".into()).unwrap();
+
+        assert_eq!(
+            h.withdraw_submission(id, selected).unwrap(),
+            WithdrawResult::Aborted
+        );
+        assert!(matches!(
+            h.submit_continue(id, None),
+            Err(Error::Admission(AdmissionError::Busy))
+        ));
+        let c = h.conversation(id).unwrap();
+        assert!(c.selective_run.is_some());
+        assert_eq!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == second)
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+
+        assert_eq!(
+            h.withdraw_submission(id, second).unwrap(),
+            WithdrawResult::Aborted
+        );
+        assert_selective_scope_retired_on_disk(&h, id);
+        drop(h);
+
+        model.release.add_permits(1);
+        let mut h = Harness::open_paused(&path, options(model)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), h.resume(&CancellationToken::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(matches!(
+            c.submissions
+                .iter()
+                .find(|s| s.id == ordinary)
+                .unwrap()
+                .status,
+            Status::Done { .. }
+        ));
+        for id in [selected, second] {
+            assert!(matches!(
+                &c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Unanswered { reason } if reason == "aborted"
+            ));
+        }
+        for id in [steer, follow] {
+            assert_eq!(
+                c.submissions.iter().find(|s| s.id == id).unwrap().status,
+                Status::Queued
+            );
+            assert!(c.held_inputs.contains(&id));
+            assert!(c.selective_protected_held.contains(&id));
+        }
+        let users: Vec<_> = c
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["ordinary queued"]);
+        assert!(!c.has_runnable_input());
+        h.submit_continue(id, None).unwrap();
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn exhausted_legacy_scope_fixture() -> (Conversation, Uuid, Uuid, Uuid) {
+        let (mut c, steer, follow, selected) = selective_fixture();
+        c.submissions
+            .iter_mut()
+            .find(|s| s.id == selected)
+            .unwrap()
+            .status = Status::Unanswered {
+            reason: "aborted".into(),
+        };
+        (c, steer, follow, selected)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn reopening_an_exhausted_legacy_scope_releases_it_and_protects_held_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (c, steer, follow, _) = exhausted_legacy_scope_fixture();
+        let id = persist_selective_fixture(&mut h, c);
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let c = h.conversation(id).unwrap();
+        assert!(c.selective_run.is_none());
+        assert_eq!(c.selective_protected_held, BTreeSet::from([steer, follow]));
+        assert!(!c.has_runnable_input());
+        h.submit_continue(id, None).unwrap();
+        assert_selective_scope_retired_on_disk(&h, id);
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn conversation_task_can_continue_an_exhausted_legacy_scope_after_reopen() {
+        use crate::document::TaskDocuments;
+        use crate::task::scheduler::{Handler, Registry, Step};
+        use crate::task::{Checkpoint, Task, TaskOwner, TaskState};
+
+        struct Continue;
+        impl Handler for Continue {
+            fn run(&self, _: &Task) -> Result<Step, String> {
+                unreachable!()
+            }
+
+            fn run_with_documents(
+                &self,
+                _: &Task,
+                docs: &mut TaskDocuments<'_>,
+            ) -> Result<Step, String> {
+                docs.submit_continue("resume".into(), None)
+                    .map_err(|error| error.to_string())?;
+                Ok(Step::Succeed(serde_json::Value::Null))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (c, steer, follow, selected) = exhausted_legacy_scope_fixture();
+        let id = persist_selective_fixture(&mut h, c);
+        drop(h);
+
+        let h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        assert!(persisted_selective_fixture(&h, id).selective_run.is_some());
+        let mut registry = Registry::default();
+        registry.register("resume-legacy", true, Continue);
+        let mut tasks = h.attach_tasks(registry).unwrap();
+        let task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Conversation(id),
+            Checkpoint {
+                phase: "start".into(),
+                data: serde_json::Value::Null,
+            },
+            3,
+        )
+        .unwrap()
+        .registered("resume-legacy".into(), true);
+        tasks.submit(&task).unwrap();
+        assert!(tasks.tick(0).unwrap());
+        let settled = tasks.get(task.id()).unwrap().unwrap();
+        assert!(
+            matches!(settled.state(), TaskState::Succeeded(_)),
+            "{settled:?}"
+        );
+
+        assert_selective_scope_retired_on_disk(&h, id);
+        let state = h.conversation(id).unwrap();
+        let continuation = state.running_submission().unwrap();
+        assert_eq!(continuation.kind, SubmissionKind::Continue);
+        assert_eq!(continuation.request_id.as_deref(), Some("resume"));
+        assert_eq!(state.held_inputs, BTreeSet::from([steer, follow]));
+        let withdrawn = state.submissions.iter().find(|s| s.id == selected).unwrap();
+        assert!(matches!(
+            &withdrawn.status,
+            Status::Unanswered { reason } if reason == "aborted"
+        ));
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn withdrawing_the_selective_queue_keeps_an_already_running_input_scoped() {
+        for clear in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+            let (mut c, _, _, running) = selective_fixture();
+            c.provider_adapter = Some("test/auto-block".into());
+            c.queue_modes.follow_up_mode = QueueMode::OneAtATime;
+            let queued = add_selected_follow_up(&mut c);
+            assert!(place_queued(&mut c, true));
+            c.phase = Phase::ModelReady { turns: 0 };
+            let id = persist_selective_fixture(&mut h, c);
+            if clear {
+                let withdrawn = h.clear_input_queue(id).unwrap();
+                assert!(withdrawn.iter().any(|input| input.submission.id == queued));
+                assert!(withdrawn.iter().all(|input| input.submission.id != running));
+            } else {
+                assert_eq!(
+                    h.withdraw_submission(id, queued).unwrap(),
+                    WithdrawResult::Aborted
+                );
+            }
+            assert_eq!(
+                h.withdraw_submission(id, running).unwrap(),
+                WithdrawResult::AlreadyPlaced
+            );
+            drop(h);
+
+            let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+            let c = h.conversation(id).unwrap();
+            assert!(c.selective_run.is_some());
+            assert_eq!(c.running_submission().unwrap().id, running);
+            assert!(matches!(
+                h.submit_continue(id, None),
+                Err(Error::Admission(AdmissionError::Busy))
+            ));
+            let adapter = Arc::new(AutoBlockAdapter {
+                calls: 0.into(),
+                overflow: false,
+                requests: Default::default(),
+            });
+            h.install_provider_adapter(adapter.clone()).unwrap();
+            let authority = h.deferred_compaction_authority(id, |_| Ok(())).unwrap();
+            h.arm_foreground_compaction_inputs(authority).unwrap();
+            h.resume(&CancellationToken::new()).await.unwrap();
+
+            assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+            let c = h.conversation(id).unwrap();
+            assert!(matches!(
+                c.submissions
+                    .iter()
+                    .find(|s| s.id == running)
+                    .unwrap()
+                    .status,
+                Status::Done { .. }
+            ));
+            assert!(matches!(
+                &c.submissions.iter().find(|s| s.id == queued).unwrap().status,
+                Status::Unanswered { reason } if reason == "aborted"
+            ));
+            assert!(c.selective_run.is_none());
+        }
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[test]
+    fn final_selective_withdrawal_merges_into_an_in_flight_after_run_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let (mut c, steer, follow, _) = selective_fixture();
+        c.queue_modes.follow_up_mode = QueueMode::OneAtATime;
+        let queued = add_selected_follow_up(&mut c);
+        assert!(place_queued(&mut c, true));
+        finish_answer(&mut c, "selected answer".into());
+        c.phase = Phase::AfterRun {
+            answer: "selected answer".into(),
+            operation_id: Uuid::new_v4(),
+        };
+        let id = persist_selective_fixture(&mut h, c);
+        let mut worker = h.worker();
+        let (mut next, version) = worker.load(id).unwrap();
+        assert_eq!(
+            h.withdraw_submission(id, queued).unwrap(),
+            WithdrawResult::Aborted
+        );
+
+        next.phase = Phase::Idle;
+        worker.save(&next, Expected::Version(version)).unwrap();
+        let c = h.conversation(id).unwrap();
+        assert_selective_scope_retired_on_disk(&h, id);
+        assert_eq!(c.selective_protected_held, BTreeSet::from([steer, follow]));
+        assert!(matches!(
+            &c.submissions.iter().find(|s| s.id == queued).unwrap().status,
+            Status::Unanswered { reason } if reason == "aborted"
+        ));
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]

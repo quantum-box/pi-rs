@@ -1,4 +1,4 @@
-//! Persistent native frontend worker. Journal locks are held only during a run.
+//! Persistent native frontend worker. Idle workers release the journal between requests.
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::{
@@ -409,6 +409,7 @@ impl ControlState {
 
 struct SessionSnapshot {
     records: Vec<pi_rs::Record>,
+    input_usage: Option<queue::InputUsageWatch>,
     record_metadata: std::collections::BTreeMap<u64, serde_json::Value>,
     verified_metadata: std::collections::BTreeMap<u64, serde_json::Value>,
     share_records: Vec<Arc<pi_rs::Record>>,
@@ -446,6 +447,7 @@ impl SessionSnapshot {
         let share_records = records.iter().cloned().map(Arc::new).collect();
         Self {
             records,
+            input_usage: None,
             record_metadata: Default::default(),
             verified_metadata: Default::default(),
             share_records,
@@ -459,6 +461,37 @@ impl SessionSnapshot {
             validation_attempts: 0,
             share_base: None,
             share_pending: false,
+        }
+    }
+
+    fn transcript_render_record(
+        &self,
+        record_id: u64,
+        messages: &pi_rs::CustomMessageRenderers,
+        entries: &pi_rs::CustomEntryRenderers,
+    ) -> Option<TranscriptRenderRecord> {
+        let index = self
+            .records
+            .binary_search_by_key(&record_id, |record| record.id)
+            .ok()?;
+        let record = &self.records[index];
+        match &record.event {
+            pi_rs::Event::CustomMessage { message }
+            | pi_rs::Event::CustomMessageDelivered { message, .. }
+                if message.display && messages.contains(&message.custom_type) =>
+            {
+                Some(TranscriptRenderRecord::Message {
+                    message: message.clone(),
+                    timestamp: record.timestamp.clone(),
+                })
+            }
+            pi_rs::Event::CustomEntry { entry } if entries.contains(&entry.custom_type) => {
+                Some(TranscriptRenderRecord::Entry(pi_rs::CustomEntryRecord {
+                    id: record_id,
+                    entry: entry.clone(),
+                }))
+            }
+            _ => None,
         }
     }
 
@@ -669,6 +702,9 @@ impl SessionSnapshot {
     }
 
     fn refresh(&mut self, session: &Session) -> Vec<serde_json::Value> {
+        if let Some(usage) = &self.input_usage {
+            usage.refresh(session);
+        }
         let preserve_deferred = self.deferred_from.zip(self.deferred_until).is_some_and(|(start, _)| {
             session.records().len() >= self.records.len()
                 && self.records.iter().zip(session.records()).all(|(old, new)|
@@ -812,6 +848,9 @@ impl SessionSnapshot {
         record: &pi_rs::Record,
         metadata: Option<serde_json::Value>,
     ) -> Vec<serde_json::Value> {
+        if let Some(usage) = &self.input_usage {
+            usage.observe(&self.records, record);
+        }
         self.revision = self.revision.wrapping_add(1);
         let metadata_changed = metadata
             .as_ref()
@@ -1010,23 +1049,50 @@ fn refresh_snapshot(snapshot: &Mutex<SessionSnapshot>, session: &Session) {
     emit_refreshed_entries(entries);
 }
 
-fn open_initial_snapshot(args: &Cli, emit_entries: bool) -> Result<SessionSnapshot> {
+pub(super) fn check_startup_session(session: &Session, expected_id: Option<Uuid>) -> Result<()> {
+    if expected_id.is_some_and(|id| session.session_id() != id) {
+        return Err(Error::Session(
+            "worker session changed during startup".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_existing_startup_session(args: &Cli, expected_id: Uuid) -> Result<Session> {
+    if args.resume_requires_existing() {
+        super::program_resume::open_bound_session_at_with_id(args, &args.session, Some(expected_id))
+    } else {
+        Session::open_existing_with_id(&args.session, Some(expected_id))
+    }
+}
+
+fn open_initial_snapshot(
+    args: &Cli,
+    emit_entries: bool,
+    expected_id: Option<Uuid>,
+) -> Result<(SessionSnapshot, Uuid)> {
     let session = if args.resume_requires_existing() {
         super::program_resume::snapshot_bound_session(args)?
     } else {
         match Session::snapshot(&args.session) {
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound && expected_id.is_none() =>
+            {
                 args.open_session()?
             }
             result => result?,
         }
     };
+    check_startup_session(&session, expected_id)?;
     if emit_entries {
         session.validated_pi_conversion_counts()?;
     }
     // Any exclusive lock acquired while creating the journal ends when this
     // function returns, before the worker opens the session for a run.
-    Ok(SessionSnapshot::from_session(&session, emit_entries))
+    Ok((
+        SessionSnapshot::from_session(&session, emit_entries),
+        session.session_id(),
+    ))
 }
 
 fn snapshot_for_share(
@@ -1218,11 +1284,18 @@ async fn run_worker(
     mut args: Cli,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
-    let (startup_reason, previous_session_file) =
-        std::env::var(super::process::SESSION_TRANSITION_ENV)
-            .ok()
-            .and_then(|value| serde_json::from_str(&value).ok())
-            .unwrap_or((SessionStartReason::Startup, None));
+    let super::process::WorkerSessionTransition {
+        reason: startup_reason,
+        previous_session_file,
+        expected_session_id,
+    } = std::env::var(super::process::SESSION_TRANSITION_ENV)
+        .ok()
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or(super::process::WorkerSessionTransition {
+            reason: SessionStartReason::Startup,
+            previous_session_file: None,
+            expected_session_id: None,
+        });
     let mut model_reports_thinking = super::thinking::reported(&args).is_some();
     let mut runtime = runtime::configure(&args, true).await?;
     if args.mode == Some(super::OutputMode::Rpc) {
@@ -1269,10 +1342,14 @@ async fn run_worker(
     let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
-    let snapshot = Arc::new(Mutex::new(open_initial_snapshot(
+    let (snapshot, initial_session_id) = open_initial_snapshot(
         &args,
         args.mode == Some(super::OutputMode::Rpc),
-    )?));
+        expected_session_id,
+    )?;
+    let replacement = rpc_phase.is_some() && !matches!(startup_reason, SessionStartReason::Startup);
+    let expected_session_id = expected_session_id.or(replacement.then_some(initial_session_id));
+    let snapshot = Arc::new(Mutex::new(snapshot));
     let command_catalog = Arc::new(Mutex::new(runtime.command_catalog(&args)));
     let shared_resources = Arc::new(Mutex::new(runtime.resources.clone()));
     let render_registry = Arc::new(Mutex::new(runtime.registry.clone()));
@@ -1332,21 +1409,25 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
-    notify_session_lifecycle(
+    notify_worker_start(
         &args,
         &runtime,
         &snapshot,
-        LifecycleEvent::SessionStart {
-            reason: startup_reason,
-            previous_session_file,
-        },
+        startup_reason,
+        previous_session_file,
+        expected_session_id,
     )
-    .await;
+    .await?;
     let mut session = Session::snapshot(&args.session)?;
-    // The terminal recovers its journal before spawning this worker. Only
-    // reopen for writing when a discovery hook may save state.
+    check_startup_session(&session, expected_session_id)?;
+    // Startup entry writes have already released their journal locks.
+    // Discovery needs its own writer only if it can save state.
     if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
-        session = args.open_session()?;
+        session = if let Some(id) = expected_session_id {
+            open_existing_startup_session(&args, id)?
+        } else {
+            args.open_session()?
+        };
     }
     let needs_recovery_refresh =
         snapshot.lock().expect("session snapshot").records.len() != session.records().len();
@@ -1365,6 +1446,11 @@ async fn run_worker(
             &mut |event| observe_snapshot(event, args.trace, &snapshot),
         )
         .await?;
+    if replacement {
+        // A rename can also replace the journal path while discovery holds its writer.
+        // The parent publishes the buffered startup entries only after readiness.
+        check_startup_session(&Session::snapshot(&args.session)?, expected_session_id)?;
+    }
     *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
     let refreshed = {
         let mut snapshot = snapshot.lock().expect("session snapshot");
@@ -1383,6 +1469,11 @@ async fn run_worker(
         output(json!({"type":"resources_discovered","resources":discovered}));
     }
     resources_ready.send_replace(true);
+    if rpc_phase.is_some() {
+        // Ordered after the final startup entry and after discovery releases
+        // its writer. An immediate fork or clone can now open the journal.
+        output(json!({"type":"worker_session_started","pid":std::process::id()}));
+    }
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
         let entries = runtime.registry.custom_entry_renderers();
@@ -1645,16 +1736,15 @@ async fn run_worker(
             if switched {
                 runtime.registry.clear_dynamic_tools();
                 ui.refresh_themes(&base_theme_paths);
-                notify_session_lifecycle(
+                notify_worker_start(
                     &args,
                     &runtime,
                     &snapshot,
-                    LifecycleEvent::SessionStart {
-                        reason: SessionStartReason::Resume,
-                        previous_session_file: Some(previous_session),
-                    },
+                    SessionStartReason::Resume,
+                    Some(previous_session),
+                    None,
                 )
-                .await;
+                .await?;
                 let mut session = Session::snapshot(&args.session)?;
                 if session.host_binding().is_none() {
                     session = args.open_session()?;
@@ -2532,6 +2622,8 @@ fn apply_idle_inputs(
         if session.host_binding().is_some() {
             return Err(Error::Session("managed session queue controls require its host".into()));
         }
+        // Validate pending hook usage against this locked journal before applying
+        // input. The terminal can have checked out a branch since the last refresh.
         refresh_snapshot(snapshot, &session);
         let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
         let mut starts_run = false;
@@ -2570,13 +2662,64 @@ fn pending_worker_run(session: &Session) -> Option<Uuid> {
         .or_else(|| session.pending_custom_trigger())
 }
 
+async fn notify_worker_start(
+    args: &Cli,
+    runtime: &runtime::Runtime,
+    snapshot: &Mutex<SessionSnapshot>,
+    reason: SessionStartReason,
+    previous_session_file: Option<PathBuf>,
+    expected_session_id: Option<Uuid>,
+) -> Result<()> {
+    if !runtime.registry.has_session_lifecycle_hooks() {
+        return Ok(());
+    }
+    let read = || {
+        if args.resume_requires_existing() {
+            super::program_resume::snapshot_bound_session(args)
+        } else {
+            Session::snapshot(&args.session)
+        }
+    };
+    let mut initial = read()?;
+    check_startup_session(&initial, expected_session_id)?;
+    if initial.host_binding().is_some() {
+        return Ok(());
+    }
+    let id = initial.session_id();
+    pi_rs::notify_worker_session_start(
+        &runtime.registry,
+        &mut initial,
+        LifecycleEvent::SessionStart {
+            reason,
+            previous_session_file,
+        },
+        args.tool_timeout(),
+        &mut |event| observe_snapshot(event, args.trace, snapshot),
+        args.terminal_managed_worker,
+        |write| {
+            if !write {
+                return read();
+            }
+            let session = open_existing_startup_session(args, id)?;
+            if session.host_binding().is_none() {
+                refresh_snapshot(snapshot, &session);
+            }
+            Ok(session)
+        },
+    )
+    .await
+}
+
 async fn notify_session_lifecycle(
     args: &Cli,
     runtime: &runtime::Runtime,
     snapshot: &Mutex<SessionSnapshot>,
     event: LifecycleEvent,
 ) {
-    let selection = matches!(event, LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. });
+    let selection = matches!(
+        event,
+        LifecycleEvent::ModelSelect { .. } | LifecycleEvent::ThinkingLevelSelect { .. }
+    );
     let has_hooks = if selection {
         runtime.registry.has_model_selection_hooks()
     } else {
@@ -2795,7 +2938,10 @@ async fn render_tool_response(
 }
 
 enum TranscriptRenderRecord {
-    Message(pi_rs::CustomMessage),
+    Message {
+        message: pi_rs::CustomMessage,
+        timestamp: Option<String>,
+    },
     Entry(pi_rs::CustomEntryRecord),
 }
 
@@ -2808,7 +2954,15 @@ impl TranscriptRenderRecord {
     ) -> Option<pi_rs::RenderedExtensionContent> {
         let deadline = std::time::Duration::from_secs(1);
         match self {
-            Self::Message(message) => messages.render(&message, options, deadline).await,
+            Self::Message { message, timestamp } => {
+                let context = pi_rs::CustomMessageRenderContext {
+                    options,
+                    timestamp: timestamp.as_deref(),
+                };
+                messages
+                    .render_with_context(&message, &context, deadline)
+                    .await
+            }
             Self::Entry(entry) => {
                 let entry_options = pi_rs::CustomEntryRenderOptions {
                     expanded: options.expanded,
@@ -3172,31 +3326,10 @@ fn read_requests(
                         );
                         continue;
                     }
-                    let record = {
-                        let snapshot = snapshot.lock().expect("session snapshot");
-                        snapshot
-                            .records
-                            .binary_search_by_key(&record_id, |record| record.id)
-                            .ok()
-                            .and_then(|index| match &snapshot.records[index].event {
-                                pi_rs::Event::CustomMessage { message }
-                                | pi_rs::Event::CustomMessageDelivered { message, .. }
-                                    if message.display
-                                        && message_renderers.contains(&message.custom_type) =>
-                                {
-                                    Some(TranscriptRenderRecord::Message(message.clone()))
-                                }
-                                pi_rs::Event::CustomEntry { entry }
-                                    if entry_renderers.contains(&entry.custom_type) =>
-                                {
-                                    Some(TranscriptRenderRecord::Entry(pi_rs::CustomEntryRecord {
-                                        id: record_id,
-                                        entry: entry.clone(),
-                                    }))
-                                }
-                                _ => None,
-                            })
-                    };
+                    let record = snapshot
+                        .lock()
+                        .expect("session snapshot")
+                        .transcript_render_record(record_id, &message_renderers, &entry_renderers);
                     match (record, render_slots.clone().try_acquire_owned()) {
                         (Some(record), Ok(slot)) => {
                             let messages = message_renderers.clone();
@@ -3972,6 +4105,120 @@ mod share_context_tests {
     use super::*;
     use pi_rs::{Event, MemoryStore, Message, ModelRequest, Notification, Registry, Session};
 
+    #[tokio::test]
+    async fn custom_message_renderer_uses_displayed_record_timestamp_live_and_on_reopen() {
+        struct TimestampRenderer;
+
+        #[async_trait::async_trait]
+        impl pi_rs::Extension for TimestampRenderer {
+            fn id(&self) -> &str {
+                "timestamp-renderer"
+            }
+
+            fn custom_message_renderer_types(&self) -> Vec<&str> {
+                vec!["notice"]
+            }
+
+            async fn render_custom_message_with_context(
+                &self,
+                _message: &pi_rs::CustomMessage,
+                context: &pi_rs::CustomMessageRenderContext<'_>,
+            ) -> pi_rs::ExtensionResult<Option<pi_rs::RenderedCustomMessage>> {
+                Ok(Some(pi_rs::RenderedCustomMessage {
+                    lines: vec![vec![pi_rs::UiComponentSpan {
+                        text: context.timestamp.unwrap_or("no timestamp").into(),
+                        ..Default::default()
+                    }]],
+                    padding: context.options.output_pad,
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(TimestampRenderer)).unwrap();
+        let messages = registry.custom_message_renderers();
+        let entries = registry.custom_entry_renderers();
+        let options = pi_rs::CustomMessageRenderOptions {
+            output_pad: 2,
+            ..Default::default()
+        };
+        let session = Session::with_store(MemoryStore::default()).unwrap();
+        let mut live = SessionSnapshot::from_session(&session, false);
+        let version = session.records()[0].version;
+        let message = pi_rs::CustomMessage {
+            custom_type: "notice".into(),
+            content: pi_rs::ContextContent::Text("same content".into()),
+            display: true,
+            details: None,
+        };
+        let delivery_id = Uuid::new_v4();
+        let immediate = "2026-11-21T00:00:01Z";
+        let delivered = "2026-11-21T00:00:03Z";
+        for (id, timestamp, event) in [
+            (
+                2,
+                Some(immediate),
+                Event::CustomMessage {
+                    message: message.clone(),
+                },
+            ),
+            (
+                3,
+                Some("2026-11-21T00:00:02Z"),
+                Event::CustomMessageQueued {
+                    input: pi_rs::QueuedCustomMessage {
+                        id: delivery_id,
+                        delivery: pi_rs::CustomMessageDelivery::AfterTurn,
+                        message: message.clone(),
+                    },
+                },
+            ),
+            (
+                4,
+                Some(delivered),
+                Event::CustomMessageDelivered {
+                    id: delivery_id,
+                    message: message.clone(),
+                },
+            ),
+            (5, None, Event::CustomMessage { message }),
+        ] {
+            let _ = live.record(&pi_rs::Record {
+                id,
+                timestamp: timestamp.map(str::to_owned),
+                run_id: None,
+                version,
+                parent: Some(id - 1),
+                event,
+            });
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        Session::from_records(live.records.clone())
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        let reopened = SessionSnapshot::from_session(&Session::snapshot(path).unwrap(), false);
+
+        for snapshot in [&live, &reopened] {
+            assert!(
+                snapshot
+                    .transcript_render_record(3, &messages, &entries)
+                    .is_none()
+            );
+            for (id, expected) in [(2, immediate), (4, delivered), (5, "no timestamp")] {
+                let record = snapshot
+                    .transcript_render_record(id, &messages, &entries)
+                    .unwrap();
+                let rendered = record.render(&messages, &entries, &options).await.unwrap();
+                assert_eq!(rendered.lines[0][0].text, expected);
+                assert_eq!(rendered.padding, 2);
+            }
+        }
+    }
+
     #[test]
     fn tool_renderer_uses_committed_call_details_and_checks_operation_identity() {
         let operation = Uuid::new_v4();
@@ -4555,9 +4802,10 @@ mod share_context_tests {
         let path = directory.path().join("new-session.jsonl");
         let mut args = <Cli as clap::Parser>::parse_from(["pi"]);
         args.session = path.clone();
-        let snapshot = open_initial_snapshot(&args, true).unwrap();
+        let (snapshot, session_id) = open_initial_snapshot(&args, true, None).unwrap();
         let worker_session = Session::open(&path).unwrap();
         assert_eq!(snapshot.records[0].id, worker_session.records()[0].id);
+        assert_eq!(session_id, worker_session.session_id());
     }
 
     #[test]
@@ -4569,13 +4817,13 @@ mod share_context_tests {
         drop(Session::open(&args.session).unwrap());
         std::fs::remove_file(&args.session).unwrap();
 
-        assert!(open_initial_snapshot(&args, false).is_err());
+        assert!(open_initial_snapshot(&args, false, None).is_err());
         assert!(args.open_session().is_err());
         assert!(!args.session.exists());
 
         // An explicit new session can still create its own journal.
         args.session = root.path().join("ordinary.jsonl");
-        open_initial_snapshot(&args, false).unwrap();
+        open_initial_snapshot(&args, false, None).unwrap();
         assert!(args.session.is_file());
     }
 
