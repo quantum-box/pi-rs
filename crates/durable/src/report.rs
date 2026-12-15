@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 const REPORTS: &[u8] = b"runtime/extension-report/";
 const MARKERS: &[u8] = b"runtime/extension-report-index/";
+const PENDING: &[u8] = b"runtime/extension-report-pending/";
 // Reserved exclusively for this log, including future versions.
 const STREAM: Uuid = Uuid::from_u128(0x8765bb7ab37448fd8e9226e84f27d8b1);
 const MAX_PAGE: usize = 256;
@@ -139,17 +140,21 @@ fn prepare_index(
     Ok(append)
 }
 
+fn batch_key(batch: &ExtensionReportBatch) -> Vec<u8> {
+    format!(
+        "runtime/extension-report/{}/{}/{}",
+        batch.conversation_id, batch.operation_id, batch.phase
+    )
+    .into_bytes()
+}
+
 /// Prepare the batch for an existing checked transaction, deduplicated by
 /// conversation, operation and phase.
 pub(crate) fn prepare_batch(
     store: &Store,
     batch: &ExtensionReportBatch,
 ) -> Result<Option<crate::observer::Append>, Error> {
-    let key = format!(
-        "runtime/extension-report/{}/{}/{}",
-        batch.conversation_id, batch.operation_id, batch.phase
-    )
-    .into_bytes();
+    let key = batch_key(batch);
     let mark = marker(&key);
     if store.get(&mark)?.is_some() {
         return Ok(None);
@@ -163,6 +168,63 @@ pub(crate) fn prepare_batch(
     }
 }
 
+/// Commit the report with its originating state transition. Index it on a
+/// reader's path so competition for the observer head cannot delay settlement.
+pub(crate) fn stage_batch(
+    store: &Store,
+    transaction: &mut crate::task_store::OwnedBatch,
+    batch: &ExtensionReportBatch,
+) -> Result<(), Error> {
+    let key = batch_key(batch);
+    if store.get(&key)?.is_some() {
+        return Ok(());
+    }
+    let pending = [PENDING, &key[REPORTS.len()..]].concat();
+    transaction.checks.push(Check {
+        key: key.clone(),
+        expected: Expected::Missing,
+    });
+    transaction.mutations.push(Mutation::Put {
+        key,
+        value: serde_json::to_vec(batch)?,
+    });
+    transaction.mutations.push(Mutation::Put {
+        key: pending,
+        value: Vec::new(),
+    });
+    Ok(())
+}
+
+fn index_pending(store: &Store, limit: usize) -> Result<(), Error> {
+    let (_, pending) = store.page_with_metadata(b"", PENDING, PENDING, limit)?;
+    for (marker, entry) in pending {
+        let key = [REPORTS, &marker[PENDING.len()..]].concat();
+        let report = store
+            .get(&key)?
+            .ok_or_else(|| Error::Invalid("pending extension report is missing".into()))?;
+        let batch = serde_json::from_slice(&report.value)?;
+        match index(store, key, &batch, true) {
+            Ok(()) => {}
+            Err(Error::Storage(durable_store::Error::WriteLockBusy(_))) => break,
+            Err(error) => return Err(error),
+        }
+        // Indexing is idempotent. A reader may have indexed and removed
+        // this same marker, or a process could have stopped between commits.
+        match store.commit(
+            &[Check {
+                key: marker.clone(),
+                expected: Expected::Version(entry.version),
+            }],
+            &[Mutation::Delete { key: marker }],
+        ) {
+            Ok(()) | Err(durable_store::Error::Conflict { .. }) => {}
+            Err(durable_store::Error::WriteLockBusy(_)) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 /// A batch and its exclusive, database-local processing cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
@@ -170,7 +232,7 @@ pub struct Delivery {
     pub batch: ExtensionReportBatch,
 }
 
-/// A pull subscription; no task, queue, or callback runs on the writer's path.
+/// A pull subscription. Writers persist reports without invoking callbacks.
 /// Drop it to stop waiting. Persist a cursor only after processing its batch.
 pub struct Subscription<'a> {
     store: &'a Store,
@@ -198,6 +260,7 @@ impl<'a> Subscription<'a> {
         if !(1..=MAX_PAGE).contains(&limit) {
             return Err(Error::Invalid("report page limit must be 1..=256".into()));
         }
+        index_pending(self.store, limit)?;
         let page = Observer::new(self.store, STREAM)
             .read(Cursor(cursor), NonZeroUsize::new(limit).unwrap())?;
         page.records
@@ -374,6 +437,78 @@ mod tests {
         )
         .into_bytes()
     }
+    #[test]
+    fn queued_report_reaches_an_open_subscription_and_restarts_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reports.db");
+        let unrelated = batch(0);
+        let first = batch(1);
+        let second = batch(2);
+        let cursor;
+        {
+            let store = Store::open(&path).unwrap();
+            let subscription = Subscription::open(&store).unwrap();
+            let mut transaction = crate::task_store::OwnedBatch {
+                checks: vec![],
+                mutations: vec![],
+            };
+            stage_batch(&store, &mut transaction, &first).unwrap();
+            let origin = b"task-terminal-for-report-fixture".to_vec();
+            transaction.mutations.push(Mutation::Put {
+                key: origin.clone(),
+                value: b"terminal".to_vec(),
+            });
+            // An unrelated writer advances the report head after staging.
+            index(&store, key(&unrelated), &unrelated, false).unwrap();
+            store
+                .commit(&transaction.checks, &transaction.mutations)
+                .unwrap();
+            let raw_key = key(&first);
+            let record = store.get(&raw_key).unwrap().unwrap();
+            let origin_entry = store.get(&origin).unwrap().unwrap();
+            let before = store
+                .commit_for_version(&origin, origin_entry.version)
+                .unwrap();
+            assert!(before.is_some());
+            assert_eq!(
+                before,
+                store.commit_for_version(&raw_key, record.version).unwrap()
+            );
+            assert!(store.get(&marker(&raw_key)).unwrap().is_none());
+            let [regular, delivery] = &subscription.read(0, 8).unwrap()[..] else {
+                panic!("open subscription missed the queued report");
+            };
+            assert_eq!(regular.batch, unrelated);
+            assert_eq!(delivery.batch, first);
+            cursor = delivery.cursor;
+            assert!(store.list(PENDING).unwrap().is_empty());
+
+            let mut transaction = crate::task_store::OwnedBatch {
+                checks: vec![],
+                mutations: vec![],
+            };
+            let mut different = first.clone();
+            different.reports[0].error = "later warning".into();
+            stage_batch(&store, &mut transaction, &different).unwrap();
+            assert!(transaction.mutations.is_empty());
+            stage_batch(&store, &mut transaction, &second).unwrap();
+            store
+                .commit(&transaction.checks, &transaction.mutations)
+                .unwrap();
+            // Simulate interruption between indexing and deleting the pending marker.
+            index(&store, key(&second), &second, true).unwrap();
+            assert_eq!(store.list(PENDING).unwrap().len(), 1);
+        }
+        let store = Store::open(&path).unwrap();
+        let subscription = Subscription::open(&store).unwrap();
+        let [delivery] = &subscription.read(cursor, 8).unwrap()[..] else {
+            panic!("reopening lost or duplicated the queued report");
+        };
+        assert_eq!(delivery.batch, second);
+        assert!(subscription.read(delivery.cursor, 8).unwrap().is_empty());
+        assert!(store.list(PENDING).unwrap().is_empty());
+    }
+
     #[test]
     fn retried_panic_report_keeps_first_batch_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
