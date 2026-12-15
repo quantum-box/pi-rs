@@ -562,12 +562,12 @@ async fn check_live_mcp_tool_name_owners(allow_background: bool) {
         ] {
             let mut args = catalog.args.clone();
             args.tools = Some(format!("codemode,{allow}"));
-            let (selection, _, _) = tool_discovery(&args, &registry, &servers).unwrap();
+            let (selection, _, _) = tool_discovery(&args, &registry, &servers, &[]).unwrap();
             assert!(selection.includes(allow) && selection.callable(allow));
             assert!(!selection.includes(denied) && !selection.callable(denied));
             args.tools = None;
             args.exclude_tools = Some(allow.to_owned());
-            let (selection, _, _) = tool_discovery(&args, &registry, &servers).unwrap();
+            let (selection, _, _) = tool_discovery(&args, &registry, &servers, &[]).unwrap();
             assert!(!selection.callable(allow));
             assert!(selection.callable(denied));
         }
