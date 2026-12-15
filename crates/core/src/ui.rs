@@ -160,6 +160,14 @@ pub struct CustomMessageRenderOptions {
     pub expand_key: Option<String>,
 }
 
+/// Presentation context for a custom message rendered by an in-process extension.
+#[derive(Clone, Copy, Debug)]
+pub struct CustomMessageRenderContext<'a> {
+    pub options: &'a CustomMessageRenderOptions,
+    /// Timestamp from the displayed journal record, when available.
+    pub timestamp: Option<&'a str>,
+}
+
 /// The extension supplies semantic theme roles. The host applies its palette
 /// and wraps the rows to fit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,13 +238,31 @@ impl CustomMessageRenderers {
         self.renderers.contains_key(custom_type)
     }
 
-    /// Invoke the first registered renderer for a visible message. An absent,
-    /// failed, oversized or timed-out response leaves fallback rendering to
-    /// the host.
+    /// Render a visible message when its journal timestamp is unavailable.
     pub async fn render(
         &self,
         message: &crate::CustomMessage,
         options: &CustomMessageRenderOptions,
+        timeout: std::time::Duration,
+    ) -> Option<RenderedCustomMessage> {
+        self.render_with_context(
+            message,
+            &CustomMessageRenderContext {
+                options,
+                timestamp: None,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    /// Invoke the first registered renderer for a visible message. An absent,
+    /// failed, oversized or timed-out response leaves fallback rendering to
+    /// the host.
+    pub async fn render_with_context(
+        &self,
+        message: &crate::CustomMessage,
+        context: &CustomMessageRenderContext<'_>,
         timeout: std::time::Duration,
     ) -> Option<RenderedCustomMessage> {
         use futures_util::FutureExt;
@@ -246,7 +272,9 @@ impl CustomMessageRenderers {
         }
         let renderer = self.renderers.get(&message.custom_type)?;
         let callback = std::panic::AssertUnwindSafe(async {
-            renderer.render_custom_message(message, options).await
+            renderer
+                .render_custom_message_with_context(message, context)
+                .await
         })
         .catch_unwind();
         crate::runtime::time::timeout(timeout, callback)
