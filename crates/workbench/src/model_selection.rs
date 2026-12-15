@@ -497,6 +497,11 @@ async fn catalog_with_client(
     client: Option<super::providers::Client>,
     lookup: CatalogLookup,
 ) -> Result<Catalog> {
+    // A generic relay's /models must not add models outside the list that
+    // /models/user returned for this OpenRouter account.
+    if provider.id() == "openrouter" && args.model_profiles.has_openrouter_catalog() {
+        return Ok(Catalog::static_models(args, provider, models));
+    }
     let (listing, llama_cache) = match lookup {
         CatalogLookup::Selection(cache) => (false, cache),
         CatalogLookup::Listing(cache) => (true, cache),
@@ -770,7 +775,9 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         .is_ok())
                 .then(|| Catalog::static_models(args, provider, models));
             }
-            if include_workspace_models {
+            if include_workspace_models
+                && !(provider.id() == "openrouter" && args.model_profiles.has_openrouter_catalog())
+            {
                 for model in args
                     .discovered_models
                     .iter()

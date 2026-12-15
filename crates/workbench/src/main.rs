@@ -54,6 +54,7 @@ mod model_selection;
 mod model_thinking_levels;
 mod models_json;
 mod openrouter_auth;
+mod openrouter_catalog;
 mod operation_models;
 mod packages;
 mod pi_messages;
@@ -1103,6 +1104,7 @@ impl Cli {
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
+        let profiles = openrouter_catalog::cached(profiles);
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
                 "model provider {} is no longer configured",
@@ -1218,7 +1220,9 @@ impl Cli {
         let cache = operation_models::LlamaCachePolicy::ReadWrite;
         match mode {
             ModelChangeMode::Idle => selected.refresh_selected_llama_chat_catalog(cache),
-            ModelChangeMode::IdleWithFreshCatalog => selected.load_selected_llama_chat_catalog(cache),
+            ModelChangeMode::IdleWithFreshCatalog => {
+                selected.load_selected_llama_chat_catalog(cache)
+            }
             ModelChangeMode::Live => {}
         }
         if thinking.is_some() {
@@ -2487,6 +2491,7 @@ async fn run_cli(
         } else {
             model_profiles::Profiles::load_for_cli(&args.model_keys)?
         };
+        args.model_profiles = openrouter_catalog::cached(args.model_profiles);
         if args.worker_settings_stdin
             && std::env::var_os(process::MODEL_PROFILE_REVISION_ENV)
                 .is_some_and(|expected| expected != std::ffi::OsStr::new(args.model_profiles.revision()))
@@ -2499,6 +2504,18 @@ async fn run_cli(
             && let Some(warning) = args.model_profiles.warning()
         {
             eprintln!("{warning}");
+        }
+        if let Some(Command::Package(
+            command @ packages::PackageCommand::Update {
+                update_models: true,
+                ..
+            },
+        )) = args.command.as_ref()
+        {
+            return tokio::select! {
+                result = packages::command(&args, command.clone()) => result,
+                _ = &mut signal_rx => Err(Error::Cancelled),
+            };
         }
         let catalog_fallback = args.model_profiles.warning().is_some();
         let explicit_endpoint =
@@ -3174,6 +3191,7 @@ async fn execute(
                 result = login => result?,
             }
             output(json!({"type":"logged_in","provider":provider}));
+            openrouter_catalog::after_login(&args, provider).await;
             return Ok(());
         }
         Some(Command::Logout { provider }) => {

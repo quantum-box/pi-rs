@@ -8038,6 +8038,28 @@ Codemode resolve the same native operation catalog. The CLI's
 [Pi Nix catalog revision](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/nix/model-catalog.json)
 · [Pi System One transport](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/packages/ai/src/api/typesafe-system-one.ts)
 
+### OpenRouter account catalog
+
+Interactive startup, the model and scope pickers, a successful OpenRouter login
+and `pi update --models` refresh the configured OpenRouter account's
+`GET /models/user` list. Only chat models are filtered. The provider's input
+window, output limit and prices override the bundled values. Local model
+definitions and explicit overrides retain their usual precedence. Image and
+decision models use their existing operation catalogs.
+
+The native workbench starts from its pinned model snapshot. It does not download
+a newer pi.dev catalog during refresh. The agent directory's
+`openrouter-models.json` holds only the endpoint digest, format version and
+recognized model IDs with normalized limits and prices. RPC, print mode,
+`--list-models` and offline startup reuse this snapshot. A changed key takes
+effect at the next refresh. A different endpoint does not reuse the snapshot.
+A missing key or an HTTP 401, 403 or 404 restores the bundled list. Other
+failures leave the previous list available. A cancelled picker cannot publish
+its own pending refresh.
+
+[Pi account catalog](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/ai/src/providers/openrouter-user-models.ts)
+· [Pi refresh behavior](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/coding-agent/docs/providers.md#openrouter)
+
 ### Together catalog
 
 Together bundles 23 tool-capable, nondeprecated chat models from the

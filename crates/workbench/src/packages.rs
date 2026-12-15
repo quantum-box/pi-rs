@@ -62,6 +62,21 @@ pub enum PackageCommand {
         /// Reconcile every configured native package.
         #[arg(long = "extensions", conflicts_with = "source")]
         update_extensions: bool,
+        /// Refresh the OpenRouter model catalog only.
+        #[arg(
+            long = "update-models",
+            hide = true,
+            conflicts_with_all = ["source", "update_extensions", "extensions"],
+            overrides_with = "update_models"
+        )]
+        update_models: bool,
+        #[arg(
+            long,
+            hide = true,
+            requires = "update_models",
+            overrides_with = "force"
+        )]
+        force: bool,
     },
     List,
     InitExtension {
@@ -206,6 +221,15 @@ pub async fn command(args: &Cli, command: PackageCommand) -> Result<()> {
                 Ok(())
             })?;
             output(json!({"type":"package_removed","source":display_source(&target)}));
+        }
+        PackageCommand::Update {
+            update_models: true,
+            ..
+        } => {
+            if !args.offline {
+                super::openrouter_catalog::update(args).await?;
+                output(json!({"type":"model_catalogs_refreshed"}));
+            }
         }
         PackageCommand::Update { source, .. } => {
             let requested = source
