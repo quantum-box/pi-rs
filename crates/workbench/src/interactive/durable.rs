@@ -2468,16 +2468,40 @@ mod tests {
     }
 
     #[test]
-    fn recovery_rejects_wrong_operation_and_old_companion() {
-        let operation = Uuid::new_v4();
+    fn recovery_rechecks_old_companions_without_consuming_a_new_draft() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View::default();
         let mut c = Conversation::default();
-        view.editor
-            .replace(format!("/recover-deferred {operation}"));
+        view.editor.replace(format!("/recover-deferred {}", Uuid::new_v4()));
         assert!(c.start_recovery(&mut view));
+        assert!(view.editor.text.is_empty());
+        let mut request = Value::Null;
+        c.poll_recovery(|value| {
+            request = value;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(request["type"], "get_state");
+        assert!(!request["id"].is_null());
+        view.editor.replace("typed during capability check".into());
+        c.event(&mut view, &mut args, json!({
+            "type":"response", "id":request["id"], "command":"get_state", "success":true, "data":{}
+        }));
         assert!(c.recovery.is_none());
-        assert!(!view.editor.text.is_empty());
-        c.detached_recovery_capability = true;
+        assert!(!c.detached_recovery_capability);
+        assert_eq!(view.editor.text, "typed during capability check");
+        c.poll_recovery(|_| panic!("an old companion cannot recover detached inputs")).unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_wrong_operation() {
+        let operation = Uuid::new_v4();
+        let mut view = View::default();
+        let mut c = Conversation {
+            detached_recovery_capability: true,
+            ..Default::default()
+        };
+        view.editor.replace(format!("/recover-deferred {operation}"));
         assert!(c.start_recovery(&mut view));
         view.editor.replace("still here".into());
         let mut request = Value::Null;
