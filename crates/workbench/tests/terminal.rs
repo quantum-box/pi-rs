@@ -8211,6 +8211,7 @@ fn slash_path_refresh_blocks_quit_in_both_modes() {
         ("slash-file-refresh", "/quit", false),
         ("slash-catalog-refresh", "/quit notes.txt", false),
         ("slash-file-refresh", "/quit", true),
+        ("slash-catalog-refresh", "/quit notes.txt", true),
     ] {
         for mode in ["regular", "fullscreen"] {
             let root = tempfile::tempdir().unwrap();
