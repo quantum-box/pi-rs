@@ -3,7 +3,7 @@ use futures_util::{StreamExt, stream};
 use pi_rs_core::{CancellationToken, Error, Model, ModelEvent, ModelRequest, ModelStream, Outcome};
 use pi_rs_durable::{
     images::{ImageLimits, ImageProcessor, ModelImageProfile, PreparedImage, UserImageAdmission},
-    model::{DurableRequest, ProviderAdapter, ProviderAttempt},
+    model::{DurableRequest, ProviderAdapter, ProviderAttempt, ProviderResultRequest},
     recovery::UncertainPolicy,
     runtime::{Config, Harness, Options},
 };
@@ -19,9 +19,19 @@ impl Model for Unused {
     }
 }
 #[derive(Default)]
-struct Adapter(Mutex<Vec<Value>>);
+struct Adapter {
+    dispatched: Mutex<Vec<Value>>,
+    cancel_on_image_admission: Option<CancellationToken>,
+}
 #[async_trait]
 impl ProviderAdapter for Adapter {
+    fn validate_image_admission(&self, _: &ProviderResultRequest) -> Result<(), Error> {
+        if let Some(cancel) = &self.cancel_on_image_admission {
+            cancel.cancel();
+        }
+        Ok(())
+    }
+
     fn id(&self) -> &str {
         "image-admission-test/v1"
     }
@@ -67,7 +77,7 @@ impl ProviderAdapter for Adapter {
         _: &ModelRequest,
         body: Value,
     ) -> Result<ModelStream, Error> {
-        self.0.lock().unwrap().push(body);
+        self.dispatched.lock().unwrap().push(body);
         Ok(stream::iter(vec![
             Ok(ModelEvent::Text("done".into())),
             Ok(ModelEvent::Complete {
@@ -525,7 +535,11 @@ async fn fit_admission_is_atomic_reopens_and_uses_current_model() {
     h.resume_conversation(id, &CancellationToken::new())
         .await
         .unwrap();
-    assert!(adapter.0.lock().unwrap()[0].to_string().contains("bmV3"));
+    assert!(
+        adapter.dispatched.lock().unwrap()[0]
+            .to_string()
+            .contains("bmV3")
+    );
     let fork = h.fork(id).unwrap();
     let mut registry = Registry::default();
     registry.register("switch", true, Switch);
@@ -711,7 +725,11 @@ async fn scheduler_runs_only_after_fitted_admission() {
         .await
         .unwrap();
     scheduler.wait(id).await.unwrap();
-    assert!(adapter.0.lock().unwrap()[0].to_string().contains("bmV3"));
+    assert!(
+        adapter.dispatched.lock().unwrap()[0]
+            .to_string()
+            .contains("bmV3")
+    );
     scheduler.shutdown().await.unwrap();
 }
 
@@ -2053,7 +2071,10 @@ fn check_task_image_preparation_profile_conflicts(replay_safe: bool) {
     }
 }
 
-struct CancelledImageTask(Arc<UserImageAdmission>);
+struct CancelledImageTask {
+    admission: Arc<UserImageAdmission>,
+    cancel: CancellationToken,
+}
 
 #[test]
 fn unsafe_task_profile_change_requires_reconciliation_without_image_commit() {
@@ -2136,19 +2157,23 @@ impl pi_rs_durable::task::scheduler::Handler for CancelledImageTask {
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
-        let cancel = CancellationToken::new();
-        cancel.cancel();
         let result = runtime.block_on(docs.submit_fitted_user_blocks(
             Some("cancelled-image".into()),
             vec![image_block()],
-            &self.0,
+            &self.admission,
             Default::default(),
             None,
             None,
-            &cancel,
+            &self.cancel,
         ));
-        if result.is_ok() {
-            return Err("cancelled image was admitted".into());
+        if !matches!(
+            &result,
+            Err(pi_rs_durable::document::Error::InvalidSessionAdmission(message))
+                if message == "image admission interrupted"
+        ) {
+            return Err(format!(
+                "expected interrupted image admission, got {result:?}"
+            ));
         }
         let address = pi_rs_durable::document::Address {
             scope: "test".into(),
@@ -2164,6 +2189,22 @@ impl pi_rs_durable::task::scheduler::Handler for CancelledImageTask {
 
 #[test]
 fn task_cancelled_image_preparation_leaves_no_staged_input() {
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    check_task_image_cancellation(Adapter::default(), cancel, &[]);
+}
+
+#[test]
+fn task_image_cancelled_in_adapter_validation_leaves_no_staged_input() {
+    let cancel = CancellationToken::new();
+    let adapter = Adapter {
+        cancel_on_image_admission: Some(cancel.clone()),
+        ..Default::default()
+    };
+    check_task_image_cancellation(adapter, cancel, &[12]);
+}
+
+fn check_task_image_cancellation(adapter: Adapter, cancel: CancellationToken, widths: &[u32]) {
     use durable_store::Store;
     use pi_rs_durable::document::{Address, Documents};
     use pi_rs_durable::task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry};
@@ -2171,8 +2212,7 @@ fn task_cancelled_image_preparation_leaves_no_staged_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let mut h = Harness::open_paused(&path, options()).unwrap();
-    h.install_provider_adapter(Arc::new(Adapter::default()))
-        .unwrap();
+    h.install_provider_adapter(Arc::new(adapter)).unwrap();
     let id = h.create_conversation(config("first")).unwrap();
     h.select_provider_adapter(id, true).unwrap();
     let processor = Arc::new(Processor::default());
@@ -2180,7 +2220,10 @@ fn task_cancelled_image_preparation_leaves_no_staged_input() {
     registry.register(
         "cancel-image",
         true,
-        CancelledImageTask(Arc::new(UserImageAdmission::new(processor.clone()))),
+        CancelledImageTask {
+            admission: Arc::new(UserImageAdmission::new(processor.clone())),
+            cancel,
+        },
     );
     let driver = h.start_tasks(registry).unwrap();
     let task = Task::new(
@@ -2214,7 +2257,7 @@ fn task_cancelled_image_preparation_leaves_no_staged_input() {
         assert!(std::time::Instant::now() < deadline, "task did not settle");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(processor.0.lock().unwrap().is_empty());
+    assert_eq!(processor.0.lock().unwrap().as_slice(), widths);
     assert!(h.conversation(id).unwrap().submissions.is_empty());
     let address = Address {
         scope: "test".into(),
@@ -3605,7 +3648,11 @@ async fn transaction_fitted_prompt_keeps_staged_steering_after_its_image() {
         .find(|item| item.id == fitted.submission_id)
         .unwrap();
     assert_eq!(submission.input_blocks.as_ref(), Some(prompt));
-    assert!(adapter.0.lock().unwrap()[0].to_string().contains("bmV3"));
+    assert!(
+        adapter.dispatched.lock().unwrap()[0]
+            .to_string()
+            .contains("bmV3")
+    );
 }
 
 #[tokio::test]
@@ -4057,7 +4104,7 @@ async fn scheduler_async_transaction_fits_and_schedules() {
         .await
         .unwrap();
     scheduler.wait(c).await.unwrap();
-    assert!(!adapter.0.lock().unwrap().is_empty());
+    assert!(!adapter.dispatched.lock().unwrap().is_empty());
     scheduler.shutdown().await.unwrap();
 }
 

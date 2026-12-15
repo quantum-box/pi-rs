@@ -3482,6 +3482,11 @@ impl<'a> TaskDocuments<'a> {
             )
             .await;
         let draft = result.map_err(|error| self.remember_task_input_error(error))?;
+        if matches!(draft, TaskSubmissionDraft::PreparedInput { .. }) && cancel.is_cancelled() {
+            return Err(Error::InvalidSessionAdmission(
+                "image admission interrupted".into(),
+            ));
+        }
         self.stage_submission_with_snapshot(target, request_id, draft, notify, captured, || {})
     }
 
