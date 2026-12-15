@@ -2,6 +2,7 @@ mod content_order;
 mod display_layout;
 mod tool_items;
 use crate::runtime::time as platform_time;
+use crate::virtual_model::{self, RoutePlan};
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
 
@@ -18,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::extension::{RegisteredTool, hook};
-use crate::journal::{conversation_entries, ensure_settled};
+use crate::journal::{OVERFLOW_COMPACTION_HOOKS_STARTED, conversation_entries, ensure_settled};
 use crate::{
     AgentInput, CancellationToken, Compaction, Decision, EnrichedModelEvent, Error, Event,
     ExtensionStates, InputKind, Invocation, Message, Model, ModelEvent, ModelFailure,
@@ -168,8 +169,14 @@ impl AutoCompactionControl {
     }
 }
 
+#[derive(Default)]
+struct CompactionState {
+    activities: AtomicUsize,
+    cancellation: Mutex<Option<CancellationToken>>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct CompactionStatus(Arc<AtomicUsize>);
+pub(crate) struct CompactionStatus(Arc<CompactionState>);
 
 impl CompactionStatus {
     pub(crate) fn same_session(&self, other: &Self) -> bool {
@@ -177,20 +184,75 @@ impl CompactionStatus {
     }
 
     pub(crate) fn is_compacting(&self) -> bool {
-        self.0.load(Ordering::Acquire) != 0
+        self.0.activities.load(Ordering::Acquire) != 0
     }
 
     pub(crate) fn begin(&self) -> CompactionActivity {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        self.0.activities.fetch_add(1, Ordering::AcqRel);
         CompactionActivity(self.0.clone())
+    }
+
+    fn cancellable(&self, parent: &CancellationToken) -> CompactionCancellation {
+        let token = parent.child_token();
+        *self.0.cancellation.lock().expect("compaction cancellation") = Some(token.clone());
+        CompactionCancellation {
+            token,
+            owner: Some(self.0.clone()),
+        }
+    }
+
+    pub(crate) fn abort_compaction(&self) {
+        if let Some(token) = self
+            .0
+            .cancellation
+            .lock()
+            .expect("compaction cancellation")
+            .as_ref()
+        {
+            token.cancel();
+        }
     }
 }
 
-pub(crate) struct CompactionActivity(Arc<AtomicUsize>);
+pub(crate) struct CompactionActivity(Arc<CompactionState>);
 
 impl Drop for CompactionActivity {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.activities.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct CompactionCancellation {
+    token: CancellationToken,
+    owner: Option<Arc<CompactionState>>,
+}
+
+impl CompactionCancellation {
+    fn close(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            *owner.cancellation.lock().expect("compaction cancellation") = None;
+        }
+    }
+
+    fn aborted_only<T>(&self, parent: &CancellationToken, result: &Result<T>) -> bool {
+        self.token.is_cancelled()
+            && !parent.is_cancelled()
+            && matches!(result, Err(Error::Cancelled))
+    }
+
+    fn check_before_commit(&mut self) -> Result<()> {
+        // Serialize cancellation with closing the precommit window.
+        self.close();
+        if self.token.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CompactionCancellation {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -323,6 +385,32 @@ pub async fn with_agent_activity_callback<F: std::future::Future>(
         .await
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RunStatus(Arc<AtomicBool>);
+
+impl RunStatus {
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn begin(&self) -> RunActivity {
+        self.0.store(true, Ordering::Release);
+        RunActivity(self.clone())
+    }
+
+    fn settle(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) struct RunActivity(RunStatus);
+
+impl Drop for RunActivity {
+    fn drop(&mut self) {
+        self.0.settle();
+    }
+}
+
 pub type Observer<'a> = dyn for<'event> FnMut(Notification<'event>) + Send + 'a;
 
 /// An ordered agent notification or a provider reasoning item event.
@@ -440,12 +528,32 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
     observer(event);
 }
 
+enum DriveReply {
+    Saved(String),
+    Advanced(String),
+}
+
 struct DriveStart {
     input: Option<(Uuid, String)>,
     force_request: bool,
     settled_previous_pass: bool,
     in_process_continuation: bool,
     check_turn_continuation: bool,
+}
+
+#[derive(Default)]
+struct RunCompletion {
+    settlement: Option<crate::RunSettlement>,
+    suppress_replay_publication: bool,
+    settled_triggers: Vec<Uuid>,
+    provider_reply_failed: bool,
+}
+
+impl RunCompletion {
+    fn settlement_to_publish(&self) -> Option<crate::RunSettlement> {
+        self.settlement
+            .filter(|_| !self.suppress_replay_publication)
+    }
 }
 
 fn run_state(result: &Result<String>) -> RunState {
@@ -458,17 +566,50 @@ fn run_state(result: &Result<String>) -> RunState {
     }
 }
 
-fn finish_tree_handoff(
+fn begin_tree_handoff<T: Into<AgentInput>>(
     session: &mut Session,
+    followups: &mut mpsc::Receiver<T>,
+    run_id: Uuid,
+    scoped_target: Option<u64>,
+    observer: &mut Observer<'_>,
+    run_events: Option<&crate::sdk::RunEventSinks>,
+) -> Result<Option<u64>> {
+    let mut paused = None;
+    let handoff = session.begin_tree_trigger_handoff(run_id, scoped_target, |session| {
+        paused = run_events.map(crate::sdk::RunEventSinks::pause_branch_input);
+        queue_inputs(session, followups, observer)
+    })?;
+    Ok(handoff.map(|(return_to, records)| {
+        for record in &records {
+            observer(Notification::Committed(record));
+        }
+        let states = session.extension_states();
+        observer(Notification::BranchState(&states));
+        return_to
+    }))
+}
+
+pub(crate) fn finish_tree_handoff<T: Into<AgentInput>>(
+    session: &mut Session,
+    followups: &mut mpsc::Receiver<T>,
     return_to: u64,
     observer: &mut Observer<'_>,
-) -> Result<()> {
+    run_events: Option<&crate::sdk::RunEventSinks>,
+) -> Result<u64> {
+    let _paused = run_events.map(crate::sdk::RunEventSinks::pause_branch_input);
+    // Dropping a run future can leave its ID set. The buffered inputs belong
+    // to this branch, and will be delivered by whichever run resumes it.
+    session.set_run_id(None);
+    if run_events.is_some() {
+        queue_inputs(session, followups, observer)?;
+    }
+    let temporary_head = session.head();
     observer(Notification::Committed(
         session.finish_tree_trigger_handoff(return_to)?,
     ));
     let states = session.extension_states();
     observer(Notification::BranchState(&states));
-    Ok(())
+    Ok(temporary_head)
 }
 
 /// Options for a model-generated branch summary when navigating the tree.
@@ -504,7 +645,77 @@ pub(crate) struct TreeModelResolution {
 
 type TreeHandoffModel = (Arc<dyn Model>, Option<Limits>);
 
-impl Agent<'_> {
+impl<'agent> Agent<'agent> {
+    fn virtual_model(&self) -> Option<&crate::VirtualModel> {
+        self.registry.virtual_models.for_client(self.model)
+    }
+
+    async fn route_request(
+        &self,
+        session: &mut Session,
+        request: &ModelRequest,
+        reason: crate::ModelRouteReason,
+        failed: Option<crate::FailedModelRoute>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<Option<RoutePlan>> {
+        let Some(model) = self.virtual_model() else {
+            return Ok(None);
+        };
+        let portable = portable_request(request);
+        let mut plan = virtual_model::route(
+            &self.registry.virtual_models,
+            model,
+            session,
+            &portable.messages,
+            reason,
+            failed,
+            &self.limits,
+            cancel,
+        )
+        .await?;
+        if let Some(state) = plan.state.take() {
+            commit(session, virtual_model::state_record(state)?, observer)?;
+        }
+        Ok(Some(plan))
+    }
+
+    fn routed<'a>(&'a self, route: Option<&'a RoutePlan>) -> Agent<'a> {
+        match route {
+            Some(route) => Agent {
+                model: route.model.as_ref(),
+                model_name: &route.dispatch.target.model.model,
+                limits: route.limits.clone(),
+                ..*self
+            },
+            None => Agent {
+                limits: self.limits.clone(),
+                ..*self
+            },
+        }
+    }
+
+    fn recovered_settlement<'a>(
+        &'a self,
+        session: &Session,
+        id: Uuid,
+        usage: &'a UsageReport,
+        metadata: &'a ModelMetadata,
+    ) -> impl std::future::Future<Output = Result<()>> + use<'a, 'agent> {
+        let route = virtual_model::route_for_request(session, id)
+            .map(|target| self.registry.virtual_models.resolve(&target))
+            .transpose();
+        async move {
+            let route = route?;
+            let active = Agent {
+                model: route.as_deref().unwrap_or(self.model),
+                limits: self.limits.clone(),
+                ..*self
+            };
+            active.settle_usage(id, usage, metadata).await
+        }
+    }
+
     fn tree_handoff_model(
         &self,
         session: &Session,
@@ -540,29 +751,239 @@ impl Agent<'_> {
         })
     }
 
-    pub(crate) async fn settle_recovery_before_hooks(
+    fn saved_overflow_summary(
         &self,
         session: &Session,
         run_id: Uuid,
-    ) -> Result<()> {
-        let _activity = session.compaction_status.begin();
-        self.settle_recorded_recovery(durable_recovery_usage(session, run_id))
-            .await
+        marker: &str,
+    ) -> Option<RecoveredSummary> {
+        let saved = completed_overflow_summary(session, run_id, marker)?;
+        let selected_virtual = self.virtual_model();
+        let provider = selected_virtual
+            .map(|model| model.info.provider.as_str())
+            .or_else(|| session.model_provider());
+        let matches_model = saved.routed == selected_virtual.is_some()
+            && saved.model.matches(self.model_name, provider);
+        let matches_extensions = match &saved.extension_ids {
+            Some(ids) => routed_summary_extensions(self.registry)
+                .is_some_and(|current| ids.iter().map(String::as_str).eq(current)),
+            None => self.registry.extensions.is_empty(),
+        };
+        (matches_model && matches_extensions).then_some(saved)
     }
 
-    async fn settle_recorded_recovery(
-        &self,
-        records: Vec<(Uuid, UsageReport, ModelMetadata)>,
-    ) -> Result<()> {
-        for (id, usage, metadata) in records {
-            self.settle_usage(id, &usage, &metadata).await?;
+    pub(crate) fn can_resume_overflow_recovery(&self, session: &Session, run_id: Uuid) -> bool {
+        let branch = session.branch();
+        unstarted_length_recovery(&branch, run_id).is_some()
+            || OVERFLOW_MARKERS.iter().any(|marker| {
+                self.saved_overflow_summary(session, run_id, marker)
+                    .is_some()
+            })
+    }
+
+    pub(crate) fn settle_recovery_before_hooks<'a>(
+        &'a self,
+        session: &Session,
+        run_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + use<'a, 'agent> {
+        // Resolve the clients before awaiting so a non-Sync store can still
+        // be used by a Send SDK task.
+        let status = session.compaction_status.clone();
+        let settlement =
+            self.settle_recorded_recovery(session, durable_recovery_usage(session, run_id));
+        async move {
+            let _activity = status.begin();
+            settlement.await
         }
-        Ok(())
+    }
+
+    async fn prepare_handoff_compaction_recovery<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+        followups: &mut mpsc::Receiver<T>,
+    ) -> Result<bool> {
+        let branch = session.branch();
+        let Some(pending) = compaction_recovery_on_branch(session, &branch) else {
+            return Ok(false);
+        };
+        if pending.run_id != run_id {
+            return Err(Error::Session(
+                "pending compaction recovery must be resumed before starting another run".into(),
+            ));
+        }
+        if let Some(model) = &pending.model {
+            model.require_match(self.model_name, session.model_provider())?;
+        }
+        if let Some(request_id) = pending.cancelled_silent_request() {
+            // The abort already settled the run. Retry only the outstanding
+            // accounting and close the compaction checkpoint.
+            self.settle_and_skip_interrupted_silent_summary(session, run_id, request_id, observer)
+                .await?;
+            return Err(Error::Cancelled);
+        }
+        if self.registry.extensions.is_empty() || self.can_resume_overflow_recovery(session, run_id)
+        {
+            return Ok(false);
+        }
+
+        let epoch = overflow_recovery_epoch(&branch, run_id);
+        let interrupted_silent_summary = last_overflow_recovery_marker(epoch, run_id)
+            .is_some_and(|marker| {
+                matches!(&epoch[marker].event, Event::SourceEntry { format, entry }
+                    if format == "pi-rs:silent-overflow"
+                        && entry["requestId"].as_str().is_some_and(|id| Uuid::parse_str(id).is_ok()))
+                    && epoch[marker + 1..]
+                        .iter()
+                        .rev()
+                        .find(|record| {
+                            record.run_id == Some(run_id)
+                                && matches!(record.event,
+                                    Event::ModelRequested { .. } | Event::ModelFinished { .. })
+                        })
+                        .is_some_and(|record| {
+                            matches!(record.event, Event::ModelRequested { request_id: Some(_), .. })
+                        })
+            });
+        if interrupted_silent_summary {
+            // The reply is already saved. Account for the ambiguous request
+            // and record the skip before any extension sees the resumed run.
+            let states = session.extension_states();
+            self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups)
+                .await?;
+            return Ok(true);
+        }
+
+        self.settle_recovery_before_hooks(session, run_id).await?;
+        Err(Error::Session(
+            "pending compaction recovery requires reconciliation after extensions changed".into(),
+        ))
+    }
+
+    fn settle_recorded_recovery<'a>(
+        &'a self,
+        session: &Session,
+        records: Vec<(Uuid, UsageReport, ModelMetadata)>,
+    ) -> impl std::future::Future<Output = Result<()>> + use<'a, 'agent> {
+        let clients: Vec<_> = records
+            .iter()
+            .map(|(id, _, _)| {
+                virtual_model::route_for_request(session, *id)
+                    .map(|target| self.registry.virtual_models.resolve(&target))
+                    .transpose()
+            })
+            .collect();
+        async move {
+            for ((id, usage, metadata), client) in records.into_iter().zip(clients) {
+                let client = client?;
+                let active = Agent {
+                    model: client.as_deref().unwrap_or(self.model),
+                    limits: self.limits.clone(),
+                    ..*self
+                };
+                active.settle_usage(id, &usage, &metadata).await?;
+            }
+            Ok(())
+        }
     }
     fn compaction_tokens(&self, session: &Session) -> CompactionTokens {
         self.limits
             .compaction_tokens
             .unwrap_or_else(|| session.auto_compaction_control().token_settings())
+    }
+
+    fn overflow_recovery_retention(&self, session: &Session) -> Result<RetentionPlan> {
+        configured_retention(
+            session,
+            self.compaction_tokens(session).keep_recent_tokens,
+            1,
+        )
+    }
+
+    fn length_recovery_retention(
+        &self,
+        session: &Session,
+        run_id: Uuid,
+        next_request_index: usize,
+        remaining_output: u32,
+    ) -> Option<RetentionPlan> {
+        if remaining_output == 0
+            || !session.auto_compaction_control().enabled()
+            || next_request_index >= self.limits.model_requests
+            || overflow_recovery_attempted(session, run_id)
+        {
+            return None;
+        }
+        self.overflow_recovery_retention(session)
+            .ok()
+            .filter(|retention| has_summary_prefix(session, retention.boundary))
+    }
+
+    fn revalidate_settled_length_recovery(
+        &self,
+        session: &Session,
+        branch: &[&Record],
+        run_id: Uuid,
+    ) -> Result<()> {
+        let Some((request_id, _, UsageReport::Measured { usage }, reply)) =
+            unstarted_length_recovery(branch, run_id)
+        else {
+            return Ok(());
+        };
+        if !length_reply_settled(branch, run_id, request_id) {
+            // Replay must retry accounting when success was never recorded.
+            return Ok(());
+        }
+
+        // Replay excludes the saved reply from prior usage and consumes one
+        // request slot for it before deciding whether it can retry the turn.
+        let (prior_requests, prior_output) =
+            recovered_request_usage(branch, run_id, &[Some(request_id)]);
+        let budget =
+            u64::from(self.limits.output_tokens_per_run).saturating_sub(prior_output) as u32;
+        let (allowance, output_ceiling) =
+            self.recovered_reply_limits(branch, request_id, &reply, budget);
+        if allowance > 0
+            && usage.output_tokens <= u64::from(allowance)
+            && usage.output_tokens < u64::from(output_ceiling)
+            && let Some(retention) = self.length_recovery_retention(
+                session,
+                run_id,
+                prior_requests.saturating_add(1),
+                budget - usage.output_tokens as u32,
+            )
+        {
+            retention.prepare_summary(session)?;
+        }
+        Ok(())
+    }
+
+    fn recovered_reply_limits(
+        &self,
+        branch: &[&Record],
+        request_id: Uuid,
+        reply: &RecordedReply,
+        budget: u32,
+    ) -> (u32, u32) {
+        let mut limits = self.limits.clone();
+        let ceiling = virtual_model::recorded_route(branch, request_id).map_or(
+            limits.output_tokens_per_request,
+            |route| {
+                route.output_ceiling.unwrap_or_else(|| {
+                    self.registry
+                        .virtual_models
+                        .apply_limits(&route.target, &mut limits);
+                    limits.output_tokens_per_request
+                })
+            },
+        );
+        let allowance = reply
+            .max_output_tokens
+            .min(self.limits.output_tokens_per_request)
+            .min(budget);
+        (allowance, ceiling)
     }
 
     /// A fresh prompt appends a user message. Resume starts from the existing branch.
@@ -783,7 +1204,7 @@ impl Agent<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run_correlated_with_tool_calls<T: Into<AgentInput> + Send>(
+    pub(crate) async fn run_correlated_for_sdk<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -791,7 +1212,7 @@ impl Agent<'_> {
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         observer: &mut AgentObserver<'_>,
-        sink: &crate::sdk::ModelToolCallSink,
+        events: &crate::sdk::RunEventSinks,
     ) -> Result<String> {
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
         self.run_correlated_inner(
@@ -802,7 +1223,7 @@ impl Agent<'_> {
             cancel,
             &mut |_| {},
             &mut adapter,
-            Some(sink),
+            Some(events),
         )
         .await
     }
@@ -840,39 +1261,45 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
-        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        run_events: Option<&crate::sdk::RunEventSinks>,
     ) -> Result<String> {
         if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
             return Err(Error::Config("empty user input".into()));
         }
-        if session
-            .pending_extension_boundary_run()
-            .is_some_and(|pending| pending != run_id)
-        {
+        let pending_boundary = session.pending_extension_boundary_run();
+        if pending_boundary.is_some_and(|pending| pending != run_id) {
             return Err(Error::Session(
                 "pending extension boundary recovery must be resumed before starting another run"
                     .into(),
             ));
         }
-        if resumable_compaction_run(session)
-            .is_some_and(|(pending_run, _, _)| pending_run != run_id)
+        let pending_preflight = session.pending_before_agent_start_run();
+        let branch_recovery = resumable_compaction_run(session).map(|(id, _, _)| id);
+        let handoff_recovery = if run_events.is_some()
+            && ((branch_recovery.is_none()
+                && pending_boundary.is_none()
+                && pending_preflight.is_none())
+                || session.active_tree_trigger_run() == Some(run_id))
+        {
+            pending_handoff_compaction_run(session, Some(run_id))
+                .or_else(|| pending_handoff_compaction_run(session, None))
+        } else {
+            None
+        };
+        if branch_recovery.is_some_and(|pending| pending != run_id)
+            || handoff_recovery.is_some_and(|(pending, _)| pending != run_id || input.is_some())
         {
             return Err(Error::Session(
                 "pending compaction recovery must be resumed before starting another run".into(),
             ));
         }
-        if session
-            .pending_before_agent_start_run()
-            .is_some_and(|pending| pending != run_id)
-        {
+        if pending_preflight.is_some_and(|pending| pending != run_id) {
             return Err(Error::Session(
                 "pending run preflight must be resumed before starting another run".into(),
             ));
         }
-        if let Some(record) = session.recover_tree_trigger_handoff()? {
-            observer(Notification::Committed(record));
-            let states = session.extension_states();
-            observer(Notification::BranchState(&states));
+        if let Some((_, return_to)) = session.pending_tree_trigger_handoff() {
+            finish_tree_handoff(session, followups, return_to, observer, run_events)?;
         }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -880,7 +1307,8 @@ impl Agent<'_> {
         let selected_provider = session.model_provider().map(str::to_owned);
         let selected_cycle = session.cycled_model_at(session.head())?;
         let handoff = if input.is_none() {
-            match session.begin_tree_trigger_handoff(run_id) {
+            let target = handoff_recovery.map(|(_, target)| target);
+            match begin_tree_handoff(session, followups, run_id, target, observer, run_events) {
                 Ok(handoff) => handoff,
                 Err(error) => {
                     observer(Notification::RunStarted { run_id });
@@ -896,31 +1324,34 @@ impl Agent<'_> {
         } else {
             None
         };
-        if let Some((_, records)) = &handoff {
-            for record in records {
-                observer(Notification::Committed(record));
-            }
-            let states = session.extension_states();
-            observer(Notification::BranchState(&states));
-        }
         let recorded = session
             .records()
             .iter()
             .any(|record| record.run_id == Some(run_id));
         if recorded {
             let branch = session.branch();
+            let latest_run = branch.iter().rev().find_map(|record| match record.event {
+                Event::Run { state, .. } => Some((record.run_id?, state)),
+                _ => None,
+            });
             let invalid = input.is_some()
+                || session.delivered_on_handoff_descendant(run_id)
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
-                || (branch.iter().rev().find_map(|record| match record.event {
-                    Event::Run { .. } => record.run_id,
-                    _ => None,
-                }) != Some(run_id)
+                || (latest_run.map(|(id, _)| id) != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
-                if let Some((return_to, _)) = handoff {
-                    finish_tree_handoff(session, return_to, observer)?;
+                if let Some(return_to) = handoff {
+                    finish_tree_handoff(session, followups, return_to, observer, run_events)?;
                 }
                 return Err(Error::DuplicateRun(run_id));
+            }
+            if run_events.is_some()
+                && handoff.is_none()
+                && pending_boundary.is_none()
+                && pending_preflight.is_none()
+                && latest_run == Some((run_id, RunState::Failed))
+            {
+                self.revalidate_settled_length_recovery(session, &branch, run_id)?;
             }
         }
         let branch_model = handoff
@@ -936,8 +1367,8 @@ impl Agent<'_> {
         }) {
             Ok(model) => model,
             Err(error) => {
-                let error = if let Some((return_to, _)) = handoff {
-                    finish_tree_handoff(session, return_to, observer)
+                let error = if let Some(return_to) = handoff {
+                    finish_tree_handoff(session, followups, return_to, observer, run_events)
                         .err()
                         .unwrap_or(error)
                 } else {
@@ -954,6 +1385,7 @@ impl Agent<'_> {
             }
         };
         session.set_run_id(Some(run_id));
+        let activity = session.run_status.begin();
         observer(Notification::RunStarted { run_id });
         let branch_agent = Agent {
             model: model
@@ -969,6 +1401,12 @@ impl Agent<'_> {
                 .unwrap_or_else(|| self.limits.clone()),
         };
         let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
+        let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
+        let checked_out_handoff_recovery = run_events.is_some()
+            && handoff.is_none()
+            && branch_recovery == Some(run_id)
+            && is_cancelled_handoff_compaction_recovery(session, run_id);
+        let mut completion = RunCompletion::default();
         let mut result = branch_agent
             .run_turns(
                 session,
@@ -979,13 +1417,38 @@ impl Agent<'_> {
                 on_started,
                 observer,
                 tool_call_sink,
+                &mut completion,
+                run_events.is_some() && (handoff.is_some() || checked_out_handoff_recovery),
             )
             .await;
+        let handoff_recovery_pending =
+            handoff.is_some() && result.is_err() && resumable_compaction_run(session).is_some();
+        let cancelled_handoff_recovery = (handoff_recovery.is_some()
+            || checked_out_handoff_recovery)
+            && matches!(result, Err(Error::Cancelled));
+        drop(activity);
         session.set_run_id(None);
-        if let Some((return_to, _)) = handoff
-            && let Err(error) = finish_tree_handoff(session, return_to, observer)
-        {
-            result = Err(error);
+        let publication = completion.settlement_to_publish();
+        let mut handoff_head = session.head();
+        let mut handoff_triggers = VecDeque::new();
+        let mut handoff_restored = true;
+        if let Some(return_to) = handoff {
+            if completion
+                .settlement
+                .is_some_and(|settled| !settled.aborted)
+            {
+                handoff_triggers.extend(completion.settled_triggers);
+            }
+            match finish_tree_handoff(session, followups, return_to, observer, run_events) {
+                Ok(head) => handoff_head = head,
+                Err(error) => {
+                    result = Err(error);
+                    handoff_restored = false;
+                }
+            }
+        }
+        if let (Some(events), Some(settlement)) = (run_events, publication) {
+            events.publish_settlement(settlement);
         }
         let error = result.as_ref().err().map(ToString::to_string);
         observer(Notification::RunEnded {
@@ -993,25 +1456,36 @@ impl Agent<'_> {
             succeeded: result.is_ok(),
             error: error.as_deref(),
         });
-        while !cancel.is_cancelled()
+        // A run-wide abort leaves any callback-triggered work queued.
+        while handoff_restored
+            && !handoff_recovery_pending
+            && !cancelled_handoff_recovery
+            && !cancel.is_cancelled()
             && ensure_settled(session.operations()).is_ok()
-            && !(result.is_err() && resumable_compaction_run(session).is_some())
         {
-            let Some(trigger_id) = session.pending_custom_trigger() else {
+            // Recheck the journal before taking a trigger from either queue.
+            if (run_events.is_some() && pending_handoff_compaction_run(session, None).is_some())
+                || (result.is_err() && resumable_compaction_run(session).is_some())
+            {
+                break;
+            }
+            // In-process hook triggers use the last head of the temporary
+            // branch. Journaled retries resolve their own handoff target.
+            let scoped = handoff_triggers.pop_front();
+            let Some(trigger_id) = scoped.or_else(|| session.pending_custom_trigger()) else {
                 break;
             };
             let selected_provider = session.model_provider().map(str::to_owned);
             let selected_cycle = session.cycled_model_at(session.head())?;
-            let handoff = match session.begin_tree_trigger_handoff(trigger_id) {
-                Ok(Some((return_to, records))) => {
-                    for record in &records {
-                        observer(Notification::Committed(record));
-                    }
-                    let states = session.extension_states();
-                    observer(Notification::BranchState(&states));
-                    Some(return_to)
-                }
-                Ok(None) => None,
+            let handoff = match begin_tree_handoff(
+                session,
+                followups,
+                trigger_id,
+                scoped.map(|_| handoff_head),
+                observer,
+                run_events,
+            ) {
+                Ok(handoff) => handoff,
                 Err(error) => {
                     observer(Notification::RunStarted { run_id: trigger_id });
                     let message = error.to_string();
@@ -1020,10 +1494,11 @@ impl Agent<'_> {
                         succeeded: false,
                         error: Some(&message),
                     });
-                    break;
+                    return Err(error);
                 }
             };
             session.set_run_id(Some(trigger_id));
+            let activity = session.run_status.begin();
             observer(Notification::RunStarted { run_id: trigger_id });
             let branch_model =
                 handoff.and_then(|_| session.model_selection().map(|selection| selection.0));
@@ -1037,20 +1512,19 @@ impl Agent<'_> {
             }) {
                 Ok(model) => model,
                 Err(error) => {
+                    drop(activity);
                     session.set_run_id(None);
-                    let error = if let Some(return_to) = handoff {
-                        finish_tree_handoff(session, return_to, observer)
-                            .err()
-                            .unwrap_or(error)
-                    } else {
-                        error
-                    };
-                    let message = error.to_string();
+                    let restoration = handoff.map_or(Ok(()), |return_to| {
+                        finish_tree_handoff(session, followups, return_to, observer, run_events)
+                            .map(|_| ())
+                    });
+                    let message = restoration.as_ref().err().unwrap_or(&error).to_string();
                     observer(Notification::RunEnded {
                         run_id: trigger_id,
                         succeeded: false,
                         error: Some(&message),
                     });
+                    restoration?;
                     break;
                 }
             };
@@ -1068,7 +1542,9 @@ impl Agent<'_> {
                     .unwrap_or_else(|| self.limits.clone()),
             };
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
-            let mut trigger_result = branch_agent
+            let mut completion = RunCompletion::default();
+            let trigger_start = session.records().len();
+            let trigger_result = branch_agent
                 .run_turns(
                     session,
                     trigger_id,
@@ -1078,22 +1554,63 @@ impl Agent<'_> {
                     on_started,
                     observer,
                     tool_call_sink,
+                    &mut completion,
+                    handoff.is_some() && run_events.is_some(),
                 )
                 .await;
+            let trigger_recovery_pending = handoff.is_some()
+                && trigger_result.is_err()
+                && resumable_compaction_run(session).is_some();
+            drop(activity);
             session.set_run_id(None);
-            if let Some(return_to) = handoff
-                && let Err(error) = finish_tree_handoff(session, return_to, observer)
-            {
-                trigger_result = Err(error);
+            let publication = completion.settlement_to_publish();
+            let restoration = if let Some(return_to) = handoff {
+                if completion
+                    .settlement
+                    .is_some_and(|settled| !settled.aborted)
+                {
+                    handoff_triggers.extend(completion.settled_triggers);
+                }
+                finish_tree_handoff(session, followups, return_to, observer, run_events)
+                    .map(|head| handoff_head = head)
+            } else {
+                Ok(())
+            };
+            if let (Some(events), Some(settlement)) = (run_events, publication) {
+                events.publish_settlement(settlement);
             }
-            let trigger_error = trigger_result.as_ref().err().map(ToString::to_string);
+            let trigger_error = restoration
+                .as_ref()
+                .err()
+                .or(trigger_result.as_ref().err())
+                .map(ToString::to_string);
             observer(Notification::RunEnded {
                 run_id: trigger_id,
-                succeeded: trigger_result.is_ok(),
+                succeeded: trigger_error.is_none(),
                 error: trigger_error.as_deref(),
             });
+            restoration?;
+            if trigger_recovery_pending {
+                return trigger_result;
+            }
             if trigger_result.is_err() {
-                break;
+                // A settled provider failure consumes this trigger. Finish its
+                // handoff FIFO without retrying it or bypassing a fatal error.
+                let continue_handoff = scoped.is_some()
+                    && !handoff_triggers.is_empty()
+                    && completion.provider_reply_failed
+                    && matches!(&trigger_result, Err(Error::Model(_) | Error::RetryableModel(_)))
+                    && completion.settlement.is_some_and(|settled| !settled.aborted)
+                    && session.records()[trigger_start..].iter().any(|record| {
+                        record.run_id == Some(trigger_id)
+                            && matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == trigger_id)
+                    });
+                if !continue_handoff {
+                    if matches!(&trigger_result, Err(Error::Cancelled)) {
+                        result = trigger_result;
+                    }
+                    break;
+                }
             }
         }
         result
@@ -1110,12 +1627,20 @@ impl Agent<'_> {
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        completion: &mut RunCompletion,
+        recover_handoff_compaction: bool,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
             dispatch_agent_before_settle, has_activity_queue, recover_agent_before_settle,
         };
 
+        let recovered_handoff_compaction =
+            recover_handoff_compaction
+                && Box::pin(self.prepare_handoff_compaction_recovery(
+                    session, run_id, cancel, observer, followups,
+                ))
+                .await?;
         let recovered = if session.pending_extension_boundary_run() == Some(run_id) {
             recover_agent_before_settle(session, run_id, observer)?
         } else {
@@ -1123,8 +1648,19 @@ impl Agent<'_> {
         };
         let lifecycle = crate::lifecycle::enabled(self.registry);
         if let Some(RecoveredBoundary::Stop(result)) = recovered {
-            self.finish_run(session, run_id, &result, lifecycle, true, observer)
-                .await?;
+            completion.settlement = self
+                .finish_run(
+                    session,
+                    run_id,
+                    &result,
+                    lifecycle,
+                    true,
+                    None,
+                    observer,
+                    &mut completion.settled_triggers,
+                )
+                .await?
+                .filter(|_| session.ensure_settled().is_ok());
             return result;
         }
         let boundary = self
@@ -1152,6 +1688,26 @@ impl Agent<'_> {
             .clone()
             .or(pending_initial)
             .map(|content| (run_id, content));
+        // Use the boundary after the last answer, not the incoming ID.
+        // An interrupted replay adds a Running marker to an already finished
+        // turn. Conversely, resume() can finish a saved turn with a fresh ID.
+        let can_replay = effective_input.is_none()
+            && recovered.is_none()
+            && !recovered_handoff_compaction
+            && branch
+                .iter()
+                .rev()
+                .find_map(|record| match record.event {
+                    Event::Run {
+                        state: RunState::Completed | RunState::Failed | RunState::Cancelled,
+                        ..
+                    } => Some(true),
+                    // Imported history may have no native run to finish.
+                    Event::Assistant { .. } => Some(record.run_id.is_none()),
+                    _ => None,
+                })
+                .unwrap_or(false);
+        let run_start = session.records().len();
         commit(
             session,
             Event::Run {
@@ -1209,7 +1765,7 @@ impl Agent<'_> {
             let start = if let Some(error) = recovered_failure.take() {
                 let records = durable_recovery_usage(session, run_id);
                 session
-                    .wait_with_live_model(observer, self.settle_recorded_recovery(records))
+                    .wait_with_live_model(observer, self.settle_recorded_recovery(session, records))
                     .await
                     .and(Err(error))
             } else if prior_result.is_ok() && lifecycle {
@@ -1241,6 +1797,8 @@ impl Agent<'_> {
 
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
+            let mut replayed_reply = false;
+            let mut reply_failed = false;
             let mut result = match start {
                 Ok(()) => {
                     if !in_process_continuation {
@@ -1257,10 +1815,8 @@ impl Agent<'_> {
                         observer(event);
                     };
                     let ui_events = crate::ui_prompt::RunEvents::default();
-                    // The turn driver retains the provider and tool futures. Store it
-                    // on the heap to keep browser resume within the WASM stack.
                     let result = ui_events
-                        .scope(Box::pin(self.drive(
+                        .scope(self.drive(
                             session,
                             run_id,
                             DriveStart {
@@ -1276,10 +1832,23 @@ impl Agent<'_> {
                             cancel,
                             &mut retry_observer,
                             tool_call_sink,
-                        )))
+                            &mut reply_failed,
+                        ))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
-                    result
+                    result.map(|reply| match reply {
+                        // Start hooks may append entries for a future turn.
+                        // Only the driver knows whether it reused an answer.
+                        DriveReply::Saved(answer) => {
+                            replayed_reply = can_replay
+                                && !in_process_continuation
+                                && !session.records()[run_start..].iter().any(|record| {
+                                    matches!(record.event, Event::TurnEndBoundaryApplied { .. })
+                                });
+                            answer
+                        }
+                        DriveReply::Advanced(answer) => answer,
+                    })
                 }
                 Err(error) => Err(error),
             };
@@ -1376,18 +1945,30 @@ impl Agent<'_> {
                     &result,
                     lifecycle && !preflight_failed,
                     ended,
+                    Some(cancel),
                     observer,
+                    &mut completion.settled_triggers,
                 )
                 .await;
-            // A poisoned journal can also reject the final run marker. Keep
-            // the original preparation error that caused the failure.
-            if !preflight_failed {
-                finish?;
-            }
+            let finished = if preflight_failed {
+                // Preserve the preparation error if the final write fails. A
+                // recorded run can still settle after an abort before dispatch.
+                finish.unwrap_or_default().filter(|settlement| {
+                    settlement.aborted && matches!(&result, Err(Error::Cancelled))
+                })
+            } else {
+                finish?
+            };
+            completion.settlement = finished.filter(|_| settled);
+            // A saved reply stays silent on the SDK stream. Its terminal
+            // boundary still allows the settled hook's new work to drain.
+            completion.suppress_replay_publication = replayed_reply && result.is_ok();
+            completion.provider_reply_failed = reply_failed;
             return result;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_run(
         &self,
         session: &mut Session,
@@ -1395,9 +1976,16 @@ impl Agent<'_> {
         result: &Result<String>,
         lifecycle: bool,
         ended: bool,
+        run_cancellation: Option<&CancellationToken>,
         observer: &mut Observer<'_>,
-    ) -> Result<()> {
+        settled_triggers: &mut Vec<Uuid>,
+    ) -> Result<Option<crate::RunSettlement>> {
         let state = run_state(result);
+        let terminal = matches!(
+            state,
+            RunState::Completed | RunState::Cancelled | RunState::Failed
+        );
+        let cancelled = state == RunState::Cancelled;
         commit(
             session,
             Event::Run {
@@ -1406,29 +1994,41 @@ impl Agent<'_> {
             },
             observer,
         )?;
-        if lifecycle {
-            if !ended {
-                self.notify_agent_end(session, run_id, state, observer)
-                    .await?;
-            }
-            if !matches!(
-                state,
-                RunState::WaitingForOperation | RunState::WaitingForReconciliation
-            ) {
-                let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
-                crate::lifecycle::notify_idle_with_host(
-                    self.registry,
-                    session,
-                    crate::LifecycleEvent::AgentSettled {
-                        aborted: state == RunState::Cancelled,
-                    },
-                    self.limits.model_timeout,
-                    observer,
-                )
+        if lifecycle && !ended {
+            self.notify_agent_end(session, run_id, state, observer)
                 .await?;
-            }
         }
-        Ok(())
+        // Read the run token before entering the idle hook. Backoff uses its own
+        // token, while a recovered boundary carries the saved abort in its result.
+        let aborted = run_cancellation.map_or(cancelled, CancellationToken::is_cancelled);
+        if terminal {
+            session.run_status.settle();
+            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
+        }
+        if lifecycle && terminal {
+            let before_hooks = session.records().len();
+            crate::lifecycle::notify_idle_with_host(
+                self.registry,
+                session,
+                crate::LifecycleEvent::AgentSettled { aborted: cancelled },
+                self.limits.model_timeout,
+                observer,
+            )
+            .await?;
+            settled_triggers.extend(session.records()[before_hooks..].iter().filter_map(
+                |record| match &record.event {
+                    Event::CustomMessageQueued { input }
+                        if input.delivery == crate::CustomMessageDelivery::TriggerTurn =>
+                    {
+                        Some(input.id)
+                    }
+                    _ => None,
+                },
+            ));
+        }
+        // An undelivered trigger can resume under the same ID on startup.
+        let pending_trigger = cancelled && session.is_pending_custom_trigger(run_id);
+        Ok((terminal && !pending_trigger).then_some(crate::RunSettlement { run_id, aborted }))
     }
 
     fn agent_end_event(
@@ -1573,6 +2173,7 @@ impl Agent<'_> {
                     callback_turn_phase("turn_end", *turn_index),
                 ),
                 _ => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -1644,15 +2245,7 @@ impl Agent<'_> {
                         _ = &mut notify => break,
                     }
                 };
-                match queue_custom_message(session, message, observer) {
-                    Ok(()) => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error.to_string()));
-                        return Err(error);
-                    }
-                }
+                message.acknowledge(session, observer, false, reply)?;
             }
         }
         drop(agent_start_incoming);
@@ -1872,8 +2465,34 @@ impl Agent<'_> {
         Ok(requested)
     }
 
+    // Construct the large turn future outside the caller's polling frame.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn drive<T: Into<AgentInput> + Send>(
+    fn drive<'run, T: Into<AgentInput> + Send + 'run>(
+        &'run self,
+        session: &'run mut Session,
+        run_id: Uuid,
+        start: DriveStart,
+        followups: &'run mut mpsc::Receiver<T>,
+        cancel: &'run CancellationToken,
+        observer: &'run mut Observer<'run>,
+        tool_call_sink: Option<&'run crate::sdk::ModelToolCallSink>,
+        provider_reply_failed: &'run mut bool,
+    ) -> impl std::future::Future<Output = Result<DriveReply>> + use<'run, 'agent, T> {
+        Box::pin(self.drive_inner(
+            session,
+            run_id,
+            start,
+            followups,
+            cancel,
+            observer,
+            tool_call_sink,
+            provider_reply_failed,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_inner<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -1882,7 +2501,8 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
-    ) -> Result<String> {
+        provider_reply_failed: &mut bool,
+    ) -> Result<DriveReply> {
         let DriveStart {
             input,
             force_request,
@@ -2071,8 +2691,12 @@ impl Agent<'_> {
             }
         }
         let mut pending = pending_reply(session, run_id);
+        let scheduled_retry =
+            pending_scheduled_retry(session).filter(|retry| retry.run_id == run_id);
         queue_inputs(session, followups, observer)?;
-        if pending.is_none() && !recovering_compaction {
+        // A restored response retry polls steering at the request boundary,
+        // where the uninterrupted retry polls it too.
+        if pending.is_none() && !recovering_compaction && scheduled_retry.is_none() {
             let accepted = self
                 .deliver_inputs(session, false, cancel, observer)
                 .await?;
@@ -2117,8 +2741,12 @@ impl Agent<'_> {
                 _ => None,
             })
             .flatten()
-            .filter(|_| !trigger_unanswered && !force_request)
+            .filter(|_| !trigger_unanswered && !force_request && scheduled_retry.is_none())
         {
+            // A saved answer can still require a summary or reconciliation of
+            // an interrupted one. Observe writes here, excluding start hooks
+            // that only enqueue a message for a future turn.
+            let before_compaction = session.records().len();
             if recovering_compaction {
                 self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
             }
@@ -2126,17 +2754,24 @@ impl Agent<'_> {
                 if !recovering_compaction {
                     self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
                 }
-                return Ok(answer);
+                return Ok(if session.records().len() == before_compaction {
+                    DriveReply::Saved(answer)
+                } else {
+                    DriveReply::Advanced(answer)
+                });
             }
-        } else if !recovering_compaction && !session.branch().iter().any(|record| {
-            matches!(
-                record.event,
-                Event::User { .. }
-                    | Event::UserWithImages { .. }
-                    | Event::CustomMessage { .. }
-                    | Event::CustomMessageDelivered { .. }
-            ) && current_entries.contains(&record.id)
-        }) {
+        } else if !recovering_compaction
+            && scheduled_retry.is_none()
+            && !session.branch().iter().any(|record| {
+                matches!(
+                    record.event,
+                    Event::User { .. }
+                        | Event::UserWithImages { .. }
+                        | Event::CustomMessage { .. }
+                        | Event::CustomMessageDelivered { .. }
+                ) && current_entries.contains(&record.id)
+            })
+        {
             self.deliver_inputs(session, true, cancel, observer).await?;
         }
 
@@ -2147,88 +2782,97 @@ impl Agent<'_> {
         // restart. Pending replies and saved summaries are charged below when
         // replayed, so exclude them here to avoid charging them twice.
         let pending_id = pending.as_ref().map(|(id, ..)| *id);
-        let mut recovered_activity = overflow_recovery_state(session, run_id)
-            .filter(|state| state.summary_started && !state.compacted)
+        let saved_summary = self.saved_overflow_summary(session, run_id, "pi-rs:overflow-recovery");
+        let mut replay_cancellation = saved_summary
+            .as_ref()
+            .map(|_| session.compaction_status.cancellable(cancel));
+        let mut recovered_activity = replay_cancellation
+            .as_ref()
             .map(|_| session.compaction_status.begin());
         let mut settled = HashSet::new();
+        if let Some((id, metadata, usage, _)) = &pending
+            && metadata.finish_reason.as_deref() == Some("length")
+        {
+            if !length_reply_settled(&session.branch(), run_id, *id) {
+                session
+                    .wait_with_live_model(
+                        observer,
+                        self.recovered_settlement(session, *id, usage, metadata),
+                    )
+                    .await?;
+                mark_length_reply_settled(session, *id, observer)?;
+            }
+            settled.insert(*id);
+        }
         if !settled_previous_pass {
             for (id, usage, metadata) in durable_recovery_usage(session, run_id) {
                 session
-                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .wait_with_live_model(
+                        observer,
+                        self.recovered_settlement(session, id, &usage, &metadata),
+                    )
                     .await?;
                 settled.insert(id);
             }
         }
-        if let Some((id, metadata, usage, _)) = &pending
-            && metadata.finish_reason.as_deref() == Some("length")
-            && settled.insert(*id)
+        if let Some(saved) = &saved_summary
+            && settled.insert(saved.request_id)
         {
             session
-                .wait_with_live_model(observer, self.settle_usage(*id, usage, metadata))
+                .wait_with_live_model(
+                    observer,
+                    self.recovered_settlement(
+                        session,
+                        saved.request_id,
+                        &saved.usage,
+                        &saved.metadata,
+                    ),
+                )
                 .await?;
         }
-        let saved_summary =
-            completed_overflow_summary(session, run_id, "pi-rs:overflow-recovery", self.model_name);
-        if let Some((_, _, _, _, id, usage, metadata)) = &saved_summary
-            && settled.insert(*id)
-        {
-            session
-                .wait_with_live_model(observer, self.settle_usage(*id, usage, metadata))
-                .await?;
-        }
-        let saved_summary_id = saved_summary.as_ref().map(|(_, _, _, _, id, _, _)| *id);
+        let saved_summary_id = saved_summary.as_ref().map(|saved| saved.request_id);
         let excluded = [pending_id, saved_summary_id];
         let branch = session.branch();
-        let completions: HashMap<_, _> = branch
-            .iter()
-            .filter_map(|record| match &record.event {
-                Event::ModelFinished {
-                    request_id, usage, ..
-                } if record.run_id == Some(run_id) => Some((*request_id, usage)),
-                _ => None,
-            })
-            .collect();
-        let mut requests_used = 0usize;
-        let mut output_used = 0u64;
-        for record in branch.iter().filter(|record| record.run_id == Some(run_id)) {
-            if let Event::ModelRequested {
-                request_id,
-                max_output_tokens,
-                ..
-            } = &record.event
-            {
-                if request_id.is_some_and(|id| excluded.contains(&Some(id))) {
-                    continue;
-                }
-                requests_used = requests_used.saturating_add(1);
-                let usage = request_id.and_then(|id| completions.get(&id).copied());
-                let spent = match usage {
-                    Some(UsageReport::Measured { usage }) => usage.output_tokens,
-                    Some(UsageReport::Estimated { output_tokens }) => *output_tokens,
-                    Some(UsageReport::Unconfirmed) | None => u64::from(*max_output_tokens),
-                };
-                output_used = output_used.saturating_add(spent);
-            }
-        }
+        let (requests_used, output_used) = recovered_request_usage(&branch, run_id, &excluded);
         let mut budget = self
             .limits
             .output_tokens_per_run
             .saturating_sub(output_used.min(u64::from(u32::MAX)) as u32);
         // An interrupted pre-start attempt also spends this run's bounded
         // pre-request compaction attempt. It may already have called a provider.
-        let mut compacted = crate::before_agent_start::compaction_start(&branch, run_id).is_some()
+        let (threshold_aborted, mut threshold_route) = recovered_threshold_abort(&branch, run_id);
+        let mut compacted = threshold_aborted
+            || crate::before_agent_start::compaction_start(&branch, run_id).is_some()
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
         let retry_control = session.retry_control();
         let reported_attempt = retry_control.track_response_attempt();
-        let mut retry_attempt = 0;
-        let mut recovery_marker_created_in_run = false;
+        let mut retry_attempt = scheduled_retry.as_ref().map_or(0, |retry| retry.attempt);
+        let mut failed_route = scheduled_retry
+            .and_then(|retry| virtual_model::retry_target(session, retry.request_id));
+        if retry_attempt > 0 {
+            reported_attempt.set(retry_attempt);
+            observer(Notification::Retry(crate::RetryEvent::Start {
+                attempt: retry_attempt,
+                max_attempts: retry_control.settings().max_retries.max(retry_attempt),
+                delay_ms: 0,
+                error_message: "Retrying a recorded provider failure".into(),
+            }));
+        }
+        let mut route_after_compaction = None;
+        let mut pending_length_recovery = None;
         let lifecycle = crate::lifecycle::enabled(self.registry);
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
         let mut selected = None;
-        while next_request_index < self.limits.model_requests {
+        // A saved length reply without tool calls can finish the turn without
+        // another model request. Keep charging its output against this run.
+        while next_request_index < self.limits.model_requests
+            || pending.as_ref().is_some_and(|(_, metadata, _, reply)| {
+                metadata.finish_reason.as_deref() == Some("length") && reply.invocations.is_empty()
+            })
+        {
             let request_index = next_request_index;
-            next_request_index += 1;
+            next_request_index = next_request_index.saturating_add(1);
             let update = session.wait_with_live_model(observer, async { tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -2237,6 +2881,8 @@ impl Agent<'_> {
             if let Some(update) = update {
                 runtime_registry = update.registry;
                 runtime_registry.isolate_tool_runtime();
+                // Tool refreshes retain the selected session's model authorization and routers.
+                runtime_registry.virtual_models = self.registry.virtual_models.clone();
                 if let Some(prompt) = update.system_prompt {
                     runtime_prompt = prompt;
                 }
@@ -2248,6 +2894,10 @@ impl Agent<'_> {
             if let Some(control) = session.live_model.clone() {
                 control.commit_pending(session, observer);
             }
+            let length_recovery = pending_length_recovery.take();
+            let recovery = length_recovery
+                .map(OverflowRecoveryState::unstarted)
+                .or_else(|| overflow_recovery_state(session, run_id));
             // Use one adapter and its limits for the entire request and tool
             // dispatch. A selection received during streaming is used only
             // once this turn reaches a new request boundary.
@@ -2259,8 +2909,7 @@ impl Agent<'_> {
                     .as_ref()
                     .is_none_or(|current| !Arc::ptr_eq(current, &next.selection))
                 && pending.is_none()
-                && overflow_recovery_state(session, run_id)
-                    .is_none_or(|recovery| recovery.compacted)
+                && recovery.as_ref().is_none_or(|recovery| recovery.compacted)
             {
                 if !next.journaled {
                     session.apply_live_model_selection(&next.selection, observer)?;
@@ -2287,9 +2936,15 @@ impl Agent<'_> {
             // A recorded provider overflow survives process interruption. The
             // marker is committed before compaction so recovery is attempted at
             // most once, including after reopening the journal.
-            if let Some(recovery) = overflow_recovery_state(session, run_id)
+            if let Some(recovery) = recovery
                 && !recovery.compacted
             {
+                if request_index >= self.limits.model_requests {
+                    return Err(Error::Budget);
+                }
+                if recovery.aborted {
+                    return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
+                }
                 if !session.auto_compaction_control().enabled() {
                     return Err(Error::Model(
                         "context overflow and automatic compaction is disabled".into(),
@@ -2297,7 +2952,6 @@ impl Agent<'_> {
                 }
                 if recovery.started
                     && !recovery.summary_started
-                    && !recovery_marker_created_in_run
                     && !active.registry.extensions.is_empty()
                 {
                     // The prior process may have entered a pre-summary hook
@@ -2308,31 +2962,38 @@ impl Agent<'_> {
                     ));
                 }
                 if recovery.summary_started {
-                    // With no extensions there are no external compaction hooks
-                    // to replay. A validated completed summary can be committed
-                    // without a second billable provider request.
-                    if active.registry.extensions.is_empty()
-                        && let Some((summary, spent, billing, retention, _, _, _)) =
-                            completed_overflow_summary(
-                                session,
-                                run_id,
-                                "pi-rs:overflow-recovery",
-                                active.model_name,
-                            )
+                    // A validated completion can be committed without another
+                    // provider request or repeating a compaction hook.
+                    if let Some(saved) =
+                        active.saved_overflow_summary(session, run_id, "pi-rs:overflow-recovery")
                     {
                         // The durable completion was settled before limits and
                         // auto-compaction gates were evaluated.
+                        let spent = saved.spent;
                         if spent > budget {
                             return Err(Error::Budget);
                         }
-                        active
+                        let cancellation = replay_cancellation
+                            .take()
+                            .unwrap_or_else(|| session.compaction_status.cancellable(cancel));
+                        if !active
                             .commit_recovered_overflow(
-                                session, summary, retention, &states, billing, cancel, observer,
-                                followups, true,
+                                session,
+                                saved,
+                                &states,
+                                cancel,
+                                observer,
+                                followups,
+                                CompactionAbort::Explicit(recovery.request_id),
+                                cancellation,
                             )
-                            .await?;
+                            .await?
+                        {
+                            return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
+                        }
                         drop(recovered_activity.take());
                         budget -= spent;
+                        states = session.extension_states();
                         compacted = true;
                         pending = None;
                         continue;
@@ -2343,21 +3004,23 @@ impl Agent<'_> {
                         "interrupted overflow summary requires reconciliation".into(),
                     ));
                 }
+                let prefix = active
+                    .overflow_recovery_retention(session)?
+                    .prepare_summary(session)?;
                 if !recovery.started {
+                    let mut entry = serde_json::json!({"requestId": recovery.request_id});
+                    if length_recovery.is_some() {
+                        entry["kind"] = serde_json::json!("length");
+                    }
                     commit(
                         session,
                         Event::SourceEntry {
                             format: "pi-rs:overflow-recovery".into(),
-                            entry: serde_json::json!({"requestId": recovery.request_id}),
+                            entry,
                         },
                         observer,
                     )?;
                 }
-                let retention = configured_retention(
-                    session,
-                    active.compaction_tokens(session).keep_recent_tokens,
-                    1,
-                )?;
                 let summary_limit = if next_request_index < active.limits.model_requests {
                     active
                         .limits
@@ -2367,13 +3030,13 @@ impl Agent<'_> {
                 } else {
                     0
                 };
-                let Some((spent, provided, retries)) = active
+                let summary = active
                     .summarize_prefix(
                         session,
                         &states,
                         SummaryScope {
                             prestart: None,
-                            retention,
+                            prefix,
                             instructions: None,
                             output_limit: summary_limit,
                             retry_budget: (
@@ -2388,14 +3051,21 @@ impl Agent<'_> {
                             cancellation: cancel,
                             reason: crate::CompactionTrigger::Overflow,
                             will_retry: true,
+                            abort_checkpoint: Some(CompactionAbort::Explicit(recovery.request_id)),
                             skip_without_model: false,
                         },
                         observer,
                         Some(followups),
                     )
-                    .await?
-                else {
-                    return Err(Error::Budget);
+                    .await?;
+                let (spent, provided, retries) = match summary {
+                    SummaryOutcome::Completed(spent, provided, retries) => {
+                        (spent, provided, retries)
+                    }
+                    SummaryOutcome::Aborted => {
+                        return Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()));
+                    }
+                    SummaryOutcome::Skipped => return Err(Error::Budget),
                 };
                 budget -= spent;
                 next_request_index += retries;
@@ -2415,8 +3085,12 @@ impl Agent<'_> {
                 timestamp: crate::lifecycle::now(),
                 recovered,
             };
-            let (reply, advertised, allowance) = if let Some((request, metadata, usage, recorded)) =
-                pending.take()
+            let (reply, advertised, allowance, output_ceiling) = if let Some((
+                request,
+                metadata,
+                usage,
+                recorded,
+            )) = pending.take()
             {
                 if lifecycle {
                     active
@@ -2434,14 +3108,12 @@ impl Agent<'_> {
                     session
                         .wait_with_live_model(
                             observer,
-                            active.settle_usage(request, &usage, &metadata),
+                            active.recovered_settlement(session, request, &usage, &metadata),
                         )
                         .await?;
                 }
-                let allowance = recorded
-                    .max_output_tokens
-                    .min(active.limits.output_tokens_per_request)
-                    .min(budget);
+                let (allowance, output_ceiling) =
+                    active.recovered_reply_limits(&session.branch(), request, &recorded, budget);
                 let measured = match usage {
                     UsageReport::Measured { usage } => Some(usage),
                     UsageReport::Estimated { output_tokens }
@@ -2461,6 +3133,7 @@ impl Agent<'_> {
                     },
                     recorded.advertised_tools.into_iter().collect(),
                     allowance,
+                    output_ceiling,
                 )
             } else {
                 active
@@ -2490,6 +3163,51 @@ impl Agent<'_> {
                         observer,
                     )
                     .await?;
+                let selected_agent = &active;
+                let previous_route: Option<RoutePlan> = route_after_compaction.take();
+                let route = if let Some(model) = selected_agent.virtual_model() {
+                    if let Some(plan) = previous_route.filter(|plan| plan.matches(model)) {
+                        Some(plan)
+                    } else if let Some(dispatch) = threshold_route.take().filter(|route| {
+                        route.selected.provider == model.info.provider
+                            && route.selected.model == model.info.id
+                    }) {
+                        let models = &active.registry.virtual_models;
+                        let client = models.resolve(&dispatch.target)?;
+                        let mut limits = active.limits.clone();
+                        models.apply_limits(&dispatch.target, &mut limits);
+                        Some(RoutePlan {
+                            model: client,
+                            dispatch,
+                            state: None,
+                            limits,
+                        })
+                    } else {
+                        let overflow = overflow_recovery_state(session, run_id)
+                            .filter(|state| state.compacted);
+                        let reason = if retry_attempt > 0 || overflow.is_some() {
+                            crate::ModelRouteReason::Retry
+                        } else {
+                            virtual_model::turn_reason(session)
+                        };
+                        let failed = failed_route.take().or_else(|| {
+                            overflow.and_then(|state| {
+                                virtual_model::retry_target(session, state.request_id)
+                            })
+                        });
+                        selected_agent
+                            .route_request(session, &request, reason, failed, cancel, observer)
+                            .await?
+                    }
+                } else {
+                    failed_route = None;
+                    threshold_route = None;
+                    None
+                };
+                if let Some(plan) = &route {
+                    plan.apply(&mut request);
+                }
+                let active = selected_agent.routed(route.as_ref());
                 // A context extension can lower the budget but cannot increase the host's limit.
                 request.max_output_tokens = request.max_output_tokens.min(max_output_tokens);
                 if request.max_output_tokens == 0 {
@@ -2557,6 +3275,9 @@ impl Agent<'_> {
                             && retry_attempt < retry_control.settings().max_retries
                             && request_index + 1 < active.limits.model_requests =>
                     {
+                        failed_route = route
+                            .as_ref()
+                            .map(|plan| plan.failed(&message, ModelFailure::Retryable));
                         if lifecycle && retry_attempt == 0 {
                             active
                                 .observe_active_lifecycle_with_inputs(
@@ -2634,6 +3355,9 @@ impl Agent<'_> {
                             && retry_attempt < retry_control.settings().max_retries
                             && request_index + 1 < active.limits.model_requests =>
                     {
+                        failed_route = route
+                            .as_ref()
+                            .map(|plan| plan.failed(&message, ModelFailure::Retryable));
                         if lifecycle && retry_attempt == 0 {
                             active
                                 .observe_active_lifecycle_with_inputs(
@@ -2720,8 +3444,12 @@ impl Agent<'_> {
                     .iter()
                     .any(|extension| extension.handles_before_summary_compaction());
                 let summary_budget = max_output_tokens.min(512).min(budget / 2);
-                let model_summary_available = summary_budget
-                    >= active.model.minimum_output_tokens()
+                let summary_minimum = if route.is_some() {
+                    selected_agent.model.minimum_output_tokens()
+                } else {
+                    active.model.minimum_output_tokens()
+                };
+                let model_summary_available = summary_budget >= summary_minimum
                     && request_index + 1 < active.limits.model_requests;
                 if exceeds
                     || (control.enabled()
@@ -2745,64 +3473,103 @@ impl Agent<'_> {
                     } else {
                         0
                     };
-                    // Keep the existing durable callback boundary when a model
-                    // summary is available or compaction is mandatory. For an
-                    // optional extension-only attempt, defer abandonment until
-                    // the extension actually supplies a summary.
-                    if model_summary_available || exceeds {
-                        abandon_turn_request_for_summary(session, observer)?;
-                    }
+                    let prefix = retention.prepare_summary(session)?;
+                    let before_summary = session.records().len();
+                    let turn_callback =
+                        open_request_callback(session, run_id, RequestPurpose::Turn);
                     let previous_attempt = reported_attempt.pause();
-                    let summary = Agent {
-                        model: summary_model,
-                        limits: active.limits.clone(),
-                        ..active
-                    }
-                    .summarize_prefix(
-                        session,
-                        &states,
-                        SummaryScope {
-                            prestart: None,
-                            retention,
-                            instructions: None,
-                            output_limit: summary_limit,
-                            retry_budget: (
-                                active
-                                    .limits
-                                    .model_requests
-                                    .saturating_sub(next_request_index.saturating_add(1)),
-                                budget
-                                    .saturating_sub(summary_limit)
-                                    .saturating_sub(active.model.minimum_output_tokens().max(1)),
-                            ),
-                            cancellation: cancel,
-                            reason: crate::CompactionTrigger::Threshold,
-                            will_retry: false,
-                            skip_without_model: !exceeds && !model_summary_available,
-                        },
-                        observer,
-                        Some(followups),
-                    )
-                    .await?;
-                    if let Some((spent, provided, retries)) = summary {
-                        budget -= spent;
-                        next_request_index += retries;
-                        states = session.extension_states();
-                        compacted = true;
-                        if provided {
-                            // A supplied summary did not use a model request.
-                            next_request_index -= 1;
+                    let summary_agent = if route.is_some() {
+                        selected_agent.routed(None)
+                    } else {
+                        Agent {
+                            model: summary_model,
+                            limits: active.limits.clone(),
+                            ..active
                         }
-                        continue;
+                    };
+                    let summary = summary_agent
+                        .summarize_prefix(
+                            session,
+                            &states,
+                            SummaryScope {
+                                prestart: None,
+                                prefix,
+                                instructions: None,
+                                output_limit: summary_limit,
+                                retry_budget: (
+                                    active
+                                        .limits
+                                        .model_requests
+                                        .saturating_sub(next_request_index.saturating_add(1)),
+                                    budget.saturating_sub(summary_limit).saturating_sub(
+                                        active.model.minimum_output_tokens().max(1),
+                                    ),
+                                ),
+                                cancellation: cancel,
+                                reason: crate::CompactionTrigger::Threshold,
+                                will_retry: false,
+                                abort_checkpoint: (!exceeds).then(|| {
+                                    CompactionAbort::OptionalThreshold(
+                                        route.as_ref().map(|plan| &plan.dispatch),
+                                    )
+                                }),
+                                skip_without_model: !exceeds && !model_summary_available,
+                            },
+                            observer,
+                            Some(followups),
+                        )
+                        .await?;
+                    // Preserve the pending response retry after skipping or
+                    // aborting optional compaction, including when the
+                    // response request needs another preparation pass.
+                    if !exceeds
+                        && matches!(summary, SummaryOutcome::Aborted | SummaryOutcome::Skipped)
+                    {
+                        reported_attempt.set(previous_attempt);
                     }
-                    if exceeds {
-                        return Err(Error::Model(
-                            "context does not fit after compaction produced no summary".into(),
-                        ));
+                    match summary {
+                        SummaryOutcome::Completed(spent, provided, retries) => {
+                            budget -= spent;
+                            next_request_index += retries;
+                            states = session.extension_states();
+                            compacted = true;
+                            if provided {
+                                // A supplied summary did not use a model request.
+                                next_request_index -= 1;
+                            }
+                            route_after_compaction = route.clone();
+                            continue;
+                        }
+                        SummaryOutcome::Aborted if !exceeds => {
+                            compacted = true;
+                            let (requests, spent) = request_usage(
+                                session.records()[before_summary..]
+                                    .iter()
+                                    .filter(|record| record.run_id == Some(run_id)),
+                                &[],
+                                &HashSet::new(),
+                            );
+                            // Keep the prepared turn when cancellation happened
+                            // before the summary changed its callback boundary.
+                            if requests != 0
+                                || open_request_callback(session, run_id, RequestPurpose::Turn)
+                                    != turn_callback
+                            {
+                                next_request_index = request_index.saturating_add(requests);
+                                budget =
+                                    budget.saturating_sub(spent.min(u64::from(u32::MAX)) as u32);
+                                states = session.extension_states();
+                                route_after_compaction = route.clone();
+                                continue;
+                            }
+                        }
+                        SummaryOutcome::Aborted | SummaryOutcome::Skipped if exceeds => {
+                            return Err(Error::Model(
+                                "context does not fit after compaction produced no summary".into(),
+                            ));
+                        }
+                        SummaryOutcome::Aborted | SummaryOutcome::Skipped => {}
                     }
-                    // An optional compaction that produced no summary did not
-                    // replace the pending response retry.
-                    reported_attempt.set(previous_attempt);
                 }
                 let advertised: HashSet<_> = attempt
                     .request
@@ -2810,9 +3577,13 @@ impl Agent<'_> {
                     .iter()
                     .map(|spec| spec.name.clone())
                     .collect();
-                attempt.thinking_level = selected
-                    .as_ref()
-                    .map(|selection| selection.thinking.as_deref().unwrap_or("off").to_owned());
+                if let Some(plan) = &route {
+                    attempt.set_route(plan);
+                } else {
+                    attempt.thinking_level = selected
+                        .as_ref()
+                        .map(|selection| selection.thinking.as_deref().unwrap_or("off").to_owned());
+                }
                 let allowance = attempt.request.max_output_tokens;
                 if lifecycle && retry_attempt == 0 {
                     active
@@ -2828,7 +3599,7 @@ impl Agent<'_> {
                 }
                 let ReplyAttempt {
                     outcome: result,
-                    partial_request,
+                    request_id,
                 } = active
                     .reply(
                         session,
@@ -2840,6 +3611,13 @@ impl Agent<'_> {
                         tool_call_sink,
                     )
                     .await?;
+                failed_route = route.as_ref().and_then(|plan| match &result {
+                    Err(Error::Model(message)) => Some(plan.failed(message, ModelFailure::Failed)),
+                    Err(Error::RetryableModel(message)) => {
+                        Some(plan.failed(message, ModelFailure::Retryable))
+                    }
+                    _ => None,
+                });
                 if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
                     && crate::retry::context_overflow_error(message)
                     && session.auto_compaction_control().enabled()
@@ -2873,19 +3651,20 @@ impl Agent<'_> {
                     && retry_attempt < settings.max_retries
                     && request_index + 1 < active.limits.model_requests
                 {
-                    // Persist the omission before notifying the caller or entering
-                    // cancellable backoff. The failed completion remains in history.
-                    if let Some(request_id) = partial_request {
-                        commit(
-                            session,
-                            Event::SourceEntry {
-                                format: crate::journal::RETRY_SCHEDULED.into(),
-                                entry: serde_json::json!({"requestId": request_id}),
-                            },
-                            observer,
-                        )?;
-                    }
                     retry_attempt += 1;
+                    // Persist the retry before backoff, even if the provider
+                    // failed before streaming any text.
+                    commit(
+                        session,
+                        Event::SourceEntry {
+                            format: crate::journal::RETRY_SCHEDULED.into(),
+                            entry: serde_json::json!({
+                                "requestId": request_id,
+                                "attempt": retry_attempt,
+                            }),
+                        },
+                        observer,
+                    )?;
                     reported_attempt.set(retry_attempt);
                     let delay_ms = settings.delay_ms(retry_attempt);
                     let retry_wait = control.begin_wait();
@@ -2916,7 +3695,12 @@ impl Agent<'_> {
                     waited?;
                     continue;
                 }
-                let reply = result?;
+                let reply = result.inspect_err(|error| {
+                    // Reply bookkeeping and automatic retries have finished here.
+                    *provider_reply_failed = matches!(error,
+                        Error::Model(message) | Error::RetryableModel(message)
+                            if !crate::retry::context_overflow_error(message));
+                })?;
                 if retry_attempt > 0 {
                     observer(Notification::Retry(crate::RetryEvent::End {
                         success: true,
@@ -2926,7 +3710,12 @@ impl Agent<'_> {
                     retry_attempt = 0;
                     reported_attempt.set(0);
                 }
-                (reply, advertised, allowance)
+                (
+                    reply,
+                    advertised,
+                    allowance,
+                    active.limits.output_tokens_per_request,
+                )
             };
             let output_tokens = reply
                 .usage
@@ -2936,31 +3725,20 @@ impl Agent<'_> {
             }
             budget -= output_tokens as u32;
             let recoverable_length = reply.truncated
-                && reply.usage.is_some_and(|usage| {
-                    usage.output_tokens < u64::from(active.limits.output_tokens_per_request)
-                });
+                && reply.usage.is_some()
+                && output_tokens < u64::from(output_ceiling);
             if recoverable_length
-                && session.auto_compaction_control().enabled()
-                && request_index + 1 < active.limits.model_requests
-                && !overflow_recovery_attempted(session, run_id)
-                && configured_retention(
-                    session,
-                    active.compaction_tokens(session).keep_recent_tokens,
-                    1,
-                )
-                .is_ok_and(|retention| has_summary_prefix(session, retention.boundary))
+                && active
+                    .length_recovery_retention(session, run_id, next_request_index, budget)
+                    .is_some()
             {
-                // The completed attempt is durable in ModelFinished but never
-                // becomes a model-visible assistant/tool message.
-                commit(
-                    session,
-                    Event::SourceEntry {
-                        format: "pi-rs:overflow-recovery".into(),
-                        entry: serde_json::json!({"requestId": reply.request_id, "kind": "length"}),
-                    },
-                    observer,
-                )?;
-                recovery_marker_created_in_run = true;
+                // ModelFinished preserves the truncated reply for replay. The
+                // next iteration validates the prefix before recording recovery.
+                // Checkpoint successful accounting before that validation.
+                if !settled.contains(&reply.request_id) {
+                    mark_length_reply_settled(session, reply.request_id, observer)?;
+                }
+                pending_length_recovery = Some(reply.request_id);
                 continue;
             }
             if recoverable_length
@@ -3099,6 +3877,8 @@ impl Agent<'_> {
 
             if let Some(update) = dispatch_update {
                 runtime_registry = update.registry;
+                // Tool refreshes retain the selected session's model authorization and routers.
+                runtime_registry.virtual_models = self.registry.virtual_models.clone();
                 if let Some(prompt) = update.system_prompt {
                     runtime_prompt = prompt;
                 }
@@ -3135,7 +3915,7 @@ impl Agent<'_> {
                             session, run_id, &states, cancel, observer, followups,
                         )
                         .await?;
-                    return Ok(answer);
+                    return Ok(DriveReply::Advanced(answer));
                 }
             }
         }
@@ -3190,7 +3970,10 @@ impl Agent<'_> {
                     .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
                 let _activity = session.compaction_status.begin();
                 session
-                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
+                    .wait_with_live_model(
+                        observer,
+                        self.recovered_settlement(session, id, &usage, &metadata),
+                    )
                     .await?;
                 return Ok(matches!(usage, UsageReport::Measured { usage }
                     if usage.output_tokens > u64::from(allowance)));
@@ -3209,6 +3992,10 @@ impl Agent<'_> {
     ) -> Result<bool> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        // A virtual model's context limit is checked after selecting the physical route.
+        if self.virtual_model().is_some() {
+            return Ok(false);
         }
         let branch = session.branch();
         let control = session.auto_compaction_control();
@@ -3292,6 +4079,7 @@ impl Agent<'_> {
             return Ok(false);
         }
 
+        let prefix = retention.prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         commit(
             session,
@@ -3309,7 +4097,7 @@ impl Agent<'_> {
                     history_before,
                     tokens_before,
                 }),
-                retention,
+                prefix,
                 instructions: None,
                 output_limit: if model_summary_available {
                     summary_budget
@@ -3323,6 +4111,7 @@ impl Agent<'_> {
                 cancellation: cancel,
                 reason: crate::CompactionTrigger::Threshold,
                 will_retry: false,
+                abort_checkpoint: None,
                 skip_without_model: !model_summary_available,
             },
             observer,
@@ -3347,117 +4136,47 @@ impl Agent<'_> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let branch = session.branch();
-        let pending_silent_request = branch
-            .iter()
-            .rev()
-            .find_map(|record| match &record.event {
-                Event::SourceEntry { format, entry }
-                    if record.run_id == Some(run_id) && format == "pi-rs:silent-overflow" =>
-                {
-                    entry["requestId"]
-                        .as_str()
-                        .and_then(|id| Uuid::parse_str(id).ok())
-                }
-                Event::Compacted { .. } | Event::User { .. } | Event::UserWithImages { .. }
-                    if record.run_id == Some(run_id) =>
-                {
-                    None
-                }
-                _ => None,
-            })
-            .filter(|_| resumable_compaction_run(session).is_some_and(|(id, _, _)| id == run_id));
+        let pending_silent_request = compaction_recovery_on_branch(session, &session.branch())
+            .filter(|pending| pending.run_id == run_id)
+            .and_then(|pending| pending.silent_request);
         if let Some(request_id) = pending_silent_request {
-            // A completed summary is safe to reuse only when no external
-            // hooks could have run before the interruption.
-            if self.registry.extensions.is_empty()
-                && let Some((summary, _, billing, retention, request_id, usage, metadata)) =
-                    completed_overflow_summary(
-                        session,
-                        run_id,
-                        "pi-rs:silent-overflow",
-                        self.model_name,
-                    )
+            if let Some(saved) =
+                self.saved_overflow_summary(session, run_id, "pi-rs:silent-overflow")
             {
+                let cancellation = session.compaction_status.cancellable(cancel);
                 let _activity = session.compaction_status.begin();
                 session
                     .wait_with_live_model(
                         observer,
-                        self.settle_usage(request_id, &usage, &metadata),
+                        self.recovered_settlement(
+                            session,
+                            saved.request_id,
+                            &saved.usage,
+                            &saved.metadata,
+                        ),
                     )
                     .await?;
                 self.commit_recovered_overflow(
-                    session, summary, retention, states, billing, cancel, observer, followups,
-                    false,
+                    session,
+                    saved,
+                    states,
+                    cancel,
+                    observer,
+                    followups,
+                    CompactionAbort::Silent(request_id),
+                    cancellation,
                 )
                 .await?;
                 return Ok(());
             }
-            let marker_index = branch.iter().rposition(|record| matches!(&record.event,
-                Event::SourceEntry { format, entry } if format == "pi-rs:silent-overflow" && entry["requestId"] == request_id.to_string())).expect("marker was found");
-            let following = &branch[marker_index + 1..];
-            if following.iter().any(|record| matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")) {
-                return Ok(());
-            }
-            let summary_request = following
-                .iter()
-                .rev()
-                .find_map(|record| match &record.event {
-                    Event::ModelRequested { request_id, .. } if record.run_id == Some(run_id) => {
-                        Some(*request_id)
-                    }
-                    _ => None,
-                });
-            let summary_id = match summary_request {
-                Some(Some(id)) => Some(id),
-                Some(None) => {
-                    return Err(Error::Model(
-                        "interrupted silent summary requires reconciliation".into(),
-                    ));
-                }
-                None => None,
-            };
-            let _activity = summary_id.map(|_| session.compaction_status.begin());
-            if let Some(id) = summary_id {
-                let (usage, metadata) = following
-                    .iter()
-                    .find_map(|record| match &record.event {
-                        Event::ModelFinished {
-                            request_id,
-                            usage,
-                            metadata,
-                            ..
-                        } if *request_id == id => Some((usage.clone(), metadata.clone())),
-                        _ => None,
-                    })
-                    .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
-                session
-                    .wait_with_live_model(observer, self.settle_usage(id, &usage, &metadata))
-                    .await?;
-            }
-            commit(
-                session,
-                Event::SourceEntry {
-                    format: "pi-rs:silent-overflow-skipped-v1".into(),
-                    entry: serde_json::json!({"requestId": request_id, "summaryRequestId": summary_id}),
-                },
-                observer,
-            )?;
-            return Ok(());
+            return self
+                .settle_and_skip_interrupted_silent_summary(session, run_id, request_id, observer)
+                .await;
         }
         if !session.auto_compaction_control().enabled() {
             return Ok(());
         }
-        let window = match self.limits.context_window {
-            Some(window) => Some(window),
-            None => platform_time::timeout(
-                self.limits.model_timeout,
-                self.model.context_window(self.model_name),
-            )
-            .await
-            .ok()
-            .flatten(),
-        };
+        let window = self.latest_context_window(session, cancel).await?;
         let Some(window) = window.filter(|window| *window > 0) else {
             return Ok(());
         };
@@ -3495,6 +4214,12 @@ impl Agent<'_> {
             return Ok(());
         }
         let request_id = *request_id;
+        if branch[index + 1..].iter().any(|record| record.run_id == Some(run_id) &&
+            matches!(&record.event, Event::SourceEntry { format, entry }
+                if format == "pi-rs:silent-overflow-skipped-v1" && entry["requestId"] == request_id.to_string()))
+        {
+            return Ok(());
+        }
         let requests_used = branch
             .iter()
             .filter(|record| {
@@ -3521,7 +4246,8 @@ impl Agent<'_> {
                 _ => Some(total),
             });
         let matching = branch.iter().any(|record| matches!(&record.event,
-            Event::ModelRequested { request_id: Some(id), model, .. } if *id == request_id && model == self.model_name));
+            Event::ModelRequested { request_id: Some(id), model, .. } if *id == request_id && model == self.model_name))
+            || self.virtual_model().is_some() && virtual_model::route_for_request(session, request_id).is_some();
         let completion = branch.iter().find_map(|record| match &record.event {
             Event::ModelFinished {
                 request_id: id,
@@ -3555,6 +4281,7 @@ impl Agent<'_> {
         if !has_summary_prefix(session, retention.boundary) {
             return Ok(());
         }
+        let prefix = retention.prepare_summary(session)?;
         if commit(
             session,
             Event::SourceEntry {
@@ -3576,13 +4303,15 @@ impl Agent<'_> {
         } else {
             0
         };
+        let cancellation = session.compaction_status.cancellable(cancel);
+        let token = cancellation.token.clone();
         let result = self
-            .summarize_prefix(
+            .summarize_prefix_with_cancellation(
                 session,
                 states,
                 SummaryScope {
                     prestart: None,
-                    retention,
+                    prefix,
                     instructions: None,
                     output_limit,
                     retry_budget: (
@@ -3602,23 +4331,23 @@ impl Agent<'_> {
                     cancellation: cancel,
                     reason: crate::CompactionTrigger::Overflow,
                     will_retry: false,
+                    abort_checkpoint: Some(CompactionAbort::Silent(request_id)),
                     skip_without_model: false,
                 },
                 observer,
                 Some(followups),
+                cancellation,
             )
             .await;
         if let Err(error) = result {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            if self.registry.extensions.is_empty()
-                && completed_overflow_summary(
-                    session,
-                    run_id,
-                    "pi-rs:silent-overflow",
-                    self.model_name,
-                )
+            if token.is_cancelled() {
+                return Err(error);
+            }
+            if self
+                .saved_overflow_summary(session, run_id, "pi-rs:silent-overflow")
                 .is_some()
             {
                 // Preserve a completed response when its settlement failed.
@@ -3634,40 +4363,129 @@ impl Agent<'_> {
         Ok(())
     }
 
+    async fn settle_and_skip_interrupted_silent_summary(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        request_id: Uuid,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let branch = session.branch();
+        let request_key = request_id.to_string();
+        let marker_index = branch
+            .iter()
+            .rposition(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(&record.event, Event::SourceEntry { format, entry }
+                        if format == "pi-rs:silent-overflow" && entry["requestId"] == request_key)
+            })
+            .expect("marker was found");
+        let following = &branch[marker_index + 1..];
+        if overflow_recovery_ended(branch[marker_index], following) {
+            return Ok(());
+        }
+        let summary_request = following
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                Event::ModelRequested { request_id, .. } if record.run_id == Some(run_id) => {
+                    Some(*request_id)
+                }
+                _ => None,
+            });
+        let summary_id = match summary_request {
+            Some(Some(id)) => Some(id),
+            Some(None) => {
+                return Err(Error::Model(
+                    "interrupted silent summary requires reconciliation".into(),
+                ));
+            }
+            None => None,
+        };
+        let _activity = summary_id.map(|_| session.compaction_status.begin());
+        if let Some(id) = summary_id {
+            let (usage, metadata) = following
+                .iter()
+                .find_map(|record| match &record.event {
+                    Event::ModelFinished {
+                        request_id,
+                        usage,
+                        metadata,
+                        ..
+                    } if *request_id == id => Some((usage.clone(), metadata.clone())),
+                    _ => None,
+                })
+                .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
+            session
+                .wait_with_live_model(
+                    observer,
+                    self.recovered_settlement(session, id, &usage, &metadata),
+                )
+                .await?;
+        }
+        abandon_request_callback(session, RequestPurpose::Summary, observer)?;
+        skip_silent_overflow(session, request_id, summary_id, observer)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn commit_recovered_overflow<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
-        summary: String,
-        retention: RetentionPlan,
+        saved: RecoveredSummary,
         states: &ExtensionStates,
-        billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         followups: &mut mpsc::Receiver<T>,
-        will_retry: bool,
-    ) -> Result<()> {
-        let _activity = session.compaction_status.begin();
+        recovery: CompactionAbort<'_>,
+        mut cancellation: CompactionCancellation,
+    ) -> Result<bool> {
+        let summary_id = saved.request_id;
+        let will_retry = matches!(recovery, CompactionAbort::Explicit(_));
         let reason = crate::CompactionTrigger::Overflow;
         crate::sdk::publish_compaction_update(session, reason, &AutoCompactionUpdate::Started);
         notify_auto_compaction(reason, AutoCompactionUpdate::Started, observer);
-        let result = self
-            .commit_compaction_with_host(
+        let mut result = async {
+            if cancellation.token.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if saved.extension_ids.is_some() {
+                // Validate imported history before recording a non-repeatable hook.
+                saved.retention.prepare_summary(session)?;
+                mark_overflow_compaction_hooks(session, summary_id, observer)?;
+            }
+            self.commit_compaction_with_host(
                 session,
                 Compaction {
-                    summary,
-                    keep_turns: retention.keep_turns,
+                    summary: saved.summary,
+                    keep_turns: saved.retention.keep_turns,
                 },
                 states,
-                billing,
-                Some(retention),
+                saved.billing,
+                Some(saved.retention),
+                CompactionSource::Recovered,
                 None,
-                None,
-                cancel,
+                &mut cancellation,
                 observer,
                 Some(followups),
             )
-            .await;
+            .await
+        }
+        .await;
+        cancellation.close();
+        let mut aborted = cancellation.aborted_only(cancel, &result);
+        let cancelled_handoff = cancel.is_cancelled()
+            && matches!(&result, Err(Error::Cancelled))
+            && matches!(recovery, CompactionAbort::Silent(_))
+            && session
+                .current_run_id()
+                .is_some_and(|run_id| session.active_tree_trigger_run() == Some(run_id));
+        if (aborted || cancelled_handoff)
+            && let Err(error) = abandon_request_callback(session, RequestPurpose::Summary, observer)
+                .and_then(|()| recovery.record(session, &[summary_id], observer))
+        {
+            result = Err(error);
+            aborted = false;
+        }
         let event = match &result {
             Ok(from_extension) => crate::LifecycleEvent::SessionCompact {
                 compaction_entry: Box::new(
@@ -3686,7 +4504,10 @@ impl Agent<'_> {
         let update = auto_compaction_update(session, event, will_retry);
         crate::sdk::publish_compaction_update(session, reason, &update);
         notify_auto_compaction(reason, update, observer);
-        result.map(|_| ())
+        if aborted {
+            return Ok(false);
+        }
+        result.map(|_| true)
     }
 
     fn migrate(
@@ -3917,6 +4738,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -3937,10 +4759,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match queue_custom_message(session, message, observer) {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                            }
+                            message.acknowledge(session, observer, false, reply)?;
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
                         control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -4023,6 +4842,7 @@ impl Agent<'_> {
                 .for_extension(extension.id())
                 .expect("callback host scope"),
                 None => Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
@@ -4042,10 +4862,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((message, reply)) = incoming.recv() => {
-                            match queue_custom_message(session, message, observer) {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
-                            }
+                            message.acknowledge(session, observer, false, reply)?;
                         }
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
                         control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -4253,11 +5070,36 @@ impl Agent<'_> {
             configuration,
             thinking_level: None,
             model_prompt_update: None,
+            virtual_route: None,
         })
     }
 
+    // Construct the response future outside the turn driver's polling frame.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn reply<T: Into<AgentInput> + Send>(
+    fn reply<'run, T: Into<AgentInput> + Send + 'run>(
+        &'run self,
+        session: &'run mut Session,
+        attempt: PreparedAttempt<'run>,
+        retain_reply: bool,
+        cancel: &'run CancellationToken,
+        observer: &'run mut Observer<'run>,
+        inputs: Option<&'run mut mpsc::Receiver<T>>,
+        tool_call_sink: Option<&'run crate::sdk::ModelToolCallSink>,
+    ) -> impl std::future::Future<Output = Result<ReplyAttempt>> + use<'run, 'agent, T> {
+        Box::pin(self.reply_inner(
+            session,
+            attempt,
+            retain_reply,
+            cancel,
+            observer,
+            inputs,
+            tool_call_sink,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reply_inner<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         attempt: PreparedAttempt<'_>,
@@ -4277,11 +5119,18 @@ impl Agent<'_> {
             configuration,
             thinking_level,
             model_prompt_update,
+            virtual_route,
         } = attempt;
+        let request_id = dispatch_context.request_id;
         if cancel.is_cancelled() {
+            if !retain_reply {
+                return Ok(ReplyAttempt {
+                    outcome: Err(Error::Cancelled),
+                    request_id,
+                });
+            }
             return Err(Error::Cancelled);
         }
-        let request_id = dispatch_context.request_id;
         let allowance = request.max_output_tokens;
         let advertised_tools =
             retain_reply.then(|| request.tools.iter().map(|tool| tool.name.clone()).collect());
@@ -4303,6 +5152,20 @@ impl Agent<'_> {
                     format: crate::journal::MODEL_PROMPT_CHECKPOINT.into(),
                     entry: serde_json::Value::String(text),
                 },
+                observer,
+            )?;
+        }
+        let recoverable_routed_summary = !retain_reply
+            && virtual_route.is_some()
+            && session.branch().last().is_some_and(|record| {
+                record.run_id == session.current_run_id()
+                    && matches!(&record.event, Event::SourceEntry { format, entry }
+                        if format == "pi-rs:overflow-retention-v1" && entry["extensionIds"].is_array())
+            });
+        if let Some(target) = &virtual_route {
+            commit(
+                session,
+                virtual_model::route_record(request_id, target)?,
                 observer,
             )?;
         }
@@ -4387,7 +5250,7 @@ impl Agent<'_> {
             .flatten();
         let mut input_failed = false;
         let live_model = session.live_model.clone();
-        let collect = async {
+        let collect = Box::pin(async {
             macro_rules! notify_content {
                 ($event:expr) => {
                     with_assistant_content_request(retain_reply.then_some(request_id), || {
@@ -4788,7 +5651,7 @@ impl Agent<'_> {
                 }
             }
             Err(Error::Model("stream ended before completion".into()))
-        };
+        });
         let mut result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -4863,6 +5726,9 @@ impl Agent<'_> {
                 metadata.finish_reason = None;
             }
         }
+        if let Some(target) = virtual_route {
+            metadata.resolved_model.get_or_insert(target.target.model);
+        }
         let (usage, failure) = match &result {
             Ok(reply) => (
                 reply.usage.map_or(
@@ -4926,7 +5792,7 @@ impl Agent<'_> {
             } else {
                 match &result {
                     Ok(reply)
-                        if self.registry.extensions.is_empty()
+                        if (self.registry.extensions.is_empty() || recoverable_routed_summary)
                             && !reply.truncated
                             && reply.invocations.is_empty()
                             && !reply.content.trim().is_empty()
@@ -4962,7 +5828,7 @@ impl Agent<'_> {
             Err(error) if input_failed => Err(error),
             outcome => Ok(ReplyAttempt {
                 outcome,
-                partial_request: partial_failure.map(|_| request_id),
+                request_id,
             }),
         }
     }
@@ -5236,6 +6102,7 @@ impl Agent<'_> {
             };
             let (sender, mut incoming) = mpsc::channel(32);
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender: sender.clone(),
                 idle: false,
@@ -5308,10 +6175,7 @@ impl Agent<'_> {
                     tokio::select! {
                         biased;
                         Some((input, response)) = incoming.recv() => {
-                            match queue_custom_message(session, input, observer) {
-                                Ok(()) => { let _ = response.send(Ok(())); },
-                                Err(error) => { let _ = response.send(Err(error.to_string())); return Err(error); }
-                            }
+                            input.acknowledge(session, observer, false, response)?;
                         }
                         result = &mut future => break result?,
                     }
@@ -5477,6 +6341,28 @@ impl Agent<'_> {
             _ = cancel.cancelled() => Err(Error::Cancelled),
             prepared = self.registry.prepare_input(event, &states) => prepared,
         }?;
+        Self::validate_extension_user_input(prepared)
+    }
+
+    /// Run extension-origin input through hooks that can append session records.
+    pub async fn prepare_extension_user_input_in_session(
+        &self,
+        session: &mut Session,
+        event: crate::InputEvent,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<Option<crate::InputEvent>> {
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            prepared = self.registry.prepare_input_in_session(event, session, observer) => prepared,
+        }?;
+        Self::validate_extension_user_input(prepared)
+    }
+
+    fn validate_extension_user_input(
+        prepared: Option<crate::InputEvent>,
+    ) -> Result<Option<crate::InputEvent>> {
         if let Some(input) = &prepared {
             Session::user_input_event(input.text.clone(), input.images.clone(), None)?;
         }
@@ -5708,6 +6594,7 @@ impl Agent<'_> {
         let mut user_message = None;
         for action in &result.actions {
             match action {
+                Action::Usage { .. } => {}
                 Action::Entry { entry } => crate::journal::validate_custom_entry(entry)?,
                 Action::Message { message } | Action::TriggerMessage { message } => {
                     crate::journal::validate_custom_message(message)?;
@@ -5745,23 +6632,26 @@ impl Agent<'_> {
             )
             .into());
         }
+        let mut events =
+            Vec::with_capacity(result.actions.len() + usize::from(result.state.is_some()));
         if let Some(state) = result.state {
-            commit(
-                session,
-                Event::ExtensionStates {
-                    states: [(extension_id.to_string(), state)].into(),
-                },
-                observer,
-            )?;
+            events.push(Event::ExtensionStates {
+                states: [(extension_id.to_string(), state)].into(),
+            });
         }
         for action in result.actions {
             let event = match action {
+                Action::Usage { record } => Event::UsageRecorded { record },
                 Action::Entry { entry } => Event::CustomEntry { entry },
                 Action::Message { message } | Action::TriggerMessage { message } => {
                     Event::CustomMessage { message }
                 }
                 Action::SendUserMessage { .. } => continue,
             };
+            events.push(event);
+        }
+        session.preflight_usage_command(&events)?;
+        for event in events {
             commit(session, event, observer)?;
         }
         Ok(match user_message {
@@ -5779,9 +6669,10 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
-        self.commit_compaction(session, compaction, &states, None, None, observer)
-            .map(|_| ())
+        self.commit_compaction(session, compaction, &states, None, *prefix, observer)
     }
 
     /// Compact a supplied summary while servicing asynchronous extension host calls.
@@ -5793,9 +6684,21 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
+        let mut cancellation = session.compaction_status.cancellable(cancel);
         self.commit_compaction_with_host::<AgentInput>(
-            session, compaction, &states, None, None, None, None, cancel, observer, None,
+            session,
+            compaction,
+            &states,
+            None,
+            None,
+            CompactionSource::Supplied(prefix),
+            None,
+            &mut cancellation,
+            observer,
+            None,
         )
         .await
         .map(|_| ())
@@ -5810,7 +6713,11 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
         inputs: &mut mpsc::Receiver<AgentInput>,
     ) -> Result<()> {
+        let mut cancellation = session.compaction_status.cancellable(cancel);
+        crate::sdk::ManualCompaction::start(session);
         ensure_settled(session.operations())?;
+        let prefix =
+            RetentionPlan::turns(session, compaction.keep_turns).prepare_summary(session)?;
         let states = self.migrate(session, observer)?;
         self.commit_compaction_with_host(
             session,
@@ -5818,9 +6725,9 @@ impl Agent<'_> {
             &states,
             None,
             None,
+            CompactionSource::Supplied(prefix),
             None,
-            None,
-            cancel,
+            &mut cancellation,
             observer,
             Some(inputs),
         )
@@ -5836,12 +6743,14 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
-        let states = self.migrate(session, observer)?;
-        let retention = configured_retention(
+        let prefix = configured_retention(
             session,
             self.compaction_tokens(session).keep_recent_tokens,
             1,
-        )?;
+        )?
+        .prepare_summary(session)?;
+        let retention = prefix.retention;
+        let states = self.migrate(session, observer)?;
         self.commit_compaction(
             session,
             Compaction {
@@ -5849,11 +6758,10 @@ impl Agent<'_> {
                 keep_turns: retention.keep_turns,
             },
             &states,
-            None,
             Some(retention),
+            *prefix,
             observer,
         )
-        .map(|_| ())
     }
 
     /// Compact a supplied summary with configured retention and host-aware hooks.
@@ -5865,12 +6773,15 @@ impl Agent<'_> {
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         ensure_settled(session.operations())?;
-        let states = self.migrate(session, observer)?;
-        let retention = configured_retention(
+        let prefix = configured_retention(
             session,
             self.compaction_tokens(session).keep_recent_tokens,
             1,
-        )?;
+        )?
+        .prepare_summary(session)?;
+        let retention = prefix.retention;
+        let states = self.migrate(session, observer)?;
+        let mut cancellation = session.compaction_status.cancellable(cancel);
         self.commit_compaction_with_host::<AgentInput>(
             session,
             Compaction {
@@ -5880,9 +6791,9 @@ impl Agent<'_> {
             &states,
             None,
             Some(retention),
+            CompactionSource::Supplied(prefix),
             None,
-            None,
-            cancel,
+            &mut cancellation,
             observer,
             None,
         )
@@ -6060,6 +6971,9 @@ impl Agent<'_> {
         };
         let activity = session.compaction_status.begin();
         let from = session.head();
+        // Include a selected model change's conversion in the retained path.
+        // A user selection keeps its existing summary boundary at the user record.
+        let retained = selected.max(target);
         let mut decision = crate::TreeDecision::default();
         if self
             .registry
@@ -6067,7 +6981,7 @@ impl Agent<'_> {
             .iter()
             .any(|extension| extension.handles_tree_navigation())
         {
-            let (branch, common) = session.branch_divergence(selected);
+            let (branch, common) = session.branch_divergence(retained);
             let preparation = crate::TreePreparation {
                 target_id: selected,
                 old_leaf_id: from,
@@ -6094,6 +7008,7 @@ impl Agent<'_> {
             {
                 let (sender, mut incoming) = mpsc::channel(32);
                 let host = Arc::new(LifecycleMessageHost {
+                    usage_scope: None,
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: true,
@@ -6114,15 +7029,12 @@ impl Agent<'_> {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
                             Some((input, reply)) = incoming.recv() => {
-                                let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                                    commit(session, Event::TreeMessageQueued { input }, observer)
-                                } else {
-                                    session.append_custom_message(input.message)
-                                        .map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                                };
-                                match result {
-                                    Ok(()) => { let _ = reply.send(Ok(())); }
-                                    Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); }
+                                match input {
+                                    CallbackWrite::Message(input) if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) => {
+                                        let result = commit(session, Event::TreeMessageQueued { input }, observer);
+                                        crate::extension::acknowledge_write(result, reply, false)?;
+                                    }
+                                    input => input.acknowledge(session, observer, true, reply)?,
                                 }
                             }
                             result = &mut future => break result,
@@ -6179,7 +7091,7 @@ impl Agent<'_> {
                 let summary = self
                     .generate_branch_summary(
                         session,
-                        (selected, from, target),
+                        (retained, from, target),
                         BranchSummaryOptions {
                             instructions,
                             ..summary_options
@@ -6314,7 +7226,7 @@ impl Agent<'_> {
     async fn generate_branch_summary(
         &self,
         session: &mut Session,
-        (selected, from, target): (u64, u64, u64),
+        (retained, from, target): (u64, u64, u64),
         options: BranchSummaryOptions<'_>,
         replace_instructions: bool,
         cancel: &CancellationToken,
@@ -6324,7 +7236,7 @@ impl Agent<'_> {
             instructions,
             reserve_tokens,
         } = options;
-        let abandoned = session.abandoned_branch(selected);
+        let abandoned = session.abandoned_branch(retained);
         if abandoned.messages.is_empty() {
             return Ok(None);
         }
@@ -6342,16 +7254,45 @@ impl Agent<'_> {
         if request.max_output_tokens == 0 || self.limits.model_requests == 0 {
             return Err(Error::Budget);
         }
+        let route = if self.virtual_model().is_some() {
+            let mut route_request = request.clone();
+            route_request
+                .messages
+                .extend(
+                    abandoned
+                        .messages
+                        .iter()
+                        .cloned()
+                        .map(|entry| Message::User {
+                            content: branch_excerpt(entry),
+                        }),
+                );
+            self.route_request(
+                session,
+                &route_request,
+                crate::ModelRouteReason::Direct,
+                None,
+                cancel,
+                observer,
+            )
+            .await?
+        } else {
+            None
+        };
+        if let Some(plan) = &route {
+            plan.apply(&mut request);
+        }
+        let active = self.routed(route.as_ref());
         let prepared = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            result = platform_time::timeout(self.limits.model_timeout, self.model.prepare_context(&request)) =>
+            result = platform_time::timeout(active.limits.model_timeout, active.model.prepare_context(&request)) =>
                 result.map_err(|_| Error::Config("model preparation timed out".into()))??,
         };
         let active = Agent {
-            model: prepared.as_deref().unwrap_or(self.model),
-            limits: self.limits.clone(),
-            ..*self
+            model: prepared.as_deref().unwrap_or(active.model),
+            limits: active.limits.clone(),
+            ..active
         };
         let capacity = u64::from(
             active
@@ -6407,7 +7348,7 @@ impl Agent<'_> {
         });
         let allowance = request.max_output_tokens;
         let reply = active
-            .reply_for_branch_summary(session, request, cancel, observer)
+            .reply_for_branch_summary(session, request, route.as_ref(), cancel, observer)
             .await?;
         if reply.truncated {
             return Err(Error::Model(
@@ -6459,6 +7400,7 @@ impl Agent<'_> {
         &self,
         session: &mut Session,
         request: ModelRequest,
+        route: Option<&RoutePlan>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<Reply> {
@@ -6472,7 +7414,7 @@ impl Agent<'_> {
             if retries > 0 {
                 retry_events.attempt_started();
             }
-            let prepared = self
+            let mut prepared = self
                 .prepare_attempt::<AgentInput>(
                     session,
                     request.clone(),
@@ -6483,10 +7425,12 @@ impl Agent<'_> {
                     None,
                 )
                 .await?;
-            let attempt = match Box::pin(
-                self.reply::<AgentInput>(session, prepared, false, cancel, observer, None, None),
-            )
-            .await
+            if let Some(plan) = route {
+                prepared.set_route(plan);
+            }
+            let attempt = match self
+                .reply::<AgentInput>(session, prepared, false, cancel, observer, None, None)
+                .await
             {
                 Ok(attempt) => attempt.outcome,
                 Err(error) => break Err(error),
@@ -6544,9 +7488,10 @@ impl Agent<'_> {
         inputs: Option<&mut mpsc::Receiver<T>>,
         instructions: Option<&str>,
     ) -> Result<()> {
+        let mut cancellation = session.compaction_status.cancellable(cancel);
+        crate::sdk::ManualCompaction::start(session);
         let preparation = (|| {
             ensure_settled(session.operations())?;
-            let states = self.migrate(session, observer)?;
             let retention = match keep_turns {
                 Some(turns) => RetentionPlan::turns(session, turns),
                 None => configured_retention(
@@ -6555,11 +7500,14 @@ impl Agent<'_> {
                     1,
                 )?,
             };
-            Ok((states, retention))
+            let prefix = retention.prepare_summary(session)?;
+            let states = self.migrate(session, observer)?;
+            Ok((states, prefix))
         })();
-        let (states, retention) = match preparation {
+        let (states, prefix) = match preparation {
             Ok(preparation) => preparation,
             Err(error) => {
+                cancellation.close();
                 let event =
                     compaction_failed_event(crate::CompactionTrigger::Manual, &error, cancel);
                 publish_compaction_failure(session, crate::CompactionTrigger::Manual, &event);
@@ -6588,12 +7536,12 @@ impl Agent<'_> {
             .limits
             .output_tokens_per_request
             .min(self.limits.output_tokens_per_run);
-        self.summarize_prefix(
+        self.summarize_prefix_with_cancellation(
             session,
             &states,
             SummaryScope {
                 prestart: None,
-                retention,
+                prefix,
                 instructions,
                 output_limit: limit,
                 retry_budget: (
@@ -6603,10 +7551,12 @@ impl Agent<'_> {
                 cancellation: cancel,
                 reason: crate::CompactionTrigger::Manual,
                 will_retry: false,
+                abort_checkpoint: None,
                 skip_without_model: false,
             },
             observer,
             inputs,
+            cancellation,
         )
         .await?;
         Ok(())
@@ -6619,29 +7569,103 @@ impl Agent<'_> {
         scope: SummaryScope<'_>,
         observer: &mut Observer<'_>,
         inputs: Option<&mut mpsc::Receiver<T>>,
-    ) -> Result<Option<(u32, bool, usize)>> {
+    ) -> Result<SummaryOutcome> {
+        let cancellation = session.compaction_status.cancellable(scope.cancellation);
+        self.summarize_prefix_with_cancellation(
+            session,
+            states,
+            scope,
+            observer,
+            inputs,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn summarize_prefix_with_cancellation<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        states: &ExtensionStates,
+        scope: SummaryScope<'_>,
+        observer: &mut Observer<'_>,
+        inputs: Option<&mut mpsc::Receiver<T>>,
+        cancellation: CompactionCancellation,
+    ) -> Result<SummaryOutcome> {
         let reason = scope.reason;
         let _activity = (!matches!(reason, crate::CompactionTrigger::Manual))
             .then(|| session.compaction_status.begin());
         let will_retry = scope.will_retry;
-        let cancellation = scope.cancellation;
+        let abort_checkpoint = scope.abort_checkpoint;
+        let before_summary = session.records().len();
+        let parent = scope.cancellation;
+        let token = cancellation.token.clone();
         let prestart = scope.prestart.is_some();
-        let mut progress = SummaryProgress::default();
-        let result = self
+        let scope = SummaryScope {
+            cancellation: &token,
+            ..scope
+        };
+        let mut progress = SummaryProgress::new(cancellation);
+        let mut result = self
             .summarize_prefix_inner(session, states, scope, observer, inputs, &mut progress)
             .await;
+        progress.cancellation.close();
+        let cancellation = &token;
         if matches!(result, Ok(None)) {
-            return Ok(None);
+            return Ok(SummaryOutcome::Skipped);
         }
         // Only optional summary failures may fall back to the prompt. A
         // checkpoint, settlement, or allowance failure must stop the run.
+        let checkpoint_failed = matches!(progress.failure, SummaryFailure::Checkpoint);
+        let mut targeted_abort =
+            !checkpoint_failed && progress.cancellation.aborted_only(parent, &result);
+        // A run-wide handoff abort closes the summary checkpoint after
+        // settlement, including when the settled reply exceeded its allowance.
+        let cancelled_handoff = !checkpoint_failed
+            && parent.is_cancelled()
+            && (matches!(result, Err(Error::Cancelled))
+                || matches!(progress.failure, SummaryFailure::SettledOutputOverrun))
+            && matches!(abort_checkpoint, Some(CompactionAbort::Silent(_)))
+            && session
+                .current_run_id()
+                .is_some_and(|run_id| session.active_tree_trigger_run() == Some(run_id));
+        if targeted_abort || cancelled_handoff {
+            let resolution = abandon_request_callback(session, RequestPurpose::Summary, observer)
+                .and_then(|()| {
+                    let Some(recovery) = abort_checkpoint else {
+                        return Ok(());
+                    };
+                    // This scope owns every model dispatch since before_summary,
+                    // including any retries of the summary.
+                    let summary_ids: Vec<_> = session.records()[before_summary..]
+                        .iter()
+                        .filter_map(|record| match record.event {
+                            Event::ModelRequested { request_id, .. }
+                                if record.run_id == session.current_run_id() =>
+                            {
+                                request_id
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    recovery.record(session, &summary_ids, observer)
+                });
+            if let Err(error) = resolution {
+                progress.failure = SummaryFailure::Checkpoint;
+                result = Err(error);
+                targeted_abort = false;
+            }
+        }
+        let targeted_auto_abort =
+            targeted_abort && !matches!(reason, crate::CompactionTrigger::Manual);
         let optional_failure = prestart
             && result
                 .as_ref()
                 .err()
                 .is_some_and(|error| match progress.failure {
                     SummaryFailure::Optional => true,
-                    SummaryFailure::Fatal => false,
+                    SummaryFailure::Fatal
+                    | SummaryFailure::Checkpoint
+                    | SummaryFailure::SettledOutputOverrun => false,
                     SummaryFailure::ByError => matches!(
                         error,
                         Error::Model(_)
@@ -6666,7 +7690,12 @@ impl Agent<'_> {
             },
             Ok(None) => unreachable!("skipped above"),
             Err(error) => {
-                let mut event = compaction_failed_event(reason, error, cancellation);
+                let token = if matches!(error, Error::Cancelled) {
+                    cancellation
+                } else {
+                    parent
+                };
+                let mut event = compaction_failed_event(reason, error, token);
                 if let crate::LifecycleEvent::SessionCompactFailed {
                     from_extension: value,
                     ..
@@ -6730,11 +7759,17 @@ impl Agent<'_> {
                 message: &message,
             });
         }
-        if optional_failure {
-            return Ok(None);
+        if targeted_auto_abort {
+            return Ok(SummaryOutcome::Aborted);
         }
-        result.map(|value| {
-            value.map(|(spent, _)| (spent, progress.supplied_without_model, progress.retries))
+        if optional_failure {
+            return Ok(SummaryOutcome::Skipped);
+        }
+        result.map(|value| match value {
+            Some((spent, _)) => {
+                SummaryOutcome::Completed(spent, progress.supplied_without_model, progress.retries)
+            }
+            None => SummaryOutcome::Skipped,
         })
     }
 
@@ -6749,15 +7784,17 @@ impl Agent<'_> {
     ) -> Result<Option<(u32, bool)>> {
         let SummaryScope {
             prestart,
-            retention,
+            prefix,
             instructions,
             output_limit: limit,
             retry_budget,
             cancellation: cancel,
             reason,
             will_retry,
+            abort_checkpoint: _,
             skip_without_model,
         } = scope;
+        let SummaryPrefix { retention, files } = *prefix;
         let has_pre_summary_hook = self
             .registry
             .extensions
@@ -6813,6 +7850,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -6867,7 +7905,6 @@ impl Agent<'_> {
                 boundary: Some(boundary),
                 ..retention
             };
-            abandon_turn_request_for_summary(session, observer)?;
             self.commit_compaction_with_host(
                 session,
                 Compaction {
@@ -6877,9 +7914,9 @@ impl Agent<'_> {
                 states,
                 result.usage.map(|usage| (usage, None)),
                 Some(retained),
-                Some(&result),
+                CompactionSource::Extension(&result),
                 prestart.map(|prior| prior.tokens_before),
-                cancel,
+                &mut progress.cancellation,
                 observer,
                 inputs,
             )
@@ -6923,57 +7960,135 @@ impl Agent<'_> {
             content.push_str("\n\nAdditional focus: ");
             content.push_str(instructions);
         }
-        let prepared = session.wait_with_live_model(observer, async {
-            tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = platform_time::timeout(self.limits.model_timeout, self.model.prepare_context(&request)) =>
-                result.map_err(|_| Error::Config("model preparation timed out".into()))?,
-        }
-        }).await
-        .inspect_err(|error| progress.failure = SummaryFailure::from_model_error(error))?;
-        let active = Agent {
-            model: prepared.as_deref().unwrap_or(self.model),
-            limits: self.limits.clone(),
-            ..*self
+        let prefer_cancellation = |error| {
+            // Routing or preparation can cancel and fail in the same poll.
+            if cancel.is_cancelled() && !matches!(error, Error::Budget) {
+                Error::Cancelled
+            } else {
+                error
+            }
         };
+        let route = self
+            .route_request(
+                session,
+                &request,
+                crate::ModelRouteReason::Direct,
+                None,
+                cancel,
+                observer,
+            )
+            .await
+            .map_err(prefer_cancellation)
+            .inspect_err(|error| progress.failure = SummaryFailure::from_model_error(error))?;
+        if let Some(plan) = &route {
+            plan.apply(&mut request);
+        }
+        let active = self.routed(route.as_ref());
+        let minimum_output_tokens = active.model.minimum_output_tokens().max(1);
+        if request.max_output_tokens < minimum_output_tokens {
+            progress.failure = SummaryFailure::Optional;
+            return Err(Error::Budget);
+        }
+        let prepared = session
+            .wait_with_live_model(observer, async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(Error::Cancelled),
+                    result = platform_time::timeout(active.limits.model_timeout, active.model.prepare_context(&request)) =>
+                        result.unwrap_or_else(|_| Err(Error::Config("model preparation timed out".into()))),
+                }
+            })
+            .await
+            .map_err(prefer_cancellation)
+            .inspect_err(|error| progress.failure = SummaryFailure::from_model_error(error))?;
+        let active = Agent {
+            model: prepared.as_deref().unwrap_or(active.model),
+            limits: active.limits.clone(),
+            ..active
+        };
+        let recovery_extensions =
+            if matches!(reason, crate::CompactionTrigger::Overflow) && route.is_some() {
+                routed_summary_extensions(self.registry)
+            } else {
+                None
+            };
         let mut spent_on_failures = 0;
         let retry_control = session.retry_control();
         let mut remaining = limit.saturating_add(retry_budget.1);
         let outcome = async {
             loop {
                 request.max_output_tokens = request.max_output_tokens.min(remaining);
-                let attempt = active
+                let mut attempt = active
                     .prepare_attempt(
-                        session, request.clone(), false, transformed, cancel, observer,
+                        session,
+                        request.clone(),
+                        false,
+                        transformed,
+                        cancel,
+                        observer,
                         inputs.as_deref_mut(),
                     )
                     .await?;
+                if let Some(plan) = &route {
+                    attempt.set_route(plan);
+                }
                 if session
-                    .wait_with_live_model(observer, active.exceeds_context(attempt.reservation_request(), cancel))
+                    .wait_with_live_model(
+                        observer,
+                        active.exceeds_context(attempt.reservation_request(), cancel),
+                    )
                     .await?
                 {
-                    return Err(Error::Model("older context does not fit the summary request".into()));
+                    return Err(Error::Model(
+                        "older context does not fit the summary request".into(),
+                    ));
                 }
                 if matches!(reason, crate::CompactionTrigger::Overflow) {
+                    let mut entry = serde_json::json!({
+                        "boundary": retention.boundary,
+                        "keepTurns": retention.keep_turns,
+                        "splitTurn": retention.split_turn,
+                    });
+                    if let Some(ids) = &recovery_extensions {
+                        entry["extensionIds"] = serde_json::json!(ids);
+                    }
                     commit(
                         session,
                         Event::SourceEntry {
                             format: "pi-rs:overflow-retention-v1".into(),
-                            entry: serde_json::json!({"boundary":retention.boundary,"keepTurns":retention.keep_turns,"splitTurn":retention.split_turn}),
+                            entry,
                         },
                         observer,
-                    )?;
+                    )
+                    .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?;
                 }
                 let allowance = attempt.request.max_output_tokens;
-                let reply = active
-                    .reply(session, attempt, false, cancel, observer, inputs.as_deref_mut(), None)
+                let ReplyAttempt {
+                    request_id,
+                    outcome: reply,
+                } = active
+                    .reply(
+                        session,
+                        attempt,
+                        false,
+                        cancel,
+                        observer,
+                        inputs.as_deref_mut(),
+                        None,
+                    )
                     .await
-                    .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?
-                    .outcome;
+                    .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?;
+                // An observer can abort at ModelFinished, before settlement.
+                // Preserve settlement, journal, and hard allowance errors.
+                if cancel.is_cancelled()
+                    && matches!(&reply, Err(error) if !matches!(error, Error::Budget))
+                {
+                    return Err(Error::Cancelled);
+                }
+                let reply = reply.map(|reply| (reply, allowance, request_id));
                 let settings = retry_control.settings();
                 let Err(Error::RetryableModel(message)) = &reply else {
-                    break reply.map(|reply| (reply, allowance));
+                    break reply;
                 };
                 remaining = remaining.saturating_sub(allowance);
                 if !settings.enabled
@@ -6982,16 +8097,21 @@ impl Agent<'_> {
                     || progress.retries >= retry_budget.0
                     || remaining < minimum_output_tokens
                 {
-                    break reply.map(|reply| (reply, allowance));
+                    break reply;
                 }
                 spent_on_failures += allowance;
                 progress.retries += 1;
                 let attempt = progress.retries as u32;
                 let delay_ms = settings.delay_ms(attempt);
                 let waiting = retry_control.begin_wait();
-                crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::RetryScheduled {
-                    reason, attempt, max_attempts: settings.max_retries, delay_ms,
-                    error_message: message.clone(),
+                crate::sdk::publish_compaction_event(session, || {
+                    crate::CompactionEvent::RetryScheduled {
+                        reason,
+                        attempt,
+                        max_attempts: settings.max_retries,
+                        delay_ms,
+                        error_message: message.clone(),
+                    }
                 });
                 let sleep = platform_time::sleep(Duration::from_millis(delay_ms));
                 tokio::pin!(sleep);
@@ -7011,20 +8131,23 @@ impl Agent<'_> {
                                 None => std::future::pending().await,
                             }
                         } => queue_input(session, input.into(), observer)
-                            .inspect_err(|_| progress.failure = SummaryFailure::Fatal)?,
+                            .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?,
                     }
                 }
                 drop(waiting);
-                crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::RetryAttemptStarted { reason });
+                crate::sdk::publish_compaction_event(session, || {
+                    crate::CompactionEvent::RetryAttemptStarted { reason }
+                });
             }
-        }.await;
+        }
+        .await;
         if progress.retries > 0 {
             crate::sdk::publish_compaction_event(session, || {
                 crate::CompactionEvent::RetryFinished { reason }
             });
         }
-        let (reply, allowance) = outcome.inspect_err(|error| {
-            if !matches!(progress.failure, SummaryFailure::Fatal) {
+        let (reply, allowance, request_id) = outcome.inspect_err(|error| {
+            if !matches!(progress.failure, SummaryFailure::Checkpoint) {
                 progress.failure = SummaryFailure::from_model_error(error);
             }
         })?;
@@ -7032,7 +8155,13 @@ impl Agent<'_> {
             .usage
             .map_or(u64::from(allowance), |usage| usage.output_tokens);
         if output > u64::from(allowance) {
+            progress.failure = SummaryFailure::SettledOutputOverrun;
             return Err(Error::Budget);
+        }
+        // Settlement and the hard allowance check above are mandatory. A
+        // host abort takes precedence over validating the summary content.
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
         }
         if reply.truncated {
             return Err(Error::Model(
@@ -7044,12 +8173,13 @@ impl Agent<'_> {
                 "summary response attempted a tool call".into(),
             ));
         }
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         let billing = reply
             .usage
             .map(|usage| (usage, summary_usage_metadata(session, &reply)));
+        if recovery_extensions.is_some() {
+            mark_overflow_compaction_hooks(session, request_id, observer)
+                .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?;
+        }
         let from_extension = self
             .commit_compaction_with_host(
                 session,
@@ -7060,14 +8190,51 @@ impl Agent<'_> {
                 states,
                 billing,
                 Some(retention),
-                None,
+                CompactionSource::Generated(files),
                 prestart.map(|prior| prior.tokens_before),
-                cancel,
+                &mut progress.cancellation,
                 observer,
                 inputs,
             )
             .await?;
         Ok(Some((spent_on_failures + output as u32, from_extension)))
+    }
+
+    async fn latest_context_window(
+        &self,
+        session: &mut Session,
+        cancel: &CancellationToken,
+    ) -> Result<Option<u32>> {
+        let mut limits = self.limits.clone();
+        let target = self
+            .virtual_model()
+            .and_then(|_| virtual_model::latest_response(session, &session.branch()));
+        if let Some(target) = &target {
+            self.registry
+                .virtual_models
+                .apply_limits(target, &mut limits);
+        }
+        if let Some(window) = limits.context_window {
+            return Ok(Some(window));
+        }
+        let physical = target.as_ref().and_then(|target| {
+            self.registry
+                .virtual_models
+                .resolve(target)
+                .ok()
+                .map(|client| (client, target.model.model.as_str()))
+        });
+        let (model, name) = physical
+            .as_ref()
+            .map_or((self.model, self.model_name), |(model, name)| {
+                (model.as_ref(), *name)
+            });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            result = platform_time::timeout(limits.model_timeout, model.context_window(name)) =>
+                Ok(result.ok().flatten()),
+        }
     }
 
     async fn context_capacity(
@@ -7109,24 +8276,36 @@ impl Agent<'_> {
         states: &ExtensionStates,
         billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         minimum_retention: Option<RetentionPlan>,
-        extension_result: Option<&crate::ExtensionCompaction>,
+        source: CompactionSource<'_>,
         prior_tokens: Option<u64>,
-        cancel: &CancellationToken,
+        cancellation: &mut CompactionCancellation,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<bool> {
-        let file_operations = if extension_result.is_none() {
-            minimum_retention.map(|retention| {
-                crate::compaction_files::FileOperations::collect(session, retention.boundary)
-            })
-        } else {
-            None
+        let cancel = &cancellation.token;
+        let (file_operations, extension_result, supplied_prefix) = match source {
+            CompactionSource::Recovered => (
+                minimum_retention
+                    .map(|retention| {
+                        crate::compaction_files::FileOperations::collect(
+                            session,
+                            retention.boundary,
+                        )
+                    })
+                    .transpose()?,
+                None,
+                None,
+            ),
+            CompactionSource::Generated(files) => (Some(files), None, None),
+            CompactionSource::Supplied(prefix) => (None, None, Some(prefix)),
+            CompactionSource::Extension(result) => (None, Some(result), None),
         };
         let original_summary = compaction.summary.clone();
         for extension in &self.registry.extensions {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -7187,6 +8366,10 @@ impl Agent<'_> {
             }
             _ => retain_from(&session.branch(), compaction.keep_turns),
         };
+        let file_operations = match supplied_prefix {
+            Some(prefix) => Some(prefix.files_for_boundary(session, retain_from)?),
+            None => file_operations,
+        };
         if extension_result.is_some()
             && retain_from
                 .is_some_and(|boundary| !complete_compaction_boundary(&session.branch(), boundary))
@@ -7200,6 +8383,7 @@ impl Agent<'_> {
             let (sender, incoming) = mpsc::channel(32);
             let idle = session.current_run_id().is_none();
             let host = Arc::new(LifecycleMessageHost {
+                usage_scope: None,
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
@@ -7225,9 +8409,6 @@ impl Agent<'_> {
             || prior_tokens.unwrap_or_else(|| session.context_usage_estimate().tokens),
             |result| result.tokens_before,
         );
-        let persist_metadata = (from_extension && extension_result.is_some())
-            || (session.supports_record_metadata()
-                && (from_extension || file_operations.is_some()));
         let event = Event::Compacted {
             summary: compaction.summary,
             system_prompt: None,
@@ -7237,47 +8418,33 @@ impl Agent<'_> {
             usage,
             usage_metadata,
         };
-        // First measure the exact envelope without a truncation marker. If
-        // entries must be dropped, account for the marker and select again.
-        let generated_details = if let Some(files) = &file_operations {
-            let budget = session.compaction_details_budget(&event, from_extension, false)?;
-            let details = files.bounded_details(budget);
-            Some(if details.1 {
-                let budget = session.compaction_details_budget(&event, from_extension, true)?;
-                files.bounded_details(budget)
-            } else {
-                details
-            })
-        } else {
-            None
+        let mut prepare_commit = |session: &mut Session,
+                                  event: &Event,
+                                  from_extension,
+                                  file_operations,
+                                  extension_result: Option<&crate::ExtensionCompaction>|
+         -> Result<_> {
+            let metadata = compaction_metadata(
+                session,
+                event,
+                from_extension,
+                file_operations,
+                extension_result,
+            )?;
+            cancellation.check_before_commit()?;
+            if extension_result.is_some() {
+                abandon_turn_request_for_summary(session, observer)?;
+            }
+            Ok(metadata)
         };
-        commit_compaction_record(
+        let metadata = prepare_commit(
             session,
-            event,
-            persist_metadata.then(|| {
-                let mut metadata = serde_json::json!({});
-                if from_extension {
-                    metadata["fromExtension"] = true.into();
-                }
-                if from_extension && file_operations.is_some() {
-                    metadata["nativeGeneratedFileDetails"] = true.into();
-                }
-                if generated_details
-                    .as_ref()
-                    .is_some_and(|(_, truncated)| *truncated)
-                {
-                    metadata["nativeFileDetailsTruncated"] = true.into();
-                }
-                if let Some(details) = extension_result
-                    .and_then(|result| result.details.clone())
-                    .or_else(|| generated_details.map(|(details, _)| details))
-                {
-                    metadata["details"] = details;
-                }
-                metadata
-            }),
-            observer,
+            &event,
+            from_extension,
+            file_operations,
+            extension_result,
         )?;
+        commit_compaction_record(session, event, metadata, observer)?;
         Ok(from_extension)
     }
 
@@ -7286,10 +8453,10 @@ impl Agent<'_> {
         session: &mut Session,
         mut compaction: Compaction,
         states: &ExtensionStates,
-        billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
         minimum_retention: Option<RetentionPlan>,
+        prefix: SummaryPrefix,
         observer: &mut Observer<'_>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let original_summary = compaction.summary.clone();
         for extension in &self.registry.extensions {
             if let Decision::Deny(reason) = hook(
@@ -7316,6 +8483,7 @@ impl Agent<'_> {
             Some(retention) if retention.keep_turns == compaction.keep_turns => retention.boundary,
             _ => retain_from(&session.branch(), compaction.keep_turns),
         };
+        let files = prefix.files_for_boundary(session, retain_from)?;
         let mut changes = ExtensionStates::new();
         for extension in &self.registry.extensions {
             if let Some(state) = hook(
@@ -7325,26 +8493,18 @@ impl Agent<'_> {
                 changes.insert(extension.id().into(), state);
             }
         }
-        let (usage, usage_metadata) =
-            billing.map_or((None, None), |(usage, metadata)| (Some(usage), metadata));
-        let tokens_before = session.context_usage_estimate().tokens;
         let from_extension = original_summary != compaction.summary;
-        let persist_metadata = from_extension && session.supports_record_metadata();
-        commit_compaction_record(
-            session,
-            Event::Compacted {
-                summary: compaction.summary,
-                system_prompt: None,
-                retain_from,
-                tokens_before: Some(tokens_before),
-                states: changes,
-                usage,
-                usage_metadata,
-            },
-            persist_metadata.then(|| serde_json::json!({"fromExtension": true})),
-            observer,
-        )?;
-        Ok(from_extension)
+        let event = Event::Compacted {
+            summary: compaction.summary,
+            system_prompt: None,
+            retain_from,
+            tokens_before: Some(session.context_usage_estimate().tokens),
+            states: changes,
+            usage: None,
+            usage_metadata: None,
+        };
+        let metadata = compaction_metadata(session, &event, from_extension, Some(files), None)?;
+        commit_compaction_record(session, event, metadata, observer)
     }
 }
 
@@ -7364,15 +8524,242 @@ struct OverflowRecoveryState {
     started: bool,
     compacted: bool,
     summary_started: bool,
+    aborted: bool,
 }
 
-fn overflow_recovery_epoch<'a>(branch: &'a [&'a Record], run_id: Uuid) -> &'a [&'a Record] {
+impl OverflowRecoveryState {
+    fn unstarted(request_id: Uuid) -> Self {
+        Self {
+            request_id,
+            started: false,
+            compacted: false,
+            summary_started: false,
+            aborted: false,
+        }
+    }
+}
+
+const OVERFLOW_RECOVERY_ABORTED_FORMAT: &str = "pi-rs:overflow-recovery-aborted-v1";
+const OVERFLOW_RECOVERY_ABORTED_MESSAGE: &str = "context overflow recovery was cancelled";
+const OPTIONAL_THRESHOLD_ABORTED_FORMAT: &str = "pi-rs:threshold-compaction-aborted-v1";
+
+pub(crate) fn threshold_abort_checkpoint<'a>(
+    branch: &[&'a Record],
+    run_id: Uuid,
+) -> Option<&'a Record> {
+    let activity = branch.iter().rposition(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == crate::extension_boundary::ACTIVITY_FORMAT)
+    });
+    let activity = &branch[activity.map_or(0, |index| index + 1)..];
+    // A cancelled summary and an abandoned callback alone are ambiguous:
+    // a required compaction has the same sequence. Only an acknowledged
+    // optional skip permits another request.
+    activity.iter().rev().copied().find(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::SourceEntry { format, .. }
+                if format == OPTIONAL_THRESHOLD_ABORTED_FORMAT)
+    })
+}
+
+fn recovered_threshold_abort(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> (bool, Option<virtual_model::RouteDispatch>) {
+    let Some(checkpoint) = threshold_abort_checkpoint(branch, run_id) else {
+        return (false, None);
+    };
+    let route_superseded = branch
+        .iter()
+        .rev()
+        .take_while(|record| record.id > checkpoint.id)
+        .any(|record| match record.event {
+            Event::ModelSelected { .. } | Event::BranchModelSelected { .. } => true,
+            Event::ModelRequested { .. } => record.run_id == Some(run_id),
+            _ => false,
+        });
+    let route = match &checkpoint.event {
+        Event::SourceEntry { entry, .. } if !route_superseded => {
+            serde_json::from_value(entry["route"].clone()).ok()
+        }
+        _ => None,
+    };
+    (true, route)
+}
+
+#[derive(Clone, Copy)]
+enum CompactionAbort<'a> {
+    Explicit(Uuid),
+    Silent(Uuid),
+    OptionalThreshold(Option<&'a virtual_model::RouteDispatch>),
+}
+
+impl CompactionAbort<'_> {
+    fn record(
+        self,
+        session: &mut Session,
+        summary_ids: &[Uuid],
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let summary_id = summary_ids.last().copied();
+        match self {
+            Self::Explicit(request_id) => commit(
+                session,
+                Event::SourceEntry {
+                    format: OVERFLOW_RECOVERY_ABORTED_FORMAT.into(),
+                    entry: serde_json::json!({"requestId": request_id, "summaryRequestId": summary_id}),
+                },
+                observer,
+            ),
+            Self::Silent(request_id) => {
+                skip_silent_overflow(session, request_id, summary_id, observer)
+            }
+            Self::OptionalThreshold(route) => commit(
+                session,
+                Event::SourceEntry {
+                    format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
+                    entry: serde_json::json!({ "route": route, "summaryRequestIds": summary_ids }),
+                },
+                observer,
+            ),
+        }
+    }
+}
+fn skip_silent_overflow(
+    session: &mut Session,
+    request_id: Uuid,
+    summary_id: Option<Uuid>,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    commit(
+        session,
+        Event::SourceEntry {
+            format: "pi-rs:silent-overflow-skipped-v1".into(),
+            entry: serde_json::json!({"requestId": request_id, "summaryRequestId": summary_id}),
+        },
+        observer,
+    )
+}
+
+fn overflow_recovery_ended(start: &Record, following: &[&Record]) -> bool {
+    overflow_recovery_end(start, following).is_some()
+}
+
+fn overflow_recovery_end<'a>(start: &Record, following: &[&'a Record]) -> Option<&'a Record> {
+    let Event::SourceEntry { format, entry } = &start.event else {
+        return None;
+    };
+    let terminal = match format.as_str() {
+        "pi-rs:overflow-recovery" => OVERFLOW_RECOVERY_ABORTED_FORMAT,
+        "pi-rs:silent-overflow" => "pi-rs:silent-overflow-skipped-v1",
+        _ => return None,
+    };
+    let request_id = entry["requestId"].as_str()?;
+    following.iter().rev().copied().find(|record| {
+        record.run_id == start.run_id
+            && matches!(&record.event, Event::SourceEntry { format, entry }
+                if format == terminal && entry["requestId"].as_str() == Some(request_id))
+    })
+}
+
+fn later_recovery_request(end: &Record, following: &[&Record]) -> bool {
+    following.iter().any(|record| {
+        record.id > end.id
+            && record.run_id == end.run_id
+            && matches!(
+                record.event,
+                Event::ModelRequested { .. } | Event::ModelFinished { .. }
+            )
+    })
+}
+
+pub(crate) fn resolved_overflow_recovery(session: &Session, run_id: Uuid) -> Option<Result<()>> {
+    let branch = session.branch();
+    let epoch = overflow_recovery_epoch(&branch, run_id);
+    let marker = last_overflow_recovery_marker(epoch, run_id)?;
+    let start = epoch[marker];
+    overflow_recovery_end(start, &epoch[marker + 1..])?;
+    let Event::SourceEntry { format, .. } = &start.event else {
+        return None;
+    };
+    Some(if format == "pi-rs:overflow-recovery" {
+        Err(Error::Model(OVERFLOW_RECOVERY_ABORTED_MESSAGE.into()))
+    } else {
+        Ok(())
+    })
+}
+
+// A saved length reply can be pending before any compaction hook starts.
+fn unstarted_length_recovery(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
+    let epoch = overflow_recovery_epoch(branch, run_id);
+    if last_overflow_recovery_marker(epoch, run_id).is_some() {
+        return None;
+    }
+    pending_reply_on_branch(branch, run_id)
+        .filter(|(_, metadata, _, _)| metadata.finish_reason.as_deref() == Some("length"))
+}
+
+const LENGTH_REPLY_SETTLED: &str = "pi-rs:length-reply-settled-v1";
+
+fn mark_length_reply_settled(
+    session: &mut Session,
+    request_id: Uuid,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    commit(
+        session,
+        Event::SourceEntry {
+            format: LENGTH_REPLY_SETTLED.into(),
+            entry: serde_json::json!({"requestId": request_id}),
+        },
+        observer,
+    )
+}
+
+fn length_reply_settled(branch: &[&Record], run_id: Uuid, request_id: Uuid) -> bool {
+    // Match a checkpoint after the completion on this branch. ModelFinished
+    // precedes the host call and can survive a failed settlement by itself.
+    let completion = branch.iter().rposition(|record| {
+        record.run_id == Some(run_id)
+            && matches!(&record.event, Event::ModelFinished {
+                request_id: id, metadata, reply: Some(_), failure: None, ..
+            } if *id == request_id && metadata.finish_reason.as_deref() == Some("length"))
+    });
+    completion.is_some_and(|index| {
+        let id = request_id.to_string();
+        branch[index + 1..].iter().any(|record| {
+            record.run_id == Some(run_id)
+                && matches!(&record.event, Event::SourceEntry { format, entry }
+                    if format == LENGTH_REPLY_SETTLED && entry["requestId"].as_str() == Some(id.as_str()))
+        })
+    })
+}
+
+fn last_overflow_recovery_marker(branch: &[&Record], run_id: Uuid) -> Option<usize> {
+    branch.iter().rposition(|record| {
+        record.run_id == Some(run_id) && matches!(&record.event,
+            Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery" || format == "pi-rs:silent-overflow")
+    })
+}
+
+fn overflow_recovery_epoch<'a, 'record>(
+    branch: &'a [&'record Record],
+    run_id: Uuid,
+) -> &'a [&'record Record] {
     let start = branch
         .iter()
         .rposition(|record| {
             record.run_id == Some(run_id)
                 && match &record.event {
                     Event::User { .. } | Event::UserWithImages { .. } => true,
+                    // An extension continuation starts before it sends a request.
+                    Event::SourceEntry { format, .. } => {
+                        format == crate::extension_boundary::ACTIVITY_FORMAT
+                    }
                     Event::ModelFinished {
                         metadata,
                         failure: None,
@@ -7383,13 +8770,87 @@ fn overflow_recovery_epoch<'a>(branch: &'a [&'a Record], run_id: Uuid) -> &'a [&
                 }
         })
         .map_or(0, |index| index + 1);
-    &branch[start..]
+    let epoch = &branch[start..];
+    if let Some(index) = last_overflow_recovery_marker(epoch, run_id)
+        && let following = &epoch[index + 1..]
+        && let Some(end) = overflow_recovery_end(epoch[index], following)
+        && later_recovery_request(end, following)
+    {
+        // A later request in the same run belongs to a new continuation.
+        // It can overflow before its own recovery marker is written.
+        return &following[following.partition_point(|record| record.id <= end.id)..];
+    }
+    epoch
 }
 
 fn overflow_recovery_attempted(session: &Session, run_id: Uuid) -> bool {
     let branch = session.branch();
     overflow_recovery_epoch(&branch, run_id).iter().any(|record| record.run_id == Some(run_id)
         && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery"))
+}
+
+fn recovered_request_usage(
+    branch: &[&Record],
+    run_id: Uuid,
+    excluded: &[Option<Uuid>],
+) -> (usize, u64) {
+    // A validated retry marker follows settlement. Even after dispatch, the
+    // failed request counts, but its unconfirmed output allowance stays free.
+    let released = (0..branch.len())
+        .filter_map(|index| scheduled_retry_request(branch, index, run_id))
+        .collect();
+    request_usage(
+        branch
+            .iter()
+            .copied()
+            .filter(|record| record.run_id == Some(run_id)),
+        excluded,
+        &released,
+    )
+}
+
+fn request_usage<'a>(
+    records: impl Iterator<Item = &'a Record> + Clone,
+    excluded: &[Option<Uuid>],
+    released_retry_allowances: &HashSet<Uuid>,
+) -> (usize, u64) {
+    let completions: HashMap<_, _> = records
+        .clone()
+        .filter_map(|record| match &record.event {
+            Event::ModelFinished {
+                request_id, usage, ..
+            } => Some((*request_id, usage)),
+            _ => None,
+        })
+        .collect();
+    let mut requests_used = 0usize;
+    let mut output_used = 0u64;
+    for record in records {
+        if let Event::ModelRequested {
+            request_id,
+            max_output_tokens,
+            ..
+        } = &record.event
+        {
+            if request_id.is_some_and(|id| excluded.contains(&Some(id))) {
+                continue;
+            }
+            requests_used = requests_used.saturating_add(1);
+            let usage = request_id.and_then(|id| completions.get(&id).copied());
+            let spent = match usage {
+                Some(UsageReport::Measured { usage }) => usage.output_tokens,
+                Some(UsageReport::Estimated { output_tokens }) => *output_tokens,
+                Some(UsageReport::Unconfirmed)
+                    if request_id.is_some_and(|id| released_retry_allowances.contains(&id)) =>
+                {
+                    0
+                }
+                Some(UsageReport::Unconfirmed) | None => u64::from(*max_output_tokens),
+            };
+            output_used = output_used.saturating_add(spent);
+        }
+    }
+    (requests_used, output_used)
 }
 
 // Settlement follows durable completion, even when a summary cannot safely be
@@ -7402,7 +8863,7 @@ fn durable_recovery_usage(
     let epoch = overflow_recovery_epoch(&branch, run_id);
     let mut ids = Vec::new();
     if let Some(recovery) =
-        overflow_recovery_state(session, run_id).filter(|state| !state.compacted)
+        overflow_recovery_state(session, run_id).filter(|state| !state.compacted && !state.aborted)
     {
         ids.push((recovery.request_id, false));
     }
@@ -7413,13 +8874,27 @@ fn durable_recovery_usage(
         ids.push((id, false));
     }
     // A retry is dispatched only after the preceding attempt was settled.
-    if let Some(marker) = epoch.iter().rposition(|record| record.run_id == Some(run_id) && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery" || format == "pi-rs:silent-overflow"))
-        && !epoch[marker + 1..].iter().any(|record| (matches!(&record.event, Event::Compacted { .. }) || matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")))
-        && let Some(id) = epoch[marker + 1..].iter().rev().find_map(|record| match &record.event {
-            Event::ModelRequested { request_id: Some(id), .. } if record.run_id == Some(run_id) => Some(*id), _ => None,
-        }) && !ids.iter().any(|(old, _)| *old == id)
-    { ids.push((id, true)); }
+    if let Some(marker) = last_overflow_recovery_marker(epoch, run_id)
+        && !overflow_recovery_ended(epoch[marker], &epoch[marker + 1..])
+        && !epoch[marker + 1..]
+            .iter()
+            .any(|record| matches!(record.event, Event::Compacted { .. }))
+        && let Some(id) = epoch[marker + 1..]
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                Event::ModelRequested {
+                    request_id: Some(id),
+                    ..
+                } if record.run_id == Some(run_id) => Some(*id),
+                _ => None,
+            })
+        && !ids.iter().any(|(old, _)| *old == id)
+    {
+        ids.push((id, true));
+    }
     ids.into_iter()
+        .filter(|(id, _)| !length_reply_settled(&branch, run_id, *id))
         .filter_map(|(id, unconfirmed)| {
             epoch
                 .iter()
@@ -7441,38 +8916,178 @@ fn durable_recovery_usage(
         .collect()
 }
 
-// A completed model summary can be reused only if its response is durable and
-// no later event changed the context from which its retention plan was chosen.
-type RecoveredSummary = (
-    String,
-    u32,
-    Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
-    RetentionPlan,
-    Uuid,
-    UsageReport,
-    ModelMetadata,
-);
+const OVERFLOW_MARKERS: [&str; 2] = ["pi-rs:overflow-recovery", "pi-rs:silent-overflow"];
 
-// Recover only an unfinished marker on the current branch's latest run.
+fn routed_summary_extensions(registry: &Registry) -> Option<Vec<&str>> {
+    // Legacy post-summary hooks have no capability flag. Even router owners
+    // can implement them, so recovery also requires a durable hook boundary.
+    (!registry.extensions.is_empty()
+        && registry.extensions.iter().all(|extension| {
+            registry.virtual_models.has_owner(extension.id())
+                && !extension.handles_before_summary_compaction()
+                && !extension.handles_lifecycle()
+                && !extension.handles_agent_before_settle()
+        }))
+    .then(|| {
+        registry
+            .extensions
+            .iter()
+            .map(|extension| extension.id())
+            .collect()
+    })
+}
+
+fn mark_overflow_compaction_hooks(
+    session: &mut Session,
+    request_id: Uuid,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    commit(
+        session,
+        Event::SourceEntry {
+            format: OVERFLOW_COMPACTION_HOOKS_STARTED.into(),
+            entry: serde_json::json!({"requestId": request_id}),
+        },
+        observer,
+    )
+}
+
+// Reuse requires a durable completion with its original retention plan and
+// context, before any extension may have acted on the summary.
+struct RecoveredSummary {
+    summary: String,
+    spent: u32,
+    billing: Option<(Usage, Option<Box<crate::SummaryUsageMetadata>>)>,
+    retention: RetentionPlan,
+    request_id: Uuid,
+    usage: UsageReport,
+    metadata: ModelMetadata,
+    model: CompactionRecoveryModel,
+    routed: bool,
+    extension_ids: Option<Vec<String>>,
+}
+
+pub(crate) struct CompactionRecoveryModel {
+    pub(crate) name: String,
+    pub(crate) provider: Option<String>,
+}
+
+impl CompactionRecoveryModel {
+    fn matches(&self, name: &str, provider: Option<&str>) -> bool {
+        self.name == name
+            && self
+                .provider
+                .as_deref()
+                .is_none_or(|original| Some(original) == provider)
+    }
+
+    pub(crate) fn require_match(&self, name: &str, provider: Option<&str>) -> Result<()> {
+        if !self.matches(name, provider) {
+            return Err(Error::Session(
+                "pending compaction recovery requires its original model".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn compaction_recovery_model(
+    session: &Session,
+    branch: &[&Record],
+    request: u64,
+    id: Option<Uuid>,
+    model: &str,
+) -> CompactionRecoveryModel {
+    if let Some(route) = id
+        .and_then(|id| virtual_model::recorded_route(branch, id))
+        .filter(|route| route.target.model.model == model)
+    {
+        CompactionRecoveryModel {
+            name: route.selected.model,
+            provider: Some(route.selected.provider),
+        }
+    } else {
+        CompactionRecoveryModel {
+            name: model.into(),
+            provider: session
+                .model_identity_at(request)
+                .and_then(|(provider, name, _)| if name == model { provider } else { None }),
+        }
+    }
+}
+
+pub(crate) fn resumable_compaction_run(
+    session: &Session,
+) -> Option<(Uuid, Option<CompactionRecoveryModel>, bool)> {
+    let pending = compaction_recovery_on_branch(session, &session.branch())?;
+    let completed = OVERFLOW_MARKERS
+        .iter()
+        .any(|marker| completed_overflow_summary(session, pending.run_id, marker).is_some());
+    Some((pending.run_id, pending.model, completed))
+}
+
+pub(crate) fn pending_handoff_compaction_run(
+    session: &Session,
+    only_id: Option<Uuid>,
+) -> Option<(Uuid, u64)> {
+    session
+        .recorded_trigger_handoff_targets()
+        .find(|&(run_id, target)| {
+            only_id.is_none_or(|id| id == run_id)
+                && compaction_recovery_on_branch(session, &session.path(target)).is_some_and(
+                    |pending| {
+                        pending.run_id == run_id
+                            && match pending.state {
+                                RunState::Running
+                                | RunState::WaitingForOperation
+                                | RunState::WaitingForReconciliation => true,
+                                RunState::Cancelled => pending.silent_request.is_some(),
+                                _ => false,
+                            }
+                    },
+                )
+        })
+}
+
+pub(crate) fn is_cancelled_handoff_compaction_recovery(session: &Session, run_id: Uuid) -> bool {
+    compaction_recovery_on_branch(session, &session.branch()).is_some_and(|pending| {
+        pending.run_id == run_id && pending.cancelled_silent_request().is_some()
+    }) && session.records().iter().rev().any(|record| {
+        matches!(record.event, Event::TreeTriggerHandoff { run_id: id, .. } if id == run_id)
+    })
+}
+
+struct PendingCompactionRecovery {
+    run_id: Uuid,
+    state: RunState,
+    model: Option<CompactionRecoveryModel>,
+    silent_request: Option<Uuid>,
+}
+
+impl PendingCompactionRecovery {
+    fn cancelled_silent_request(&self) -> Option<Uuid> {
+        self.silent_request
+            .filter(|_| self.state == RunState::Cancelled)
+    }
+}
+
+// Recover only an unfinished marker on the branch's latest run.
 // A started request may be ambiguous even when no completed summary exists.
-pub(crate) fn resumable_compaction_run(session: &Session) -> Option<(Uuid, Option<String>, bool)> {
-    let branch = session.branch();
-    let run_id = branch.iter().rev().find_map(|record| {
-        matches!(record.event, Event::Run { .. })
-            .then_some(record.run_id)
-            .flatten()
+fn compaction_recovery_on_branch(
+    session: &Session,
+    branch: &[&Record],
+) -> Option<PendingCompactionRecovery> {
+    let (run_id, state) = branch.iter().rev().find_map(|record| match record.event {
+        Event::Run { state, .. } => Some((record.run_id?, state)),
+        _ => None,
     })?;
-    let epoch = overflow_recovery_epoch(&branch, run_id);
-    let marker = epoch.iter().rposition(|record| {
-        record.run_id == Some(run_id) && matches!(&record.event,
-            Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery" || format == "pi-rs:silent-overflow")
-    });
-    let Some(marker) = marker else {
-        let request_id = overflow_recovery_state(session, run_id)
+    let epoch = overflow_recovery_epoch(branch, run_id);
+    let Some(marker) = last_overflow_recovery_marker(epoch, run_id) else {
+        let request_id = overflow_recovery_state_on_branch(branch, run_id)
             .filter(|state| !state.compacted)
             .map(|state| state.request_id)
             .or_else(|| {
-                pending_reply(session, run_id).and_then(|(id, metadata, _, _)| {
+                pending_reply_on_branch(branch, run_id).and_then(|(id, metadata, _, _)| {
                     (metadata.finish_reason.as_deref() == Some("length")).then_some(id)
                 })
             })?;
@@ -7481,13 +9096,24 @@ pub(crate) fn resumable_compaction_run(session: &Session) -> Option<(Uuid, Optio
                 request_id: Some(id),
                 model,
                 ..
-            } if *id == request_id => Some(model.clone()),
+            } if *id == request_id => Some(compaction_recovery_model(
+                session,
+                branch,
+                record.id,
+                Some(*id),
+                model,
+            )),
             _ => None,
         });
-        return Some((run_id, model, false));
+        return Some(PendingCompactionRecovery {
+            run_id,
+            state,
+            model,
+            silent_request: None,
+        });
     };
     let following = &epoch[marker + 1..];
-    if following.iter().any(|record| matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:silent-overflow-skipped-v1")) {
+    if overflow_recovery_ended(epoch[marker], following) {
         return None;
     }
     if following.iter().any(|record| {
@@ -7503,29 +9129,70 @@ pub(crate) fn resumable_compaction_run(session: &Session) -> Option<(Uuid, Optio
     }) {
         return None;
     }
-    let model = following.iter().find_map(|record| match &record.event {
-        Event::ModelRequested { model, .. } if record.run_id == Some(run_id) => Some(model.clone()),
+    let request = following
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event {
+            Event::ModelRequested {
+                model, request_id, ..
+            } if record.run_id == Some(run_id) => Some((record.id, *request_id, model.as_str())),
+            _ => None,
+        });
+    let silent_request = match &epoch[marker].event {
+        Event::SourceEntry { format, entry } if format == "pi-rs:silent-overflow" => {
+            entry["requestId"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        }
         _ => None,
-    });
-    let completed = model.as_ref().is_some_and(|model| {
-        ["pi-rs:overflow-recovery", "pi-rs:silent-overflow"]
-            .iter()
-            .any(|marker| completed_overflow_summary(session, run_id, marker, model).is_some())
-    });
-    Some((run_id, model, completed))
+    };
+    Some(PendingCompactionRecovery {
+        run_id,
+        state,
+        model: request.map(|(record, id, physical)| {
+            compaction_recovery_model(session, branch, record, id, physical)
+        }),
+        silent_request,
+    })
 }
 
 fn completed_overflow_summary(
     session: &Session,
     run_id: Uuid,
     marker_format: &str,
-    model_name: &str,
 ) -> Option<RecoveredSummary> {
     let branch = session.branch();
-    let marker = branch.iter().rposition(|record| {
-        record.run_id == Some(run_id)
-            && matches!(&record.event, Event::SourceEntry { format, .. } if format == marker_format)
-    })?;
+    let epoch = overflow_recovery_epoch(&branch, run_id);
+    let marker = last_overflow_recovery_marker(epoch, run_id)?;
+    let marker = branch.len() - epoch.len() + marker;
+    if !matches!(&branch[marker].event, Event::SourceEntry { format, .. } if format == marker_format)
+    {
+        return None;
+    }
+    if overflow_recovery_ended(branch[marker], &branch[marker + 1..]) {
+        return None;
+    }
+    let plan_index = |index: usize| {
+        let Event::ModelRequested {
+            request_id: Some(id),
+            model,
+            ..
+        } = &branch[index].event
+        else {
+            return None;
+        };
+        let previous = index.checked_sub(1)?;
+        // A routed summary records its physical target immediately before the
+        // request. Skip only that request's own route entry.
+        if branch[previous].run_id == Some(run_id)
+            && virtual_model::recorded_route(&branch[previous..index], *id)
+                .is_some_and(|route| route.target.model.model == *model)
+        {
+            previous.checked_sub(1)
+        } else {
+            Some(previous)
+        }
+    };
     let mut attempts = branch
         .iter()
         .enumerate()
@@ -7543,32 +9210,41 @@ fn completed_overflow_summary(
         // Pending input can be journaled during backoff without changing the
         // summary prefix. Require the same retention plan and reject any
         // intervening records that could change the projected context.
-        let previous_plan = branch[request_index - 1];
-        let next_plan = branch[index - 1];
-        if request.run_id != Some(run_id)
+        let previous_plan_index = plan_index(request_index)?;
+        let previous_plan = branch[previous_plan_index];
+        let next_plan_index = plan_index(index)?;
+        let next_plan = branch[next_plan_index];
+        if previous_plan_index <= marker
+            || request.run_id != Some(run_id)
             || previous_plan.run_id != Some(run_id)
             || next_plan.run_id != Some(run_id)
             || !matches!((&previous_plan.event, &next_plan.event),
                 (Event::SourceEntry { format, entry }, Event::SourceEntry { format: next_format, entry: next_entry })
                     if format == "pi-rs:overflow-retention-v1" && format == next_format && entry == next_entry)
-            || !branch[request_index + 1..index - 1].iter().any(|record| {
-                record.run_id == Some(run_id)
-                    && matches!(record.event, Event::ModelFinished {
+            || next_plan_index <= request_index
+            || !branch[request_index + 1..next_plan_index]
+                .iter()
+                .any(|record| {
+                    record.run_id == Some(run_id)
+                        && matches!(record.event, Event::ModelFinished {
                     request_id, failure: Some(ModelFailure::Retryable), reply: None, ..
                 } if request_id == id)
-            })
-            || branch[request_index + 1..index - 1].iter().any(|record| {
-                !matches!(record.event,
-                    Event::ModelFinished { request_id, .. } if request_id == id
-                ) && !matches!(
-                    record.event,
-                    Event::InputQueued { .. }
-                        | Event::InputQueuedWithImages { .. }
-                        | Event::InputQueueCleared { .. }
-                        | Event::QueueModeSelected { .. }
-                        | Event::CustomMessageQueued { .. }
-                )
-            })
+                })
+            || branch[request_index + 1..next_plan_index]
+                .iter()
+                .any(|record| {
+                    !matches!(record.event,
+                        Event::ModelFinished { request_id, .. } if request_id == id
+                    ) && !matches!(
+                        record.event,
+                        Event::InputQueued { .. }
+                            | Event::InputQueuedWithImages { .. }
+                            | Event::InputQueueCleared { .. }
+                            | Event::QueueModeSelected { .. }
+                            | Event::CustomMessageQueued { .. }
+                            | Event::UsageRecorded { .. }
+                    )
+                })
         {
             return None;
         }
@@ -7583,14 +9259,18 @@ fn completed_overflow_summary(
     else {
         return None;
     };
-    if model != model_name {
+    if request.run_id != Some(run_id) {
         return None;
     }
-    let plan = branch.get(request_index.checked_sub(1)?)?;
+    let plan_index = plan_index(request_index)?;
+    let plan = branch[plan_index];
     let Event::SourceEntry { format, entry } = &plan.event else {
         return None;
     };
-    if format != "pi-rs:overflow-retention-v1" || plan.run_id != Some(run_id) {
+    if plan_index <= marker
+        || format != "pi-rs:overflow-retention-v1"
+        || plan.run_id != Some(run_id)
+    {
         return None;
     }
     let boundary = entry.get("boundary")?;
@@ -7611,29 +9291,31 @@ fn completed_overflow_summary(
         return None;
     }
     let following = &branch[request_index + 1..];
-    if following.iter().any(|record| {
-        matches!(
-            record.event,
-            Event::User { .. }
-                | Event::UserWithImages { .. }
-                | Event::UserImages { .. }
-                | Event::CustomMessage { .. }
-                | Event::CustomMessageDelivered { .. }
-                | Event::Assistant { .. }
-                | Event::ToolFinished { .. }
-                | Event::ToolReconciled { .. }
-                | Event::BashExecution { .. }
-                | Event::BranchSummary { .. }
-                | Event::CompactionSummaryMessage { .. }
-                | Event::ContextEdited { .. }
-                | Event::Compacted { .. }
-                | Event::SystemCheckpoint { .. }
-                | Event::ModelSelected { .. }
-                | Event::BranchModelSelected { .. }
-                | Event::Checkout { .. }
-                | Event::ModelRequested { .. }
-        )
-    }) {
+    let extension_ids = entry
+        .get("extensionIds")
+        .map(|ids| serde_json::from_value::<Vec<String>>(ids.clone()))
+        .transpose()
+        .ok()?;
+    let route_entry = &branch[plan_index + 1..request_index];
+    let routed = !route_entry.is_empty();
+    let model =
+        compaction_recovery_model(session, route_entry, request.id, Some(*request_id), model);
+    if extension_ids.is_some() && !routed {
+        return None;
+    }
+    // A checkout cannot undo side effects from hooks on another branch.
+    if extension_ids.is_some()
+        && session
+            .records()
+            .iter()
+            .any(|record| record.overflow_compaction_hooks_request() == Some((run_id, *request_id)))
+    {
+        return None;
+    }
+    if following
+        .iter()
+        .any(|record| record.supersedes_overflow_summary())
+    {
         return None;
     }
     let completed = following.iter().find(|record| record.run_id == Some(run_id)
@@ -7673,20 +9355,29 @@ fn completed_overflow_summary(
         }
         _ => return None,
     };
-    Some((
-        partial.clone(),
+    Some(RecoveredSummary {
+        summary: partial.clone(),
         spent,
         billing,
         retention,
-        *request_id,
-        usage.clone(),
-        metadata.clone(),
-    ))
+        request_id: *request_id,
+        usage: usage.clone(),
+        metadata: metadata.clone(),
+        model,
+        routed,
+        extension_ids,
+    })
 }
 
 fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRecoveryState> {
-    let full_branch = session.branch();
-    let branch = overflow_recovery_epoch(&full_branch, run_id);
+    overflow_recovery_state_on_branch(&session.branch(), run_id)
+}
+
+fn overflow_recovery_state_on_branch(
+    full_branch: &[&Record],
+    run_id: Uuid,
+) -> Option<OverflowRecoveryState> {
+    let branch = overflow_recovery_epoch(full_branch, run_id);
     if let Some((marker_index, marker)) = branch.iter().enumerate().rev().find(|(_, record)| {
         record.run_id == Some(run_id)
             && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery")
@@ -7704,7 +9395,8 @@ fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRe
         }
         let summary_started = following.iter().any(|record| record.run_id == Some(run_id)
             && matches!(record.event, Event::ModelRequested { .. }));
-        return Some(OverflowRecoveryState { request_id, started: true, compacted: compacted_at.is_some(), summary_started });
+        let aborted = overflow_recovery_ended(marker, following);
+        return Some(OverflowRecoveryState { request_id, started: true, compacted: compacted_at.is_some(), summary_started, aborted });
     }
     let request_id = branch
         .iter()
@@ -7724,12 +9416,7 @@ fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRe
             | Event::ModelFinished { .. } => Some(None),
             _ => None,
         })??;
-    Some(OverflowRecoveryState {
-        request_id,
-        started: false,
-        compacted: false,
-        summary_started: false,
-    })
+    Some(OverflowRecoveryState::unstarted(request_id))
 }
 
 // A cut can occur on an internal record. It must not separate legacy image
@@ -7785,13 +9472,50 @@ fn has_summary_prefix(session: &Session, boundary: Option<u64>) -> bool {
         .any(|(source, _)| boundary.is_none_or(|boundary| *source < boundary))
 }
 
+enum CompactionSource<'a> {
+    /// A summary recovered from a prior model request.
+    Recovered,
+    Generated(crate::compaction_files::FileOperations),
+    Supplied(Box<SummaryPrefix>),
+    Extension(&'a crate::ExtensionCompaction),
+}
+
 #[derive(Clone, Copy)]
 struct RetentionPlan {
     keep_turns: usize,
     boundary: Option<u64>,
     split_turn: bool,
 }
+struct SummaryPrefix {
+    retention: RetentionPlan,
+    files: crate::compaction_files::FileOperations,
+}
+
+impl SummaryPrefix {
+    fn files_for_boundary(
+        self,
+        session: &Session,
+        boundary: Option<u64>,
+    ) -> Result<crate::compaction_files::FileOperations> {
+        // A legacy hook can change keep_turns after the initial validation.
+        if self.retention.boundary == boundary {
+            Ok(self.files)
+        } else {
+            crate::compaction_files::FileOperations::collect(session, boundary)
+        }
+    }
+}
+
 impl RetentionPlan {
+    // Validate imported conversions once, before hooks, markers or summary
+    // requests. An inconsistent journal is not an optional model failure.
+    fn prepare_summary(self, session: &Session) -> Result<Box<SummaryPrefix>> {
+        Ok(Box::new(SummaryPrefix {
+            retention: self,
+            files: crate::compaction_files::FileOperations::collect(session, self.boundary)?,
+        }))
+    }
+
     fn turns(session: &Session, keep_turns: usize) -> Self {
         Self {
             keep_turns,
@@ -7988,22 +9712,30 @@ struct PrestartSummary {
 
 struct SummaryScope<'a> {
     prestart: Option<PrestartSummary>,
-    retention: RetentionPlan,
+    prefix: Box<SummaryPrefix>,
     instructions: Option<&'a str>,
     output_limit: u32,
     retry_budget: (usize, u32),
     cancellation: &'a CancellationToken,
     reason: crate::CompactionTrigger,
     will_retry: bool,
+    abort_checkpoint: Option<CompactionAbort<'a>>,
     skip_without_model: bool,
 }
 
-#[derive(Default)]
+#[derive(Debug, PartialEq, Eq)]
+enum SummaryOutcome {
+    Skipped,
+    Completed(u32, bool, usize),
+    Aborted,
+}
+
 struct SummaryProgress {
     retries: usize,
     reported: bool,
     supplied_without_model: bool,
     failure: SummaryFailure,
+    cancellation: CompactionCancellation,
 }
 
 #[derive(Default)]
@@ -8012,6 +9744,8 @@ enum SummaryFailure {
     ByError,
     Optional,
     Fatal,
+    Checkpoint,
+    SettledOutputOverrun,
 }
 
 impl SummaryFailure {
@@ -8027,6 +9761,16 @@ impl SummaryFailure {
 }
 
 impl SummaryProgress {
+    fn new(cancellation: CompactionCancellation) -> Self {
+        Self {
+            retries: 0,
+            reported: false,
+            supplied_without_model: false,
+            failure: SummaryFailure::default(),
+            cancellation,
+        }
+    }
+
     fn start(
         &mut self,
         session: &Session,
@@ -8045,8 +9789,16 @@ fn abandon_turn_request_for_summary(
     session: &mut Session,
     observer: &mut Observer<'_>,
 ) -> Result<()> {
+    abandon_request_callback(session, RequestPurpose::Turn, observer)
+}
+
+fn abandon_request_callback(
+    session: &mut Session,
+    purpose: RequestPurpose,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
     if let Some(run_id) = session.current_run_id()
-        && let Some(id) = open_request_callback(session, run_id, RequestPurpose::Turn)
+        && let Some(id) = open_request_callback(session, run_id, purpose)
     {
         commit(session, Event::RequestCallbackAbandoned { id }, observer)?;
     }
@@ -8096,16 +9848,18 @@ fn publish_compaction_failure(
         ..
     } = event
     {
-        if matches!(reason, crate::CompactionTrigger::Manual) {
-            crate::sdk::finish_manual_compaction_activity(session);
-        }
-        crate::sdk::publish_compaction_event(session, || crate::CompactionEvent::Ended {
+        let ended = || crate::CompactionEvent::Ended {
             reason,
             result: None,
             aborted: *aborted,
             will_retry: false,
             error_message: error_message.clone(),
-        });
+        };
+        if matches!(reason, crate::CompactionTrigger::Manual) {
+            crate::sdk::publish_manual_compaction_end(session, ended);
+        } else {
+            crate::sdk::publish_compaction_event(session, ended);
+        }
     }
 }
 
@@ -8177,18 +9931,81 @@ fn tool_parent_call_id(session: &Session, operation_id: Uuid) -> Option<String> 
             (invocation.operation_id == parent).then_some(invocation.call.id)
         })
 }
-type CallbackMessageSender = mpsc::Sender<(
-    crate::QueuedCustomMessage,
-    oneshot::Sender<std::result::Result<(), String>>,
-)>;
+pub(crate) enum CallbackWrite {
+    Message(crate::QueuedCustomMessage),
+    Usage {
+        record: Box<crate::UsageRecord>,
+        scope: Option<CancellationToken>,
+    },
+}
+
+pub(crate) type CallbackWriteRequest = (CallbackWrite, oneshot::Sender<crate::ExtensionResult<()>>);
+type CallbackMessageSender = mpsc::Sender<CallbackWriteRequest>;
+
+impl CallbackWrite {
+    fn usage(record: crate::UsageRecord, scope: Option<CancellationToken>) -> Self {
+        Self::Usage {
+            record: Box::new(record),
+            scope,
+        }
+    }
+
+    pub(crate) fn acknowledge(
+        self,
+        session: &mut Session,
+        observer: &mut Observer<'_>,
+        idle: bool,
+        reply: oneshot::Sender<crate::ExtensionResult<()>>,
+    ) -> Result<()> {
+        let usage = matches!(self, Self::Usage { .. });
+        if usage && reply.is_closed() {
+            return Ok(());
+        }
+        let result = self.persist(session, observer, idle);
+        crate::extension::acknowledge_write(
+            result,
+            reply,
+            usage && session.ensure_writable().is_ok(),
+        )
+    }
+
+    pub(crate) fn persist(
+        self,
+        session: &mut Session,
+        observer: &mut Observer<'_>,
+        idle: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Usage { record, scope } => {
+                if scope.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return Err(Error::Cancelled);
+                }
+                session
+                    .append_usage(*record)
+                    .map(|record| observer(Notification::Committed(record)))
+            }
+            Self::Message(input)
+                if idle
+                    && !matches!(
+                        input.delivery,
+                        crate::CustomMessageDelivery::NextTurn
+                            | crate::CustomMessageDelivery::TriggerTurn
+                    ) =>
+            {
+                let before = session.records().len();
+                session.append_custom_message(input.message)?;
+                notify_commits_since(session, before, observer);
+                Ok(())
+            }
+            Self::Message(input) => queue_custom_message(session, input, observer),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
     session: &mut Session,
-    mut incoming: mpsc::Receiver<(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    mut incoming: mpsc::Receiver<CallbackWriteRequest>,
     future: impl std::future::Future<Output = crate::ExtensionResult<T>>,
     idle: bool,
     cancel: &CancellationToken,
@@ -8204,12 +10021,7 @@ async fn serve_compaction_hook<T, I: Into<AgentInput> + Send>(
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             Some((input, reply)) = incoming.recv() => {
-                let result = if !idle || matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                    queue_custom_message(session, input, observer)
-                } else {
-                    session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                };
-                match result { Ok(()) => { let _ = reply.send(Ok(())); }, Err(error) => { let _ = reply.send(Err(error.to_string())); return Err(error); } }
+                input.acknowledge(session, observer, idle, reply)?;
             }
             control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                 control.commit_pending(session, observer);
@@ -8336,6 +10148,7 @@ impl ToolHost for CallbackRootHost {
         Some(Arc::new(ScopedCallbackHost {
             classifier: self.classifier.clone(),
             lane: CallbackMessageLane::Shared(self.sender.clone()),
+            usage_scope: None,
             run_id: self.run_id,
             phase: self.phase.clone(),
             extension_id: extension_id.to_owned(),
@@ -8373,6 +10186,7 @@ impl AgentStartHost {
                     budget,
                 },
             },
+            usage_scope: None,
             run_id: self.run_id,
             phase: self.phase.clone(),
             extension_id: extension_id.to_owned(),
@@ -8394,11 +10208,12 @@ impl AgentStartScope {
 }
 
 struct AgentStartMessage {
-    message: crate::QueuedCustomMessage,
+    message: CallbackWrite,
     reply: oneshot::Sender<crate::ExtensionResult<()>>,
     scope: AgentStartScope,
 }
 
+#[derive(Clone)]
 enum CallbackMessageLane {
     Shared(CallbackMessageSender),
     AgentStart {
@@ -8407,7 +10222,9 @@ enum CallbackMessageLane {
     },
 }
 
+#[derive(Clone)]
 struct ScopedCallbackHost {
+    usage_scope: Option<CancellationToken>,
     classifier: Option<Arc<dyn crate::Classifier>>,
     lane: CallbackMessageLane,
     run_id: Uuid,
@@ -8427,11 +10244,15 @@ impl ScopedCallbackHost {
         } else {
             delivery
         };
-        let message = crate::QueuedCustomMessage {
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
             id,
             delivery,
             message,
-        };
+        }))
+        .await
+    }
+
+    async fn write(&self, message: CallbackWrite) -> crate::ExtensionResult<()> {
         let (reply, response) = oneshot::channel();
         match &self.lane {
             CallbackMessageLane::Shared(sender) => sender
@@ -8486,6 +10307,35 @@ impl ToolHost for ScopedCallbackHost {
         }
     }
 
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            ..self.clone()
+        }))
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        if self
+            .usage_scope
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return false;
+        }
+        match &self.lane {
+            CallbackMessageLane::Shared(sender) => !sender.is_closed(),
+            CallbackMessageLane::AgentStart { sender, scope } => {
+                !sender.is_closed() && scope.is_active()
+            }
+        }
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("callback has finished".into());
+        }
+        self.write(CallbackWrite::usage(record, self.usage_scope.clone()))
+            .await
+    }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
     }
@@ -8532,13 +10382,12 @@ impl ToolHost for ScopedCallbackHost {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LifecycleMessageHost {
+    pub(crate) usage_scope: Option<CancellationToken>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) idle: bool,
-    pub(crate) sender: mpsc::Sender<(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    )>,
+    pub(crate) sender: CallbackMessageSender,
 }
 #[async_trait::async_trait]
 impl ToolHost for LifecycleMessageHost {
@@ -8550,8 +10399,30 @@ impl ToolHost for LifecycleMessageHost {
         tokio::select! {
             biased;
             _ = self.sender.closed() => crate::ClassifierResult::failure(request, Error::Cancelled),
-            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, None) => result,
+            result = crate::classification::classify(self.classifier.as_ref(), request, cancellation, self.usage_scope.as_ref()) => result,
         }
+    }
+
+    fn with_callback_lifetime(&self, lifetime: CancellationToken) -> Option<Arc<dyn ToolHost>> {
+        Some(Arc::new(Self {
+            usage_scope: Some(lifetime),
+            ..self.clone()
+        }))
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        !self.sender.is_closed()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        if !self.supports_usage_records() {
+            return Err("callback has finished".into());
+        }
+        self.write(CallbackWrite::usage(record, self.usage_scope.clone()))
+            .await
     }
     fn tools(&self) -> Vec<ToolSpec> {
         Vec::new()
@@ -8573,16 +10444,20 @@ impl ToolHost for LifecycleMessageHost {
         } else {
             delivery
         };
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
+            id: Uuid::new_v4(),
+            delivery,
+            message,
+        }))
+        .await
+    }
+}
+
+impl LifecycleMessageHost {
+    async fn write(&self, input: CallbackWrite) -> crate::ExtensionResult<()> {
         let (reply, result) = oneshot::channel();
         self.sender
-            .send((
-                crate::QueuedCustomMessage {
-                    id: Uuid::new_v4(),
-                    delivery,
-                    message,
-                },
-                reply,
-            ))
+            .send((input, reply))
             .await
             .map_err(|_| "lifecycle hook has finished".to_owned())?;
         result
@@ -8725,13 +10600,31 @@ fn notify_tool_update(observer: &mut Observer<'_>, id: Uuid, event: &crate::Life
 }
 
 enum TurnProgress {
-    Custom(
-        crate::QueuedCustomMessage,
-        oneshot::Sender<std::result::Result<(), String>>,
-    ),
+    Write(CallbackWriteRequest),
     Event(Uuid, Box<crate::LifecycleEvent>),
     Flush(oneshot::Sender<()>),
 }
+impl NestedHost {
+    async fn write(&self, input: CallbackWrite) -> crate::ExtensionResult<()> {
+        let Some(progress) = &self.progress else {
+            return Err("tool session writes are unavailable".into());
+        };
+        let (reply, response) = oneshot::channel();
+        match &progress.sender {
+            ProgressSink::Turn(sender) => tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return Err("tool session write cancelled".into()),
+                result = sender.send(TurnProgress::Write((input, reply))) => result.map_err(|_| "tool has finished".to_owned())?,
+            },
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "tool session write response lost".to_owned())?,
+            _ = self.cancellation.cancelled() => Err("tool session write cancelled".into()),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for NestedHost {
     async fn classify(
@@ -8822,27 +10715,22 @@ impl ToolHost for NestedHost {
         } else {
             delivery
         };
-        let Some(progress) = &self.progress else {
-            return Err("custom message delivery is unavailable".into());
-        };
-        let (reply, result) = oneshot::channel();
-        let input = crate::QueuedCustomMessage {
+        self.write(CallbackWrite::Message(crate::QueuedCustomMessage {
             id: Uuid::new_v4(),
             delivery,
             message,
-        };
-        match &progress.sender {
-            ProgressSink::Turn(sender) => tokio::select! {
-                biased;
-                _ = self.cancellation.cancelled() => return Err("custom message cancelled".into()),
-                result = sender.send(TurnProgress::Custom(input, reply)) => result.map_err(|_| "tool has finished".to_owned())?,
-            },
-        }
-        tokio::select! {
-            biased;
-            result = result => result.map_err(|_| "custom message response lost".to_owned())?,
-            _ = self.cancellation.cancelled() => Err("custom message cancelled".into()),
-        }
+        }))
+        .await
+    }
+    fn supports_usage_records(&self) -> bool {
+        self.progress.is_some() && !self.cancellation.is_cancelled()
+    }
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        self.write(CallbackWrite::usage(
+            record,
+            Some(self.cancellation.clone()),
+        ))
+        .await
     }
     fn supports_user_messages(&self) -> bool {
         !self.user_messages.is_closed() && !self.cancellation.is_cancelled()
@@ -8955,9 +10843,16 @@ struct PreparedAttempt<'a> {
     configuration: Option<String>,
     thinking_level: Option<String>,
     model_prompt_update: Option<String>,
+    virtual_route: Option<virtual_model::RouteDispatch>,
 }
 
 impl PreparedAttempt<'_> {
+    fn set_route(&mut self, plan: &RoutePlan) {
+        self.thinking_level
+            .clone_from(&plan.dispatch.target.thinking_level);
+        self.virtual_route = Some(plan.dispatch.clone());
+    }
+
     fn reservation_request(&self) -> &ModelRequest {
         self.prepared
             .as_ref()
@@ -8967,7 +10862,7 @@ impl PreparedAttempt<'_> {
 
 struct ReplyAttempt {
     outcome: Result<Reply>,
-    partial_request: Option<Uuid>,
+    request_id: Uuid,
 }
 
 struct Reply {
@@ -8988,13 +10883,326 @@ fn summary_usage_metadata(
         .then(|| Box::new(metadata))
 }
 
+struct ScheduledRetry {
+    run_id: Uuid,
+    request_id: Uuid,
+    attempt: u32,
+}
+
+pub(crate) fn resumable_retry_run(session: &Session) -> Option<Uuid> {
+    pending_scheduled_retry(session).map(|retry| retry.run_id)
+}
+
+fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSet<u64> {
+    let Some(checkpoint) = threshold_abort_checkpoint(branch, run_id) else {
+        return HashSet::new();
+    };
+    let before_abort = &branch[..branch.partition_point(|record| record.id < checkpoint.id)];
+    if let Event::SourceEntry { entry, .. } = &checkpoint.event
+        && let Some(ids) = entry.get("summaryRequestIds")
+    {
+        let Ok(ids) = serde_json::from_value::<HashSet<Uuid>>(ids.clone()) else {
+            return HashSet::new();
+        };
+        // Exempt these branch records from retry detection only. Accounting
+        // still sees the requests, and dispatches on sibling branches block replay.
+        return before_abort
+            .iter()
+            .filter(|record| record.run_id == Some(run_id))
+            .filter_map(|record| match record.event {
+                Event::ModelRequested {
+                    request_id: Some(id),
+                    ..
+                }
+                | Event::ModelFinished { request_id: id, .. }
+                    if ids.contains(&id) =>
+                {
+                    Some(record.id)
+                }
+                _ => None,
+            })
+            .collect();
+    }
+
+    // Older markers can identify summaries through the request callback.
+    if let Some((index, callback)) = before_abort.iter().enumerate().rev().find(|(_, record)| {
+        matches!(
+            record.event,
+            Event::RequestCallbackStarted { .. } | Event::Run { .. } | Event::Checkout { .. }
+        )
+    }) && callback.run_id == Some(run_id)
+        && matches!(&callback.event, Event::RequestCallbackStarted { purpose, .. }
+            if purpose == request_purpose_name(RequestPurpose::Summary))
+    {
+        return before_abort[index + 1..]
+            .iter()
+            .filter(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(
+                        record.event,
+                        Event::ModelRequested { .. } | Event::ModelFinished { .. }
+                    )
+            })
+            .map(|record| record.id)
+            .collect();
+    }
+
+    if matches!(&checkpoint.event, Event::SourceEntry { entry, .. }
+        if entry.get("route").is_some_and(serde_json::Value::is_null))
+        && let Some(records) = legacy_physical_threshold_summary(before_abort, run_id)
+    {
+        return records.into_iter().collect();
+    }
+    HashSet::new()
+}
+
+fn legacy_physical_threshold_summary(branch: &[&Record], run_id: Uuid) -> Option<[u64; 2]> {
+    // The old physical checkpoint has no request identity. Require a single
+    // request after a validated retry marker, with the completion adjacent to
+    // its request except for queue records. A turn-partial marker breaks the
+    // pair. Without partial text, a retryable failure could also be an old
+    // response failure that scheduled a retry without writing a marker.
+    let mut records =
+        branch
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(index, record)| match record.event {
+                Event::InputQueued { .. }
+                | Event::InputQueuedWithImages { .. }
+                | Event::InputQueueCleared { .. }
+                | Event::QueueModeSelected { .. }
+                | Event::SessionInfo { .. } => false,
+                Event::User { .. } | Event::UserWithImages { .. } => {
+                    !is_delivered_retry_steering(branch, *index, run_id)
+                }
+                _ => true,
+            });
+    let (_, completion) = records.next()?;
+    let (_, request) = records.next()?;
+    let (marker_index, _) = records.next()?;
+    let Event::ModelFinished {
+        request_id,
+        usage: UsageReport::Unconfirmed,
+        failure: Some(failure @ (ModelFailure::Cancelled | ModelFailure::Retryable)),
+        reply: None,
+        ref partial,
+        ..
+    } = completion.event
+    else {
+        return None;
+    };
+    ((failure == ModelFailure::Cancelled || !partial.is_empty())
+        && completion.run_id == Some(run_id)
+        && request.run_id == Some(run_id)
+        && matches!(request.event, Event::ModelRequested {
+            request_id: Some(id), tools: 0, tool_decision: None, ..
+        } if id == request_id)
+        && scheduled_retry_request(branch, marker_index, run_id)
+            .is_some_and(|failed| failed != request_id))
+    .then_some([request.id, completion.id])
+}
+
+fn is_delivered_retry_steering(branch: &[&Record], index: usize, run_id: Uuid) -> bool {
+    let delivered = branch[index];
+    let (Event::User {
+        input_id: Some(id), ..
+    }
+    | Event::UserWithImages {
+        input_id: Some(id), ..
+    }) = delivered.event
+    else {
+        return false;
+    };
+    delivered.run_id == Some(run_id)
+        && id != run_id
+        && branch[..index].iter().rev().any(|record| {
+            let queued = match &record.event {
+                Event::InputQueued { input } => input,
+                Event::InputQueuedWithImages { input } => &input.input,
+                _ => return false,
+            };
+            queued.id == id && queued.kind == InputKind::Steer
+        })
+}
+
+fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
+    let branch = session.branch();
+    let latest_run = branch
+        .iter()
+        .rev()
+        .find(|record| matches!(record.event, Event::Run { .. }))?;
+    let Event::Run {
+        state: RunState::Running,
+        ..
+    } = latest_run.event
+    else {
+        return None;
+    };
+    let run_id = latest_run.run_id?;
+    let summary_records = aborted_threshold_summary_records(&branch, run_id);
+    let (index, marker) = branch
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, record)| match &record.event {
+            Event::Run {
+                state: RunState::Running,
+                ..
+            } if record.run_id == Some(run_id) => false,
+            Event::ModelRequested { .. } | Event::ModelFinished { .. } => {
+                !summary_records.contains(&record.id)
+            }
+            Event::User { .. } | Event::UserWithImages { .. } => {
+                !is_delivered_retry_steering(&branch, *index, run_id)
+            }
+            Event::Run { .. }
+            | Event::Assistant { .. }
+            | Event::Compacted { .. }
+            | Event::ContextEdited { .. }
+            | Event::Checkout { .. } => true,
+            Event::SourceEntry { format, .. } => format == crate::journal::RETRY_SCHEDULED,
+            _ => false,
+        })?;
+    let request_id = scheduled_retry_request(&branch, index, run_id)?;
+    // A checkout can expose a retry that was dispatched or whose run ended
+    // on another branch of this journal.
+    if session.records()[marker.id as usize..]
+        .iter()
+        .any(|record| {
+            record.run_id == Some(run_id)
+                && !summary_records.contains(&record.id)
+                && matches!(
+                    record.event,
+                    Event::Run {
+                        state: RunState::Cancelled | RunState::Completed | RunState::Failed,
+                        ..
+                    } | Event::ModelRequested { .. }
+                )
+        })
+    {
+        return None;
+    }
+    let Event::SourceEntry { entry, .. } = &marker.event else {
+        return None;
+    };
+    let attempt = entry["attempt"]
+        .as_u64()
+        .and_then(|attempt| u32::try_from(attempt).ok())
+        .filter(|attempt| *attempt > 0)
+        .or_else(|| {
+            // The saved preflight plan follows pre-start compaction and
+            // precedes the response loop, which has its own retry count.
+            let mut preceding =
+                branch[..index]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, record)| match record.event {
+                        Event::Run { state, .. } => {
+                            record.run_id == Some(run_id) && state == RunState::Running
+                        }
+                        Event::Assistant { .. } | Event::ModelFinished { reply: Some(_), .. } => {
+                            false
+                        }
+                        Event::SourceEntry { ref format, .. } => {
+                            record.run_id != Some(run_id)
+                                || format != crate::before_agent_start::PLAN_FORMAT
+                        }
+                        _ => true,
+                    });
+            let earlier: HashSet<_> = preceding
+                .clone()
+                .filter_map(|(index, _)| scheduled_retry_request(&branch, index, run_id))
+                .filter(|id| *id != request_id)
+                .collect();
+            // The old writer could schedule a response retry without a marker
+            // when the provider failed before emitting text. Without a marker or
+            // a known summary, this completion leaves the retry count ambiguous.
+            if preceding.any(|(_, record)| {
+                record.run_id == Some(run_id)
+                    && !summary_records.contains(&record.id)
+                    && matches!(&record.event, Event::ModelFinished {
+                        request_id: id,
+                        failure: Some(ModelFailure::Retryable),
+                        usage: UsageReport::Unconfirmed,
+                        reply: None,
+                        metadata,
+                        partial,
+                    } if partial.is_empty()
+                        && metadata.finish_reason.as_deref() != Some("pi-rs:context-overflow")
+                        && *id != request_id
+                        && !earlier.contains(id))
+            }) {
+                return None;
+            }
+            Some(
+                u32::try_from(earlier.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(1),
+            )
+        })?;
+    Some(ScheduledRetry {
+        run_id,
+        request_id,
+        attempt,
+    })
+}
+
+fn scheduled_retry_request(branch: &[&Record], index: usize, run_id: Uuid) -> Option<Uuid> {
+    let marker = branch[index];
+    let Event::SourceEntry { format, entry } = &marker.event else {
+        return None;
+    };
+    if marker.run_id != Some(run_id) || format != crate::journal::RETRY_SCHEDULED {
+        return None;
+    }
+    let id = Uuid::parse_str(entry["requestId"].as_str()?).ok()?;
+    let mut model_records = branch[..index]
+        .iter()
+        .rev()
+        .take_while(|record| {
+            !matches!(
+                record.event,
+                Event::Run { .. }
+                    | Event::User { .. }
+                    | Event::UserWithImages { .. }
+                    | Event::Assistant { .. }
+                    | Event::Checkout { .. }
+            )
+        })
+        .filter(|record| {
+            matches!(
+                record.event,
+                Event::ModelRequested { .. } | Event::ModelFinished { .. }
+            )
+        });
+    let completion = model_records.next()?;
+    let request = model_records.next()?;
+    (completion.run_id == Some(run_id)
+        && request.run_id == Some(run_id)
+        && matches!(&completion.event, Event::ModelFinished {
+            request_id, failure: Some(ModelFailure::Retryable), metadata, reply: None, ..
+        } if *request_id == id && metadata.finish_reason.as_deref() != Some("pi-rs:context-overflow"))
+        && matches!(request.event, Event::ModelRequested {
+            request_id: Some(request_id), ..
+        } if request_id == id))
+    .then_some(id)
+}
+
 fn pending_reply(
     session: &Session,
     run_id: Uuid,
 ) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
-    for record in session
-        .branch()
-        .into_iter()
+    pending_reply_on_branch(&session.branch(), run_id)
+}
+
+fn pending_reply_on_branch(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
+    for record in branch
+        .iter()
         .rev()
         .filter(|record| record.run_id == Some(run_id))
     {
@@ -9395,8 +11603,53 @@ mod metadata_scope_tests {
 }
 
 fn commit(session: &mut Session, event: Event, observer: &mut Observer<'_>) -> Result<()> {
-    observer(Notification::Committed(session.append(event)?));
+    let before = session.records().len();
+    session.append(event)?;
+    notify_commits_since(session, before, observer);
     Ok(())
+}
+
+fn compaction_metadata(
+    session: &Session,
+    event: &Event,
+    from_extension: bool,
+    file_operations: Option<crate::compaction_files::FileOperations>,
+    extension_result: Option<&crate::ExtensionCompaction>,
+) -> Result<Option<serde_json::Value>> {
+    let persist_metadata = (from_extension && extension_result.is_some())
+        || (session.supports_record_metadata() && (from_extension || file_operations.is_some()));
+    if !persist_metadata {
+        return Ok(None);
+    }
+    let mut metadata = serde_json::json!({});
+    if from_extension {
+        metadata["fromExtension"] = true.into();
+    }
+    if let Some(files) = file_operations {
+        // Measure the exact envelope again if truncation requires a marker.
+        let budget = session.compaction_details_budget(event, from_extension, false)?;
+        let (details, truncated) = files.bounded_details(budget);
+        let details = if truncated {
+            let budget = session.compaction_details_budget(event, from_extension, true)?;
+            metadata["nativeFileDetailsTruncated"] = true.into();
+            files.bounded_details(budget).0
+        } else {
+            details
+        };
+        metadata["details"] = details;
+        if from_extension {
+            metadata["nativeGeneratedFileDetails"] = true.into();
+        }
+    } else if let Some(details) = extension_result.and_then(|result| result.details.clone()) {
+        metadata["details"] = details;
+    }
+    Ok(Some(metadata))
+}
+
+fn notify_commits_since(session: &Session, before: usize, observer: &mut Observer<'_>) {
+    for record in &session.records()[before..] {
+        observer(Notification::Committed(record));
+    }
 }
 
 fn commit_compaction_record(
@@ -9550,6 +11803,48 @@ fn reply_to_control<T>(result: Result<T>, reply: oneshot::Sender<Result<T>>) -> 
     }
 }
 impl AgentInput {
+    /// Ask the owner of the session to commit usage before acknowledging a callback.
+    #[doc(hidden)]
+    pub async fn request_usage(
+        inputs: &tokio::sync::mpsc::Sender<Self>,
+        record: crate::UsageRecord,
+        session_id: Option<Uuid>,
+        run: &CancellationToken,
+        callback: Option<&CancellationToken>,
+    ) -> crate::ExtensionResult<()> {
+        let ended = async {
+            tokio::select! {
+                _ = run.cancelled() => {}
+                _ = async {
+                    if let Some(callback) = callback {
+                        callback.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        };
+        tokio::pin!(ended);
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let input = Self::AppendUsage {
+            record: Box::new(record),
+            session_id,
+            run: run.clone(),
+            callback: callback.cloned(),
+            reply,
+        };
+        tokio::select! {
+            biased;
+            _ = &mut ended => return Err("extension callback has ended".into()),
+            sent = inputs.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "usage recording response lost".to_owned())?.map_err(|error| error.to_string()),
+            _ = &mut ended => Err("extension callback has ended".into()),
+        }
+    }
+
     /// Apply one message or queue control from an embedding application's event loop.
     pub fn apply(self, session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
         if let AgentInput::EnqueueCustom { message, reply } = self {
@@ -9595,6 +11890,36 @@ pub(crate) fn queue_input(
         AgentInput::Enqueue { message, reply }
         | AgentInput::EnqueueAndContinue { message, reply } => {
             return reply_to_control(queue_message(session, message, observer), reply);
+        }
+        AgentInput::AppendUsage {
+            record,
+            session_id,
+            run,
+            callback,
+            reply,
+        } => {
+            if reply.is_closed() {
+                return Ok(());
+            }
+            if session_id.is_some_and(|id| id != session.session_id())
+                || run.is_cancelled()
+                || callback
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                let _ = reply.send(Err(Error::Cancelled));
+                return Ok(());
+            }
+            let result = CallbackWrite::Usage {
+                record,
+                scope: None,
+            }
+            .persist(session, observer, false);
+            if result.is_err() && session.ensure_writable().is_ok() {
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            return reply_to_control(result, reply);
         }
         AgentInput::EnqueueCustom { mut message, reply } => {
             if message.delivery == crate::CustomMessageDelivery::TriggerTurn {
@@ -10330,6 +12655,165 @@ mod tree_tests {
         );
     }
 
+    #[test]
+    fn legacy_retry_requires_countable_prior_response_failures() {
+        let request = |session: &mut Session| {
+            let request_id = Uuid::new_v4();
+            session
+                .append(Event::ModelRequested {
+                    model: "fixture".into(),
+                    messages: 1,
+                    tools: 0,
+                    max_output_tokens: 64,
+                    request_id: Some(request_id),
+                    context_head: Some(session.head()),
+                    context_sha256: None,
+                    context_transformed: None,
+                    context_configuration_sha256: None,
+                    tool_decision: None,
+                })
+                .unwrap();
+            request_id
+        };
+        let fail_request = |session: &mut Session, partial: &str, summary: bool| {
+            let request_id = request(session);
+            if !summary && !partial.is_empty() {
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::journal::turn_partial_marker(ModelFailure::Retryable).into(),
+                        entry: serde_json::json!({"requestId": request_id}),
+                    })
+                    .unwrap();
+            }
+            session
+                .append(Event::ModelFinished {
+                    request_id,
+                    metadata: ModelMetadata::default(),
+                    usage: UsageReport::Unconfirmed,
+                    failure: Some(ModelFailure::Retryable),
+                    partial: partial.into(),
+                    reply: None,
+                })
+                .unwrap();
+            request_id
+        };
+        let schedule = |session: &mut Session, request_id: Uuid, attempt: Option<u32>| {
+            let mut entry = serde_json::json!({"requestId": request_id});
+            if let Some(attempt) = attempt {
+                entry["attempt"] = attempt.into();
+            }
+            session
+                .append(Event::SourceEntry {
+                    format: crate::journal::RETRY_SCHEDULED.into(),
+                    entry,
+                })
+                .unwrap();
+        };
+
+        for (prestart, legacy, prior_response, expected) in [
+            (false, true, Some(""), None),
+            (false, true, Some("first partial response"), Some(2)),
+            (false, false, Some(""), Some(2)),
+            (true, true, None, Some(1)),
+            (true, true, Some(""), None),
+        ] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let retain_from = prestart.then(|| {
+                seed_compaction_history(&mut session);
+                let first_kept = session.head() + 1;
+                seed_compaction_history(&mut session);
+                first_kept
+            });
+            let run_id = Uuid::new_v4();
+            session.set_run_id(Some(run_id));
+            session
+                .append(Event::Run {
+                    state: RunState::Running,
+                    initial: Some("question".into()),
+                })
+                .unwrap();
+            if let Some(retain_from) = retain_from {
+                // The old writer finished both summary attempts before
+                // saving the plan and accepting the initial text input.
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::before_agent_start::COMPACTION_FORMAT.into(),
+                        entry: serde_json::Value::Null,
+                    })
+                    .unwrap();
+                fail_request(&mut session, "", true);
+                let request_id = request(&mut session);
+                session
+                    .append(Event::ModelFinished {
+                        request_id,
+                        metadata: ModelMetadata::default(),
+                        usage: UsageReport::Estimated { output_tokens: 64 },
+                        failure: None,
+                        partial: "summary".into(),
+                        reply: None,
+                    })
+                    .unwrap();
+                session
+                    .append(Event::Compacted {
+                        summary: "summary".into(),
+                        system_prompt: None,
+                        retain_from: Some(retain_from),
+                        tokens_before: Some(32),
+                        states: ExtensionStates::new(),
+                        usage: None,
+                        usage_metadata: None,
+                    })
+                    .unwrap();
+                session
+                    .append(Event::SourceEntry {
+                        format: crate::before_agent_start::PLAN_FORMAT.into(),
+                        entry: serde_json::to_value(crate::before_agent_start::Plan::default())
+                            .unwrap(),
+                    })
+                    .unwrap();
+            }
+            session
+                .append(Event::User {
+                    content: "question".into(),
+                    input_id: Some(run_id),
+                })
+                .unwrap();
+
+            if let Some(partial) = prior_response {
+                let first = fail_request(&mut session, partial, false);
+                if !legacy || !partial.is_empty() {
+                    schedule(&mut session, first, (!legacy).then_some(1));
+                }
+            }
+            let last = fail_request(&mut session, "partial response", false);
+            schedule(&mut session, last, (!legacy).then_some(2));
+            if !prestart {
+                let summary = fail_request(&mut session, "partial summary", true);
+                let mut entry = serde_json::json!({"route": null});
+                if !legacy {
+                    entry["summaryRequestIds"] = serde_json::json!([summary]);
+                }
+                session
+                    .append(Event::SourceEntry {
+                        format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
+                        entry,
+                    })
+                    .unwrap();
+            }
+
+            let journal = Session::from_records(session.records().to_vec()).unwrap();
+            assert_eq!(
+                pending_scheduled_retry(&journal).map(|retry| (
+                    retry.run_id,
+                    retry.request_id,
+                    retry.attempt
+                )),
+                expected.map(|attempt| (run_id, last, attempt)),
+                "prestart={prestart}, legacy={legacy}, prior response={prior_response:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn resume_after_failed_assistant_does_not_return_older_answer() {
         struct Capture(std::sync::Mutex<Vec<ModelRequest>>);
@@ -10573,13 +13057,14 @@ mod tree_tests {
                     }
                 }
                 let retention = RetentionPlan::turns(&session, 1);
+                let prefix = retention.prepare_summary(&session).unwrap();
                 let before = session.records().len();
                 let token = CancellationToken::new();
                 let result = if matches!(reason, crate::CompactionTrigger::Manual) {
                     agent
                         .summarize(&mut session, 1, &token, &mut |_| {})
                         .await
-                        .map(|()| Some((0, true, 0)))
+                        .map(|()| SummaryOutcome::Completed(0, true, 0))
                 } else {
                     agent
                         .summarize_prefix::<AgentInput>(
@@ -10587,13 +13072,14 @@ mod tree_tests {
                             &ExtensionStates::new(),
                             SummaryScope {
                                 prestart: None,
-                                retention,
+                                prefix,
                                 instructions: None,
                                 output_limit: 0,
                                 retry_budget: (0, 0),
                                 cancellation: &token,
                                 reason,
                                 will_retry: false,
+                                abort_checkpoint: None,
                                 skip_without_model: false,
                             },
                             &mut |_| {},
@@ -10608,7 +13094,7 @@ mod tree_tests {
                     assert_eq!(events.last().unwrap()["type"], "session_compact_failed");
                     assert_eq!(events.last().unwrap()["aborted"], cancel);
                 } else {
-                    assert_eq!(result.unwrap(), Some((0, true, 0)));
+                    assert_eq!(result.unwrap(), SummaryOutcome::Completed(0, true, 0));
                     assert!(
                         matches!(&session.records().last().unwrap().event, Event::Compacted { summary, retain_from, tokens_before: Some(123), .. } if summary == "extension summary" && *retain_from == retention.boundary)
                     );
@@ -10635,6 +13121,78 @@ mod tree_tests {
                     usage: None,
                 }),
             ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_of_a_chained_trigger_is_reported_to_the_caller() {
+        struct FailFirst {
+            fail: bool,
+            inner: TurnModel,
+        }
+        #[async_trait::async_trait]
+        impl Model for FailFirst {
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                if self.fail {
+                    self.inner.0.fetch_add(1, Ordering::SeqCst);
+                    Err(Error::Model("fixture failure".into()))
+                } else {
+                    self.inner.stream(request).await
+                }
+            }
+        }
+
+        for fail in [false, true] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let first = Uuid::new_v4();
+            let second = Uuid::new_v4();
+            for id in [first, second] {
+                session
+                    .append(Event::CustomMessageQueued {
+                        input: crate::QueuedCustomMessage {
+                            id,
+                            delivery: crate::CustomMessageDelivery::TriggerTurn,
+                            message: crate::CustomMessage {
+                                custom_type: "fixture".into(),
+                                content: crate::ContextContent::Text("triggered".into()),
+                                display: false,
+                                details: None,
+                            },
+                        },
+                    })
+                    .unwrap();
+            }
+            let model = FailFirst {
+                fail,
+                inner: TurnModel(Default::default()),
+            };
+            let registry = Registry::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let (_sender, mut input) = mpsc::channel::<String>(1);
+            let cancel = CancellationToken::new();
+            let result = agent
+                .run_correlated(
+                    &mut session,
+                    first,
+                    None,
+                    &mut input,
+                    &cancel,
+                    &mut |event| {
+                        if matches!(event, Notification::RunStarted { run_id } if run_id == second)
+                        {
+                            cancel.cancel();
+                        }
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+            assert_eq!(model.inner.0.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -10992,7 +13550,8 @@ mod tree_tests {
             })
             .unwrap();
         let inherited =
-            crate::compaction_files::FileOperations::collect(&reopened, Some(reopened.head()));
+            crate::compaction_files::FileOperations::collect(&reopened, Some(reopened.head()))
+                .unwrap();
         assert!(inherited.bounded_details(4 * 1024 * 1024).1);
     }
 
@@ -11238,6 +13797,7 @@ mod tree_tests {
         turn: TurnModel,
         summary_id: Uuid,
         fail_once: std::sync::atomic::AtomicBool,
+        abort_during_settlement: Option<CompactionStatus>,
         settlements: std::sync::Mutex<Vec<(Uuid, UsageReport, ModelMetadata)>>,
         allowances: std::sync::Mutex<Vec<u32>>,
     }
@@ -11257,6 +13817,10 @@ mod tree_tests {
             metadata: &ModelMetadata,
         ) -> Result<()> {
             if request_id == self.summary_id {
+                if let Some(status) = &self.abort_during_settlement {
+                    assert!(status.is_compacting());
+                    status.abort_compaction();
+                }
                 self.settlements.lock().unwrap().push((
                     request_id,
                     usage.clone(),
@@ -11406,6 +13970,1070 @@ mod tree_tests {
                 .iter()
                 .any(|record| matches!(record.event, Event::Compacted { .. }))
         );
+    }
+
+    async fn assert_abort_during_recovered_summary_settlement(
+        source: &Session,
+        run_id: Uuid,
+        summary_id: Uuid,
+        silent: bool,
+    ) {
+        for fail_once in [false, true] {
+            let mut session = Session::from_records(source.records().to_vec()).unwrap();
+            let model = RecoverySettlementModel {
+                turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
+                summary_id,
+                fail_once: std::sync::atomic::AtomicBool::new(fail_once),
+                abort_during_settlement: Some(session.compaction_status.clone()),
+                settlements: std::sync::Mutex::new(Vec::new()),
+                allowances: std::sync::Mutex::new(Vec::new()),
+            };
+            let registry = Registry::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let (_sender, mut inputs) = mpsc::channel::<String>(1);
+            let outcome = agent
+                .run_correlated(
+                    &mut session,
+                    run_id,
+                    None,
+                    &mut inputs,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await;
+            if fail_once {
+                assert!(
+                    matches!(outcome, Err(Error::RetryableModel(message)) if message == "settlement unavailable")
+                );
+                assert!(resumable_compaction_run(&session).is_some());
+            } else {
+                if silent {
+                    assert_eq!(outcome.unwrap(), "answer");
+                } else {
+                    assert!(
+                        matches!(outcome, Err(Error::Model(message)) if message == OVERFLOW_RECOVERY_ABORTED_MESSAGE)
+                    );
+                }
+                assert!(resumable_compaction_run(&session).is_none());
+            }
+            assert_eq!(model.settlements.lock().unwrap().len(), 1);
+            assert_eq!(model.turn.0.load(Ordering::SeqCst), 0);
+            assert!(
+                !session
+                    .records()
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Compacted { .. }))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_threshold_charges_summary_requests_and_rebuilds_the_turn() {
+        let model = TurnModel(std::sync::atomic::AtomicUsize::new(0));
+        let registry = Registry::default();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits {
+                model_requests: 2,
+                context_window: Some(1000),
+                output_tokens_per_request: 16,
+                output_tokens_per_run: 20,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(900),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        seed_compaction_history(&mut session);
+        let status = session.compaction_status.clone();
+        let (_sender, mut inputs) = mpsc::channel(1);
+        let result = agent
+            .run(
+                &mut session,
+                Some("new information ".repeat(80)),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |event| {
+                    if matches!(event, Notification::SummaryRequest) {
+                        status.abort_compaction();
+                    }
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap(), "answer");
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        let allowances: Vec<_> = session
+            .records()
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::ModelRequested {
+                    max_output_tokens, ..
+                } => Some(max_output_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(allowances, [10, 10]);
+        assert!(
+            !session
+                .records()
+                .iter()
+                .any(|record| matches!(record.event, Event::Compacted { .. }))
+        );
+        let run_id = session.records().last().unwrap().run_id.unwrap();
+        assert!(crate::before_agent_start::compaction_start(&session.branch(), run_id).is_none());
+    }
+
+    const COMPACTION_CONTINUATION: &str = "continue after compaction";
+
+    struct CompactionContinuation;
+
+    #[async_trait::async_trait]
+    impl crate::Extension for CompactionContinuation {
+        fn id(&self) -> &str {
+            "compaction-continuation"
+        }
+
+        fn handles_agent_before_settle(&self) -> bool {
+            true
+        }
+
+        async fn agent_before_settle(
+            &self,
+            event: &crate::AgentBeforeSettle,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::BoundaryDecision> {
+            if event.context.context_messages.iter().any(|entry| {
+                matches!(&entry.message, Message::User { content } if content == COMPACTION_CONTINUATION)
+            }) {
+                return Ok(crate::BoundaryDecision::default());
+            }
+            Ok(crate::BoundaryDecision {
+                entries: Some(vec![crate::BoundaryDraft::CustomMessage {
+                    message: crate::CustomMessage {
+                        custom_type: self.id().into(),
+                        content: crate::ContextContent::Text(COMPACTION_CONTINUATION.into()),
+                        display: false,
+                        details: None,
+                    },
+                }]),
+                should_continue: Some(true),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CompactionRouter(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::VirtualModelRouter for CompactionRouter {
+        async fn route(&self, request: crate::ModelRouteRequest<'_>) -> Result<crate::ModelRoute> {
+            assert_eq!(
+                (&*request.selected.provider, &*request.selected.id),
+                ("router", "auto")
+            );
+            let model = if request.reason == crate::ModelRouteReason::Direct {
+                "summary"
+            } else if request.messages.iter().any(|message| {
+                matches!(message, Message::User { content } if content == COMPACTION_CONTINUATION)
+            }) {
+                "continuation"
+            } else {
+                "initial"
+            };
+            self.0.lock().unwrap().push(model.into());
+            Ok(crate::ModelRoute {
+                target: crate::ModelRouteTarget {
+                    model: crate::ResolvedModelIdentity {
+                        provider: "faux".into(),
+                        model: model.into(),
+                    },
+                    thinking_level: None,
+                },
+                state: None,
+            })
+        }
+    }
+
+    struct CompactionProvider {
+        model: &'static str,
+        overflow: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for CompactionProvider {
+        fn estimate_request_tokens(&self, _: &ModelRequest) -> u64 {
+            if self.model == "continuation" {
+                850
+            } else {
+                100
+            }
+        }
+
+        async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+            use futures_util::StreamExt as _;
+
+            assert_eq!(request.model, self.model);
+            if self.overflow.load(Ordering::SeqCst) {
+                return Err(Error::Model("prompt is too long".into()));
+            }
+            if self.model == "summary" {
+                return Ok(Box::pin(
+                    futures_util::stream::once(async {
+                        Ok(ModelEvent::Text("summary started".into()))
+                    })
+                    .chain(futures_util::stream::pending()),
+                ));
+            }
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text(self.model.into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_explicit_overflow_allows_a_new_routed_activity() {
+        assert_routed_compaction_abort_resumes(crate::CompactionTrigger::Overflow).await;
+    }
+
+    #[tokio::test]
+    async fn aborted_threshold_resumes_the_routed_continuation_after_reopen() {
+        assert_routed_compaction_abort_resumes(crate::CompactionTrigger::Threshold).await;
+    }
+
+    async fn assert_routed_compaction_abort_resumes(reason: crate::CompactionTrigger) {
+        let overflow = matches!(reason, crate::CompactionTrigger::Overflow);
+        let router = Arc::new(CompactionRouter::default());
+        let mut registry = Registry::default();
+        let mut catalog = crate::ModelCatalogBuilder::new();
+        let continuation = Arc::new(CompactionProvider {
+            model: "continuation",
+            overflow: overflow.into(),
+        });
+        catalog
+            .register("faux", "continuation", continuation.clone())
+            .unwrap();
+        for model in ["initial", "summary"] {
+            catalog
+                .register(
+                    "faux",
+                    model,
+                    Arc::new(CompactionProvider {
+                        model,
+                        overflow: (overflow && model == "initial").into(),
+                    }),
+                )
+                .unwrap();
+        }
+        registry.virtual_models.catalog = Some(catalog.build());
+        registry
+            .virtual_models
+            .register(
+                "compaction-continuation",
+                crate::VirtualModel {
+                    info: crate::VirtualModelInfo {
+                        provider: "router".into(),
+                        id: "auto".into(),
+                        name: "Auto".into(),
+                        thinking_levels: vec![],
+                        context_window: Some(1000),
+                    },
+                    router: router.clone(),
+                },
+            )
+            .unwrap();
+        registry.register(Arc::new(CompactionContinuation)).unwrap();
+        let agent = Agent {
+            model: registry
+                .virtual_models
+                .get("router", "auto")
+                .unwrap()
+                .as_ref(),
+            model_name: "auto",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits {
+                context_window: Some(1000),
+                model_requests: 5,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(if overflow { 0 } else { 200 }),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compaction.jsonl");
+        let restart = dir.path().join("interrupted.jsonl");
+        let later_overflow = dir.path().join("later-overflow.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        seed_compaction_history(&mut session);
+        session
+            .append(Event::ModelSelected {
+                model: "auto".into(),
+                thinking: None,
+                provider: Some("router".into()),
+            })
+            .unwrap();
+        let status = session.compaction_status.clone();
+        let cancel = CancellationToken::new();
+        let run_id = Uuid::new_v4();
+        let (_sender, mut inputs) = mpsc::channel::<String>(1);
+        let mut aborted = 0;
+        let mut continuation_started = false;
+        let result = agent
+            .run_correlated_with_events(
+                &mut session, run_id, Some("new request".into()), &mut inputs, &cancel,
+                &mut |event| match event {
+                    AgentEvent::Notification(Notification::Text("summary started")) => {
+                        status.abort_compaction();
+                    }
+                    AgentEvent::AutoCompaction {
+                        reason: actual,
+                        update: AutoCompactionUpdate::Failed { aborted: true, .. },
+                    } => {
+                        assert!(matches!((actual, reason),
+                            (crate::CompactionTrigger::Overflow, crate::CompactionTrigger::Overflow)
+                            | (crate::CompactionTrigger::Threshold, crate::CompactionTrigger::Threshold)
+                        ));
+                        aborted += 1;
+                        if !overflow {
+                            std::fs::copy(&path, &restart).unwrap();
+                        }
+                    }
+                    AgentEvent::Notification(Notification::Committed(record))
+                        if overflow && matches!(&record.event, Event::SourceEntry { format, .. }
+                            if format == "pi-rs:before-settle-activity-v1") =>
+                    {
+                        continuation_started = true;
+                        std::fs::copy(&path, &restart).unwrap();
+                    }
+                    AgentEvent::Notification(Notification::Committed(record))
+                        if overflow && continuation_started && matches!(&record.event,
+                            Event::ModelFinished { metadata, .. }
+                                if metadata.finish_reason.as_deref() == Some("pi-rs:context-overflow")) =>
+                    {
+                        std::fs::copy(&path, &later_overflow).unwrap();
+                    }
+                    _ => {}
+                },
+            )
+            .await;
+        assert!(!cancel.is_cancelled());
+        let routing = std::mem::take(&mut *router.0.lock().unwrap());
+        if overflow {
+            assert_eq!(aborted, 2);
+            assert!(matches!(result, Err(Error::Model(message))
+                if message == OVERFLOW_RECOVERY_ABORTED_MESSAGE));
+            assert_eq!(routing, ["initial", "summary", "continuation", "summary"]);
+
+            let failed = Session::open(&later_overflow).unwrap();
+            let (resumed_run, model, completed) = resumable_compaction_run(&failed).unwrap();
+            assert_eq!(resumed_run, run_id);
+            let model = model.unwrap();
+            assert_eq!(model.name, "auto");
+            assert_eq!(model.provider.as_deref(), Some("router"));
+            assert!(!completed);
+            continuation.overflow.store(false, Ordering::SeqCst);
+        } else {
+            assert_eq!(aborted, 1);
+            assert_eq!(result.unwrap(), "continuation");
+            assert_eq!(routing, ["initial", "continuation", "summary"]);
+        }
+
+        let mut restored = Session::open(&restart).unwrap();
+        assert_eq!(restored.pending_extension_boundary_run(), Some(run_id));
+        let branch = restored.branch();
+        let legacy = if overflow {
+            None
+        } else {
+            let (checkpoint, records) = restored.records().split_last().unwrap();
+            assert!(
+                matches!(&checkpoint.event, Event::SourceEntry { format, .. }
+                if format == OPTIONAL_THRESHOLD_ABORTED_FORMAT)
+            );
+            Some(Session::from_records(records.to_vec()).unwrap())
+        };
+        let summary_id = branch
+            .iter()
+            .find_map(|record| match &record.event {
+                Event::ModelRequested {
+                    model, request_id, ..
+                } if model == "summary" => *request_id,
+                _ => None,
+            })
+            .unwrap();
+        assert!(branch.iter().any(|record| matches!(record.event,
+            Event::ModelFinished { request_id, failure: Some(ModelFailure::Cancelled), .. }
+                if request_id == summary_id)));
+        let summary_route = virtual_model::recorded_route(&branch, summary_id).unwrap();
+        assert_eq!(summary_route.selected.model, "auto");
+        assert_eq!(summary_route.target.model.provider, "faux");
+        assert!(!branch.iter().any(|record| matches!(&record.event,
+            Event::ModelRequested { model, .. } if model == "continuation")));
+        let before = restored.records().len();
+        let result = agent
+            .run_correlated(
+                &mut restored,
+                run_id,
+                None,
+                &mut inputs,
+                &cancel,
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(result.unwrap(), "continuation");
+        let requests: Vec<_> = restored.records()[before..]
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::ModelRequested {
+                    model,
+                    request_id: Some(id),
+                    ..
+                } => {
+                    assert_eq!(record.run_id, Some(run_id));
+                    Some((model.as_str(), *id))
+                }
+                _ => None,
+            })
+            .collect();
+        let [(model, id)] = requests.as_slice() else {
+            panic!("expected one resumed turn request, got {requests:?}");
+        };
+        assert_eq!(*model, "continuation");
+        let route = virtual_model::recorded_route(&restored.branch(), *id).unwrap();
+        assert_eq!(route.selected.provider, "router");
+        assert_eq!(route.selected.model, "auto");
+        assert_eq!(route.target.model.provider, "faux");
+        assert_eq!(route.target.model.model, "continuation");
+        let routed_again = std::mem::take(&mut *router.0.lock().unwrap());
+        if let Some(mut legacy) = legacy {
+            assert!(routed_again.is_empty());
+            // A required threshold cancellation (or an older recording)
+            // has no optional skip marker. Never send a new request for it.
+            let boundary = legacy.records().len();
+            assert!(matches!(
+                agent
+                    .run_correlated(&mut legacy, run_id, None, &mut inputs, &cancel, &mut |_| {})
+                    .await,
+                Err(Error::Cancelled)
+            ));
+            assert!(router.0.lock().unwrap().is_empty());
+            assert!(
+                !legacy.records()[boundary..]
+                    .iter()
+                    .any(|r| matches!(r.event, Event::ModelRequested { .. }))
+            );
+        } else {
+            assert_eq!(routed_again, ["continuation"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_overflow_closes_recovery_across_journal_reopen() {
+        let registry = Registry::default();
+        for (silent, before_dispatch) in [(false, false), (false, true), (true, false)] {
+            let explicit_model = OverflowModel {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                always_fail: false,
+                minimum_output_tokens: 1,
+            };
+            let silent_model = SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None);
+            let model: &dyn Model = if silent {
+                &silent_model
+            } else {
+                &explicit_model
+            };
+            let agent = Agent {
+                model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    model_requests: 3,
+                    context_window: Some(1000),
+                    output_tokens_per_request: 16,
+                    compaction_tokens: Some(crate::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Limits::default()
+                },
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("abort-overflow.jsonl");
+            let mut session = Session::open(&path).unwrap();
+            seed_compaction_history(&mut session);
+            let status = session.compaction_status.clone();
+            let (_sender, mut inputs) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let result = agent
+                .run(
+                    &mut session,
+                    Some("new".into()),
+                    &mut inputs,
+                    &cancel,
+                    &mut |event| {
+                        let cancel_now = if before_dispatch {
+                            matches!(event, Notification::Committed(record)
+                                if matches!(&record.event, Event::SourceEntry { format, .. }
+                                    if format == "pi-rs:overflow-retention-v1"))
+                        } else {
+                            matches!(event, Notification::SummaryRequest)
+                        };
+                        if cancel_now {
+                            status.abort_compaction();
+                        }
+                    },
+                )
+                .await;
+            assert!(!cancel.is_cancelled());
+            assert!(!status.is_compacting());
+            if silent {
+                assert_eq!(result.unwrap(), "answer");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Model(message)) if message == OVERFLOW_RECOVERY_ABORTED_MESSAGE)
+                );
+            }
+            let run_id = session.records().last().unwrap().run_id.unwrap();
+            drop(session);
+            let mut reopened = Session::open(&path).unwrap();
+            assert!(resumable_compaction_run(&reopened).is_none());
+            assert!(durable_recovery_usage(&reopened, run_id).is_empty());
+            assert!(
+                !reopened
+                    .records()
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Compacted { .. }))
+            );
+            assert!(
+                matches!(
+                    resolved_overflow_recovery(&reopened, run_id),
+                    Some(Ok(())) if silent
+                ) || matches!(
+                    resolved_overflow_recovery(&reopened, run_id),
+                    Some(Err(Error::Model(message))) if !silent && message == OVERFLOW_RECOVERY_ABORTED_MESSAGE
+                )
+            );
+            assert_eq!(
+                reopened.last_assistant_text().as_deref(),
+                Some(if silent { "answer" } else { "old reply" })
+            );
+            assert_eq!(
+                reopened
+                    .records()
+                    .iter()
+                    .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
+                    .count(),
+                if before_dispatch { 1 } else { 2 }
+            );
+            if silent {
+                let continuation_id = Uuid::new_v4();
+                reopened.set_run_id(Some(run_id));
+                reopened
+                    .append(Event::ModelRequested {
+                        model: "fixture".into(),
+                        messages: 1,
+                        tools: 0,
+                        max_output_tokens: 16,
+                        request_id: Some(continuation_id),
+                        context_head: None,
+                        context_sha256: None,
+                        context_transformed: None,
+                        context_configuration_sha256: None,
+                        tool_decision: None,
+                    })
+                    .unwrap();
+                assert!(resolved_overflow_recovery(&reopened, run_id).is_none());
+                reopened
+                    .append(Event::ModelFinished {
+                        request_id: continuation_id,
+                        metadata: ModelMetadata {
+                            finish_reason: Some("pi-rs:context-overflow".into()),
+                            ..Default::default()
+                        },
+                        usage: UsageReport::Unconfirmed,
+                        failure: Some(ModelFailure::Failed),
+                        partial: String::new(),
+                        reply: None,
+                    })
+                    .unwrap();
+                let (resumed_run, model, completed) = resumable_compaction_run(&reopened).unwrap();
+                assert_eq!(resumed_run, run_id);
+                let model = model.unwrap();
+                assert_eq!(model.name, "fixture");
+                assert_eq!(model.provider, None);
+                assert!(!completed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_a_rejected_silent_summary_returns_the_answer_after_settlement() {
+        struct RejectedSummary {
+            turn: SilentOverflowModel,
+            truncated_output: Option<u64>,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for RejectedSummary {
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                if self.turn.0.load(Ordering::SeqCst) == 0 {
+                    return self.turn.stream(request).await;
+                }
+                if let Some(output) = self.truncated_output {
+                    return LengthModel {
+                        calls: std::sync::atomic::AtomicUsize::new(0),
+                        output,
+                    }
+                    .stream(request)
+                    .await;
+                }
+                Err(Error::Model("summary rejected".into()))
+            }
+        }
+
+        // Test a provider error, a short truncated summary and an actual
+        // allowance violation. Only the last one must fail the whole run.
+        for truncated_output in [None, Some(2), Some(17)] {
+            let model = RejectedSummary {
+                truncated_output,
+                turn: SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None),
+            };
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &Registry::default(),
+                system_prompt: "",
+                limits: Limits {
+                    context_window: Some(1000),
+                    model_requests: 2,
+                    output_tokens_per_request: 16,
+                    compaction_tokens: Some(crate::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Limits::default()
+                },
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("aborted-summary.jsonl");
+            let mut session = Session::open(&path).unwrap();
+            seed_compaction_history(&mut session);
+            let status = session.compaction_status.clone();
+            let (_sender, mut inputs) = mpsc::channel(1);
+            let mut aborted = Vec::new();
+            let mut failed_request = None;
+            let answer = agent
+                .run_with_events(
+                    &mut session,
+                    Some("new".into()),
+                    &mut inputs,
+                    &CancellationToken::new(),
+                    &mut |event| match event {
+                        AgentEvent::Notification(Notification::Committed(record)) => {
+                            if let Event::ModelFinished {
+                                request_id,
+                                failure,
+                                metadata,
+                                ..
+                            } = &record.event
+                                && (failure.is_some()
+                                    || metadata.finish_reason.as_deref() == Some("length"))
+                            {
+                                failed_request = Some(*request_id);
+                                status.abort_compaction();
+                            }
+                        }
+                        AgentEvent::AutoCompaction {
+                            reason: crate::CompactionTrigger::Overflow,
+                            update:
+                                AutoCompactionUpdate::Failed {
+                                    aborted: flag,
+                                    error_message,
+                                },
+                        } => aborted.push((*flag, error_message.clone())),
+                        _ => {}
+                    },
+                )
+                .await;
+            let failed_request = failed_request.expect("observed the rejected summary");
+            if truncated_output == Some(17) {
+                assert!(matches!(answer, Err(Error::Budget)), "{answer:?}");
+                assert!(resumable_compaction_run(&session).is_some());
+                continue;
+            }
+            assert_eq!(answer.unwrap(), "answer");
+            assert_eq!(aborted, [(true, None)]);
+            assert!(!status.is_compacting());
+            drop(session);
+            let reopened = Session::open(&path).unwrap();
+            assert_eq!(reopened.last_assistant_text().as_deref(), Some("answer"));
+            assert!(resumable_compaction_run(&reopened).is_none());
+            assert!(reopened.records().iter().any(|record| matches!(
+                &record.event,
+                Event::SourceEntry { format, entry }
+                    if format == "pi-rs:silent-overflow-skipped-v1"
+                        && entry["summaryRequestId"] == serde_json::json!(failed_request)
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_silent_summary_preparation() {
+        #[derive(Clone, Copy)]
+        enum PreparationFailure {
+            Model,
+            CompactionAbort,
+            RunAbort,
+            BudgetWithCompactionAbort,
+        }
+
+        struct FailingPreparation {
+            turn: SilentOverflowModel,
+            status: CompactionStatus,
+            cancel: CancellationToken,
+            failure: PreparationFailure,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for FailingPreparation {
+            async fn prepare_context<'a>(
+                &'a self,
+                request: &ModelRequest,
+            ) -> Result<Option<Arc<dyn Model + 'a>>> {
+                if !matches!(request.messages.last(), Some(Message::User { content })
+                    if content.starts_with("Summarize only this older conversation."))
+                {
+                    return Ok(None);
+                }
+                match self.failure {
+                    PreparationFailure::Model => {}
+                    PreparationFailure::CompactionAbort => self.status.abort_compaction(),
+                    PreparationFailure::RunAbort => self.cancel.cancel(),
+                    PreparationFailure::BudgetWithCompactionAbort => {
+                        self.status.abort_compaction();
+                        return Err(Error::Budget);
+                    }
+                }
+                Err(Error::Model("summary preparation failed".into()))
+            }
+
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                self.turn.stream(request).await
+            }
+        }
+
+        for failure in [
+            PreparationFailure::Model,
+            PreparationFailure::CompactionAbort,
+            PreparationFailure::RunAbort,
+            PreparationFailure::BudgetWithCompactionAbort,
+        ] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            seed_compaction_history(&mut session);
+            let cancel = CancellationToken::new();
+            let model = FailingPreparation {
+                turn: SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None),
+                status: session.compaction_status.clone(),
+                cancel: cancel.clone(),
+                failure,
+            };
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &Registry::default(),
+                system_prompt: "",
+                limits: Limits {
+                    context_window: Some(1000),
+                    model_requests: 2,
+                    output_tokens_per_request: 16,
+                    compaction_tokens: Some(crate::CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: None,
+                    }),
+                    ..Limits::default()
+                },
+            };
+            let (_sender, mut inputs) = mpsc::channel(1);
+            let mut failures = Vec::new();
+            let answer = agent
+                .run_with_events(
+                    &mut session,
+                    Some("new".into()),
+                    &mut inputs,
+                    &cancel,
+                    &mut |event| {
+                        if let AgentEvent::AutoCompaction {
+                            reason: crate::CompactionTrigger::Overflow,
+                            update:
+                                AutoCompactionUpdate::Failed {
+                                    aborted,
+                                    error_message,
+                                },
+                        } = event
+                        {
+                            failures.push((*aborted, error_message.clone()));
+                        }
+                    },
+                )
+                .await;
+            let (aborted, message, pending) = match failure {
+                PreparationFailure::Model => {
+                    // The ordinary silent-overflow fallback still returns the saved answer.
+                    assert_eq!(answer.unwrap(), "answer");
+                    (
+                        false,
+                        Some("Context overflow recovery failed: model: summary preparation failed"),
+                        false,
+                    )
+                }
+                PreparationFailure::CompactionAbort => {
+                    assert_eq!(answer.unwrap(), "answer");
+                    (true, None, false)
+                }
+                PreparationFailure::RunAbort => {
+                    assert!(matches!(answer, Err(Error::Cancelled)), "{answer:?}");
+                    (true, None, true)
+                }
+                PreparationFailure::BudgetWithCompactionAbort => {
+                    assert!(matches!(answer, Err(Error::Budget)), "{answer:?}");
+                    (
+                        false,
+                        Some("Context overflow recovery failed: execution budget exhausted"),
+                        true,
+                    )
+                }
+            };
+            assert_eq!(failures, [(aborted, message.map(str::to_owned))]);
+            assert_eq!(model.turn.0.load(Ordering::SeqCst), 1);
+            assert!(!model.status.is_compacting());
+
+            let mut reopened = Session::from_records(session.records().to_vec()).unwrap();
+            assert_eq!(reopened.last_assistant_text().as_deref(), Some("answer"));
+            assert_eq!(resumable_compaction_run(&reopened).is_some(), pending);
+            assert_eq!(
+                reopened.records().iter().any(|record| matches!(
+                    &record.event,
+                    Event::SourceEntry { format, entry }
+                        if format == "pi-rs:silent-overflow-skipped-v1"
+                            && entry["summaryRequestId"].is_null()
+                )),
+                !pending
+            );
+
+            let next_model = TurnModel(std::sync::atomic::AtomicUsize::new(0));
+            let next_agent = Agent {
+                model: &next_model,
+                limits: Limits::default(),
+                ..agent
+            };
+            let next = next_agent
+                .run(
+                    &mut reopened,
+                    Some("next".into()),
+                    &mut inputs,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await;
+            if pending {
+                assert!(
+                    matches!(next, Err(Error::Session(message)) if message.contains("must be resumed"))
+                );
+            } else {
+                assert_eq!(next.unwrap(), "answer");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_overflow_retention_preserves_the_journal_error() {
+        struct FailingRetention {
+            status: CompactionStatus,
+            store: crate::MemoryStore,
+        }
+        impl crate::SessionStore for FailingRetention {
+            fn load(&mut self) -> Result<Vec<Record>> {
+                crate::SessionStore::load(&mut self.store)
+            }
+
+            fn append(&mut self, record: &Record) -> Result<()> {
+                if matches!(&record.event, Event::SourceEntry { format, .. }
+                    if format == "pi-rs:overflow-retention-v1")
+                {
+                    self.status.abort_compaction();
+                    return Err(std::io::Error::other("retention write failed").into());
+                }
+                crate::SessionStore::append(&mut self.store, record)
+            }
+        }
+        let status = CompactionStatus::default();
+        let mut session = Session::with_store(FailingRetention {
+            status: status.clone(),
+            store: crate::MemoryStore::default(),
+        })
+        .unwrap();
+        session.compaction_status = status.clone();
+        seed_compaction_history(&mut session);
+        let model = SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None);
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "",
+            limits: Limits {
+                context_window: Some(1000),
+                model_requests: 2,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(0),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let (_sender, mut inputs) = mpsc::channel(1);
+        let mut failures = Vec::new();
+        let answer = agent
+            .run_with_events(
+                &mut session,
+                Some("new".into()),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |event| {
+                    if let AgentEvent::AutoCompaction {
+                        reason: crate::CompactionTrigger::Overflow,
+                        update:
+                            AutoCompactionUpdate::Failed {
+                                aborted,
+                                error_message,
+                            },
+                    } = event
+                    {
+                        failures.push((*aborted, error_message.clone()));
+                    }
+                },
+            )
+            .await;
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(!failures[0].0);
+        assert!(
+            failures[0]
+                .1
+                .as_deref()
+                .is_some_and(|s| s.contains("retention write failed")),
+            "{failures:?}"
+        );
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        assert!(!status.is_compacting());
+    }
+
+    #[tokio::test]
+    async fn aborting_fresh_silent_overflow_preserves_settlement_failure() {
+        #[derive(Default)]
+        struct SettlementFailure {
+            summary_settlements: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for SettlementFailure {
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                SilentOverflowModel(std::sync::atomic::AtomicUsize::new(0), None)
+                    .stream(request)
+                    .await
+            }
+
+            async fn record_usage_with_metadata(
+                &self,
+                _: Uuid,
+                usage: &UsageReport,
+                _: &ModelMetadata,
+            ) -> Result<()> {
+                if matches!(usage, UsageReport::Unconfirmed)
+                    && self.summary_settlements.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return Err(Error::RetryableModel("settlement unavailable".into()));
+                }
+                Ok(())
+            }
+        }
+
+        let model = SettlementFailure::default();
+        let registry = Registry::default();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits {
+                context_window: Some(1000),
+                model_requests: 2,
+                output_tokens_per_request: 16,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(0),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        seed_compaction_history(&mut session);
+        let status = session.compaction_status.clone();
+        let (_sender, mut inputs) = mpsc::channel(1);
+        let result = agent
+            .run(
+                &mut session,
+                Some("new".into()),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |event| {
+                    if matches!(event, Notification::SummaryRequest) {
+                        status.abort_compaction();
+                    }
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(Error::RetryableModel(message)) if message == "settlement unavailable")
+        );
+        assert_eq!(model.summary_settlements.load(Ordering::SeqCst), 1);
+        assert!(resumable_compaction_run(&session).is_some());
+        assert_eq!(session.last_assistant_text().as_deref(), Some("answer"));
+    }
+
+    fn seed_compaction_history(session: &mut Session) {
+        session
+            .append(Event::User {
+                content: "old".into(),
+                input_id: None,
+            })
+            .unwrap();
+        session
+            .append(Event::Assistant {
+                content: "old reply".into(),
+                invocations: vec![],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
     }
 
     struct OverflowSummaryHook {
@@ -11830,6 +15458,7 @@ mod tree_tests {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(false),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -12344,7 +15973,16 @@ mod tree_tests {
 
     #[test]
     fn saved_summary_is_not_reused_after_context_or_model_change() {
-        for changed_model in [false, true] {
+        for (changed_model, retried, routed, wrong_route_id) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, false, true, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, true, true, false),
+            (false, false, true, true),
+            (false, true, true, true),
+        ] {
             let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
             let run_id = Uuid::new_v4();
             let summary_id = Uuid::new_v4();
@@ -12361,26 +15999,84 @@ mod tree_tests {
                     entry: serde_json::json!({"requestId":Uuid::new_v4()}),
                 })
                 .unwrap();
-            session
-                .append(Event::SourceEntry {
-                    format: "pi-rs:overflow-retention-v1".into(),
-                    entry: serde_json::json!({"boundary":null,"keepTurns":1,"splitTurn":false}),
-                })
-                .unwrap();
-            session
-                .append(Event::ModelRequested {
-                    model: if changed_model { "other" } else { "fixture" }.into(),
-                    messages: 1,
-                    tools: 0,
-                    max_output_tokens: 16,
-                    request_id: Some(summary_id),
-                    context_head: None,
-                    context_sha256: None,
-                    context_transformed: None,
-                    context_configuration_sha256: None,
-                    tool_decision: None,
-                })
-                .unwrap();
+            let plan = Event::SourceEntry {
+                format: "pi-rs:overflow-retention-v1".into(),
+                entry: serde_json::json!({"boundary":null,"keepTurns":1,"splitTurn":false}),
+            };
+            let request = |id| Event::ModelRequested {
+                model: if changed_model { "other" } else { "fixture" }.into(),
+                messages: 1,
+                tools: 0,
+                max_output_tokens: 16,
+                request_id: Some(id),
+                context_head: None,
+                context_sha256: None,
+                context_transformed: None,
+                context_configuration_sha256: None,
+                tool_decision: None,
+            };
+            let append_route = |session: &mut Session, request_id| {
+                if routed {
+                    session
+                        .append(
+                            virtual_model::route_record(
+                                request_id,
+                                &virtual_model::RouteDispatch {
+                                    selected: crate::ResolvedModelIdentity {
+                                        provider: "virtual".into(),
+                                        model: "auto".into(),
+                                    },
+                                    target: crate::ModelRouteTarget {
+                                        model: crate::ResolvedModelIdentity {
+                                            provider: "physical".into(),
+                                            model: "fixture".into(),
+                                        },
+                                        thinking_level: None,
+                                    },
+                                    output_ceiling: None,
+                                },
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                }
+            };
+            if retried {
+                let retry_id = Uuid::new_v4();
+                session.append(plan.clone()).unwrap();
+                append_route(
+                    &mut session,
+                    if wrong_route_id {
+                        Uuid::new_v4()
+                    } else {
+                        retry_id
+                    },
+                );
+                session.append(request(retry_id)).unwrap();
+                session
+                    .append(Event::ModelFinished {
+                        request_id: retry_id,
+                        metadata: Default::default(),
+                        usage: UsageReport::Unconfirmed,
+                        failure: Some(ModelFailure::Retryable),
+                        partial: String::new(),
+                        reply: None,
+                    })
+                    .unwrap();
+                session
+                    .append_usage(command_usage(Some("reported during backoff".into())))
+                    .unwrap();
+            }
+            session.append(plan).unwrap();
+            append_route(
+                &mut session,
+                if wrong_route_id && !retried {
+                    Uuid::new_v4()
+                } else {
+                    summary_id
+                },
+            );
+            session.append(request(summary_id)).unwrap();
             session
                 .append(Event::ModelFinished {
                     request_id: summary_id,
@@ -12396,16 +16092,23 @@ mod tree_tests {
                     reply: None,
                 })
                 .unwrap();
-            if !changed_model {
-                assert!(
-                    completed_overflow_summary(
-                        &session,
-                        run_id,
-                        "pi-rs:overflow-recovery",
-                        "fixture"
-                    )
-                    .is_some()
-                );
+            let (name, provider) = if routed {
+                ("auto", Some("virtual"))
+            } else {
+                ("fixture", None)
+            };
+            let recovered = |session: &Session| {
+                completed_overflow_summary(session, run_id, "pi-rs:overflow-recovery")
+                    .is_some_and(|saved| saved.model.matches(name, provider))
+            };
+            if !changed_model && !wrong_route_id {
+                let saved = completed_overflow_summary(&session, run_id, "pi-rs:overflow-recovery")
+                    .unwrap();
+                assert!(saved.model.matches(name, provider));
+                if routed {
+                    assert!(!saved.model.matches("auto", Some("other")));
+                    assert!(!saved.model.matches("fixture", None));
+                }
                 session
                     .append(Event::User {
                         content: "new context".into(),
@@ -12413,10 +16116,7 @@ mod tree_tests {
                     })
                     .unwrap();
             }
-            assert!(
-                completed_overflow_summary(&session, run_id, "pi-rs:overflow-recovery", "fixture")
-                    .is_none()
-            );
+            assert!(!recovered(&session));
         }
     }
 
@@ -12737,6 +16437,7 @@ mod tree_tests {
             .unwrap();
         drop(session);
         let mut session = Session::open(&path).unwrap();
+        assert_abort_during_recovered_summary_settlement(&session, run_id, summary_id, false).await;
         for case in 0..5 {
             let mut records = session.records().to_vec();
             for record in &mut records {
@@ -12768,6 +16469,7 @@ mod tree_tests {
                 turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
                 summary_id,
                 fail_once: std::sync::atomic::AtomicBool::new(true),
+                abort_during_settlement: None,
                 settlements: std::sync::Mutex::new(Vec::new()),
                 allowances: std::sync::Mutex::new(Vec::new()),
             };
@@ -12858,6 +16560,7 @@ mod tree_tests {
                 turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
                 summary_id,
                 fail_once: std::sync::atomic::AtomicBool::new(false),
+                abort_during_settlement: None,
                 settlements: std::sync::Mutex::new(Vec::new()),
                 allowances: std::sync::Mutex::new(Vec::new()),
             };
@@ -12904,6 +16607,7 @@ mod tree_tests {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(false),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -12942,6 +16646,7 @@ mod tree_tests {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(true),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -13174,11 +16879,13 @@ mod tree_tests {
         }
         drop(session);
         let mut session = Session::open(&path).unwrap();
+        assert_abort_during_recovered_summary_settlement(&session, run_id, summary_id, true).await;
         session.auto_compaction_control().set_enabled(false);
         let model = RecoverySettlementModel {
             turn: TurnModel(std::sync::atomic::AtomicUsize::new(0)),
             summary_id,
             fail_once: std::sync::atomic::AtomicBool::new(true),
+            abort_during_settlement: None,
             settlements: std::sync::Mutex::new(Vec::new()),
             allowances: std::sync::Mutex::new(Vec::new()),
         };
@@ -13427,6 +17134,7 @@ mod tree_tests {
                 })
                 .unwrap();
             let retention = RetentionPlan::turns(&session, 1);
+            let prefix = retention.prepare_summary(&session).unwrap();
             let mut updates = Vec::new();
             let mut observe = |event: AgentEvent<'_>| match event {
                 AgentEvent::AutoCompaction {
@@ -13466,23 +17174,26 @@ mod tree_tests {
                     &ExtensionStates::new(),
                     SummaryScope {
                         prestart: None,
-                        retention,
+                        prefix,
                         instructions: None,
                         output_limit: 16,
                         retry_budget: (0, 0),
                         cancellation: &CancellationToken::new(),
                         reason,
                         will_retry: matches!(reason, crate::CompactionTrigger::Overflow),
+                        abort_checkpoint: None,
                         skip_without_model: false,
                     },
                     &mut |event| dispatch_agent_event(event, &mut observe),
                     None,
                 )
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(updates, ["start", "request", "end"]);
-            assert!(!result.1, "a legacy edit must not refund the model request");
+            assert!(
+                matches!(result, SummaryOutcome::Completed(_, false, _)),
+                "a legacy edit must not refund the model request"
+            );
             assert_eq!(model.0.load(Ordering::SeqCst), 1);
             let record = session.records().iter().find(|r| matches!(&r.event, Event::Compacted { summary, .. } if summary == "answer [legacy]")).unwrap();
             assert_eq!(
@@ -14053,6 +17764,200 @@ mod tree_tests {
         );
     }
 
+    fn command_usage(note: Option<String>) -> crate::UsageRecord {
+        let mut record: crate::UsageRecord = serde_json::from_value(serde_json::json!({
+            "kind":"subagent", "provider":"fixture", "model":"child",
+            "usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        }))
+        .unwrap();
+        record.note = note;
+        record
+    }
+
+    #[test]
+    fn idle_callback_reports_compatibility_marker_before_message_and_usage() {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session.append(Event::SourceEntry {
+            format: "pi".into(),
+            entry: serde_json::json!({
+                "type":"message","id":"imported","parentId":null,
+                "message":{"role":"custom","customType":"imported","content":"legacy","display":false}
+            }),
+        }).unwrap();
+        let previous = session.records().len();
+        let mut committed = Vec::new();
+        let mut observer = |event: Notification<'_>| {
+            if let Notification::Committed(record) = event {
+                committed.push(record.id);
+            }
+        };
+        CallbackWrite::Message(crate::QueuedCustomMessage {
+            id: Uuid::new_v4(),
+            delivery: crate::CustomMessageDelivery::AfterTurn,
+            message: crate::CustomMessage {
+                custom_type: "native".into(),
+                content: crate::ContextContent::Text("immediate".into()),
+                display: false,
+                details: None,
+            },
+        })
+        .persist(&mut session, &mut observer, true)
+        .unwrap();
+        CallbackWrite::usage(command_usage(None), None)
+            .persist(&mut session, &mut observer, true)
+            .unwrap();
+
+        assert_eq!(
+            committed,
+            [
+                previous as u64 + 1,
+                previous as u64 + 2,
+                previous as u64 + 3
+            ]
+        );
+        assert!(matches!(
+            &session.records()[previous].event,
+            Event::SourceEntry { format, .. } if format == "pi-rs:native-custom-message"
+        ));
+    }
+
+    #[test]
+    fn dropped_usage_acknowledgement_leaves_no_billing_record() {
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let head = session.head();
+        let (reply, response) = oneshot::channel();
+        drop(response);
+        CallbackWrite::usage(command_usage(None), None)
+            .acknowledge(
+                &mut session,
+                &mut |_| panic!("unexpected commit"),
+                false,
+                reply,
+            )
+            .unwrap();
+        assert_eq!(session.head(), head);
+    }
+
+    #[test]
+    fn oversized_usage_rejection_preserves_the_file_journal_and_command_effects() {
+        struct ReportUsage;
+
+        impl crate::Extension for ReportUsage {
+            fn id(&self) -> &str {
+                "usage-reporter"
+            }
+
+            fn command_names(&self) -> Vec<&str> {
+                vec!["report"]
+            }
+
+            fn command_effects(
+                &self,
+                _: &str,
+                note: &str,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+                Ok(crate::ExtensionCommandEffects {
+                    state: Some(crate::ExtensionState {
+                        version: 1,
+                        data: serde_json::json!({"ready":true}),
+                    }),
+                    actions: vec![
+                        crate::ExtensionCommandAction::Entry {
+                            entry: crate::CustomEntry {
+                                custom_type: "ready".into(),
+                                data: None,
+                            },
+                        },
+                        crate::ExtensionCommandAction::Usage {
+                            record: command_usage(Some(note.into())),
+                        },
+                    ],
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        let mut registry = Registry::default();
+        registry.register(Arc::new(ReportUsage)).unwrap();
+        let agent = Agent {
+            model: &NoModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+
+        // The raw note fits, but each NUL encodes as six bytes in the journal.
+        let oversized = "\0".repeat(3 * 1024 * 1024);
+        let head = session.head();
+        let original = std::fs::read(&path).unwrap();
+        assert!(
+            session
+                .append_usage(command_usage(Some(oversized.clone())))
+                .unwrap_err()
+                .to_string()
+                .contains("journal record exceeds size limit")
+        );
+        assert!(
+            agent
+                .extension_command(
+                    &mut session,
+                    "usage-reporter",
+                    "report",
+                    &oversized,
+                    &mut |event| assert!(!matches!(event, Notification::Committed(_))),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("journal record exceeds size limit")
+        );
+        assert_eq!(session.head(), head);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let mut memory = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let memory_head = memory.head();
+        assert!(memory.append_usage(command_usage(Some(oversized))).is_err());
+        assert_eq!(memory.head(), memory_head);
+        memory.append_usage(command_usage(None)).unwrap();
+        memory
+            .export_jsonl(directory.path().join("export.jsonl"))
+            .unwrap();
+
+        session.append_usage(command_usage(None)).unwrap();
+        agent
+            .extension_command(
+                &mut session,
+                "usage-reporter",
+                "report",
+                "small",
+                &mut |_| {},
+            )
+            .unwrap();
+        drop(session);
+        let session = Session::open_existing(&path).unwrap();
+        assert_eq!(session.statistics().tokens.total, 6);
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::CustomEntry { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::ExtensionStates { .. }))
+                .count(),
+            1
+        );
+    }
+
     struct CompactionFailureMessage;
     #[async_trait::async_trait]
     impl crate::Extension for CompactionFailureMessage {
@@ -14211,19 +18116,21 @@ mod tree_tests {
                 token.cancel();
             }
             let retention = RetentionPlan::turns(&session, 0);
+            let prefix = retention.prepare_summary(&session).unwrap();
             let result = agent
                 .summarize_prefix::<AgentInput>(
                     &mut session,
                     &ExtensionStates::new(),
                     SummaryScope {
                         prestart: None,
-                        retention,
+                        prefix,
                         instructions: None,
                         output_limit: 0,
                         retry_budget: (0, 0),
                         cancellation: &token,
                         reason: crate::CompactionTrigger::Threshold,
                         will_retry: false,
+                        abort_checkpoint: None,
                         skip_without_model: false,
                     },
                     &mut |_| {},
@@ -15491,7 +19398,9 @@ mod queue_tests {
             assert!(futures_util::poll!(&mut send).is_pending());
             let request = incoming.try_recv().unwrap();
             assert!(request.scope.is_active());
-            let result = queue_custom_message(&mut session, request.message, &mut |_| {})
+            let result = request
+                .message
+                .persist(&mut session, &mut |_| {}, false)
                 .map_err(|error| error.to_string());
             assert_eq!(result.is_err(), reject_message);
 

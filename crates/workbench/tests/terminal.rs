@@ -486,6 +486,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
     const FIRST_TAIL: &str = "SCROLLBACKMARKVISIBLE";
     const SECOND_TAIL: &str = "SCROLLBACKMARKRESOLVED";
     const FINAL_TAIL: &str = "SCROLLBACKMARKCOMPLETE";
+    const RESIZED_COLUMNS: u16 = 96;
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -572,6 +573,7 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         );
         gate.recv_timeout(Duration::from_secs(15)).unwrap();
         send(&mut socket, &format!("\n\n{FINAL_TAIL}"));
+        gate.recv_timeout(Duration::from_secs(15)).unwrap();
         socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n").unwrap();
     });
 
@@ -598,82 +600,112 @@ fn regular_scrollback_streams_text_and_repairs_reclassified_markdown() {
         ]);
     set_fixture_intro_seen(&command).unwrap();
     let (mut master, _slave, process) = spawn_child_pty_with_size(&mut command, 12, 78);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("scroll-model"))
-    });
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "scrollback fixture startup",
+        |frame| frame.contains("scroll-model"),
+    );
     master.write_all(b"Render isolated scrollback.\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    let mut streamed_heads = 0;
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the first streamed paragraphs",
+        |frame| {
+            streamed_heads += frame.matches(HEAD).count();
             if !frame.contains(FIRST_TAIL) {
                 return false;
             }
             assert!(completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
-            assert_eq!(text.matches(HEAD).count(), 1);
-            true
-        })
-    });
-
-    master.write_all(b"/settings\r").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| frame.contains("Auto-compact"))
-    });
-    resize_widget_terminal(&master, &process, 18, 96);
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if !frame.contains("\x1b[3J") || !frame.contains("Auto-compact") {
-                return false;
-            }
             assert_eq!(
-                frame.matches(HEAD).count(),
-                1,
-                "resize lost the live transcript"
+                streamed_heads, 1,
+                "streaming repeated the prefix: {frame:?}"
             );
             true
-        })
+        },
+    );
+
+    let assert_prefix_absent = |frame: &str| {
+        assert!(
+            !frame.contains(HEAD),
+            "frame repeated the scrolled prefix: {frame:?}"
+        );
+    };
+    master.write_all(b"/settings\r").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to open", |frame| {
+        assert_prefix_absent(frame);
+        frame.contains("Auto-compact")
     });
-    master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
-            if frame.contains("Auto-compact") || !frame.contains(FIRST_TAIL) {
+    resize_widget_terminal(&master, &process, 18, RESIZED_COLUMNS);
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the transcript rebuild on resize",
+        |frame| {
+            let Some((before_clear, replay)) = frame.split_once("\x1b[3J") else {
+                assert_prefix_absent(frame);
                 return false;
-            }
-            assert!(
-                !frame.contains(HEAD),
-                "closing the modal repeated the live prefix"
-            );
+            };
+            assert!(frame.contains("Auto-compact"), "{frame:?}");
+            assert_prefix_absent(before_clear);
+            assert_eq!(replay.matches(HEAD).count(), 1, "{frame:?}");
             true
-        })
+        },
+    );
+    master.write_all(b"\x1b").unwrap();
+    wait_for_synchronized_frame(&mut master, &mut output, "settings to close", |frame| {
+        assert_prefix_absent(frame);
+        !frame.contains("Auto-compact") && frame.contains(FIRST_TAIL)
     });
 
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        completed_frame(text, |frame| {
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the reference link repair",
+        |frame| {
             if !frame.contains(SECOND_TAIL) {
                 return false;
             }
-            assert!(
-                frame.contains("\x1b[3J"),
-                "reclassified row was not rewritten"
-            );
-            assert!(frame.contains(HEAD));
+            let (_, replay) = frame
+                .split_once("\x1b[3J")
+                .unwrap_or_else(|| panic!("reclassified row was not rewritten: {frame:?}"));
+            assert_eq!(frame.matches(HEAD).count(), 1, "{frame:?}");
+            assert!(replay.contains(HEAD), "{frame:?}");
             assert!(!completion_terminal_text(frame).contains(&format!("[{HEAD}][fixture]")));
             true
-        })
-    });
+        },
+    );
 
+    let assert_prefix_reused = |frame: &str| {
+        assert_prefix_absent(frame);
+        assert!(
+            !frame.contains("\x1b[3J"),
+            "final commit rebuilt an unchanged prefix: {frame:?}"
+        );
+    };
     advance.send(()).unwrap();
-    output_until(&mut master, |text| {
-        assert!(
-            !text.contains(HEAD),
-            "final commit duplicated the streamed prefix"
-        );
-        assert!(
-            !text.contains("\x1b[3J"),
-            "final commit rebuilt an unchanged prefix"
-        );
-        completed_frame(text, |frame| {
-            frame.contains(FINAL_TAIL) && frame.contains("36 tokens")
-        })
+    wait_for_synchronized_frame(&mut master, &mut output, "the final live delta", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+    });
+    advance.send(()).unwrap();
+    let idle_border = "─".repeat(usize::from(RESIZED_COLUMNS));
+    wait_for_synchronized_frame(&mut master, &mut output, "the idle commit", |frame| {
+        assert_prefix_reused(frame);
+        frame.contains(FINAL_TAIL)
+            && frame.contains("36 tokens")
+            // Both editor borders are full-width rules once the working label is gone.
+            && completion_terminal_text(frame)
+                .lines()
+                .filter(|line| *line == idle_border.as_str())
+                .count() >= 2
+    });
+    consume_synchronized_frames(&mut output, |frame| {
+        assert_prefix_reused(frame);
+        false
     });
     server.join().unwrap();
 }
@@ -888,8 +920,27 @@ fn read_terminal_until(
     predicate: impl Fn(&str) -> bool,
     diagnostic: impl FnOnce() -> String,
 ) {
-    let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
+    read_terminal_output_until(
+        master,
+        timeout,
+        expected,
+        &mut output,
+        |output| predicate(&String::from_utf8_lossy(output)),
+        diagnostic,
+    );
+}
+
+#[track_caller]
+fn read_terminal_output_until(
+    master: &mut File,
+    timeout: Duration,
+    expected: &str,
+    output: &mut Vec<u8>,
+    mut predicate: impl FnMut(&mut Vec<u8>) -> bool,
+    diagnostic: impl FnOnce() -> String,
+) {
+    let deadline = Instant::now() + timeout;
     let mut buffer = [0; 8192];
     while Instant::now() < deadline {
         match master.read(&mut buffer) {
@@ -898,7 +949,7 @@ fn read_terminal_until(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => panic!("terminal read failed: {error}"),
         }
-        if predicate(&String::from_utf8_lossy(&output)) {
+        if predicate(output) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -2384,6 +2435,78 @@ for line in sys.stdin:
             .iter()
             .any(|r| r["type"] == "abort" || r["type"] == "clear_queue")
     );
+}
+
+fn durable_early_interrupt_restores_legacy_companion_input() {
+    use std::os::unix::fs::PermissionsExt;
+    for tagged in ["yes", "no"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            serde_json::json!({"tuiMode":"regular","quietStartup":true,"theme":"dark"}).to_string(),
+        )
+        .unwrap();
+        let binary = root.path().join("pi");
+        std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+        let companion = root.path().join("pi-rs-durable");
+        std::fs::write(&companion, r#"#!/usr/bin/env python3
+import json, os, sys, time
+expected = 'held input\n\ndraft'
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+def reply(command, data=None):
+    emit(type='response', command=command, success=True, data=data)
+for command in ('get_state', 'get_messages'):
+    assert json.loads(sys.stdin.readline())['type'] == command
+# A resumed turn may start before the companion answers get_state.
+emit(type='agent_start')
+now = int(time.time() * 1000)
+emit(type='durable_model_retry', window={'from':now, 'at':now+60000, 'attempt':1, 'maxAttempts':3})
+requests = []
+for line in sys.stdin:
+    req = json.loads(line)
+    requests.append(req)
+    if req['type'] == 'abort':
+        break
+reply('get_state', {'isStreaming':True})
+reply('get_messages', {'messages':[]})
+image = {'type':'image', 'mimeType':'image/png', 'data':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}
+if requests == [{'type':'clear_queue','includeContent':True}, {'type':'abort'}]:
+    first = {'content':[{'type':'text','text':'held input'}, image]}
+    if os.environ['TEST_TAGGED_INPUTS']=='yes':
+        reply('clear_queue', {'inputs':[dict(first, inputMode='steer')]})
+    else:
+        expected = 'held input\n\nlater\n\ndraft'
+        later = {'content':[{'type':'text','text':'later'}]}
+        reply('clear_queue', {'inputs':[later, first], 'steering':['held input'], 'followUp':['later']})
+emit(type='agent_end')
+reply('abort')
+prompt = json.loads(sys.stdin.readline())
+if prompt['type'] == 'prompt' and prompt['message'] == expected and prompt['images'] == [image]:
+    reply('get_state', {'sessionId':'restored-image', 'isStreaming':False})
+sys.stdin.read()
+"#).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("TEST_TAGGED_INPUTS", tagged)
+            .env("HOME", &home)
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .args(["--durable", "--tui"]);
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("再試行待ち"));
+        master.write_all(b"draft").unwrap();
+        output_until(&mut master, |text| text.contains("draft"));
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| text.contains("held input"));
+        master.write_all(b"\r").unwrap();
+        output_until(&mut master, |text| text.contains("restored-image"));
+    }
 }
 
 fn durable_empty_snapshot_keeps_overtaking_events() {
@@ -4657,6 +4780,87 @@ fn completed_frame(text: &str, check: impl Fn(&str) -> bool) -> bool {
         .skip(1)
         .filter_map(|frame| frame.split_once("\x1b[?2026l"))
         .any(|(frame, _)| check(frame))
+}
+
+#[track_caller]
+fn wait_for_synchronized_frame(
+    master: &mut File,
+    output: &mut Vec<u8>,
+    expected: &str,
+    mut check: impl FnMut(&str) -> bool,
+) {
+    // A previous read may already have received this frame.
+    if consume_synchronized_frames(output, &mut check) {
+        return;
+    }
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(10),
+        expected,
+        output,
+        |output| consume_synchronized_frames(output, &mut check),
+        String::new,
+    );
+}
+
+fn consume_synchronized_frames(output: &mut Vec<u8>, mut check: impl FnMut(&str) -> bool) -> bool {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut consumed = 0;
+    let mut matched = false;
+    while let Some(begin) = output[consumed..]
+        .windows(BEGIN.len())
+        .position(|bytes| bytes == BEGIN)
+    {
+        let start = consumed + begin + BEGIN.len();
+        let Some(end) = output[start..]
+            .windows(END.len())
+            .position(|bytes| bytes == END)
+        else {
+            break;
+        };
+        let end = start + end;
+        consumed = end + END.len();
+        if check(&String::from_utf8_lossy(&output[start..end])) {
+            matched = true;
+            break;
+        }
+    }
+    output.drain(..consumed);
+    matched
+}
+
+fn synchronized_terminal_frames_preserve_unread_bytes() {
+    let wire = concat!(
+        "noise\x1b[?2026hwaiting\x1b[?2026l",
+        "\x1b[?2026h前\x1b[?2026l",
+        "\x1b[?2026hbefore settings\x1b[?2026l",
+        "\x1b[?2026h後\x1b[?2026l\x1b[?20",
+    )
+    .as_bytes();
+    for split in 0..=wire.len() {
+        let mut output = wire[..split].to_vec();
+        let mut seen = Vec::new();
+        let mut first = |frame: &str| {
+            seen.push(frame.to_owned());
+            frame == "前"
+        };
+        let already_read = consume_synchronized_frames(&mut output, &mut first);
+        output.extend_from_slice(&wire[split..]);
+        if !already_read {
+            assert!(consume_synchronized_frames(&mut output, first));
+        }
+        assert!(consume_synchronized_frames(&mut output, |frame| {
+            seen.push(frame.to_owned());
+            frame == "後"
+        }));
+        assert_eq!(
+            seen,
+            ["waiting", "前", "before settings", "後"],
+            "split at {split}"
+        );
+        assert_eq!(output, b"\x1b[?20", "split at {split}");
+    }
 }
 
 #[track_caller]
@@ -12477,33 +12681,11 @@ fn foreground_individual_signal(exe: &std::path::Path, flag_supported: bool) {
     }
 }
 
-fn terminal_runner_exit_order_without_watcher() {
-    if cfg!(libtest_fail_fast) {
-        // Both children have exited when the runner resumes. An unwinding
-        // panic records a timestamp, while abort and process::exit do not.
-        check_terminal_runner_order(
-            None,
-            &std::env::current_exe().unwrap(),
-            &[(true, false, true, true), (true, true, true, true)],
-            true,
-        );
-    }
-}
-
 fn check_terminal_runner_order(
-    native: Option<&str>,
+    native: &str,
     exe: &std::path::Path,
     scenarios: &[(bool, bool, bool, bool)],
-    force_fallback: bool,
 ) {
-    let wait_for = |condition: &dyn Fn() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !condition() {
-            assert!(std::time::Instant::now() < deadline, "fixture timed out");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    };
-
     for &(fail, reverse, failure_first, exit_success) in scenarios {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new(exe);
@@ -12513,41 +12695,18 @@ fn check_terminal_runner_order(
                 "PI_RS_RUNNER_SCENARIO",
                 if reverse { "order-reversed" } else { "order" },
             )
+            .env("PI_RS_TEST_ORDER_POLL_PAUSE", "before")
             .env("RUSTC_BOOTSTRAP", "0")
             .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"]);
-        if force_fallback {
-            command.env("PI_RS_TEST_DISABLE_EXIT_WATCH", "1");
-        }
         if fail {
             command.env("PI_RS_ORDER_FAIL", "1");
-        }
-        if failure_first {
-            command.env("PI_RS_FAILURE_FIRST", "1");
         }
         if exit_success {
             command.env("PI_RS_EXIT_SUCCESS", "1");
         }
         command.stdout(std::process::Stdio::piped());
         let child = command.spawn().unwrap();
-        wait_for(&|| {
-            root.path().join("success_started").exists()
-                && root.path().join("failure_started").exists()
-        });
-        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) }, 0);
-        let runner_pid = child.id().to_string();
-        wait_for(&|| process_has_state(&runner_pid, 'T'));
-        std::fs::write(root.path().join("release"), b"").unwrap();
-        wait_for(&|| {
-            ["success_started", "failure_started"]
-                .into_iter()
-                .all(|name| {
-                    let pid = std::fs::read_to_string(root.path().join(name)).unwrap();
-                    process_has_state(&pid, 'Z')
-                })
-        });
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGCONT);
-        }
+        release_cases_while_poll_paused(root.path(), failure_first);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.success(), !fail);
         assert_eq!(root.path().join("queued").exists(), !fail);
@@ -12558,9 +12717,6 @@ fn check_terminal_runner_order(
         }
         .into_iter()
         .all(|file| root.path().join(file).exists());
-        if force_fallback {
-            assert!(!watched_both);
-        }
         if fail && exit_success {
             let failure_reported_first = if watched_both {
                 failure_first
@@ -12572,12 +12728,14 @@ fn check_terminal_runner_order(
             } else {
                 "1 passed; 1 failed"
             };
-            assert!(String::from_utf8_lossy(&output.stdout).contains(summary));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(summary),
+                "expected {summary}: {output:#?}"
+            );
         } else if fail {
             let root_native = tempfile::tempdir().unwrap();
             std::fs::write(root_native.path().join("release"), b"").unwrap();
-            let mut command =
-                Command::new(native.expect("native libtest for timestamp comparison"));
+            let mut command = Command::new(native);
             command
                 .env("PI_RS_LIBTEST_FIXTURE_DIR", root_native.path())
                 .env("PI_RS_ORDER_FAIL", "1")
@@ -12612,8 +12770,145 @@ fn check_terminal_runner_order(
             } else {
                 summary
             };
-            assert!(String::from_utf8_lossy(&output.stdout).contains(runner_summary));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(runner_summary),
+                "expected {runner_summary}: {output:#?}"
+            );
         }
+    }
+}
+
+fn release_cases_while_poll_paused(root: &std::path::Path, failure_first: bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let paused = root.join("poll_paused");
+    while !paused.exists() {
+        assert!(Instant::now() < deadline, "runner did not pause polling");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut cases = [
+        ("success_started", "release_success"),
+        ("failure_started", "release_failure"),
+    ];
+    if failure_first {
+        cases.reverse();
+    }
+    for (started, release) in cases {
+        let pid = wait_for_case_pid(&root.join(started)).to_string();
+        std::fs::write(root.join(release), b"").unwrap();
+        while !process_has_state(&pid, 'Z') {
+            assert!(
+                Instant::now() < deadline,
+                "{started}: case {pid} did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    std::fs::write(root.join("allow_poll"), b"").unwrap();
+}
+
+fn run_terminal_runner_poll_order(
+    scenario: &str,
+    pause: &str,
+    disable_exit_watch: bool,
+) -> (tempfile::TempDir, std::process::Output) {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env(super::native_libtest::FIXTURE_DIR, root.path())
+        .env("PI_RS_RUNNER_SCENARIO", scenario)
+        .env("PI_RS_TEST_ORDER_POLL_PAUSE", pause)
+        .env("PI_RS_ORDER_FAIL", "1")
+        .env("PI_RS_EXIT_SUCCESS", "1")
+        .env("RUSTC_BOOTSTRAP", "0")
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .args([
+            "-Z",
+            "unstable-options",
+            "--fail-fast",
+            "--test-threads=2",
+            "--format=json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if disable_exit_watch {
+        command.env("PI_RS_TEST_DISABLE_EXIT_WATCH", "1");
+    }
+    let child = command.spawn().unwrap();
+    release_cases_while_poll_paused(root.path(), true);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "{scenario}, pause {pause}, watcher disabled: {disable_exit_watch}\n{output:#?}"
+    );
+    if disable_exit_watch {
+        assert!(
+            root.path().read_dir().unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("watched-")
+            }),
+            "{scenario} unexpectedly registered an exit watcher"
+        );
+    }
+    (root, output)
+}
+
+fn assert_terminal_runner_poll_order(
+    root: &std::path::Path,
+    output: &std::process::Output,
+    scenario: &str,
+    success_reported: bool,
+) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let (success, failure) = if scenario == "order" {
+        ("a_success", "b_failure")
+    } else {
+        ("b_success", "a_failure")
+    };
+    let completions: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "test" && event["event"] != "started")
+        .map(|event| {
+            (
+                event["name"].as_str().unwrap(),
+                event["event"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = Vec::new();
+    if success_reported {
+        expected.push((success, "ok"));
+    }
+    expected.push((failure, "failed"));
+    assert_eq!(completions, expected, "{scenario}\n{stdout}");
+    let suite = events.last().expect("suite summary");
+    assert_eq!(suite["type"], "suite", "{stdout}");
+    assert_eq!(suite["event"], "failed", "{stdout}");
+    assert_eq!(suite["passed"], u64::from(success_reported), "{stdout}");
+    assert_eq!(suite["failed"], 1, "{stdout}");
+    assert!(
+        !events.iter().any(|event| event["name"] == "c_queued"),
+        "{stdout}"
+    );
+    assert!(!root.join("queued").exists(), "{stdout}");
+}
+
+fn terminal_runner_exit_order_without_watcher() {
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    for scenario in ["order", "order-reversed"] {
+        let (root, output) = run_terminal_runner_poll_order(scenario, "before", true);
+        // Both exits are visible in the same sweep. The untimed success
+        // precedes an unwinding failure. If both are untimed, failure wins.
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, cfg!(panic = "unwind"));
     }
 }
 
@@ -12621,45 +12916,25 @@ fn terminal_runner_rechecks_exits_observed_during_poll() {
     if !cfg!(libtest_fail_fast) {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .env(super::native_libtest::FIXTURE_DIR, root.path())
-        .env("PI_RS_RUNNER_SCENARIO", "order-reversed")
-        .env("PI_RS_TEST_PAUSE_AFTER_POLL", "1")
-        .env("PI_RS_ORDER_FAIL", "1")
-        .env("PI_RS_FAILURE_FIRST", "1")
-        .env("PI_RS_EXIT_SUCCESS", "1")
-        .env("RUSTC_BOOTSTRAP", "0")
-        .args(["-Z", "unstable-options", "--fail-fast", "--test-threads=2"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let failure = wait_for_case_pid(&root.path().join("failure_started")).to_string();
-    let success = wait_for_case_pid(&root.path().join("success_started")).to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !root.path().join("first_polled").exists() {
-        assert!(Instant::now() < deadline, "first case was not polled");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("release"), b"").unwrap();
-    while !process_has_state(&failure, 'Z') {
-        assert!(Instant::now() < deadline, "failing case did not exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("release_success"), b"").unwrap();
-    while !process_has_state(&success, 'Z') {
-        assert!(Instant::now() < deadline, "successful case did not exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::fs::write(root.path().join("allow_poll"), b"").unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(101));
+    let scenario = "order-reversed";
+    let (root, output) = run_terminal_runner_poll_order(scenario, "after-first", false);
     if ["watched-a_failure", "watched-b_success"]
         .into_iter()
         .all(|file| root.path().join(file).exists())
     {
-        assert!(!root.path().join("queued").exists());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("0 passed; 1 failed"));
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, false);
+    }
+}
+
+fn terminal_runner_rechecks_unwatched_exits_during_poll() {
+    if !cfg!(libtest_fail_fast) {
+        return;
+    }
+    for scenario in ["order", "order-reversed"] {
+        let (root, output) = run_terminal_runner_poll_order(scenario, "after-first", true);
+        // The first case was polled while alive. Both cases have exited by
+        // the time the runner can report a result or release another slot.
+        assert_terminal_runner_poll_order(root.path(), &output, scenario, cfg!(panic = "unwind"));
     }
 }
 
@@ -12687,7 +12962,7 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     check_terminal_runner_order(
-        Some(native),
+        native,
         exe,
         &[
             (true, false, false, false),
@@ -12701,7 +12976,6 @@ fn terminal_runner_order_and_signals(native: &str, exe: &std::path::Path) {
             (true, false, false, true),
             (true, true, false, true),
         ],
-        false,
     );
 
     for fail_fast in [false, true] {
@@ -12807,8 +13081,10 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_runner_preserves_group_and_ignored_signals,
         terminal_runner_reaps_cases_on_broken_pipe,
         terminal_runner_rechecks_exits_observed_during_poll,
+        terminal_runner_rechecks_unwatched_exits_during_poll,
         terminal_runner_preserves_interrupt_during_fail_fast,
         gate_waits_for_delayed_bytes_even_if_accepted_socket_was_nonblocking,
+        synchronized_terminal_frames_preserve_unread_bytes,
         rpc_prestart_compaction_finishes_before_agent_start_and_can_abort,
         terminal_streams_live_output_after_rejecting_prestart_summary,
         fullscreen_radius_intro_plays_once_and_can_open_the_login_picker,
@@ -12823,6 +13099,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
         durable_delayed_history_preserves_messages_and_startup_warning,
+        durable_early_interrupt_restores_legacy_companion_input,
         durable_empty_snapshot_keeps_overtaking_events,
         durable_compaction_command_and_cancel_preserve_draft,
         hotkeys_keeps_active_bindings_until_reload,
