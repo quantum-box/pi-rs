@@ -717,8 +717,89 @@ pub struct ScriptToolCatalog {
     /// Exact registered aliases whose shortened names omit the namespace prefix.
     pub detached_names: BTreeSet<String>,
     /// Registered names mapped to their original declarations when renamed at registration.
-    /// Used to detect unresolved flat-name collisions.
+    /// Used for exact scoped matches and to detect unresolved flat-name collisions.
     pub pre_registration_names: BTreeMap<String, String>,
+}
+
+/// Resolve a member within an already selected script tool namespace.
+#[doc(hidden)]
+pub fn resolve_script_tool_member<'a, T>(
+    owner: &str,
+    member: &str,
+    tools: impl Iterator<Item = (&'a str, Option<&'a str>, T)> + Clone,
+) -> ExtensionResult<Option<T>> {
+    let prefix = format!("{owner}__");
+    let exact = tools
+        .clone()
+        .find(|(name, _, _)| name.strip_prefix(&prefix).unwrap_or(name) == member);
+    if let Some((_, _, tool)) = exact {
+        return Ok(Some(tool));
+    }
+    let ambiguous = || format!("ambiguous tool {prefix}{member}");
+    let mut original = tools
+        .clone()
+        .filter(|(_, name, _)| name.and_then(|name| name.strip_prefix(&prefix)) == Some(member));
+    if let Some((name, _, tool)) = original.next() {
+        if original.any(|(other, _, _)| other != name) {
+            return Err(ambiguous());
+        }
+        return Ok(Some(tool));
+    }
+
+    let comparable = |name: &str| {
+        name.to_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+    };
+    let mut selected = tools
+        .filter_map(|(registered, _, tool)| {
+            Some((registered.strip_prefix(&prefix)?, registered, tool))
+        })
+        .collect::<Vec<_>>();
+    let mut rest = member;
+    // A known child namespace takes precedence over a collapsed loose spelling.
+    while let Some((part, tail)) = rest.split_once("__") {
+        let wanted = comparable(part);
+        let parents = selected
+            .iter()
+            .filter_map(|(name, _, _)| name.split_once("__").map(|(parent, _)| parent));
+        let parent = if parents.clone().any(|parent| parent == part) {
+            part
+        } else {
+            let mut matching = parents.filter(|parent| comparable(parent) == wanted);
+            let Some(first) = matching.next() else { break };
+            if matching.any(|parent| parent != first) {
+                return Err(ambiguous());
+            }
+            first
+        };
+        selected.retain_mut(|(name, _, _)| {
+            if let Some((prefix, suffix)) = name.split_once("__")
+                && prefix == parent
+            {
+                *name = suffix;
+                true
+            } else {
+                false
+            }
+        });
+        rest = tail;
+        if let Some(index) = selected.iter().position(|(name, _, _)| *name == rest) {
+            return Ok(Some(selected.swap_remove(index).2));
+        }
+    }
+    let wanted = comparable(rest);
+    let mut folded = selected
+        .into_iter()
+        .filter(|(name, _, _)| comparable(name) == wanted);
+    let Some((_, registered, tool)) = folded.next() else {
+        return Ok(None);
+    };
+    if folded.any(|(_, other, _)| other != registered) {
+        return Err(ambiguous());
+    }
+    Ok(Some(tool))
 }
 
 #[doc(hidden)]

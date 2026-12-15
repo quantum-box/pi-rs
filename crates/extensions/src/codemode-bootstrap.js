@@ -231,13 +231,10 @@
                     const published = [...publishedOwners].filter(([name, owner]) =>
                         owner === selectedOwner && name.startsWith(prefix) &&
                         comparable(name.slice(prefix.length)) === wanted);
-                    if (published.length > 1) {
-                        throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
-                    }
-                    if (published.length === 1) {
-                        const [[name]] = published;
-                        checkMemberPath("", name, label + "." + key);
-                        return routedTool(name, selectedOwner, false);
+                    if (published.length) {
+                        for (const [name] of published) checkMemberPath("", name, label + "." + key);
+                        // The host can also see exact members renamed during registration.
+                        return routedTool(prefix + key, selectedOwner, false);
                     }
                 }
                 if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length === 1 &&

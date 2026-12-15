@@ -1,8 +1,9 @@
 //! Script-local discovery. Pending handles are immutable for the lifetime of
 //! one invocation. Never consult a newer registration with the same name.
 use super::{
-    BTreeMap, BTreeSet, McpToolPath, SearchDocument, Value, api_name, describe_tool, json,
-    mcp_tool_path, rank, render_api, script_tool_by_name,
+    BTreeMap, BTreeSet, McpToolPath, SearchDocument, Value, api_name, describe_tool,
+    has_mcp_server_prefix, json, mcp_api_owner, mcp_tool_path, rank, render_api,
+    script_tool_by_name,
 };
 use futures_util::future::join_all;
 use pi_rs_core::{
@@ -11,12 +12,20 @@ use pi_rs_core::{
 use std::sync::{Arc, Mutex};
 
 type Schemas = BTreeMap<String, Arc<Value>>;
-pub(super) type ApiToolOwners<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+pub(super) type ApiToolTargets<'a> = BTreeMap<&'a str, ApiToolTarget<'a>>;
+
+pub(super) enum ApiToolTarget<'a> {
+    Scoped {
+        owner: Option<&'a str>,
+        member: &'a str,
+    },
+    Owners(BTreeSet<&'a str>),
+}
 
 #[derive(Default)]
 struct NamedDiscovery<'a> {
     namespaces: BTreeSet<&'a str>,
-    api_tool_owners: ApiToolOwners<'a>,
+    api_tool_targets: ApiToolTargets<'a>,
     api_selectors: Vec<Value>,
     scope: Option<String>,
 }
@@ -25,10 +34,20 @@ struct NamedDiscovery<'a> {
 pub(super) struct Catalog {
     pub(super) documents: Arc<Vec<SearchDocument>>,
     pub(super) schemas: Arc<Schemas>,
+    pub(super) original_names: Arc<BTreeMap<String, String>>,
 }
 
 impl Catalog {
-    fn push(&mut self, document: SearchDocument, schema: Option<&Arc<Value>>) {
+    fn push(
+        &mut self,
+        document: SearchDocument,
+        schema: Option<&Arc<Value>>,
+        original_name: Option<&String>,
+    ) {
+        if let Some(original_name) = original_name {
+            Arc::make_mut(&mut self.original_names)
+                .insert(document.tool.name.clone(), original_name.clone());
+        }
         if let Some(schema) = schema {
             Arc::make_mut(&mut self.schemas).insert(document.tool.name.clone(), schema.clone());
         }
@@ -229,30 +248,21 @@ impl Discovery {
         &'a self,
         selector: &str,
         documents: &'a [SearchDocument],
-        scoped_server: Option<&str>,
     ) -> BTreeSet<&'a str> {
         let path = selector.trim().replace(['.', '/'], "__");
         let bare = match path.split_at_checked("mcp__".len()) {
             Some((prefix, rest)) if prefix.eq_ignore_ascii_case("mcp__") => rest,
             _ => &path,
         };
-        let wanted = target_name(scoped_server.unwrap_or(selector));
+        let wanted = target_name(selector);
         let mut matches = BTreeMap::<_, (u8, BTreeSet<&str>)>::new();
         let mut consider = |spelling: &str, owner: &'a str, exact_rank| {
             let normalized = target_name(spelling);
             let spelling = spelling.strip_prefix("mcp__").unwrap_or(spelling);
-            let exact = if let Some(server) = scoped_server {
-                // The separator in search._lookup fixes the owner boundary.
-                if normalized != wanted {
-                    return;
-                }
-                server == spelling
-            } else {
-                if tool_member(&wanted, &normalized).is_none() {
-                    return;
-                }
-                tool_member(bare, spelling).is_some()
-            };
+            if tool_member(&wanted, &normalized).is_none() {
+                return;
+            }
+            let exact = tool_member(bare, spelling).is_some();
             let rank = if exact { exact_rank } else { 1 };
             // Rank matches at each possible server/member boundary. A name
             // can have several owners when either side includes "__".
@@ -282,6 +292,34 @@ impl Discovery {
             .collect()
     }
 
+    fn scoped_api_owner<'a>(
+        &'a self,
+        documents: &'a [SearchDocument],
+        server: &str,
+        member: &str,
+        grouped: bool,
+    ) -> Option<&'a str> {
+        let owners = self
+            .pending
+            .iter()
+            .map(|ns| ns.name.as_str())
+            .chain(documents.iter().map(|doc| doc.namespace.as_str()))
+            .filter(|owner| owner.starts_with("mcp__"));
+        if grouped {
+            let joined = format!("{server}__{}", member.replace(['.', '/'], "__"));
+            if server.starts_with('_')
+                || server.ends_with('_')
+                || owners.clone().any(|owner| {
+                    let owner = owner.strip_prefix("mcp__").unwrap_or(owner);
+                    owner.contains("__") && has_mcp_server_prefix(&joined, owner)
+                })
+            {
+                return None;
+            }
+        }
+        mcp_api_owner(owners, server)
+    }
+
     fn named<'a>(
         &'a self,
         op: &str,
@@ -292,6 +330,21 @@ impl Discovery {
         let mut select = |name: &'a str, allow_tool: bool| {
             // An exact, already visible tool must not start any additional waits.
             if allow_tool && documents.iter().any(|d| d.tool.name == name) {
+                return None;
+            }
+            if op == "api"
+                && allow_tool
+                && let Some(McpToolPath::Scoped {
+                    server,
+                    member,
+                    grouped,
+                }) = mcp_tool_path(documents, name)
+            {
+                let owner = self.scoped_api_owner(documents, server, member, grouped);
+                named.namespaces.extend(owner);
+                named
+                    .api_tool_targets
+                    .insert(name, ApiToolTarget::Scoped { owner, member });
                 return None;
             }
             // describeTool asks for a tool even if a server has exactly
@@ -307,14 +360,12 @@ impl Discovery {
                     Some(target.to_owned())
                 }
                 Namespace::Unknown if allow_tool => {
-                    let scoped_server = match (op, mcp_tool_path(documents, name)) {
-                        ("api", Some(McpToolPath::Scoped { server, .. })) => Some(server),
-                        _ => None,
-                    };
-                    let owners = self.tool_owners(name, documents, scoped_server);
+                    let owners = self.tool_owners(name, documents);
                     named.namespaces.extend(owners.iter().copied());
                     if op == "api" && !owners.is_empty() {
-                        named.api_tool_owners.insert(name, owners);
+                        named
+                            .api_tool_targets
+                            .insert(name, ApiToolTarget::Owners(owners));
                     }
                     None
                 }
@@ -371,7 +422,7 @@ impl Discovery {
             .clone();
         let NamedDiscovery {
             namespaces,
-            api_tool_owners,
+            api_tool_targets,
             api_selectors,
             scope,
         } = self.named(op, args, &before_wait);
@@ -400,8 +451,14 @@ impl Discovery {
         let waited = named.into_iter().zip(waited).collect();
         // A concurrent discovery may have exposed another name while we waited.
         let mut visible = self.visible.lock().expect("visible script tools");
-        let (Catalog { documents, schemas }, connecting) =
-            self.with_arrivals(visible.clone(), waited);
+        let (
+            Catalog {
+                documents,
+                schemas,
+                original_names,
+            },
+            connecting,
+        ) = self.with_arrivals(visible.clone(), waited);
         let arrived = &documents[visible.documents.len()..];
 
         // Only names in the answer can take precedence over an unresolved flat path.
@@ -421,7 +478,8 @@ impl Discovery {
                 &documents,
                 &schemas,
                 &api_selectors,
-                &api_tool_owners,
+                &original_names,
+                &api_tool_targets,
                 &connecting,
                 &mut record_owner,
             )),
@@ -463,7 +521,11 @@ impl Discovery {
         };
         for doc in arrived {
             if published_owners.contains_key(&doc.tool.name) {
-                visible.push(doc.clone(), schemas.get(&doc.tool.name));
+                visible.push(
+                    doc.clone(),
+                    schemas.get(&doc.tool.name),
+                    original_names.get(&doc.tool.name),
+                );
             }
         }
         Ok((answer, published_owners))
@@ -518,12 +580,14 @@ impl Discovery {
                     continue;
                 }
                 let schema = catalog.output_schemas.get(&tool.name);
+                let original = catalog.pre_registration_names.get(&tool.name);
                 visible.push(
                     SearchDocument {
                         tool,
                         namespace: ns.name.clone(),
                     },
                     schema,
+                    original,
                 );
             }
         }
@@ -552,7 +616,8 @@ fn render_api_with_pending(
     documents: &[SearchDocument],
     schemas: &Schemas,
     selectors: &[Value],
-    tool_owners: &ApiToolOwners<'_>,
+    original_names: &BTreeMap<String, String>,
+    tool_targets: &ApiToolTargets<'_>,
     connecting: &[&str],
     record_name: &mut impl FnMut(&str),
 ) -> String {
@@ -560,7 +625,14 @@ fn render_api_with_pending(
         .iter()
         .any(|selector| selector["query"].is_string())
     {
-        return render_api(documents, schemas, selectors, tool_owners, record_name);
+        return render_api(
+            documents,
+            schemas,
+            selectors,
+            original_names,
+            tool_targets,
+            record_name,
+        );
     }
     let mut blocks = Vec::new();
     let mut previous = 0;
@@ -577,7 +649,8 @@ fn render_api_with_pending(
                 documents,
                 schemas,
                 &selectors[previous..i],
-                tool_owners,
+                original_names,
+                tool_targets,
                 record_name,
             ));
         }
@@ -604,7 +677,14 @@ fn render_api_with_pending(
             blocks.push(format!(
                 "// best matches for {}{suffix}\n{}",
                 json!(query),
-                render_api(documents, schemas, &hits, &BTreeMap::new(), record_name)
+                render_api(
+                    documents,
+                    schemas,
+                    &hits,
+                    original_names,
+                    &BTreeMap::new(),
+                    record_name,
+                )
             ));
         }
         if !pending.is_empty() {
@@ -616,7 +696,8 @@ fn render_api_with_pending(
             documents,
             schemas,
             &selectors[previous..],
-            tool_owners,
+            original_names,
+            tool_targets,
             record_name,
         ));
     }
@@ -645,6 +726,7 @@ mod tests {
         servers: Vec<PendingToolNamespace>,
         ready_tool: Option<(&'static str, &'static str)>,
         renames: BTreeMap<&'static str, (&'static str, &'static str)>,
+        extra_tool: Option<(&'static str, &'static str)>,
         arrived_on_read: Mutex<Option<String>>,
         gate: Option<(&'static str, tokio::sync::Semaphore)>,
         waits: Mutex<Vec<String>>,
@@ -676,6 +758,7 @@ mod tests {
                     .collect(),
                 ready_tool,
                 renames: BTreeMap::new(),
+                extra_tool: None,
                 arrived_on_read: Mutex::default(),
                 gate: None,
                 waits: Mutex::default(),
@@ -715,6 +798,11 @@ mod tests {
                 )]),
                 ..ScriptToolCatalog::default()
             };
+            if let Some((owner, extra)) = self.extra_tool
+                && ns.name == owner
+            {
+                catalog.tools.push(spec(extra));
+            }
             if detached {
                 catalog.detached_names.insert(name);
             } else if let Some(&(_, original)) = self.renames.get(ns.name.as_str()) {
@@ -818,21 +906,34 @@ mod tests {
             args: Value,
             cancel: CancellationToken,
         ) -> Outcome {
-            if let Err(e) = self.wait_for_tool_namespace(ns, cancel).await {
-                return Outcome::Skipped(e.to_string());
-            }
-            let comparable = |name: &str| {
-                name.to_ascii_lowercase()
-                    .replace(|ch: char| !ch.is_ascii_alphanumeric(), "")
+            let catalog = match self.wait_for_tool_namespace(ns, cancel).await {
+                Ok(catalog) => catalog,
+                Err(error) => return Outcome::Skipped(error),
             };
-            let valid = if ns.name.strip_prefix("mcp__") == Some(LONG_SERVER) {
-                member == SHORTENED_TOOL
+            let resolved = pi_rs_core::resolve_script_tool_member(
+                &ns.name,
+                member,
+                catalog.tools.iter().map(|tool| {
+                    (
+                        tool.name.as_str(),
+                        catalog
+                            .pre_registration_names
+                            .get(&tool.name)
+                            .map(String::as_str),
+                        tool,
+                    )
+                }),
+            );
+            let tool = match resolved {
+                Ok(Some(tool)) => tool,
+                Ok(None) => return Outcome::Skipped("member unavailable".into()),
+                Err(error) => return Outcome::Skipped(error),
+            };
+            let output = if args["returnName"] == true {
+                tool.name.clone()
             } else {
-                comparable(member) == comparable(self.member(ns))
+                "arrived".into()
             };
-            if !valid {
-                return Outcome::Skipped("member unavailable".into());
-            }
             let fails = args["fail"] == true;
             self.calls
                 .lock()
@@ -842,7 +943,7 @@ mod tests {
                 return Outcome::Failed("remote tool failed".into());
             }
             Outcome::TextResult {
-                output: "arrived".into(),
+                output,
                 details: None,
                 is_error: false,
             }
@@ -1268,35 +1369,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_waits_only_for_the_explicit_owner_of_an_underscore_prefixed_member() {
+    async fn qualified_api_and_dotted_calls_select_the_renamed_member() {
         let mut host = Late::with_servers(&["search", "search_"]);
         let fixture = Arc::get_mut(&mut host).unwrap();
         fixture
             .renames
-            .insert("mcp__search", ("_lookup", "mcp__search___lookup"));
+            .insert("mcp__search", ("_lookup_01234567", "mcp__search___lookup"));
+        fixture.extra_tool = Some(("mcp__search", "mcp__search__look_up"));
         fixture.gate = Some(("mcp__search_", tokio::sync::Semaphore::new(0)));
 
         host.run(
             r#"
-            for (const selector of ["search._lookup", "mcp__search/_lookup"]) {
+            const key = "mcp__search___lookup_01234567";
+            const other = "mcp__search__look_up";
+            const search = tools.mcp.search;
+            const cached = search._lookup;
+            const args = {returnName: true};
+            if (await cached(args) !== key) throw Error("wrong pending member");
+            for (const selector of [
+                "search._lookup", "mcp__search/_lookup", "mcp.search._lookup", "MCP/search/_lookup",
+            ]) {
                 const answer = await api(selector);
                 if (!answer.includes("// mcp__search\n") ||
-                    !answer.includes("tools.mcp__search___lookup(")) {
+                    !answer.includes("tools." + key + "(") || answer.includes(other)) {
                     throw Error(answer);
                 }
             }
-            if (await tools.mcp.search._lookup() !== "arrived") throw Error("wrong owner");
+            if (!(await api("search")).includes(other)) throw Error("missing loose candidate");
+            if (await search._lookup(args) !== key || await cached(args) !== key) {
+                throw Error("discovery changed the selected member");
+            }
+            if (await search.look_up(args) !== other || await tools[key](args) !== key) {
+                throw Error("lost an exact published name");
+            }
         "#,
         )
         .await;
-        assert_eq!(
-            *host.waits.lock().unwrap(),
-            ["mcp__search", "mcp__search", "mcp__search"]
-        );
-        assert_eq!(
-            *host.calls.lock().unwrap(),
-            [("mcp__search".into(), "_lookup".into(), json!({}))]
-        );
+
+        assert_eq!(*host.waits.lock().unwrap(), ["mcp__search"; 10]);
     }
 
     #[tokio::test]
@@ -1869,7 +1979,7 @@ mod tests {
         .await;
         assert_eq!(
             *host.calls.lock().unwrap(),
-            [("mcp__slow_docs".into(), "lookup".into(), json!({}))]
+            [("mcp__slow_docs".into(), "LookUp".into(), json!({}))]
         );
     }
 

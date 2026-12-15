@@ -1940,8 +1940,11 @@ Native rejects incomplete or ambiguous matches. Unresolved dotted
 members appended to a flat tool prefix use the same comparison. Crossing an
 embedded `__` in a server name this way requires its exact spelling.
 Selecting a server namespace explicitly keeps that server for nested members.
-An `api()` selector such as `search._lookup` waits only for the named server,
-even when the flattened name could also belong to `search_`.
+An `api()` selector such as `mcp.search._lookup` waits only for the named
+server, even when the flattened name could also belong to `search_`. For a
+pending server captured by the script, discovery and dotted calls match an
+exact member name from before registration renaming ahead of a loose match to
+a published name.
 Exact namespace names take precedence over aliases, including when the selected
 server's connection has already failed. Native accepts a case-insensitive
 namespace only when it identifies one server. Calls use normal

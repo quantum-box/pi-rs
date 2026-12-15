@@ -1027,6 +1027,7 @@ fn install_globals(
         visible: Mutex::new(discovery::Catalog {
             documents,
             schemas: output_schemas,
+            ..discovery::Catalog::default()
         }),
         pending,
         host: host.clone(),
@@ -1364,7 +1365,11 @@ fn api_name(name: &str) -> String {
 
 enum McpToolPath<'a> {
     Mixed(&'a str),
-    Scoped { server: &'a str, member: &'a str },
+    Scoped {
+        server: &'a str,
+        member: &'a str,
+        grouped: bool,
+    },
 }
 
 fn strip_mcp_prefix(name: &str) -> Option<&str> {
@@ -1376,12 +1381,22 @@ fn mcp_tool_path<'a>(documents: &[SearchDocument], name: &'a str) -> Option<McpT
     let name = name.trim();
     if let Some((head, rest)) = name.split_once(['.', '/']) {
         if head.eq_ignore_ascii_case("mcp") {
+            if let Some((server, member)) = rest.split_once(['.', '/'])
+                && !server.contains("__")
+            {
+                return Some(McpToolPath::Scoped {
+                    server,
+                    member,
+                    grouped: true,
+                });
+            }
             return (rest.contains(['.', '/']) || rest.contains("__"))
                 .then_some(McpToolPath::Mixed(rest));
         }
         return Some(McpToolPath::Scoped {
             server: strip_mcp_prefix(head).unwrap_or(head),
             member: rest,
+            grouped: false,
         });
     }
     let rest = strip_mcp_prefix(name).unwrap_or(name);
@@ -1418,97 +1433,73 @@ fn has_mcp_server_prefix(path: &str, owner: &str) -> bool {
         })
 }
 
+fn mcp_api_owner<'a>(
+    owners: impl Iterator<Item = &'a str> + Clone,
+    server: &str,
+) -> Option<&'a str> {
+    let bare = |owner: &'a str| owner.strip_prefix("mcp__").unwrap_or(owner);
+    if let Some(exact) = owners.clone().find(|&owner| bare(owner) == server) {
+        return Some(exact);
+    }
+    let wanted = comparable_member(server);
+    let mut folded = owners.filter(|owner| comparable_member(bare(owner)) == wanted);
+    let owner = folded.next()?;
+    let name = bare(owner);
+    // These spellings can hide the boundary in a dotted access.
+    if name.starts_with('_')
+        || name.ends_with('_')
+        || name.contains("__")
+        || folded.any(|other| other != owner)
+    {
+        return None;
+    }
+    Some(owner)
+}
+
 fn scoped_mcp_api_tool<'a>(
     documents: &'a [SearchDocument],
-    path: McpToolPath<'_>,
+    original_names: &BTreeMap<String, String>,
+    owner: &str,
+    member: &str,
 ) -> Option<&'a SearchDocument> {
-    let owners = mcp_api_servers(documents);
-    let joined;
-    let (server, member) = match path {
-        McpToolPath::Scoped { server, member } => (server, member),
-        McpToolPath::Mixed(path) => {
-            joined = path.replace(['.', '/'], "__");
-            // A joined path can also spell a registered server with an
-            // embedded separator. Require an exact flat key at that boundary.
-            if joined.contains("___")
-                || owners
-                    .clone()
-                    .filter(|owner| owner.contains("__"))
-                    .any(|owner| has_mcp_server_prefix(&joined, owner))
-            {
-                return None;
-            }
-            joined.split_once("__")?
-        }
-    };
-    let owner = if let Some(exact) = owners.clone().find(|&owner| owner == server) {
-        exact
-    } else {
-        let wanted = comparable_member(server);
-        let mut folded = owners.filter(|owner| comparable_member(owner) == wanted);
-        let owner = folded.next()?;
-        // These spellings can hide the boundary in a dotted access.
-        if owner.starts_with('_')
-            || owner.ends_with('_')
-            || owner.contains("__")
-            || folded.any(|other| other != owner)
-        {
-            return None;
-        }
-        owner
-    };
-
-    // Use the registered namespace before considering the member's spelling.
-    let namespace = format!("mcp__{owner}");
-    let prefix = format!("{namespace}__");
+    let prefix = format!("{owner}__");
     let member = member.replace(['.', '/'], "__");
-    let members = documents
+    let tools = documents
         .iter()
-        .filter(|document| document.namespace == namespace)
-        .filter_map(|document| Some((document.tool.name.strip_prefix(&prefix)?, document)));
-    if let Some((_, document)) = members.clone().find(|(name, _)| *name == member) {
-        return Some(document);
-    }
-    // A mixed spelling must not collapse a selected namespace and its
-    // member into the name of an unrelated tool on the same server.
-    let mut selected = members.collect::<Vec<_>>();
-    let mut rest = member.as_str();
-    while let Some((part, tail)) = rest.split_once("__") {
-        let wanted = comparable_member(part);
-        let parents = selected
-            .iter()
-            .filter_map(|&(name, _)| name.split_once("__").map(|(p, _)| p));
-        let parent = if parents.clone().any(|p| p == part) {
-            part
-        } else {
-            let mut matching = parents.filter(|p| comparable_member(p) == wanted);
-            let Some(first) = matching.next() else { break };
-            if matching.any(|p| p != first) {
-                return None;
-            }
-            first
-        };
-        selected.retain_mut(|(name, _)| {
-            if let Some((prefix, suffix)) = name.split_once("__")
-                && prefix == parent
-            {
-                *name = suffix;
-                true
-            } else {
-                false
-            }
+        .filter(|document| document.namespace == owner)
+        .filter_map(|document| {
+            let name = document.tool.name.as_str();
+            let original = original_names.get(name).map(String::as_str);
+            (name.starts_with(&prefix) || original.is_some_and(|name| name.starts_with(&prefix)))
+                .then_some((name, original, document))
         });
-        rest = tail;
-        if let Some((_, document)) = selected.iter().find(|(name, _)| *name == rest) {
-            return Some(document);
-        }
+    pi_rs_core::resolve_script_tool_member(owner, &member, tools)
+        .ok()
+        .flatten()
+}
+
+fn mixed_mcp_api_tool<'a>(
+    documents: &'a [SearchDocument],
+    original_names: &BTreeMap<String, String>,
+    path: &str,
+) -> Option<&'a SearchDocument> {
+    let joined = path.replace(['.', '/'], "__");
+    // A joined path can also spell a registered server with an
+    // embedded separator. Require an exact flat key at that boundary.
+    if joined.contains("___")
+        || mcp_api_servers(documents)
+            .filter(|owner| owner.contains("__"))
+            .any(|owner| has_mcp_server_prefix(&joined, owner))
+    {
+        return None;
     }
-    let wanted = comparable_member(rest);
-    let mut folded = selected
-        .into_iter()
-        .filter(|(name, _)| comparable_member(name) == wanted);
-    let (_, document) = folded.next()?;
-    folded.next().is_none().then_some(document)
+    let (server, member) = joined.split_once("__")?;
+    let owners = documents
+        .iter()
+        .map(|document| document.namespace.as_str())
+        .filter(|owner| owner.starts_with("mcp__"));
+    let owner = mcp_api_owner(owners, server)?;
+    scoped_mcp_api_tool(documents, original_names, owner, member)
 }
 
 type NamedTypes = Vec<(String, String)>;
@@ -1517,7 +1508,8 @@ fn render_api(
     documents: &[SearchDocument],
     output_schemas: &BTreeMap<String, Arc<Value>>,
     selectors: &[Value],
-    tool_owners: &discovery::ApiToolOwners<'_>,
+    original_names: &BTreeMap<String, String>,
+    tool_targets: &discovery::ApiToolTargets<'_>,
     record_name: &mut impl FnMut(&str),
 ) -> String {
     let mut types = NamedTypes::new();
@@ -1539,23 +1531,36 @@ fn render_api(
         };
         // Keep the server candidates selected before waiting. A folded peer
         // may be the only server with declarations in the current catalog.
-        let owners = selector.as_str().and_then(|name| tool_owners.get(name));
-        let in_scope = |document: &SearchDocument| {
-            owners.is_none_or(|owners| owners.contains(document.namespace.as_str()))
+        let target = selector.as_str().and_then(|name| tool_targets.get(name));
+        let in_scope = |document: &SearchDocument| match target {
+            Some(discovery::ApiToolTarget::Owners(owners)) => {
+                owners.contains(document.namespace.as_str())
+            }
+            Some(discovery::ApiToolTarget::Scoped { owner, .. }) => owner
+                .map_or(document.namespace == "builtin", |owner| {
+                    owner == document.namespace.as_str()
+                }),
+            None => true,
         };
         // Namespace selectors were already resolved before waiting.
         let is_namespace = namespace.is_some();
-        let scoped_tool = if is_namespace {
+        let explicit_owner = matches!(target, Some(discovery::ApiToolTarget::Scoped { .. }));
+        let mixed_path = if is_namespace || explicit_owner {
             None
         } else {
-            mcp_tool_path(documents, name).filter(|_| {
-                name.contains(['.', '/'])
-                    || !documents
-                        .iter()
-                        .any(|document| matches_name(&document.namespace))
-            })
+            match mcp_tool_path(documents, name) {
+                Some(McpToolPath::Mixed(path))
+                    if name.contains(['.', '/'])
+                        || !documents
+                            .iter()
+                            .any(|document| matches_name(&document.namespace)) =>
+                {
+                    Some(path)
+                }
+                _ => None,
+            }
         };
-        let is_scoped_tool = scoped_tool.is_some();
+        let is_scoped_tool = mixed_path.is_some() || explicit_owner;
         let mut matches: Vec<_> = if is_namespace {
             documents
                 .iter()
@@ -1568,12 +1573,19 @@ fn render_api(
                 .into_iter()
                 .collect()
         };
-        if matches.is_empty()
-            && let Some(path) = scoped_tool
-            && let Some(document) = scoped_mcp_api_tool(documents, path)
-            && in_scope(document)
-        {
-            matches.push(document);
+        if matches.is_empty() {
+            let document = match target {
+                Some(discovery::ApiToolTarget::Scoped {
+                    owner: Some(owner),
+                    member,
+                }) => scoped_mcp_api_tool(documents, original_names, owner, member),
+                _ => {
+                    mixed_path.and_then(|path| mixed_mcp_api_tool(documents, original_names, path))
+                }
+            };
+            if let Some(document) = document.filter(|document| in_scope(document)) {
+                matches.push(document);
+            }
         }
         if matches.is_empty() && !is_namespace {
             matches = documents

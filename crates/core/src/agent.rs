@@ -10592,12 +10592,6 @@ impl PendingToolScope {
     }
 }
 
-fn comparable_tool_member(name: &str) -> impl Iterator<Item = u8> + '_ {
-    name.bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .map(|byte| byte.to_ascii_lowercase())
-}
-
 #[derive(Clone)]
 struct ProgressReporter {
     operation_id: Uuid,
@@ -10821,31 +10815,19 @@ impl NestedHost {
             let resolved = scope
                 .wait(namespace, &self.cancellation, &cancellation)
                 .await?;
-            let prefix = format!("{}__", namespace.name);
             let tools = scope.tools(&resolved);
-            let exact = tools.iter().find(|tool| {
-                let name = tool.spec.name.as_str();
-                name.strip_prefix(&prefix).unwrap_or(name) == member
-            });
-            let tool = if let Some(exact) = exact {
-                exact
-            } else {
-                let mut aliases = tools.iter().filter(|tool| {
-                    tool.spec
-                        .name
-                        .strip_prefix(&prefix)
-                        .is_some_and(|candidate| {
-                            comparable_tool_member(candidate).eq(comparable_tool_member(member))
-                        })
-                });
-                let tool = aliases.next();
-                if aliases.next().is_some() {
-                    return Err(format!("ambiguous tool {}__{member}", namespace.name));
-                }
-                tool.ok_or_else(|| {
-                    format!("{} has no callable tool named {member}", namespace.name)
-                })?
-            };
+            let tool = crate::resolve_script_tool_member(
+                &namespace.name,
+                member,
+                tools.iter().map(|tool| {
+                    (
+                        tool.spec.name.as_str(),
+                        tool.tool.script_pre_registration_name(),
+                        tool,
+                    )
+                }),
+            )?
+            .ok_or_else(|| format!("{} has no callable tool named {member}", namespace.name))?;
             let name = tool.spec.name.clone();
             Ok::<_, String>((name, resolved.registry))
         }
@@ -19161,6 +19143,121 @@ mod nested_host_tests {
         assert_eq!(fresh.call_count.load(Ordering::SeqCst), 2);
         assert_eq!(refresher.waits.load(Ordering::SeqCst), 2);
         assert!(incoming.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_dotted_call_dispatches_the_renamed_declaration() {
+        const ORIGINAL: &str = "mcp__search___lookup";
+        const RENAMED: &str = "mcp__search___lookup_01234567";
+
+        struct FixtureTool(&'static str, Option<&'static str>);
+
+        #[async_trait::async_trait]
+        impl crate::Tool for FixtureTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: self.0.into(),
+                    description: String::new(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+
+            fn script_pre_registration_name(&self) -> Option<&str> {
+                self.1
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("the test observes the nested dispatch request")
+            }
+        }
+
+        struct FixtureServer(&'static str, Vec<Arc<dyn crate::Tool>>);
+
+        impl crate::Extension for FixtureServer {
+            fn id(&self) -> &str {
+                self.0
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                self.1.clone()
+            }
+        }
+
+        struct Arrival(PendingToolNamespace, Registry);
+
+        #[async_trait::async_trait]
+        impl crate::RegistryRefresher for Arrival {
+            async fn refresh(&self, _: &Registry) -> Result<Option<crate::RegistryUpdate>> {
+                Ok(None)
+            }
+
+            fn pending_tool_namespaces(&self, _: &Registry, _: &str) -> Vec<PendingToolNamespace> {
+                vec![self.0.clone()]
+            }
+
+            async fn wait_for_tool_namespace(
+                &self,
+                _: &Registry,
+                namespace: &PendingToolNamespace,
+            ) -> crate::ExtensionResult<ResolvedToolNamespace> {
+                assert_eq!(*namespace, self.0);
+                Ok(ResolvedToolNamespace {
+                    registry: self.1.clone(),
+                    extension_id: "search".into(),
+                })
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(FixtureServer(
+                "search_",
+                vec![Arc::new(FixtureTool(ORIGINAL, None))],
+            )))
+            .unwrap();
+        let mut resolved = registry.clone();
+        resolved
+            .register(Arc::new(FixtureServer(
+                "search",
+                vec![
+                    Arc::new(FixtureTool(RENAMED, Some(ORIGINAL))),
+                    Arc::new(FixtureTool("mcp__search__look_up", None)),
+                ],
+            )))
+            .unwrap();
+        let namespace = PendingToolNamespace::new("mcp__search".into(), vec![]);
+        registry.set_refresher(Arc::new(Arrival(namespace.clone(), resolved)));
+
+        let (requests, mut incoming) = mpsc::channel(1);
+        let host = NestedHost {
+            user_messages: mpsc::channel(1).0,
+            classifier: None,
+            ui: None,
+            requests,
+            pending_tools: PendingToolScope::for_caller(Arc::new(registry), "codemode"),
+            specs: Arc::default(),
+            script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            parent_operation: Uuid::new_v4(),
+            cancellation: CancellationToken::new(),
+            depth: 0,
+            call_count: Arc::default(),
+            progress: None,
+        };
+        let call = host.call_pending_tool(
+            &namespace,
+            "_lookup",
+            serde_json::json!({}),
+            CancellationToken::new(),
+        );
+        tokio::pin!(call);
+        let request = tokio::select! {
+            requests = incoming.recv() => requests.unwrap().remove(0),
+            outcome = &mut call => panic!("member resolved without dispatch: {outcome:?}"),
+        };
+        assert_eq!(request.name, RENAMED);
+        request.reply.send(Outcome::Succeeded("ok".into())).unwrap();
+        assert_eq!(call.await, Outcome::Succeeded("ok".into()));
     }
 
     #[tokio::test]
