@@ -975,29 +975,19 @@ struct JsonUsageProjection {
 
 impl JsonUsageEntries {
     pub(super) fn new(args: &Cli) -> Self {
-        Self {
-            enabled: args.mode == Some(super::OutputMode::Json),
-            projection: None,
-        }
+        Self { enabled: args.mode == Some(super::OutputMode::Json), projection: None }
     }
 
     pub(super) fn observe(&mut self, args: &Cli, event: &pi_rs::Notification<'_>) {
-        let pi_rs::Notification::Committed(record) = event else {
-            return;
-        };
-        if !self.enabled
-            || (self.projection.is_none()
-                && !matches!(record.event, pi_rs::Event::UsageRecorded { .. }))
-        {
+        let pi_rs::Notification::Committed(record) = event else { return; };
+        if !self.enabled || (self.projection.is_none() && !matches!(record.event, pi_rs::Event::UsageRecorded { .. })) {
             return;
         }
 
-        let next_index = self
-            .projection
-            .as_ref()
-            .map_or(record.id.saturating_sub(1) as usize, |projection| {
-                projection.cursor.processed()
-            });
+        let next_index = self.projection.as_ref().map_or(
+            record.id.saturating_sub(1) as usize,
+            |projection| projection.cursor.processed(),
+        );
         if record.id as usize <= next_index {
             return;
         }
@@ -1007,22 +997,14 @@ impl JsonUsageEntries {
             let result = Session::snapshot(&args.session).and_then(|session| {
                 let mut cursor = super::rpc_entries::Cursor::default();
                 cursor.set_verified_counts(&session.validated_pi_conversion_counts()?);
-                let prefix = session.records().get(..next_index).ok_or_else(|| {
-                    Error::Session("session changed while projecting usage".into())
-                })?;
+                let prefix = session.records().get(..next_index)
+                    .ok_or_else(|| Error::Session("session changed while projecting usage".into()))?;
                 cursor.advance(prefix, Some(MetadataSource::Session(&session)));
                 Ok(JsonUsageProjection {
                     cursor,
                     records: session.records().to_vec(),
-                    metadata: session
-                        .records()
-                        .iter()
-                        .filter_map(|record| {
-                            session
-                                .record_metadata(record.id)
-                                .cloned()
-                                .map(|metadata| (record.id, metadata))
-                        })
+                    metadata: session.records().iter()
+                        .filter_map(|record| session.record_metadata(record.id).cloned().map(|metadata| (record.id, metadata)))
                         .collect(),
                 })
             });
@@ -1042,11 +1024,7 @@ impl JsonUsageEntries {
 
         let projection = self.projection.as_mut().expect("usage projection");
         for index in next_index..projection.records.len() {
-            for entry in
-                projection
-                    .cursor
-                    .appended(&projection.records, index, None, &projection.metadata)
-            {
+            for entry in projection.cursor.appended(&projection.records, index, None, &projection.metadata) {
                 if entry["type"] == "usage" {
                     output(json!({"type":"entry_appended","entry":entry}));
                 }
@@ -1358,14 +1336,9 @@ async fn run_worker(
     let (share_ready, share_receiver) = tokio::sync::watch::channel(false);
     let rpc_selection = (args.mode == Some(super::OutputMode::Rpc)
         && runtime.registry.has_model_selection_hooks())
-    .then(|| {
-        RpcSelectionHooks::start(
-            runtime.registry.clone(),
-            inputs.clone(),
-            args.tool_timeout(),
-            args.trace,
-        )
-    });
+    .then(|| RpcSelectionHooks::start(
+        runtime.registry.clone(), inputs.clone(), args.tool_timeout(), args.trace,
+    ));
     let rpc_selection_hooks = rpc_selection.as_ref().map(|(hooks, _)| hooks);
     read_requests(
         commands,
@@ -1652,11 +1625,7 @@ async fn run_worker(
             {
                 if let Some(hooks) = rpc_selection_hooks {
                     let thinking = matches!(event, LifecycleEvent::ThinkingLevelSelect { .. });
-                    let result = match hooks.enqueue(
-                        event,
-                        session.extension_states(),
-                        session.session_id(),
-                    ) {
+                    let result = match hooks.enqueue(event, session.extension_states(), session.session_id()) {
                         Ok(_) if thinking => Ok(()),
                         Ok(mut completion) => loop {
                             // A model selection can wait for an earlier thinking callback.
@@ -2031,21 +2000,10 @@ async fn run_worker(
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;
                     if let Some(input) = content.as_deref() {
-                        match agent.try_extension_command_with_submission(
-                            session,
-                            input,
-                            rpc,
-                            &mut observer,
-                        ) {
+                        match agent.try_extension_command_with_submission(session, input, rpc, &mut observer) {
                             Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
-                                let name = input
-                                    .split_whitespace()
-                                    .next()
-                                    .unwrap_or(input)
-                                    .trim_start_matches('/');
-                                output(
-                                    json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}),
-                                );
+                                let name = input.split_whitespace().next().unwrap_or(input).trim_start_matches('/');
+                                output(json!({"type":"extension_error","extension":id,"extensionPath":format!("command:{name}"),"event":"command","message":message}));
                                 return Ok(());
                             }
                             Err(pi_rs::CommandDispatchError::Other(error)) => return Err(error),
@@ -2058,32 +2016,19 @@ async fn run_worker(
                                         true
                                     }
                                     Submission::UserMessage(input) => {
-                                        if let Some(input) = agent
-                                            .prepare_extension_user_input_in_session(
-                                                session,
-                                                input,
-                                                &cancel,
-                                                &mut observer,
-                                            )
-                                            .await?
-                                        {
+                                        if let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? {
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
                                             true
                                         } else {
-                                            pending_discovery_trigger =
-                                                session.pending_custom_trigger();
+                                            pending_discovery_trigger = session.pending_custom_trigger();
                                             false
                                         }
                                     }
                                 };
                                 if let Some(id) = prompt_response.take() {
-                                    control_response(
-                                        "prompt",
-                                        id,
-                                        Ok(json!({"disposition":"handled"})),
-                                    );
+                                    control_response("prompt", id, Ok(json!({"disposition":"handled"})));
                                 }
                                 if !starts_run {
                                     return Ok(());
@@ -2120,9 +2065,7 @@ async fn run_worker(
                     }
                     let mut content = content
                         .map(|input| {
-                            if extension_input {
-                                return Ok(input);
-                            }
+                            if extension_input { return Ok(input); }
                             let expanded = runtime.resources.expand(&input);
                             if require_command && expanded.is_none() {
                                 return Err(Error::Config("Unknown command. Use /help.".into()));
@@ -2198,11 +2141,7 @@ async fn run_worker(
                 } => {
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let submission = agent.extension_command_with_submission(
-                        session,
-                        &extension_id,
-                        &command,
-                        &arguments,
-                        &mut observer,
+                        session, &extension_id, &command, &arguments, &mut observer,
                     )?;
                     if !matches!(submission, Submission::Handled) {
                         tokio::select! {
@@ -2219,34 +2158,15 @@ async fn run_worker(
                         let run_id = Uuid::new_v4();
                         let mut text = None;
                         if let Submission::UserMessage(input) = submission {
-                            let Some(input) = agent
-                                .prepare_extension_user_input_in_session(
-                                    session,
-                                    input,
-                                    &cancel,
-                                    &mut observer,
-                                )
-                                .await?
-                            else {
+                            let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? else {
                                 pending_discovery_trigger = session.pending_custom_trigger();
                                 return Ok(());
                             };
                             if input.images.is_empty() {
                                 text = Some(input.text);
                             } else {
-                                agent
-                                    .append_prompt_with_images(
-                                        session,
-                                        input.text,
-                                        input.images,
-                                        run_id,
-                                        &cancel,
-                                        &mut observer,
-                                    )
-                                    .await?;
-                                observer(pi_rs::Notification::Committed(
-                                    session.records().last().expect("appended user input"),
-                                ));
+                                agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
+                                observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
                             }
                         }
                         let answer = Box::pin(agent.run_correlated_with_events(
@@ -2575,13 +2495,8 @@ async fn run_worker(
         if let Request::SessionInfoChanged { session, name } = request
             && session == args.session
         {
-            notify_session_lifecycle(
-                &args,
-                &runtime,
-                &snapshot,
-                LifecycleEvent::SessionInfoChanged { name },
-            )
-            .await;
+            notify_session_lifecycle(&args, &runtime, &snapshot, LifecycleEvent::SessionInfoChanged { name })
+                .await;
         }
     }
     ui.clear_chrome_renderers().await;
@@ -2651,15 +2566,12 @@ fn apply_idle_inputs(
     let mut replies = Vec::new();
     let result = args.open_session().and_then(|mut session| {
         if session.host_binding().is_some() {
-            return Err(Error::Session(
-                "managed session queue controls require its host".into(),
-            ));
+            return Err(Error::Session("managed session queue controls require its host".into()));
         }
         // Validate pending hook usage against this locked journal before applying
         // input. The terminal can have checked out a branch since the last refresh.
         refresh_snapshot(snapshot, &session);
-        let mut observer =
-            |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
+        let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
         let mut starts_run = false;
         for input in inputs {
             match input {
@@ -2678,10 +2590,7 @@ fn apply_idle_inputs(
                 }
             }
         }
-        Ok((
-            starts_run && !session.queued_inputs().is_empty(),
-            pending_worker_run(&session),
-        ))
+        Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
     });
     for (reply, result) in replies {
         let _ = reply.send(result);
@@ -2765,8 +2674,8 @@ async fn notify_session_lifecycle(
     if !has_hooks {
         return;
     }
-    let with_ui =
-        args.terminal_managed_worker && !matches!(event, LifecycleEvent::SessionShutdown { .. });
+    let with_ui = args.terminal_managed_worker
+        && !matches!(event, LifecycleEvent::SessionShutdown { .. });
     let session = match Session::snapshot(&args.session) {
         Ok(session) => session,
         Err(error) => {
@@ -2785,32 +2694,20 @@ async fn notify_session_lifecycle(
         args.tool_timeout(),
         &mut |event| observe(event, args.trace),
         with_ui,
-        |usage, _| {
-            std::future::ready((|| {
-                let mut journal = args.open_session().map_err(|error| error.to_string())?;
-                if journal.session_id() != session_id || journal.host_binding().is_some() {
-                    return Err("session changed during the lifecycle callback".into());
-                }
-                if snapshot.lock().expect("session snapshot").records.len()
-                    != journal.records().len()
-                {
-                    refresh_snapshot(snapshot, &journal);
-                }
-                let record = journal
-                    .append_usage(usage)
-                    .map_err(|error| error.to_string())?
-                    .clone();
-                drop(journal);
-                observe_snapshot(
-                    pi_rs::Notification::Committed(&record),
-                    args.trace,
-                    snapshot,
-                );
-                Ok(())
-            })())
-        },
-    )
-    .await;
+        |usage, _| std::future::ready((|| {
+            let mut journal = args.open_session().map_err(|error| error.to_string())?;
+            if journal.session_id() != session_id || journal.host_binding().is_some() {
+                return Err("session changed during the lifecycle callback".into());
+            }
+            if snapshot.lock().expect("session snapshot").records.len() != journal.records().len() {
+                refresh_snapshot(snapshot, &journal);
+            }
+            let record = journal.append_usage(usage).map_err(|error| error.to_string())?.clone();
+            drop(journal);
+            observe_snapshot(pi_rs::Notification::Committed(&record), args.trace, snapshot);
+            Ok(())
+        })()),
+    ).await;
 }
 
 fn cancel_active(active: &Mutex<ControlState>) {
@@ -3195,9 +3092,10 @@ fn read_requests(
     let entry_renderers = registry.custom_entry_renderers();
     let tool_cwd = shell.cwd.clone();
     let markdown_transformers = registry.markdown_transformers();
-    let prepare_in_background = registry.has_input_hooks()
-        || registry.has_resource_discovery_hooks()
-        || registry.has_active_input_commands();
+    let prepare_in_background =
+        registry.has_input_hooks()
+            || registry.has_resource_discovery_hooks()
+            || registry.has_active_input_commands();
     let processor = Arc::new(queue::Processor {
         commands: commands.clone(),
         inputs,
@@ -4062,8 +3960,7 @@ impl RpcSelectionHooks {
                     &mut observer,
                     false,
                     |usage, scope| async move {
-                        AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None)
-                            .await
+                        AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
                     },
                 );
                 let result = if model {
