@@ -2597,17 +2597,29 @@ impl McpToolOwner {
 
 impl McpToolNameOwners {
     /// Keep each remote tool's published name when a later catalog adds a literal collision.
-    pub fn resolve(&self, mut server: Arc<McpExtension>) -> Arc<McpExtension> {
+    pub fn resolve(&self, server: Arc<McpExtension>) -> Arc<McpExtension> {
+        self.resolve_with_occupied(server, |_| false)
+    }
+
+    /// Resolve against both the published MCP names and other registered tools.
+    #[doc(hidden)]
+    pub fn resolve_with_occupied(
+        &self,
+        mut server: Arc<McpExtension>,
+        occupied: impl Fn(&str) -> bool,
+    ) -> Arc<McpExtension> {
         let mut changes = Vec::new();
         let mut used = None;
         for (index, tool) in server.tools.iter().enumerate() {
             let owner = McpToolOwner::new(&server.server_name, tool);
-            let name = if let Some(previous) = self.names.get(&owner) {
+            let name = if let Some(previous) =
+                self.names.get(&owner).filter(|name| !occupied(name))
+            {
                 if previous == &tool.spec.name {
                     continue;
                 }
                 previous.clone()
-            } else if self.reserved.contains(&tool.spec.name) {
+            } else if self.reserved.contains(&tool.spec.name) || occupied(&tool.spec.name) {
                 let used = used.get_or_insert_with(|| {
                     let prefix = format!("{}__", server.connection.tool_namespace());
                     let mut names: BTreeSet<_> =
@@ -2619,7 +2631,9 @@ impl McpToolNameOwners {
                 });
                 let name =
                     shortened_mcp_tool_name(&server.server_name, &tool.remote_name, |candidate| {
-                        self.reserved.contains(candidate) || used.contains(candidate)
+                        self.reserved.contains(candidate)
+                            || used.contains(candidate)
+                            || occupied(candidate)
                     });
                 used.insert(name.clone());
                 name
@@ -2648,9 +2662,7 @@ impl McpToolNameOwners {
     pub fn remember(&mut self, server: &McpExtension) {
         for tool in &server.tools {
             let owner = McpToolOwner::new(&server.server_name, tool);
-            self.names
-                .entry(owner)
-                .or_insert_with(|| tool.spec.name.clone());
+            self.names.insert(owner, tool.spec.name.clone());
             self.reserved.insert(tool.spec.name.clone());
         }
     }

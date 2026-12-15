@@ -880,21 +880,7 @@ async fn evaluate(
     let javascript = AsyncContext::full(&runtime)
         .await
         .map_err(|error| error.to_string())?;
-    let documents: Arc<Vec<_>> = Arc::new(
-        host.tools()
-            .into_iter()
-            .filter(|tool| {
-                !matches!(
-                    tool.name.as_str(),
-                    "codemode" | "tool_search" | MODEL_OPERATION
-                )
-            })
-            .map(|tool| SearchDocument {
-                namespace: tool_namespace(&tool.name),
-                tool,
-            })
-            .collect(),
-    );
+    let tools = host.tools();
     let code = format!("__run(async () => {{\n{source}\n}})");
     let output_cancellation = context.cancellation.clone();
     let startup_progress = progress
@@ -904,7 +890,7 @@ async fn evaluate(
         let result: rquickjs::Result<String> = async {
             install_globals(
                 &ctx,
-                documents,
+                tools,
                 host,
                 store,
                 sink,
@@ -987,7 +973,7 @@ async fn evaluate(
 }
 fn install_globals(
     ctx: &rquickjs::Ctx<'_>,
-    mut documents: Arc<Vec<SearchDocument>>,
+    tools: Vec<ToolSpec>,
     host: Arc<dyn ToolHost>,
     store: Value,
     sink: Arc<Mutex<Output>>,
@@ -997,13 +983,24 @@ fn install_globals(
     let output_schemas = Arc::new(host.script_output_schemas());
     let globals = ctx.globals();
     let namespaces = host.script_tool_namespaces();
-    if !namespaces.is_empty() {
-        for doc in Arc::make_mut(&mut documents) {
-            if let Some(owner) = namespaces.get(&doc.tool.name) {
-                doc.namespace.clone_from(owner);
-            }
-        }
-    }
+    let documents: Arc<Vec<_>> = Arc::new(
+        tools
+            .into_iter()
+            .filter(|tool| {
+                !matches!(
+                    tool.name.as_str(),
+                    "codemode" | "tool_search" | MODEL_OPERATION
+                )
+            })
+            .map(|tool| SearchDocument {
+                namespace: namespaces
+                    .get(&tool.name)
+                    .cloned()
+                    .unwrap_or_else(|| tool_namespace(&tool.name)),
+                tool,
+            })
+            .collect(),
+    );
     let catalogue: Vec<_> = documents
         .iter()
         .map(|document| {
@@ -1193,14 +1190,35 @@ fn install_globals(
         })),
     )?;
     let searchable = documents.clone();
-    globals.set("__search_tools", Func::from(move |query: String, limit: f64, namespace: Option<String>| {
-        // The cast saturates for values larger than usize; ranking takes at most the catalogue size.
-        let limit = limit as usize;
-        let wanted = namespace.as_deref().map(normalize_namespace);
-        let documents: Vec<_> = searchable.iter().filter(|document| wanted.as_ref().is_none_or(|wanted| document.namespace == *wanted)).cloned().collect();
-        let matches: Vec<_> = rank(&query, &documents, limit).into_iter().map(|(index, _)| json!({"name":documents[index].tool.name,"description":documents[index].tool.description})).collect();
-        serde_json::to_string(&matches).unwrap()
-    }))?;
+    globals.set(
+        "__search_tools",
+        Func::from(
+            move |query: String, limit: f64, namespace: Option<String>| {
+                // The cast saturates for values larger than usize; ranking takes at most the catalogue size.
+                let limit = limit as usize;
+                let wanted = namespace
+                    .as_deref()
+                    .map(|name| resolve_discovery_namespace(&searchable, name));
+                let documents: Vec<_> = searchable
+                    .iter()
+                    .filter(|document| {
+                        wanted
+                            .as_ref()
+                            .is_none_or(|wanted| document.namespace == *wanted)
+                    })
+                    .cloned()
+                    .collect();
+                let matches: Vec<_> = rank(&query, &documents, limit)
+                    .into_iter()
+                    .map(|(index, _)| {
+                        let tool = &documents[index].tool;
+                        json!({"name": tool.name, "description": tool.description})
+                    })
+                    .collect();
+                serde_json::to_string(&matches).unwrap()
+            },
+        ),
+    )?;
     let api_documents = documents.clone();
     let api_schemas = output_schemas.clone();
     globals.set(
@@ -1224,7 +1242,7 @@ fn install_globals(
     globals.set(
         "__describe_namespace",
         Func::from(move |name: String| {
-            let name = normalize_namespace(&name);
+            let name = resolve_discovery_namespace(&documents, &name);
             let tools: Vec<_> = documents
                 .iter()
                 .filter(|document| document.namespace == name)
@@ -1281,20 +1299,27 @@ fn tool_value(outcome: Outcome) -> Value {
 }
 fn tool_namespace(name: &str) -> String {
     // Hosts without registration metadata provide only a flat tool name.
-    if let Some(rest) = name.strip_prefix("mcp__") {
-        let server = rest.split_once("__").map_or(rest, |(server, _)| server);
+    if let Some(suffix) = name.trim_end().strip_prefix("mcp__") {
+        let server = suffix.split_once("__").map_or(suffix, |(server, _)| server);
         format!("mcp__{}", server.replace('-', "_"))
     } else {
         "builtin".into()
     }
 }
-fn normalize_namespace(name: &str) -> String {
+
+fn resolve_discovery_namespace(documents: &[SearchDocument], name: &str) -> String {
+    if documents.iter().any(|document| document.namespace == name) {
+        return name.into();
+    }
     let name = name.trim().replace('-', "_");
     if matches!(name.as_str(), "builtin" | "pi") {
         return "builtin".into();
     }
-    let name = name.strip_prefix("mcp__").unwrap_or(&name);
-    format!("mcp__{name}")
+    if name.starts_with("mcp__") {
+        name
+    } else {
+        format!("mcp__{name}")
+    }
 }
 fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
     let mut groups = BTreeMap::<String, Vec<(usize, usize)>>::new();
@@ -4895,6 +4920,94 @@ mod tests {
             "{:?}",
             reply.outcome
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_uses_registered_mcp_namespaces() {
+        const REGISTERED: [(&str, &str); 3] = [
+            ("mcp__docs__v2__lookup__preview", "mcp__docs"),
+            ("mcp__docs__v2__lookup__item", "mcp__docs__v2"),
+            (
+                "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5a07568f",
+                "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+            ),
+        ];
+
+        struct Catalogue;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalogue {
+            fn tools(&self) -> Vec<ToolSpec> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, _)| ToolSpec {
+                        name: name.into(),
+                        description: "Lookup fixture".into(),
+                        parameters: json!({"type": "object"}),
+                    })
+                    .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, namespace)| (name.into(), namespace.into()))
+                    .collect()
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("discovery must not invoke tools")
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({"code": r#"
+                const expected = {
+                    mcp__docs: "mcp__docs__v2__lookup__preview",
+                    mcp__docs__v2: "mcp__docs__v2__lookup__item",
+                    mcp__ssssssssssssssssssssssssssssssssssssssssssssssssssssss:
+                        "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5a07568f",
+                };
+                for (const [namespace, tool] of Object.entries(expected)) {
+                    for (const selector of [namespace, namespace.slice("mcp__".length)]) {
+                        const signature = await api({namespace: selector});
+                        if (!signature.includes(`// ${namespace}\n`) ||
+                            Object.values(expected).some(name =>
+                                signature.includes(`tools.${name}(`) !== (name === tool))) {
+                            throw new Error("Wrong API for " + selector + ": " + signature);
+                        }
+                        const described = await describeNamespace(selector);
+                        if (described?.name !== namespace || described.tools.length !== 1 ||
+                            described.tools[0].name !== tool) {
+                            throw new Error("Wrong description for " + selector);
+                        }
+                        const found = await searchTools("lookup", {namespace: selector});
+                        if (found.length !== 1 || found[0].name !== tool) {
+                            throw new Error("Wrong search results for " + selector);
+                        }
+                    }
+                }
+                const missing = "mcp__docs__v2__missing";
+                if (await describeNamespace(missing) !== undefined ||
+                    (await searchTools("lookup", {namespace: missing})).length !== 0) {
+                    throw new Error("Unknown namespace resolved to a parent");
+                }
+                return "registered namespaces matched";
+            "#}),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Catalogue),
+        )
+        .await;
+        let output = reply.outcome.tool_content();
+        assert!(!reply.outcome.is_error(), "{output}");
+        assert!(output.contains("registered namespaces matched"), "{output}");
     }
 
     #[tokio::test]
