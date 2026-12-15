@@ -281,6 +281,7 @@ struct SuggestionLookup {
     items: Vec<UiAutocompleteItem>,
     forced_slash_rows: BTreeSet<usize>,
     slash_commands: bool,
+    delegated_with_state: bool,
 }
 
 fn forced_slash_rows(
@@ -304,11 +305,28 @@ fn forced_slash_rows(
     let mut relabeled_paths = BTreeSet::new();
     for lookup in lookups.iter().rev() {
         // Match once per lookup. A later lookup takes precedence where it
-        // supplies a matching row. For identical duplicates, paths match from
-        // the start and ordinary rows from the end of the returned menu.
+        // supplies a matching row, except when a retained file cannot be
+        // distinguished from a command in the returned menu.
         let mut claimed = vec![false; items.len()];
         for (index, source) in lookup.items.iter().enumerate() {
             let forced = lookup.forced_slash_rows.contains(&index);
+            // A stateful delegate can return a saved file after consulting the
+            // command catalog. The wire format carries no identity for equal
+            // rows. Never execute one based on its apparent position alone.
+            if forced
+                && lookup.delegated_with_state
+                && items
+                    .iter()
+                    .all(|row| row.value != source.value || row == source)
+            {
+                for (index, row) in items.iter().enumerate() {
+                    if row == source {
+                        claimed[index] = true;
+                        origins[index] = Some(true);
+                    }
+                }
+                continue;
+            }
             let restores_slash = lookup.slash_commands
                 && !source.value.starts_with('/')
                 && !items.iter().any(|item| item.value == source.value);
@@ -463,6 +481,10 @@ where
                                 lookups.push(SuggestionLookup {
                                     items,
                                     forced_slash_rows: source.forced_slash_rows,
+                                    delegated_with_state: matches!(
+                                        &next,
+                                        AutocompleteReply::Delegate { state, .. } if !state.is_null()
+                                    ),
                                     slash_commands: prefix.starts_with('/')
                                         && matches!(
                                             forwarded,

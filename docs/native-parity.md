@@ -8514,10 +8514,13 @@ returned from a forced lookup stays in the editor after confirmation, even
 when the callback saves it and makes another lookup. A later normal
 lookup can supply an executable command with the same value, including
 when the callback restores the command's leading slash. The terminal
-tracks each returned row using its value, label, and description. For
-identical rows, retained files match from the start of the menu and
-commands from the end. Tab inserts the selected completion, and Escape
-keeps the original draft.
+tracks each returned row using its value, label, and description. When
+a callback carries state into another delegated lookup and the returned
+rows for a path are all identical to the saved file, the protocol cannot
+identify the command by position. Enter keeps those rows editable, even
+if there is only one. A distinct label or a bare command name lets the
+callback keep a command executable. Tab inserts the selected completion,
+and Escape keeps the original draft.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a
