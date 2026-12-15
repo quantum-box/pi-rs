@@ -716,14 +716,41 @@ fn expand_glob(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
     let lexical_parents = explicit && kind == Kind::Prompt;
-    let (root, suffix) = split_glob_path(base, path, lexical_parents);
+    let (root, suffix) = split_glob_path(base, path, lexical_parents, true);
+    let mut found = collect_glob(&root, suffix, path, kind, lexical_parents, warnings)?;
+    // A literal directory can itself spell a valid pattern. Prefer its
+    // results, then try the original CLI skill glob without ever treating
+    // the workspace prefix as a pattern.
+    if explicit && kind == Kind::Skill && found.is_empty() && path_has_pattern(base, &root) {
+        let (alternate, suffix) = split_glob_path(base, path, false, false);
+        if alternate != root {
+            found = collect_glob(&alternate, suffix, path, kind, false, warnings)?;
+        }
+    }
+    if explicit && found.is_empty() {
+        return Err(Error::Config(format!(
+            "Resource pattern {:?} matched no files",
+            path.to_string_lossy()
+        )));
+    }
+    Ok(found)
+}
+
+fn collect_glob(
+    root: &Path,
+    suffix: &Path,
+    path: &Path,
+    kind: Kind,
+    lexical_parents: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<PathBuf>> {
     let spelling = path.to_string_lossy();
     let suffix = suffix.to_string_lossy();
     // Components can trim trailing separators and dots from the suffix.
     // Keep those bytes in the pattern by splitting the original spelling.
     let split = spelling.rfind(&*suffix).expect("suffix of the glob path");
     let (prefix, suffix) = spelling.split_at(split);
-    let escaped = if lexical_parents && Path::new(prefix) != root.as_path() {
+    let escaped = if lexical_parents && Path::new(prefix) != root {
         format!("{}/{}", globset::escape(&root.to_string_lossy()), suffix)
     } else {
         globset::escape(prefix) + suffix
@@ -742,19 +769,14 @@ fn expand_glob(
         .build()
         .map_err(|error| Error::Config(format!("invalid resource pattern {spelling:?}: {error}")))?
         .compile_matcher();
-    let found = collect_matching(&root, kind, false, warnings, Some(&matcher))?;
-    if explicit && found.is_empty() {
-        return Err(Error::Config(format!(
-            "Resource pattern {spelling:?} matched no files"
-        )));
-    }
-    Ok(found)
+    collect_matching(root, kind, false, warnings, Some(&matcher))
 }
 
 fn split_glob_path<'a>(
     base: &Path,
     path: &'a Path,
     lexical_parents: bool,
+    prefer_directories: bool,
 ) -> (PathBuf, &'a Path) {
     use std::path::Component;
 
@@ -773,7 +795,7 @@ fn split_glob_path<'a>(
             }
             if has_pattern(&name.to_string_lossy()) {
                 let directory = root.join(name);
-                if !base.starts_with(&directory) && !directory.is_dir() {
+                if !(base.starts_with(&directory) || prefer_directories && directory.is_dir()) {
                     return (root, suffix);
                 }
             }
@@ -1352,6 +1374,32 @@ mod glob_tests {
             assert_eq!(paths.as_slice(), std::slice::from_ref(expected), "{input}");
             assert!(warnings.is_empty(), "{input}: {warnings:?}");
         }
+    }
+
+    #[test]
+    fn explicit_skill_glob_retries_a_pattern_when_the_literal_directory_has_no_matches() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        let literal = workspace.join("demo[12]/SKILL.md");
+        let alternate = workspace.join("demo1/SKILL.md");
+        for file in [&literal, &alternate] {
+            std::fs::create_dir(file.parent().unwrap()).unwrap();
+        }
+        let content = "---\nname: demo\ndescription: Fixture\n---\n";
+        std::fs::write(&alternate, content).unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--no-skills"]).unwrap();
+        args.workspace = workspace;
+        let input = [ExplicitPath::Cli("missing[1]/../demo[12]/SKILL.md".into())];
+        let mut warnings = Vec::new();
+        let paths = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap();
+        assert_eq!(paths, [alternate]);
+
+        std::fs::write(&literal, content).unwrap();
+        let paths = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap();
+        assert_eq!(paths, [literal]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
