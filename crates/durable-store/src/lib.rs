@@ -14,7 +14,7 @@ pub mod graph_revision;
 pub mod owner;
 pub mod transcript_packing;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     fmt,
     path::Path,
@@ -1478,40 +1478,21 @@ impl Store {
             ")?;
             // A pre-existing table or trigger with this name must implement the exact fence.
             let history_schema: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='durable_graph_mutation_history'", [], |row| row.get(0)).optional()?;
-            if history_schema.as_deref()
-                != Some(
-                    "CREATE TABLE durable_graph_mutation_history (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL)",
-                )
-            {
+            if history_schema.as_deref() != Some("CREATE TABLE durable_graph_mutation_history (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL)") {
+            conn.execute_batch("ROLLBACK;")?;
+            return Err(Error::InvalidSnapshot);
+        }
+            for (name, expected) in [
+            ("durable_graph_mutation_insert", "CREATE TRIGGER durable_graph_mutation_insert AFTER INSERT ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END"),
+            ("durable_graph_mutation_update", "CREATE TRIGGER durable_graph_mutation_update AFTER UPDATE ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END"),
+            ("durable_graph_mutation_delete", "CREATE TRIGGER durable_graph_mutation_delete AFTER DELETE ON durable_store_entries WHEN substr(OLD.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(OLD.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(OLD.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(OLD.key); END"),
+        ] {
+            let actual: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [name], |row| row.get(0)).optional()?;
+            if actual.as_deref() != Some(expected) {
                 conn.execute_batch("ROLLBACK;")?;
                 return Err(Error::InvalidSnapshot);
             }
-            for (name, expected) in [
-                (
-                    "durable_graph_mutation_insert",
-                    "CREATE TRIGGER durable_graph_mutation_insert AFTER INSERT ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END",
-                ),
-                (
-                    "durable_graph_mutation_update",
-                    "CREATE TRIGGER durable_graph_mutation_update AFTER UPDATE ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END",
-                ),
-                (
-                    "durable_graph_mutation_delete",
-                    "CREATE TRIGGER durable_graph_mutation_delete AFTER DELETE ON durable_store_entries WHEN substr(OLD.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(OLD.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(OLD.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(OLD.key); END",
-                ),
-            ] {
-                let actual: Option<String> = conn
-                    .query_row(
-                        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
-                        [name],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if actual.as_deref() != Some(expected) {
-                    conn.execute_batch("ROLLBACK;")?;
-                    return Err(Error::InvalidSnapshot);
-                }
-            }
+        }
             conn.execute_batch("COMMIT;")?;
         }
         #[cfg(any(test, feature = "experimental-graph-scope"))]
@@ -1521,14 +1502,7 @@ impl Store {
             conn.execute_batch("CREATE TABLE IF NOT EXISTS durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB);
             CREATE INDEX IF NOT EXISTS durable_graph_history_v2_revision ON durable_graph_history_v2(revision);")?;
             let table: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='durable_graph_history_v2'", [], |r| r.get(0)).optional()?;
-            if table.as_deref()
-                != Some(
-                    "CREATE TABLE durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB)",
-                )
-            {
-                conn.execute_batch("ROLLBACK;")?;
-                return Err(Error::InvalidSnapshot);
-            }
+            if table.as_deref() != Some("CREATE TABLE durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB)") { conn.execute_batch("ROLLBACK;")?; return Err(Error::InvalidSnapshot); }
             for (name, timing, action, row, before, after) in [
                 (
                     "durable_graph_history_v2_insert",
@@ -1555,9 +1529,7 @@ impl Store {
                     "NULL",
                 ),
             ] {
-                let definition = format!(
-                    "CREATE TRIGGER {name} {timing} {action} ON durable_store_entries WHEN substr({row}.key,1,13)=CAST('durable/task/' AS BLOB) OR substr({row}.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr({row}.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_history_v2(key,before_value,after_value) VALUES(CASE WHEN length({row}.key)>512 THEN X'' ELSE {row}.key END,CASE WHEN length({before})>16384 THEN X'' ELSE {before} END,CASE WHEN length({after})>16384 THEN X'' ELSE {after} END); END"
-                );
+                let definition = format!("CREATE TRIGGER {name} {timing} {action} ON durable_store_entries WHEN substr({row}.key,1,13)=CAST('durable/task/' AS BLOB) OR substr({row}.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr({row}.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_history_v2(key,before_value,after_value) VALUES(CASE WHEN length({row}.key)>512 THEN X'' ELSE {row}.key END,CASE WHEN length({before})>16384 THEN X'' ELSE {before} END,CASE WHEN length({after})>16384 THEN X'' ELSE {after} END); END");
                 let existing: Option<String> = conn
                     .query_row(
                         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
@@ -4926,15 +4898,14 @@ mod document_history_tests {
             b"runtime/fork/kill/first".as_slice(),
             b"runtime/fork/kill/second".as_slice(),
         ] {
-            assert!(
-                db.runtime_snapshot_exact_at(
+            assert!(db
+                .runtime_snapshot_exact_at(
                     b"runtime/conversation/kill",
                     b"runtime/fork/kill/",
                     key,
                     sequence
                 )
-                .unwrap()
-            );
+                .unwrap());
         }
     }
 
@@ -5047,31 +5018,25 @@ mod document_history_tests {
         .unwrap();
         let root_version = db.get(&root).unwrap().unwrap().version;
         let sequence = db.commit_for_version(&root, root_version).unwrap().unwrap();
-        assert!(
-            db.runtime_snapshot_at(&root, prefix, sequence)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            db.runtime_snapshot_exact_at(&root, prefix, &first, sequence)
-                .unwrap()
-        );
-        assert!(
-            db.runtime_snapshot_exact_at(&root, prefix, &second, sequence)
-                .unwrap()
-        );
-        assert!(
-            !db.runtime_snapshot_exact_at(&other_root, prefix, &first, sequence)
-                .unwrap()
-        );
-        assert!(
-            !db.runtime_snapshot_exact_at(&root, b"other/", &first, sequence)
-                .unwrap()
-        );
-        assert!(
-            !db.runtime_snapshot_exact_at(&root, prefix, &first, 0)
-                .unwrap()
-        );
+        assert!(db
+            .runtime_snapshot_at(&root, prefix, sequence)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .runtime_snapshot_exact_at(&root, prefix, &first, sequence)
+            .unwrap());
+        assert!(db
+            .runtime_snapshot_exact_at(&root, prefix, &second, sequence)
+            .unwrap());
+        assert!(!db
+            .runtime_snapshot_exact_at(&other_root, prefix, &first, sequence)
+            .unwrap());
+        assert!(!db
+            .runtime_snapshot_exact_at(&root, b"other/", &first, sequence)
+            .unwrap());
+        assert!(!db
+            .runtime_snapshot_exact_at(&root, prefix, &first, 0)
+            .unwrap());
         let revision = db.document_cut(&first).unwrap().unwrap();
         assert_eq!(db.document_cut(&second).unwrap(), Some(revision));
         db.commit(
@@ -5090,10 +5055,9 @@ mod document_history_tests {
         .unwrap();
         drop(db);
         let db = Store::open(&path).unwrap();
-        assert!(
-            db.runtime_snapshot_exact_at(&root, prefix, &first, sequence)
-                .unwrap()
-        );
+        assert!(db
+            .runtime_snapshot_exact_at(&root, prefix, &first, sequence)
+            .unwrap());
         assert_eq!(
             db.document_at(&doc, revision).unwrap().unwrap().value,
             b"before"
@@ -5106,14 +5070,12 @@ mod document_history_tests {
             }],
         )
         .unwrap();
-        assert!(
-            !db.runtime_snapshot_exact_at(&root, prefix, &first, sequence)
-                .unwrap()
-        );
-        assert!(
-            db.runtime_snapshot_exact_at(&root, prefix, &second, sequence)
-                .unwrap()
-        );
+        assert!(!db
+            .runtime_snapshot_exact_at(&root, prefix, &first, sequence)
+            .unwrap());
+        assert!(db
+            .runtime_snapshot_exact_at(&root, prefix, &second, sequence)
+            .unwrap());
         db.commit(
             &[],
             &[Mutation::Delete {
@@ -5121,10 +5083,9 @@ mod document_history_tests {
             }],
         )
         .unwrap();
-        assert!(
-            !db.runtime_snapshot_exact_at(&root, prefix, &second, sequence)
-                .unwrap()
-        );
+        assert!(!db
+            .runtime_snapshot_exact_at(&root, prefix, &second, sequence)
+            .unwrap());
     }
 
     #[test]
@@ -5636,13 +5597,12 @@ mod graph_mutation_revision_tests {
         old.execute_batch("CREATE TABLE durable_store_entries (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL, version INTEGER NOT NULL CHECK(version>0)) WITHOUT ROWID;").unwrap();
         let store = Store::open(&path).unwrap();
         let key = b"durable/task/old".to_vec();
-        assert!(
-            old.execute(
+        assert!(old
+            .execute(
                 "INSERT INTO durable_store_entries(key,value,version) VALUES(?1,X'31',1)",
                 [&key]
             )
-            .is_err()
-        );
+            .is_err());
         let boundary = store.graph_mutation_revision().unwrap();
         store
             .commit(
