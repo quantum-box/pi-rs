@@ -1,6 +1,6 @@
 //! Startup tool selection shared by the CLI and persistent terminal runtime.
 use pi_rs::{Error, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Cli;
 
@@ -20,6 +20,7 @@ pub struct Selection {
     active: BTreeSet<String>,
     allow: Option<Vec<regex::Regex>>,
     exclude: Vec<regex::Regex>,
+    mcp_names: BTreeMap<String, String>,
     removed: BTreeSet<String>,
     no_tools: bool,
     no_builtin: bool,
@@ -93,6 +94,7 @@ impl Selection {
                     .map(|value| parse_entries(value))
                     .unwrap_or_default(),
             )?,
+            mcp_names: BTreeMap::new(),
             no_tools: args.no_tools,
             no_builtin: args.no_builtin_tools,
             mcp_selected: entries
@@ -108,26 +110,39 @@ impl Selection {
     pub fn declares_mcp(&self) -> bool {
         self.allow.is_none() || self.mcp_selected
     }
+    pub fn register_mcp_aliases<'a>(&mut self, aliases: impl Iterator<Item = (&'a str, &'a str)>) {
+        self.mcp_names.extend(
+            aliases.map(|(published, logical)| (published.to_owned(), logical.to_owned())),
+        );
+    }
+    fn matches(&self, patterns: &[regex::Regex], name: &str) -> bool {
+        let logical = self.mcp_names.get(name);
+        patterns.iter().any(|pattern| {
+            pattern.is_match(name) || logical.is_some_and(|alias| pattern.is_match(alias))
+        })
+    }
+    fn is_excluded(&self, name: &str) -> bool {
+        self.matches(&self.exclude, name)
+    }
     pub fn callable(&self, name: &str) -> bool {
-        if self.exclude.iter().any(|pattern| pattern.is_match(name)) {
+        if self.is_excluded(name) {
             return false;
         }
         if name.starts_with("mcp__") && self.mcp_selected {
             return self
                 .allow
                 .as_ref()
-                .is_none_or(|allow| allow.iter().any(|pattern| pattern.is_match(name)));
+                .is_none_or(|allow| self.matches(allow, name));
         }
         true
     }
     pub fn includes(&self, name: &str) -> bool {
-        if self.exclude.iter().any(|pattern| pattern.is_match(name)) || self.removed.contains(name)
-        {
+        if self.is_excluded(name) || self.removed.contains(name) {
             return false;
         }
         if let Some(allow) = &self.allow {
             return (name.starts_with("mcp__") && !self.mcp_selected)
-                || allow.iter().any(|pattern| pattern.is_match(name));
+                || self.matches(allow, name);
         }
         if self.active.contains(name) {
             return true;
@@ -201,6 +216,29 @@ fn patterns(entries: &[String]) -> Result<Vec<regex::Regex>> {
 mod tests {
     use super::*;
     use clap::Parser;
+    #[test]
+    fn shortened_mcp_names_share_the_same_filter_for_declaration_and_dispatch() {
+        let logical = format!("mcp__{}__read_resource", "s".repeat(54));
+        let registered = format!("mcp__{}_5ef8d296", "s".repeat(50));
+        let pattern = format!("mcp__{}__*", "s".repeat(54));
+        for filter in [&logical, &registered, &pattern] {
+            let args = Cli::try_parse_from(["pi", "--tools", filter.as_str()]).unwrap();
+            let mut selection = Selection::new(&args).unwrap();
+            selection.register_mcp_aliases([(registered.as_str(), logical.as_str())].into_iter());
+            assert!(selection.includes(&registered));
+            assert!(selection.callable(&registered));
+            assert!(!selection.includes("mcp__other__read_resource"));
+            assert!(!selection.callable("mcp__other__read_resource"));
+
+            let args = Cli::try_parse_from([
+                "pi", "--tools", filter.as_str(), "--exclude-tools", &logical
+            ]).unwrap();
+            let mut selection = Selection::new(&args).unwrap();
+            selection.register_mcp_aliases([(registered.as_str(), logical.as_str())].into_iter());
+            assert!(!selection.includes(&registered));
+            assert!(!selection.callable(&registered));
+        }
+    }
     #[test]
     fn startup_selection_supports_defaults_modifiers_and_mcp_patterns() {
         let args =
