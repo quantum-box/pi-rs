@@ -1092,8 +1092,8 @@ where
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                // Let rmcp finish the initialized notification and hand off the HTTP session.
-                if startup.awaiting_initialized() {
+                // HTTP startup handles cancellation and closes any session before returning.
+                if startup.initializing_http() {
                     let _ = connect.await;
                 }
                 None

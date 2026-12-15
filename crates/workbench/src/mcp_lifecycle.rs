@@ -9,6 +9,9 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+use pi_rs::CancellationToken;
+use reqwest_mcp::header::{HeaderName, HeaderValue};
 use rmcp::{
     RoleClient,
     model::{
@@ -17,7 +20,13 @@ use rmcp::{
         ServerNotification, ServerResult,
     },
     service::{ClientInitializeError, ClientLifecycleMode, InboundStreamOrigin},
-    transport::Transport,
+    transport::{
+        Transport,
+        streamable_http_client::{
+            SseError, StreamableHttpClient, StreamableHttpClientTransportConfig,
+            StreamableHttpError, StreamableHttpPostResponse,
+        },
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +49,7 @@ impl Protocol {
 }
 
 pub(super) const STARTUP_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const TRANSPORT_CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(super) enum Rejection {
@@ -136,6 +146,7 @@ pub(super) struct InitializeObservation {
     correlated_error: bool,
     stateless_result: bool,
     error_code: Option<i32>,
+    version: Option<ProtocolVersion>,
 }
 
 // rmcp owns its transport during startup. Recover it on a failed handshake so
@@ -250,6 +261,11 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> 
         }
         self.initialize_id = None;
         let mut observation = self.observation.lock().expect("MCP initialize response");
+        if let ServerJsonRpcMessage::Response(response) = &message
+            && let ServerResult::InitializeResult(result) = &response.result
+        {
+            observation.version = Some(result.protocol_version.clone());
+        }
         match &message {
             ServerJsonRpcMessage::Response(response)
                 if matches!(&response.result, ServerResult::InitializeResult(result)
@@ -293,6 +309,190 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> 
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.inner.as_mut().expect("MCP transport").close().await
+    }
+}
+
+type HttpHeaders = HashMap<HeaderName, HeaderValue>;
+type EventStream = BoxStream<'static, Result<sse_stream::Sse, SseError>>;
+pub(super) type HttpStartupClose = BoxFuture<'static, ()>;
+
+#[derive(Default)]
+struct HttpStartup {
+    stop: CancellationToken,
+    handed_off: AtomicBool,
+    session: tokio::sync::Mutex<Option<Arc<str>>>,
+}
+
+/// Keeps a legacy HTTP session closable until rmcp completes its handshake.
+/// rmcp's own DELETE runs only after the worker has passed its initialized POST.
+#[derive(Clone)]
+pub(super) struct HttpStartupClient<C> {
+    inner: C,
+    startup: Arc<HttpStartup>,
+}
+
+impl<C: StreamableHttpClient + Sync> HttpStartupClient<C> {
+    pub(super) fn track(
+        inner: C,
+        config: StreamableHttpClientTransportConfig,
+        observation: Arc<Mutex<InitializeObservation>>,
+    ) -> (Self, HttpStartupClose) {
+        let startup = Arc::new(HttpStartup::default());
+        let client = Self {
+            inner: inner.clone(),
+            startup: startup.clone(),
+        };
+        // Keep the same close future when the initialization deadline elapses
+        // during cleanup of a failed handshake.
+        let close = async move {
+            startup.stop.cancel();
+            let _ = tokio::time::timeout(TRANSPORT_CLOSE_LIMIT, async {
+                let mut session = startup.session.lock().await;
+                if let Some(id) = session.take() {
+                    let mut headers = config.custom_headers;
+                    let version = observation
+                        .lock()
+                        .expect("MCP initialize response")
+                        .version
+                        .clone();
+                    if let Some(version) = version
+                        && let Ok(value) = HeaderValue::from_str(version.as_str())
+                    {
+                        headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
+                    }
+                    let _ = inner
+                        .delete_session(config.uri, id, config.auth_header, headers)
+                        .await;
+                }
+            })
+            .await;
+        }
+        .boxed();
+        (client, close)
+    }
+
+    pub(super) fn hand_off(&self) {
+        self.startup.handed_off.store(true, Ordering::Relaxed);
+    }
+}
+
+impl<C: StreamableHttpClient + Sync> StreamableHttpClient for HttpStartupClient<C> {
+    type Error = C::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        headers: HttpHeaders,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<C::Error>> {
+        self.inner
+            .post_message(uri, message, session_id, auth_header, headers)
+            .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        headers: HttpHeaders,
+        max: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<C::Error>> {
+        let initialize = matches!(&message, ClientJsonRpcMessage::Request(request)
+            if matches!(&request.request, ClientRequest::InitializeRequest(_)));
+        let post = self.inner.post_message_with_max_sse_event_size(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            headers,
+            max,
+        );
+        let startup = &self.startup;
+        if startup.handed_off.load(Ordering::Relaxed) {
+            return post.await;
+        }
+        // Serialize cancellation and cleanup with receipt of the session ID.
+        let mut session = startup.session.lock().await;
+        let response = tokio::select! {
+            biased;
+            _ = startup.stop.cancelled() => return Err(StreamableHttpError::TransportChannelClosed),
+            response = post => response?,
+        };
+        if initialize
+            && let StreamableHttpPostResponse::Json(_, Some(id))
+            | StreamableHttpPostResponse::Sse(_, Some(id)) = &response
+        {
+            *session = Some(Arc::from(id.as_str()));
+        }
+        Ok(match response {
+            StreamableHttpPostResponse::Sse(stream, id) => StreamableHttpPostResponse::Sse(
+                Box::pin(stream.take_until(startup.stop.clone().cancelled_owned())),
+                id,
+            ),
+            other => other,
+        })
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        headers: HttpHeaders,
+    ) -> Result<(), StreamableHttpError<C::Error>> {
+        let delete = self
+            .inner
+            .delete_session(uri, session_id.clone(), auth_header, headers);
+        let startup = &self.startup;
+        if !startup.handed_off.load(Ordering::Relaxed) {
+            // The worker may reach its own DELETE as the startup deadline expires.
+            let mut session = startup.session.lock().await;
+            if session.as_ref() == Some(&session_id) {
+                session.take();
+            } else if startup.stop.is_cancelled() {
+                return Ok(());
+            }
+            return delete.await;
+        }
+        delete.await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        headers: HttpHeaders,
+    ) -> Result<EventStream, StreamableHttpError<C::Error>> {
+        self.inner
+            .get_stream(uri, session_id, last_event_id, auth_header, headers)
+            .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        headers: HttpHeaders,
+        max: usize,
+    ) -> Result<EventStream, StreamableHttpError<C::Error>> {
+        self.inner
+            .get_stream_with_max_sse_event_size(
+                uri,
+                session_id,
+                last_event_id,
+                auth_header,
+                headers,
+                max,
+            )
+            .await
     }
 }
 
