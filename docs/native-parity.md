@@ -3016,6 +3016,9 @@ namespaces such as `tools.MCP.Docs.ListUsers` for `mcp__docs__list_users`.
 Each namespace segment prefers the exact spelling even when a script mixes
 `.` and `__` in one access. If both `docs_v2` and
 `docsv2` exist, `tools.mcp.DocsV2` reports the ambiguity before any tool runs.
+For example, `tools.mcp.docs_v2__Lookup()` uses the same server as
+`tools.mcp.docs_v2.Lookup()`. An exact flat key from `ALL_TOOLS` calls
+the tool registered under that key.
 Namespaces are frozen views and do not add entries to `ALL_TOOLS` or to
 membership checks. A missing or ambiguous member reports suggestions before
 dispatch. pi-rs retains exact registered keys and rejects an ambiguous
@@ -3037,10 +3040,11 @@ takes precedence over a loosely matching tool here. For example,
 [Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
 
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP. `api()`, `describeNamespace()`
-and namespace-filtered `searchTools()` group MCP tools by their registered
-server namespace, including when the server name contains `__` or the
-registered tool name is shortened.
+with an explicit `mcp__` prefix stay within MCP. A selector such as
+`api("mcp.docs_v2.Lookup")` searches for the member within the selected server.
+`api()`, `describeNamespace()` and namespace-filtered `searchTools()` group
+MCP tools by their registered server namespace, including when the server name
+contains `__` or the registered tool name is shortened.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
 and local references. Object and array keywords constrain their own JSON kinds

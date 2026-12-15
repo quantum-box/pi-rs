@@ -86,7 +86,7 @@
     };
     // Aliases and namespaces are lookups only. Keep enumeration and 'in'
     // checks tied to the actual exported members.
-    const members = (target, names, label, prefix) => {
+    const members = (target, names, label, prefix, owner) => {
         const candidates = names.map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
@@ -105,17 +105,18 @@
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
                 const split = prefix === undefined ? -1 : key.indexOf("__");
+                const serverPath = prefix === "mcp__" && split !== -1;
                 // A flat tool such as web-search may be spelled Web__Search.
                 // Resolve that spelling before traversing a coincidental web
                 // namespace, but never choose between two matching tools.
-                const flat = matches.some(item => !item.name.includes("__"));
+                const flat = !serverPath && matches.some(item => !item.name.includes("__"));
                 if (flat && split !== -1 && matches.length > 1) {
                     throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 // If the caller joined segments (McpDocs__ListUsers),
                 // the sole whole-name match wins over an unrelated
                 // mcpdocs namespace. Otherwise honor the selected parent.
-                const joined = split !== -1 && matches.length === 1 &&
+                const joined = !serverPath && split !== -1 && matches.length === 1 &&
                     comparable(key.slice(0, split)) !== comparable(matches[0].name.split("__", 1)[0]);
                 if (!flat && joined && prefix !== undefined && !key.includes("___")) {
                     // A matching namespace still takes precedence over a
@@ -123,6 +124,7 @@
                     const group = namespace(prefix + key);
                     if (group) return group;
                 }
+                // Within tools.mcp, an explicit server segment owns the remaining path.
                 if (!flat && !joined && split !== -1 && !key.includes("___")) {
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
@@ -130,7 +132,7 @@
                 if (prefix !== undefined && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
-                if ((flat || !key.includes("___")) && matches.length === 1 &&
+                if (!serverPath && (flat || !key.includes("___")) && matches.length === 1 &&
                     (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
                     const name = matches[0].name;
                     checkMemberPath(prefix, name, label + "." + key);
@@ -152,7 +154,11 @@
                 } else if (names.length <= 20) {
                     message += " Available: " + names.join(", ") + ".";
                 }
-                if (prefix !== undefined) message += " await api(" + JSON.stringify(prefix + key) + ") shows the APIs it may mean.";
+                if (prefix !== undefined) {
+                    const path = owner ? owner + "." + prefix.slice(owner.length + 2) + key :
+                        serverPath ? "mcp." + key : prefix + key;
+                    message += " await api(" + JSON.stringify(path) + ") shows the APIs it may mean.";
+                }
                 throw new TypeError(message + " Check for a member with " + JSON.stringify(key) + " in " + label + ".");
             },
         });
@@ -256,7 +262,10 @@
         for (const key of keys) {
             Object.defineProperty(group, key, { value: tools[prefix + "__" + key], enumerable: true });
         }
-        const view = members(group, keys, label, prefix + "__");
+        const owner = resolved[0] === "mcp" && resolved.length > 1
+            ? resolved.slice(0, 2).join("__")
+            : undefined;
+        const view = members(group, keys, label, prefix + "__", owner);
         groups.set(prefix, view);
         return view;
     };
