@@ -906,7 +906,93 @@ pub(crate) async fn notify_idle_session_entries(
     timeout: Duration,
     observer: &mut Observer<'_>,
     limit: Option<usize>,
-    mut on_entry: Option<&mut CommittedEntryObserver<'_>>,
+    on_entry: Option<&mut CommittedEntryObserver<'_>>,
+) -> crate::Result<()> {
+    notify_entry_hooks(
+        registry,
+        session,
+        event,
+        timeout,
+        observer,
+        limit,
+        EntryScope::Owned(on_entry),
+    )
+    .await
+}
+
+// A persistent frontend can still be accepting UI actions during startup.
+// Only acquire the journal for an individual request, never across a hook.
+enum EntryScope<'a, 'b> {
+    Owned(Option<&'a mut CommittedEntryObserver<'b>>),
+    Worker {
+        interactive: bool,
+        open: &'a mut (dyn FnMut(bool) -> crate::Result<Session> + Send),
+    },
+}
+
+impl EntryScope<'_, '_> {
+    fn access<'s>(
+        &mut self,
+        session: &'s mut Session,
+        lease: &'s mut Option<Session>,
+        write: bool,
+    ) -> crate::Result<&'s mut Session> {
+        match self {
+            Self::Owned(_) => Ok(session),
+            Self::Worker { open, .. } => {
+                let current = open(write)?;
+                if current.session_id() != session.session_id() || current.host_binding().is_some()
+                {
+                    return Err(crate::Error::Session(
+                        "worker session changed during startup".into(),
+                    ));
+                }
+                Ok(lease.insert(current))
+            }
+        }
+    }
+}
+
+/// Deliver a persistent frontend's startup hook. The opener returns a fresh
+/// snapshot for reads and an existing, exclusively held journal for writes.
+#[doc(hidden)]
+pub async fn notify_worker_session_start(
+    registry: &Registry,
+    snapshot: &mut Session,
+    event: LifecycleEvent,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    interactive: bool,
+    mut open: impl FnMut(bool) -> crate::Result<Session> + Send,
+) -> crate::Result<()> {
+    if !matches!(event, LifecycleEvent::SessionStart { .. }) || snapshot.host_binding().is_some() {
+        return Err(crate::Error::Session(
+            "expected an unmanaged worker session start".into(),
+        ));
+    }
+    notify_entry_hooks(
+        registry,
+        snapshot,
+        event,
+        timeout,
+        observer,
+        None,
+        EntryScope::Worker {
+            interactive,
+            open: &mut open,
+        },
+    )
+    .await
+}
+
+async fn notify_entry_hooks(
+    registry: &Registry,
+    session: &mut Session,
+    event: LifecycleEvent,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    limit: Option<usize>,
+    mut access: EntryScope<'_, '_>,
 ) -> crate::Result<()> {
     use crate::extension::{SessionEntryHost, SessionEntryRequest, branch_custom_entries};
     let states = session.extension_states();
@@ -921,14 +1007,25 @@ pub(crate) async fn notify_idle_session_entries(
     {
         let (sender, mut messages) = tokio::sync::mpsc::channel(32);
         let (entry_sender, mut entries) = tokio::sync::mpsc::channel(32);
+        let cancellation = crate::CancellationToken::new();
+        let _lifetime = cancellation.clone().drop_guard();
         let host = std::sync::Arc::new(SessionEntryHost {
-            usage_scope: None,
-            messages: std::sync::Arc::new(crate::agent::LifecycleMessageHost {
-                usage_scope: None,
-                classifier: registry.classifier.clone(),
-                sender,
-                idle: true,
-            }),
+            usage_scope: Some(cancellation.clone()),
+            messages: match &access {
+                EntryScope::Owned(_) => std::sync::Arc::new(crate::agent::LifecycleMessageHost {
+                    usage_scope: None,
+                    classifier: registry.classifier.clone(),
+                    sender,
+                    idle: true,
+                }),
+                EntryScope::Worker { interactive, .. } => std::sync::Arc::new(LifecycleUiHost {
+                    extension: std::sync::Arc::downgrade(extension),
+                    ui: registry.ui.clone().filter(|_| *interactive),
+                    classifier: registry.classifier.clone(),
+                    cancellation,
+                    usage: None,
+                }),
+            },
             entries: entry_sender,
         });
         enum Request {
@@ -980,8 +1077,14 @@ pub(crate) async fn notify_idle_session_entries(
                         }
                     } => match request {
                         Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
+                            if reply.is_closed() { continue; }
+                            let mut lease = None;
+                            let session = match access.access(session, &mut lease, true) {
+                                Ok(session) => session,
+                                Err(error) => { let _ = reply.send(Err(error.to_string())); continue; }
+                            };
                             if let Err(error) = entry.acknowledge(session, reply, |session, record| {
-                                if let Some(on_entry) = &mut on_entry {
+                                if let EntryScope::Owned(Some(on_entry)) = &mut access {
                                     on_entry(session, record);
                                 }
                                 observer(Notification::Committed(record));
@@ -991,6 +1094,11 @@ pub(crate) async fn notify_idle_session_entries(
                         }
                         Request::Entry(SessionEntryRequest::List(custom_type, mut reply)) => {
                             if reply.is_closed() { continue; }
+                            let mut lease = None;
+                            let session = match access.access(session, &mut lease, false) {
+                                Ok(session) => session,
+                                Err(error) => { let _ = reply.send(Err(error.to_string())); continue; }
+                            };
                             tokio::select! {
                                 biased;
                                 result = &mut future => break 'callback result,
@@ -1020,8 +1128,15 @@ pub(crate) async fn notify_idle_session_entries(
             message,
         });
     }
-    let change_result =
-        notify_mcp_registrations_in_session(registry, session, timeout, observer).await;
+    let change_result = match access {
+        EntryScope::Owned(_) => {
+            notify_mcp_registrations_in_session(registry, session, timeout, observer).await
+        }
+        EntryScope::Worker { .. } => {
+            deliver_mcp_changes(registry, &states, timeout, observer, None).await;
+            Ok(())
+        }
+    };
     match host_error {
         Some(error) => Err(error),
         None => change_result,

@@ -3,7 +3,7 @@ use std::{cmp::Ordering, collections::BTreeMap};
 
 use pi_rs::{Error, Result};
 
-use super::{Cli, Provider};
+use super::{Cli, Provider, model_auth::Credential, operation_models::LlamaCachePolicy};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -376,29 +376,45 @@ pub(super) async fn anonymous_local_models(provider: &Provider, endpoint: &str) 
     Vec::new()
 }
 
+#[derive(Clone, Copy)]
+enum CatalogLookup {
+    Selection(LlamaCachePolicy),
+    Listing(LlamaCachePolicy),
+}
+
 pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
-    catalog_with_llama_cache(
+    catalog_with_lookup(
         args,
         provider,
         probe,
-        super::operation_models::LlamaCachePolicy::ReadWrite,
+        CatalogLookup::Selection(LlamaCachePolicy::ReadWrite),
     )
     .await
 }
 
-async fn catalog_with_llama_cache(
+pub(super) async fn listing_catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
+    catalog_with_lookup(
+        args,
+        provider,
+        probe,
+        CatalogLookup::Listing(LlamaCachePolicy::ReadWrite),
+    )
+    .await
+}
+
+async fn catalog_with_lookup(
     args: &Cli,
     provider: Provider,
     probe: bool,
-    llama_cache: super::operation_models::LlamaCachePolicy,
+    lookup: CatalogLookup,
 ) -> Result<Catalog> {
     if provider.is_google_ai_ultra() {
-        return connected_catalog_with_llama_cache(args, provider, false, llama_cache).await;
+        return connected_catalog_with_lookup(args, provider, false, lookup).await;
     }
     if args.model_profiles.warning().is_some() {
         if args.explicit_endpoint_for(&provider).is_some() {
             if probe {
-                return connected_catalog_with_llama_cache(args, provider, true, llama_cache).await;
+                return connected_catalog_with_lookup(args, provider, true, lookup).await;
             }
             args.connect_provider(&provider, None)?;
         }
@@ -412,7 +428,7 @@ async fn catalog_with_llama_cache(
         }
         return Ok(Catalog::static_models(args, provider, models));
     }
-    connected_catalog_with_llama_cache(args, provider, probe, llama_cache).await
+    connected_catalog_with_lookup(args, provider, probe, lookup).await
 }
 
 pub(super) async fn connected_catalog(
@@ -420,20 +436,20 @@ pub(super) async fn connected_catalog(
     provider: Provider,
     probe: bool,
 ) -> Result<Catalog> {
-    connected_catalog_with_llama_cache(
+    connected_catalog_with_lookup(
         args,
         provider,
         probe,
-        super::operation_models::LlamaCachePolicy::ReadWrite,
+        CatalogLookup::Selection(LlamaCachePolicy::ReadWrite),
     )
     .await
 }
 
-async fn connected_catalog_with_llama_cache(
+async fn connected_catalog_with_lookup(
     args: &Cli,
     provider: Provider,
     probe: bool,
-    llama_cache: super::operation_models::LlamaCachePolicy,
+    lookup: CatalogLookup,
 ) -> Result<Catalog> {
     let mut models = args.model_profiles.model_ids(&provider);
     if provider.is_google_ai_ultra() {
@@ -441,8 +457,22 @@ async fn connected_catalog_with_llama_cache(
         provider.check_google_ai_ultra_route(provider.adapter(), args.endpoint_for(&provider))?;
         return Ok(Catalog::static_models(args, provider, models));
     }
+    let mut listing_args;
+    let args = if matches!(lookup, CatalogLookup::Listing(_)) && provider.id() == "github-copilot" {
+        // A sign-in saved since startup must be visible before client construction.
+        listing_args = args.clone();
+        args.copilot_listing_snapshot
+            .refresh_keys(
+                &super::config::agent_dir().join("auth.json"),
+                &mut listing_args.model_keys,
+            )
+            .await;
+        &listing_args
+    } else {
+        args
+    };
     let client = catalog_client(args, &provider, &mut models)?;
-    catalog_with_client(args, provider, probe, models, client, llama_cache).await
+    catalog_with_client(args, provider, probe, models, client, lookup).await
 }
 
 pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
@@ -454,7 +484,7 @@ pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> R
         true,
         models,
         Some(client),
-        super::operation_models::LlamaCachePolicy::ReadWrite,
+        CatalogLookup::Selection(LlamaCachePolicy::ReadWrite),
     )
     .await
 }
@@ -465,8 +495,57 @@ async fn catalog_with_client(
     probe: bool,
     mut models: Vec<String>,
     client: Option<super::providers::Client>,
-    llama_cache: super::operation_models::LlamaCachePolicy,
+    lookup: CatalogLookup,
 ) -> Result<Catalog> {
+    let (listing, llama_cache) = match lookup {
+        CatalogLookup::Selection(cache) => (false, cache),
+        CatalogLookup::Listing(cache) => (true, cache),
+    };
+    let endpoint = args.endpoint_for(&provider);
+    let credential = args.model_credential_for(&provider, endpoint);
+    // Availability queries can use configured keys and local catalogs. Account
+    // routes use the catalog data available before resolving the client.
+    let allow_live = !listing
+        || match credential.as_ref() {
+            Some(Credential::AnthropicFederation(_)) => {
+                // An explicit auth header takes precedence over federation.
+                let (_, headers) = args.model_request_authorization(
+                    &args.model_profiles,
+                    &provider,
+                    endpoint,
+                    None,
+                );
+                headers
+                    .anthropic_auth_without_refresh()
+                    .await
+                    .is_ok_and(|header| header.is_some())
+            }
+            Some(
+                Credential::AnthropicOAuth
+                | Credential::ChatGpt
+                | Credential::Codex
+                | Credential::Copilot
+                | Credential::GoogleAiUltra
+                | Credential::Kimi
+                | Credential::Meta
+                | Credential::Xai
+                | Credential::VertexAdc(_)
+                | Credential::BedrockProfile(_)
+                | Credential::BedrockChain,
+            ) => false,
+            None
+            | Some(
+                Credential::Literal(_)
+                | Credential::Bearer(_)
+                | Credential::Command(_)
+                | Credential::StoredCommand(_)
+                | Credential::Invalid,
+            ) => true,
+        };
+    // Radius handles account sign-in inside PiMessages. Its non-probing
+    // catalog path loads the account cache or the bundled catalog.
+    let probe =
+        probe && allow_live && (!listing || provider != Provider::Radius || credential.is_some());
     let client = client.map(|client| {
         if provider == Provider::Radius {
             client.with_context_probes(probe)
@@ -505,6 +584,7 @@ async fn catalog_with_client(
         );
         advertised_models = Some(discovered.models.keys().cloned().collect());
     } else if let Some(client) = &client
+        && allow_live
         && ((probe && !bundled) || provider == Provider::Radius)
     {
         match client.models(args.model_profiles.azure_api_version()).await {
@@ -523,14 +603,25 @@ async fn catalog_with_client(
             Err(_) => {}
         }
     }
-    let endpoint = args.endpoint_for(&provider);
-    if matches!(
-        args.model_credential_for(&provider, endpoint),
-        Some(super::model_auth::Credential::Copilot)
-    ) {
-        // The worker may have refreshed the shared subscription since these arguments were cloned.
-        let current = super::model_auth::Keys::load_async().await?;
-        if let Some(available) = current.available_model_ids(&provider, endpoint) {
+    if !allow_live {
+        // Retain the models already discovered for this provider at startup.
+        let mut seen: std::collections::BTreeSet<_> = models.iter().cloned().collect();
+        models.extend(
+            args.discovered_models
+                .iter()
+                .filter(|(id, model)| id == provider.id() && seen.insert(model.clone()))
+                .map(|(_, model)| model.clone()),
+        );
+    }
+    if matches!(credential, Some(Credential::Copilot)) {
+        let current;
+        let keys = if listing {
+            &args.model_keys
+        } else {
+            current = super::model_auth::Keys::load_async().await?;
+            &current
+        };
+        if let Some(available) = keys.available_model_ids(&provider, endpoint) {
             models.retain(|model| available.contains(model));
         }
     }
@@ -560,7 +651,7 @@ pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
     catalogs_with_llama_cache(
         args,
         automatic,
-        super::operation_models::LlamaCachePolicy::ReadWrite,
+        LlamaCachePolicy::ReadWrite,
     )
     .await
 }
@@ -568,8 +659,20 @@ pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
 pub(super) async fn catalogs_with_llama_cache(
     args: &Cli,
     automatic: bool,
-    llama_cache: super::operation_models::LlamaCachePolicy,
+    llama_cache: LlamaCachePolicy,
 ) -> Result<Vec<Catalog>> {
+    query_catalogs(args, automatic, CatalogLookup::Selection(llama_cache)).await
+}
+
+pub(super) async fn listing_catalogs(
+    args: &Cli,
+    automatic: bool,
+    llama_cache: LlamaCachePolicy,
+) -> Result<Vec<Catalog>> {
+    query_catalogs(args, automatic, CatalogLookup::Listing(llama_cache)).await
+}
+
+async fn query_catalogs(args: &Cli, automatic: bool, lookup: CatalogLookup) -> Result<Vec<Catalog>> {
     let providers = std::iter::once(args.provider.clone()).chain(
         args.model_profiles
             .providers()
@@ -583,7 +686,7 @@ pub(super) async fn catalogs_with_llama_cache(
             || (provider.id() == "llama.cpp"
                 && args.model_profiles.llama_router(endpoint).is_some())
             || !args.model_profiles.model_ids(&provider).is_empty())
-        .then_some(catalog_with_llama_cache(args, provider, probe, llama_cache))
+        .then_some(catalog_with_lookup(args, provider, probe, lookup))
     }))
     .await;
     let mut catalogs = Vec::new();
@@ -1660,6 +1763,41 @@ mod tests {
             .unwrap();
         assert_eq!(catalog.models, ["routed"]);
         assert!(catalog.client.is_none());
+        assert!(catalog.advertised_models.is_none());
+    }
+
+    #[tokio::test]
+    async fn account_listing_retains_startup_models() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let mut args = super::Cli::parse_from(["pi"]);
+        let provider = super::Provider::Anthropic;
+        args.provider = provider.clone();
+        args.endpoint = provider.default_endpoint().into();
+        args.model_keys = crate::model_auth::Keys::parse(&json!({
+            "anthropic": {
+                "type": "oauth", "access": "sk-ant-oat-access", "refresh": "fixture-refresh",
+                "expires": 0
+            }
+        }));
+        args.discovered_models = vec![
+            ("anthropic".into(), "claude-opus-4-6".into()),
+            ("anthropic".into(), "fixture-account-model".into()),
+            ("ollama".into(), "fixture-other-provider".into()),
+        ];
+
+        let catalog = super::listing_catalog(&args, provider, false).await.unwrap();
+        for id in ["claude-opus-4-6", "fixture-account-model"] {
+            let count = catalog.models.iter().filter(|model| *model == id).count();
+            assert_eq!(count, 1, "{id}");
+        }
+        assert!(
+            !catalog
+                .models
+                .iter()
+                .any(|model| model == "fixture-other-provider")
+        );
         assert!(catalog.advertised_models.is_none());
     }
 

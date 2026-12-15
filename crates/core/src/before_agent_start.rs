@@ -16,7 +16,7 @@ use crate::{
 const INITIAL_IMAGES_FORMAT: &str = "pi-rs:initial-images-v1";
 pub(crate) const FINALIZED_INITIAL_IMAGES_FORMAT: &str = "pi-rs:initial-images-v2";
 pub(crate) const COMPACTION_FORMAT: &str = "pi-rs:prestart-compaction-v1";
-const PLAN_FORMAT: &str = "pi-rs:before-agent-start-v1";
+pub(crate) const PLAN_FORMAT: &str = "pi-rs:before-agent-start-v1";
 type PromptSectionEdits = Vec<(String, Option<String>)>;
 
 #[derive(Default, Serialize, Deserialize)]
