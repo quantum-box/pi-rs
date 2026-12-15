@@ -1,7 +1,7 @@
 //! Context files, discoverable skills, and non-executable prompt templates.
 use super::Cli;
 use pi_rs::{Error, Result};
-use pi_rs_workbench::prompt_template_arguments::expand_arguments;
+use pi_rs_workbench::prompt_template_arguments;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -272,12 +272,6 @@ impl Resources {
             .cloned()
             .chain(transient.prompts)
             .collect();
-        let explicit_themes: Vec<_> = args
-            .themes
-            .iter()
-            .cloned()
-            .chain(transient.themes)
-            .collect();
         let skill_roots = resource_paths::resolve(
             args,
             Kind::Skill,
@@ -316,11 +310,10 @@ impl Resources {
             .packages
             .extension_packages
             .extend(transient.extension_packages);
-        resources.themes = resource_paths::resolve(
+        resources.themes = resource_paths::resolve_themes(
             args,
-            Kind::Theme,
             &resources.packages.themes,
-            &explicit_themes,
+            transient.themes,
             &mut resources.warnings,
         )?;
         let project_config = workspace.join(".pi");
@@ -513,11 +506,9 @@ impl Resources {
                 }
             }
         }
-        let (name, arguments) = input.split_once(is_prompt_space).unwrap_or((input, ""));
-        let prompt = name
-            .strip_prefix('/')
-            .and_then(|name| self.prompts.get(name))?;
-        Some(expand_arguments(&prompt.body, arguments))
+        prompt_template_arguments::expand_command(input, |name| {
+            self.prompts.get(name).map(|prompt| prompt.body.as_str())
+        })
     }
 }
 fn xml(value: &str) -> String {
@@ -1748,6 +1739,7 @@ mod tests {
         args.settings = Default::default();
         let resources = Resources::load(&args).unwrap();
         assert_eq!(resources.prompts["review"].body, "discovered");
+        assert_eq!(resources.expand("/review").as_deref(), Some("discovered"));
     }
 
     #[test]
@@ -1952,27 +1944,31 @@ mod tests {
 
     #[test]
     fn templates_preserve_quoted_arguments_defaults_and_slices() {
-        assert_eq!(
-            expand_arguments(
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("review.md");
+        let mut resources = Resources::default();
+        for (body, input, expected) in [
+            (
                 "$1|$2|$@|${3:-default}|${@:2:1}",
-                "\"API compatibility\" tests"
+                r#"/review "API compatibility" tests"#,
+                "API compatibility|tests|API compatibility tests|default|tests",
             ),
-            "API compatibility|tests|API compatibility tests|default|tests"
-        );
-        assert_eq!(
-            expand_arguments(
+            (
                 "$1|$2|$3|$4|$5",
-                r#"C:\work\file "" "two words" 'unfinished quote"#,
+                r#"/review C:\work\file "" "two words" 'unfinished quote"#,
+                r"C:\work\file||two words|'unfinished|quote",
             ),
-            r"C:\work\file||two words|'unfinished|quote"
-        );
-        assert_eq!(
-            expand_arguments(
+            (
                 "$1|$ARGUMENTSsuffix|${2:-$1}|${1}|${bad:-literal}|${@:0:1}|${@:1:0}",
-                "'$@'",
+                "/review '$@'",
+                "$@|$@suffix|$1|${1}|${bad:-literal}|$@|",
             ),
-            "$@|$@suffix|$1|${1}|${bad:-literal}|$@|"
-        );
+        ] {
+            std::fs::write(&path, body).unwrap();
+            resources.prompts.insert("review".into(), parse_prompt(&path).unwrap());
+            assert_eq!(resources.expand(input).as_deref(), Some(expected), "{input:?}");
+        }
+        assert_eq!(resources.expand("/review-extra"), None);
     }
     #[test]
     fn prompt_argument_hint_uses_nonempty_string_frontmatter() {

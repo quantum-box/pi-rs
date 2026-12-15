@@ -59,6 +59,10 @@ struct Args {
     /// Allow this coding tool in foreground children; repeat for each tool.
     #[arg(long, value_parser = ["read", "write", "edit", "bash"], requires = "coding_tools")]
     foreground_child_tool: Vec<String>,
+    /// Allow the validated foreground RPC host to resume explicitly deferred inputs.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[arg(long, requires = "rpc")]
+    resume_deferred_compaction_inputs: bool,
     #[arg(required_unless_present = "rpc")]
     prompt: Option<String>,
 }
@@ -68,6 +72,8 @@ struct RoutedModel {
     suffix: String,
     has_image_adapter: bool,
     has_coding_tools: bool,
+    #[cfg(feature = "experimental-compaction-deferred")]
+    resume_deferred_compaction_inputs: bool,
 }
 
 impl RoutedModel {
@@ -141,6 +147,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         suffix,
         has_image_adapter: adapter.is_some(),
         has_coding_tools: !tools.is_empty(),
+        #[cfg(feature = "experimental-compaction-deferred")]
+        resume_deferred_compaction_inputs: args.resume_deferred_compaction_inputs,
     });
     let options = Options {
         model: model.clone(),
