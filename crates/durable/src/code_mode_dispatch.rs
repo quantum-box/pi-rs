@@ -1,6 +1,9 @@
 //! A single VM attempt replays the journal before admitting keyed child calls.
 
-use crate::async_task_tool::{AsyncTaskCall, DurableTaskHost, ordinary_child_outcome};
+use crate::async_task_tool::{
+    AsyncTaskCall, DurableTaskHost, DurableWait, NamespacedChild, NamespacedChildRequest,
+    ordinary_child_outcome,
+};
 use crate::code_mode_journal::{
     CodeModeAcknowledgement, CodeModeDelivery, CodeModeDeliveryResult, CodeModeJournal,
     CodeModeJournalBatch,
@@ -11,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 
 pub(crate) enum DispatchNext {
     Vm(CodeModeNext),
-    Park(Vec<AsyncTaskCall>),
+    Park(DurableWait),
 }
 
 pub(crate) struct CodeModeDispatch {
@@ -27,6 +30,9 @@ pub(crate) struct CodeModeDispatch {
     last_clock: i64,
     deadline: Option<(i64, u64)>,
     finished: bool,
+    direct_tools: HashSet<String>,
+    namespace_tools: BTreeMap<String, String>,
+    pending_namespaces: Vec<String>,
 }
 
 impl CodeModeDispatch {
@@ -57,7 +63,42 @@ impl CodeModeDispatch {
             last_clock: start.started_at_millis,
             deadline: start.deadline_millis()?.zip(start.timeout_millis),
             finished: false,
+            direct_tools: start.tools.iter().map(|tool| tool.name.clone()).collect(),
+            namespace_tools: start
+                .namespaces
+                .iter()
+                .flat_map(|namespace| {
+                    namespace
+                        .tools
+                        .iter()
+                        .map(|tool| (tool.name.clone(), namespace.name.clone()))
+                })
+                .collect(),
+            pending_namespaces: start
+                .namespaces
+                .iter()
+                .filter(|namespace| namespace.pending)
+                .map(|namespace| namespace.name.clone())
+                .collect(),
         })
+    }
+
+    fn namespace_for(&self, name: &str) -> Option<String> {
+        if self.direct_tools.contains(name) {
+            return None;
+        }
+        if let Some(namespace) = self.namespace_tools.get(name) {
+            return Some(namespace.clone());
+        }
+        self.pending_namespaces
+            .iter()
+            .filter(|namespace| {
+                name.strip_prefix(namespace.as_str())
+                    .and_then(|suffix| suffix.strip_prefix("__"))
+                    .is_some_and(|suffix| !suffix.is_empty())
+            })
+            .max_by_key(|namespace| namespace.len())
+            .cloned()
     }
 
     pub(crate) async fn advance(
@@ -127,35 +168,105 @@ impl CodeModeDispatch {
 
         // The VM has reproduced every acknowledged drain. Earlier attempts
         // may have died at any point during admission; keys safely reattach.
+        let mut registry_wait = None::<(uuid::Uuid, i64)>;
         for (id, call) in std::mem::take(&mut self.staged) {
             check_deadline(self.deadline)?;
-            let now = crate::runtime::wall_time_millis().max(self.last_clock);
             let key = format!("code-mode-{id}");
-            if let Some(at) = self.journal.child_deadline(id) {
-                if now >= at || self.expired_children.contains(&id) {
-                    if let Some(child) = host.admitted_code_mode_child(&key)? {
-                        // A settled child can have woken a parent that only
-                        // got a worker after the call deadline.
-                        self.active.insert(id, child);
-                    } else {
-                        self.rejected
-                            .insert(id, CodeModeDeliveryResult::ChildTimedOut);
-                    }
-                    continue;
-                }
-            } else {
-                let at = now.saturating_add(self.child_timeout);
-                self.journal = host
-                    .commit_code_mode_journal(CodeModeJournalBatch {
-                        expected_revision: self.journal.revision(),
-                        child_deadlines: vec![(id, at)],
-                        ..Default::default()
-                    })
+            let now = crate::runtime::wall_time_millis().max(self.last_clock);
+            let new_deadline = now.saturating_add(self.child_timeout);
+            let namespace = self.namespace_for(&call.name);
+            if let Some((child, deadline)) = host.admitted_code_mode_child(
+                &key,
+                namespace.as_deref(),
+                &call.name,
+                &call.arguments,
+            )? {
+                self.record_child_deadline(host, id, deadline.unwrap_or(new_deadline))
                     .await?;
+                self.active.insert(id, child);
+                continue;
             }
-            match host.start_child_now(&key, &call.name, call.arguments).await {
-                Ok(child) => {
-                    self.active.insert(id, child);
+            if self
+                .journal
+                .child_deadline(id)
+                .is_some_and(|at| now >= at || self.expired_children.contains(&id))
+            {
+                self.rejected
+                    .insert(id, CodeModeDeliveryResult::ChildTimedOut);
+                continue;
+            }
+            let Some(namespace) = namespace else {
+                self.record_child_deadline(host, id, new_deadline).await?;
+                match host.start_child_now(&key, &call.name, call.arguments).await {
+                    Ok(child) => {
+                        self.active.insert(id, child);
+                    }
+                    Err(reason) => {
+                        self.rejected
+                            .insert(id, CodeModeDeliveryResult::ChildRejected(reason));
+                    }
+                }
+                continue;
+            };
+            let saved_deadline = self.journal.namespace_deadline(id);
+            match host
+                .start_code_mode_namespaced_child_now(
+                    NamespacedChildRequest {
+                        namespace: namespace.clone(),
+                        name: call.name.clone(),
+                        key: key.clone(),
+                        input: call.arguments.clone(),
+                        until_millis: saved_deadline,
+                    },
+                    new_deadline,
+                )
+                .await
+            {
+                Ok(NamespacedChild::Started {
+                    call: admitted_call,
+                    ..
+                }) => {
+                    let (admitted, deadline) = host
+                        .admitted_code_mode_child(
+                            &key,
+                            Some(&namespace),
+                            &call.name,
+                            &call.arguments,
+                        )?
+                        .ok_or("Code Mode namespace admission is missing")?;
+                    if admitted.task_id() != admitted_call.task_id() {
+                        return Err("Code Mode namespace child changed at admission".into());
+                    }
+                    self.record_child_deadline(
+                        host,
+                        id,
+                        deadline.ok_or("Code Mode namespace admission has no deadline")?,
+                    )
+                    .await?;
+                    self.active.insert(id, admitted_call);
+                }
+                Ok(NamespacedChild::Pending {
+                    observed,
+                    until_millis,
+                }) => {
+                    if saved_deadline.is_none() {
+                        self.journal = host
+                            .commit_code_mode_journal(CodeModeJournalBatch {
+                                expected_revision: self.journal.revision(),
+                                namespace_deadlines: vec![(id, until_millis)],
+                                ..Default::default()
+                            })
+                            .await?;
+                    }
+                    let earliest =
+                        registry_wait.map_or(until_millis, |(_, at)| at.min(until_millis));
+                    registry_wait =
+                        Some((registry_wait.map_or(observed, |(epoch, _)| epoch), earliest));
+                    self.staged.insert(id, call);
+                }
+                Ok(NamespacedChild::Unavailable { reason }) => {
+                    self.rejected
+                        .insert(id, CodeModeDeliveryResult::NamespaceUnavailable(reason));
                 }
                 Err(reason) => {
                     self.rejected
@@ -163,7 +274,7 @@ impl CodeModeDispatch {
                 }
             }
         }
-        if self.active.is_empty() && self.rejected.is_empty() {
+        if self.active.is_empty() && registry_wait.is_none() && self.rejected.is_empty() {
             return Err("Code Mode has no pending call to settle the script".into());
         }
 
@@ -213,10 +324,37 @@ impl CodeModeDispatch {
                 .await?;
             return self.deliver(host, delivery).await;
         }
-        if may_park {
-            return Ok(DispatchNext::Park(calls));
+        if may_park || calls.is_empty() {
+            let wait = if let Some((observed, until_millis)) = registry_wait {
+                DurableWait::CodeModeRegistry {
+                    calls,
+                    observed,
+                    until_millis,
+                }
+            } else {
+                DurableWait::CodeMode(calls)
+            };
+            return Ok(DispatchNext::Park(wait));
         }
         Ok(DispatchNext::Vm(CodeModeNext::Running))
+    }
+
+    async fn record_child_deadline(
+        &mut self,
+        host: &dyn DurableTaskHost,
+        id: u32,
+        deadline: i64,
+    ) -> Result<(), String> {
+        if self.journal.child_deadline(id).is_none() {
+            self.journal = host
+                .commit_code_mode_journal(CodeModeJournalBatch {
+                    expected_revision: self.journal.revision(),
+                    child_deadlines: vec![(id, deadline)],
+                    ..Default::default()
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     async fn deliver(
@@ -239,7 +377,8 @@ impl CodeModeDispatch {
                     .ok_or("Code Mode delivery references an unsettled child")?;
                 ordinary_child_outcome(Ok(Some(outcome)))
             }
-            CodeModeDeliveryResult::ChildRejected(reason) => Outcome::Failed(reason),
+            CodeModeDeliveryResult::NamespaceUnavailable(reason)
+            | CodeModeDeliveryResult::ChildRejected(reason) => Outcome::Failed(reason),
             CodeModeDeliveryResult::ChildTimedOut => ordinary_child_outcome(Ok(None)),
             CodeModeDeliveryResult::Global { .. } => {
                 return Err("Code Mode VM cannot replay this global result".into());

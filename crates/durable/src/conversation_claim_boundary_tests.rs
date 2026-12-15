@@ -289,6 +289,7 @@ async fn exercise_generic_child_result_after_reopen(round_dispatch: bool) {
                 timeout_millis: None,
                 max_output_tokens: 100,
                 tools: host.tools(),
+                namespaces: vec![],
                 output_schemas: Default::default(),
                 store: json!({}),
             })

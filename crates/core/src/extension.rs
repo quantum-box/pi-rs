@@ -693,8 +693,19 @@ pub struct CodeModeStart {
     pub timeout_millis: Option<u64>,
     pub max_output_tokens: usize,
     pub tools: Vec<ToolSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub namespaces: Vec<CodeModeNamespace>,
     pub output_schemas: BTreeMap<String, Value>,
     pub store: Value,
+}
+
+/// The authorized registry entries visible under one script namespace.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CodeModeNamespace {
+    pub name: String,
+    pub pending: bool,
+    pub tools: Vec<ToolSpec>,
 }
 
 impl CodeModeStart {
@@ -772,6 +783,11 @@ pub trait ToolHost: Send + Sync {
     #[doc(hidden)]
     fn supports_code_mode_rounds(&self) -> bool {
         false
+    }
+
+    #[doc(hidden)]
+    fn code_mode_namespaces(&self) -> &[CodeModeNamespace] {
+        &[]
     }
 
     #[doc(hidden)]

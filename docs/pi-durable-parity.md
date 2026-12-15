@@ -562,13 +562,17 @@ when no outstanding child has a running handler. The timer-aware parent wait
 also releases the worker while children are queued, so they can acquire an
 ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
 replays the saved deliveries. Each result advances its
-logical clock before settling the corresponding promise. Finishing the script
-cancels unfinished owned children. Hosts with foreground conversation or native
+logical clock before settling the corresponding promise. The journal records
+child admission failures and the host's absolute deadline for each admitted
+call. A rejected or timed-out child rejects its own promise, so the script can
+catch the error or keep running other calls after a restart. A namespace lookup
+uses its own connection deadline while the catalog is pending. Finishing the
+script cancels unfinished owned children. Hosts with foreground conversation or native
 model-operation capabilities continue through their ordinary invocation path.
 A macOS standalone-host exercise killed the process after the first result was
 journalled, reopened the same SQLite store, and verified the result order and
-clock in QuickJS. Pending namespace admission and the production conversation
-entry point still need coverage. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+clock in QuickJS. The production conversation entry point still needs
+coverage. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
 cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
@@ -588,8 +592,23 @@ If a catalog is pending, the first lookup returns a one-minute deadline.
 Later waits use the absolute deadline supplied from the checkpoint. A published catalog can satisfy the next
 attempt. The keyed child transaction records both the request spelling and
 the resolved definition, so later catalog changes do not redirect the call.
-Native Code Mode still needs to route namespace declarations through this
-catalog and resume its script from a durable call journal.
+Native Code Mode saves the authorized namespace catalog in its startup
+snapshot. A script can call a declared member by its flat name or through
+its namespace object. Member lookup also handles tool names such as `name`
+and `call` that are properties of JavaScript functions. A declared tool
+that is also a namespace prefix remains callable and exposes its registered
+and pending members. Existing rounds without namespaces retain their VM
+identity and use the original call queue. An undeclared member of a connecting namespace is
+resolved through that namespace's catalog when it publishes. The journal
+keeps the first lookup deadline even across another registry update or a
+process restart. Once a call is admitted, its execution deadline is committed
+with the child. The saved key lets Code Mode recover the child and its outcome
+even when the tool has since left the catalog. The parent can wait on both registered children and the
+catalog in one durable wait. When the script's own deadline passes, it
+takes precedence over either wake. If the namespace closes with no matching
+tool, or is still connecting at the lookup deadline, the resulting script
+error is recorded before delivery. Readers need the new combined wait
+variant to open a database that has used this path.
 
 ### Parallel parked nested calls: compatibility boundary
 

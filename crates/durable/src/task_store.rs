@@ -1551,6 +1551,12 @@ impl<'a> TaskStore<'a> {
         let mut delivered = None;
         let mut ended_children = None;
         let mut registry_wake = None;
+        let child_deadline = match condition {
+            WaitFor::TasksAnyUntil { until_millis, .. } => Some(*until_millis),
+            WaitFor::TasksAnyOrRegistry { until_millis, .. } => *until_millis,
+            _ => None,
+        };
+        let script_timed_out = child_deadline.is_some_and(|deadline| now_millis >= deadline);
         match condition {
             WaitFor::DeadlineMillis(deadline) => {
                 if now_millis < *deadline {
@@ -1772,13 +1778,27 @@ impl<'a> TaskStore<'a> {
             WaitFor::Tasks(ids)
             | WaitFor::TasksAny(ids)
             | WaitFor::TasksAnyUntil { children: ids, .. }
+            | WaitFor::TasksAnyOrRegistry { children: ids, .. }
             | WaitFor::TasksFailFast(ids) => {
-                let timed = if let WaitFor::TasksAnyUntil { until_millis, .. } = condition {
-                    Some(*until_millis)
-                } else {
-                    None
-                };
-                let timed_out = timed.is_some_and(|until| now_millis >= until);
+                let mixed = matches!(condition, WaitFor::TasksAnyOrRegistry { .. });
+                if let WaitFor::TasksAnyOrRegistry {
+                    observed,
+                    registry_until_millis,
+                    ..
+                } = condition
+                    && !script_timed_out
+                {
+                    registry_wake = if now_millis >= *registry_until_millis {
+                        Some(crate::task::RegistryWake::Deadline)
+                    } else if self
+                        .registry_epoch
+                        .is_some_and(|current| current != *observed)
+                    {
+                        Some(crate::task::RegistryWake::Published)
+                    } else {
+                        None
+                    };
+                }
                 let mut seen = std::collections::HashSet::new();
                 let mut pending = false;
                 let mut ended = Vec::new();
@@ -1787,7 +1807,9 @@ impl<'a> TaskStore<'a> {
                         return Err(Error::InvalidChild);
                     }
                     let child = self.load(*id)?.ok_or(Error::InvalidChild)?;
-                    if (timed.is_some() || matches!(condition, WaitFor::TasksFailFast(_)))
+                    if (child_deadline.is_some()
+                        || mixed
+                        || matches!(condition, WaitFor::TasksFailFast(_)))
                         && child.task.owner() != &TaskOwner::Task(snapshot.task.id())
                     {
                         return Err(Error::InvalidChild);
@@ -1797,7 +1819,7 @@ impl<'a> TaskStore<'a> {
                     } else {
                         ended.push(*id);
                     }
-                    if !timed_out {
+                    if !script_timed_out {
                         checks.push(Check {
                             key: key(*id),
                             expected: Expected::Version(child.version),
@@ -1805,14 +1827,17 @@ impl<'a> TaskStore<'a> {
                     }
                 }
                 let remains_pending = match condition {
-                    WaitFor::TasksAnyUntil { .. } => !timed_out && ended.is_empty(),
+                    WaitFor::TasksAnyOrRegistry { .. } => {
+                        !script_timed_out && ended.is_empty() && registry_wake.is_none()
+                    }
+                    WaitFor::TasksAnyUntil { .. } => !script_timed_out && ended.is_empty(),
                     WaitFor::TasksAny(_) => !ids.is_empty() && ended.is_empty(),
                     _ => pending,
                 };
                 if remains_pending {
                     return Ok(WakeResult::Pending);
                 }
-                ended_children = Some(if timed_out {
+                ended_children = Some(if script_timed_out {
                     (Vec::new(), Vec::new())
                 } else {
                     (ids.clone(), ended)
@@ -1829,10 +1854,23 @@ impl<'a> TaskStore<'a> {
         }
         .map_err(Error::Transition)?;
         if let Some((on, ended)) = ended_children {
-            next.set_child_wake(on, ended);
+            if let WaitFor::TasksAnyOrRegistry {
+                registry_until_millis,
+                ..
+            } = condition
+            {
+                next.set_registry_wait_deadline(*registry_until_millis);
+                if script_timed_out {
+                    next.set_child_wake(on, ended);
+                } else {
+                    next.set_mixed_child_wake(on, ended);
+                }
+            } else {
+                next.set_child_wake(on, ended);
+            }
         }
-        if let WaitFor::TasksAnyUntil { until_millis, .. } = condition {
-            next.set_child_wait_deadline(*until_millis);
+        if let Some(deadline) = child_deadline {
+            next.set_child_wait_deadline(deadline);
         }
         if let Some(wake) = registry_wake {
             next.set_registry_wake(wake);
@@ -1891,12 +1929,17 @@ impl<'a> TaskStore<'a> {
         let Some(ids) = task.wake_children().map(<[Uuid]>::to_vec) else {
             return Ok(Vec::new());
         };
-        if task
-            .child_wait_deadline()
-            .is_some_and(|until| now_millis >= until)
+        if task.child_wait_timed_out()
+            || task
+                .child_wait_deadline()
+                .is_some_and(|until| now_millis >= until)
         {
             task.refresh_ended_children(Vec::new());
             return Ok(Vec::new());
+        }
+        let registry_deadline = task.registry_wait_deadline();
+        if registry_deadline.is_some_and(|until| now_millis >= until) {
+            task.set_registry_wake(crate::task::RegistryWake::Deadline);
         }
         let mut seen = std::collections::HashSet::new();
         let mut checks = Vec::with_capacity(ids.len());
@@ -1914,7 +1957,11 @@ impl<'a> TaskStore<'a> {
                 expected: Expected::Version(child.version),
             });
         }
-        task.refresh_ended_children(ended);
+        if registry_deadline.is_some() {
+            task.refresh_mixed_child_wake(ended);
+        } else {
+            task.refresh_ended_children(ended);
+        }
         Ok(checks)
     }
 

@@ -30,6 +30,8 @@ const REPLAY_VM_PROTOCOL: &[u8] = b"pi-rs native Code Mode replay v1";
 const BOOTSTRAP: &str = include_str!("codemode-bootstrap.js");
 const REPLAY_CLOCK: &str = include_str!("codemode-replay-clock.js");
 const REPLAY_CALLS: &str = include_str!("codemode-replay-calls.js");
+const REPLAY_NAMESPACE_CALLS: &str = include_str!("codemode-replay-namespace-calls.js");
+const REPLAY_NAMESPACES: &str = include_str!("codemode-replay-namespaces.js");
 const SOURCE_GRAMMAR: &str = r#"
 start: options_source | plain_source
 options_source: OPTIONS_LINE NEWLINE SOURCE
@@ -940,15 +942,9 @@ fn visible_script_tools(host: &dyn ToolHost) -> Vec<ToolSpec> {
         .collect()
 }
 
-async fn restore_script_start(
-    code: &str,
-    options: &Options,
-    context: &ToolContext,
-    host: &dyn ToolHost,
-    store: Value,
-    started_at_millis: i64,
-    rounds: bool,
-) -> Result<(CodeModeStart, Option<ScriptDeadline>), String> {
+fn script_fingerprint(code: &str, rounds: bool) -> String {
+    // Namespace lookup projects the saved catalog. The base queue retains the
+    // fingerprint and behavior of scripts saved before namespaces were supported.
     let mut fingerprint = Sha256::new();
     fingerprint.update(REPLAY_VM_PROTOCOL);
     let source_files = [
@@ -962,7 +958,19 @@ async fn restore_script_start(
         fingerprint.update(normalized);
     }
     fingerprint.update(code);
-    let fingerprint = format!("{:x}", fingerprint.finalize());
+    format!("{:x}", fingerprint.finalize())
+}
+
+async fn restore_script_start(
+    code: &str,
+    options: &Options,
+    context: &ToolContext,
+    host: &dyn ToolHost,
+    store: Value,
+    started_at_millis: i64,
+    rounds: bool,
+) -> Result<(CodeModeStart, Option<ScriptDeadline>), String> {
+    let fingerprint = script_fingerprint(code, rounds);
     let random_seed = u32::from_be_bytes(context.operation_id.as_bytes()[..4].try_into().unwrap());
     let timeout_millis = options
         .timeout
@@ -977,6 +985,11 @@ async fn restore_script_start(
         timeout_millis,
         max_output_tokens: options.max_output_tokens,
         tools: visible_script_tools(host),
+        namespaces: if rounds {
+            host.code_mode_namespaces().to_vec()
+        } else {
+            Vec::new()
+        },
         output_schemas: host
             .script_output_schemas()
             .into_iter()
@@ -1040,7 +1053,7 @@ async fn evaluate(
     let javascript = AsyncContext::full(&runtime)
         .await
         .map_err(|error| error.to_string())?;
-    let (tools, environment, clock) = match input {
+    let (tools, environment, clock, namespaces) = match input {
         ScriptInput::Live(store) => (
             visible_script_tools(host.as_ref()),
             ScriptEnvironment {
@@ -1049,6 +1062,7 @@ async fn evaluate(
                 rounds: false,
             },
             None,
+            Vec::new(),
         ),
         ScriptInput::Durable { start, rounds } => (
             start.tools,
@@ -1062,11 +1076,20 @@ async fn evaluate(
                 rounds,
             },
             Some((start.started_at_millis, start.random_seed)),
+            start.namespaces,
         ),
     };
+    let mut names: BTreeSet<_> = tools.iter().map(|tool| tool.name.clone()).collect();
+    let namespaced = namespaces
+        .iter()
+        .flat_map(|namespace| namespace.tools.iter())
+        .filter(|tool| names.insert(tool.name.clone()))
+        .cloned()
+        .collect::<Vec<_>>();
     let documents = Arc::new(
         tools
             .into_iter()
+            .chain(namespaced)
             .map(|tool| SearchDocument {
                 namespace: tool_namespace(&tool.name),
                 tool,
@@ -1099,7 +1122,22 @@ async fn evaluate(
                 progress.clone(),
             )?;
             if rounds {
-                let queue = ctx.eval::<Object, _>(REPLAY_CALLS)?;
+                let pending: Vec<_> = namespaces
+                    .iter()
+                    .filter(|ns| ns.pending)
+                    .map(|ns| ns.name.as_str())
+                    .collect();
+                let queue: Object = if pending.is_empty() {
+                    ctx.eval(REPLAY_CALLS)?
+                } else {
+                    let install_queue = ctx.eval::<Function, _>(REPLAY_NAMESPACE_CALLS)?;
+                    install_queue.call((serde_json::to_string(&pending).unwrap(),))?
+                };
+                if !namespaces.is_empty() {
+                    let install_namespaces = ctx.eval::<Function, _>(REPLAY_NAMESPACES)?;
+                    install_namespaces
+                        .call::<_, ()>((serde_json::to_string(&pending).unwrap(),))?;
+                }
                 queue.set("clock", clock.expect("initialized replay clock"))?;
                 let promise = ctx.eval::<Promise, _>(code)?;
                 advance_script(
@@ -3727,6 +3765,159 @@ mod tests {
                 ),
             )
     }
+    #[test]
+    fn codemode_namespace_lookup_retains_the_original_round_fingerprint() {
+        assert_eq!(
+            script_fingerprint("return 42;", true),
+            "d7783d0235ea7baaec81e97e03efb6c72f58b1b6755a29a588134c62c880f853"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_quickjs_routes_pending_namespace_members_by_their_saved_declarations() {
+        const CALLS: [&str; 17] = [
+            "mcp__files__Search-Files",
+            "mcp__files__share__Find",
+            "mcp__files__list_docs",
+            "mcp__files__Name",
+            "mcp__files__share__name",
+            "mcp__files__Length",
+            "mcp__files__share__length",
+            "mcp__files__Call",
+            "mcp__files__share__call",
+            "mcp__files__Apply",
+            "mcp__files__share__apply",
+            "mcp__files__Bind",
+            "mcp__files__share__bind",
+            "mcp",
+            "mcp__files__share",
+            "mcp__files__share__find_known",
+            "mcp__files__share__find_known",
+        ];
+        struct RegistryHost;
+
+        #[async_trait::async_trait]
+        impl ToolHost for RegistryHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Vec::new()
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("namespace calls must use the Durable rounds")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                if round.finished {
+                    assert_eq!(round.delivered, CALLS.len());
+                    assert!(round.calls.is_empty());
+                    return Ok(CodeModeNext::Finished);
+                }
+                let [call] = round.calls.as_slice() else {
+                    panic!("one awaited call");
+                };
+                assert_eq!(call.name, CALLS[round.delivered]);
+                assert_eq!(call.arguments, json!({"n":round.delivered + 1}));
+                Ok(CodeModeNext::Deliver {
+                    id: round.delivered as u32 + 1,
+                    at_millis: 100 + round.delivered as i64,
+                    outcome: Outcome::Succeeded(call.name.clone()),
+                })
+            }
+        }
+
+        let start = CodeModeStart {
+            fingerprint: "namespace-vm-fixture".into(),
+            started_at_millis: 100,
+            random_seed: 1,
+            timeout_millis: None,
+            max_output_tokens: 256,
+            tools: vec![ToolSpec {
+                name: "mcp".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }],
+            output_schemas: Default::default(),
+            store: json!({}),
+            namespaces: vec![
+                pi_rs_core::CodeModeNamespace {
+                    name: "mcp__files".into(),
+                    pending: true,
+                    tools: [
+                        "list_docs",
+                        "Name",
+                        "Length",
+                        "Call",
+                        "Apply",
+                        "Bind",
+                        "share",
+                    ]
+                    .into_iter()
+                    .map(|member| ToolSpec {
+                        name: format!("mcp__files__{member}"),
+                        description: String::new(),
+                        parameters: json!({"type":"object"}),
+                    })
+                    .collect(),
+                },
+                pi_rs_core::CodeModeNamespace {
+                    name: "mcp__files__share".into(),
+                    pending: true,
+                    tools: vec![ToolSpec {
+                        name: "mcp__files__share__find_known".into(),
+                        description: String::new(),
+                        parameters: json!({"type":"object"}),
+                    }],
+                },
+            ],
+        };
+        let sink = Arc::new(Mutex::new(Output::default()));
+        let code = r#"
+            if (tools.other) throw new Error("undeclared namespace was exposed");
+            const a = await tools.MCP.Files['Search-Files']({n:1});
+            const b = await tools.mcp__Files.share.Find({n:2});
+            const c = await tools.mcp.Files.listDocs({n:3});
+            const values = [a, b, c];
+            for (const property of ["name", "length", "call", "apply", "bind"]) {
+                values.push(await tools.mcp.Files[property]({n:values.length + 1}));
+                values.push(await tools.mcp.Files.share[property]({n:values.length + 1}));
+            }
+            const share = tools.mcp.files.share;
+            if (share !== tools["mcp__files__share"] || share !== tools.MCP.Files.Share)
+                throw new Error("aliases do not expose the same callable namespace");
+            values.push(await tools.mcp({n:14}));
+            values.push(await share({n:15}));
+            values.push(await share.findKnown({n:16}));
+            values.push(await tools["mcp__files__share"].find_known({n:17}));
+            return values;
+        "#;
+        let result = evaluate(
+            code,
+            ScriptInput::Durable {
+                start: Box::new(start),
+                rounds: true,
+            },
+            Arc::new(RegistryHost),
+            ToolContext {
+                operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: Default::default(),
+            },
+            None,
+            sink.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.ok, "{:?}", result.error);
+        assert!(
+            matches!(&sink.lock().unwrap().items[..], [Item::Text(names)]
+            if names == &serde_json::to_string(&CALLS).unwrap())
+        );
+    }
+
     #[tokio::test]
     async fn codemode_quickjs_parks_and_resumes_with_journalled_calls() {
         #[derive(Default)]

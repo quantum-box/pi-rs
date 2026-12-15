@@ -70,6 +70,14 @@ macro_rules! declare_task_schema {
                 observed: Uuid,
                 until_millis: i64,
             },
+            /// Resume for a completed direct child, a registry publication,
+            /// a namespace lookup deadline, or the script's own deadline.
+            TasksAnyOrRegistry {
+                children: Vec<Uuid>,
+                observed: Uuid,
+                registry_until_millis: i64,
+                until_millis: Option<i64>,
+            },
             /// Wait for all direct children; a failure cancels the other listed subtrees.
             TasksFailFast(Vec<Uuid>),
         }
@@ -142,6 +150,10 @@ macro_rules! declare_task_schema {
             typed_wake: Option<TypedWake>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             registry_wake: Option<RegistryWake>,
+            /// Namespace deadline for a mixed child/registry wake. Retain it
+            /// through recovery so an observed expiry survives clock rollback.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            registry_wait_deadline_millis: Option<i64>,
             /// Terminal direct children observed by the most recent child wait. Kept
             /// across reservation and replay until the next progress or settlement.
             #[serde(default, skip_serializing_if = "Option::is_none")]
