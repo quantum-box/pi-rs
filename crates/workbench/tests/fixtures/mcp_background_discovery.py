@@ -1384,6 +1384,116 @@ def check_startup_auth_notice(cli):
                     worker.reader.join()
 
 
+def check_cancelled_oauth_probe(cli):
+    initialized = threading.Event()
+    release_initialized = threading.Event()
+    deleting = threading.Event()
+    release_delete = threading.Event()
+    deleted_sessions = []
+
+    class Mcp(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/mcp"
+            assert self.headers.get("Authorization") is None
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if request["method"] == "notifications/initialized":
+                assert self.headers["Mcp-Session-Id"] == "fixture-probe"
+                initialized.set()
+                release_initialized.wait(10)
+                return
+            assert request["method"] == "initialize", request
+            assert not initialized.is_set(), "unexpected second probe"
+            body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                },
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Mcp-Session-Id", "fixture-probe")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            assert self.path == "/mcp"
+            assert self.headers.get("Authorization") is None
+            assert self.headers.get("Mcp-Session-Id") == "fixture-probe"
+            deleted_sessions.append(self.headers["Mcp-Session-Id"])
+            deleting.set()
+            assert release_delete.wait(4), "the fixture DELETE response was never released"
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), Mcp,
+    ) as mcp:
+        root = Path(directory)
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture": {
+            "url": f"http://127.0.0.1:{mcp.server_port}/mcp",
+            "oauth": True, "exposure": "direct",
+        }}}))
+        (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
+        thread = threading.Thread(target=mcp.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with model_fixture(root) as (endpoint, requests, _, _, _):
+                args = command(cli, root, endpoint) + [
+                    "--terminal-managed-worker", "--session", str(root / "session.jsonl"), "serve",
+                ]
+                with subprocess.Popen(
+                    args, cwd=root, env=env, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                ) as process:
+                    worker = Worker(process)
+                    try:
+                        worker.expect("backend_ready")
+                        worker.send(type="prompt", content="Start the fixture prompt")
+                        worker.reply(worker.dialog("Sign in to MCP fixture"), True)
+                        assert initialized.wait(5), "the OAuth probe never initialized"
+                        worker.send(type="cancel")
+                        assert worker.expect("agent_settled")["aborted"]
+                        assert deleting.wait(3), "cancelled OAuth probe did not send DELETE"
+                        assert not requests, requests
+
+                        worker.send(type="mcp_status", inspect=True)
+                        worker.reply(worker.dialog("MCP servers"), "fixture")
+                        title = "MCP server · fixture"
+                        worker.reply(worker.dialog(title), "reconnect")
+                        detail = worker.dialog(title)
+                        assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+                        worker.assert_dialog_stays_open(detail)
+                        release_delete.set()
+                        detail = worker.dialog(title, previous=detail)
+                        assert "Status · needs sign-in" in json.dumps(detail, ensure_ascii=False), detail
+                        worker.reply(detail, "back")
+                        worker.reply(worker.dialog("MCP servers"), None)
+                        assert worker.expect("agent_settled")["success"]
+                        release_initialized.set()
+                        process.stdin.close()
+                        assert process.wait(timeout=5) == 0
+                        assert deleted_sessions == ["fixture-probe"], deleted_sessions
+                    finally:
+                        release_initialized.set()
+                        release_delete.set()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                        worker.reader.join()
+        finally:
+            mcp.shutdown()
+            thread.join()
+
+
 def check_replace_after_discovery(cli, scenario):
     list_error = scenario != "enable-while-closing-discovery"
     reconnect = scenario == "reconnect-after-discovery-failure"
@@ -1928,6 +2038,8 @@ if __name__ == "__main__":
             check_stalled_catalog_recheck(cli, scenario)
         elif scenario == "startup-auth-notice":
             check_startup_auth_notice(cli)
+        elif scenario == "cancelled-oauth-probe":
+            check_cancelled_oauth_probe(cli)
         elif scenario == "delayed-first-prompt":
             check_late_first_prompt(cli)
         elif scenario.startswith("handled-"):

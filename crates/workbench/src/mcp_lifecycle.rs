@@ -423,14 +423,9 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for HttpStartupClient<
         let mut session = startup.session.lock().await;
         let post = async {
             if observe {
-                let response = HTTP_INITIALIZE.scope(startup.clone(), post).await;
-                // Once rmcp returns, only its decoded response supplies the ID.
-                startup
-                    .early_session
-                    .lock()
-                    .expect("MCP initialize session")
-                    .take();
-                response
+                // A body read or decode failure can leave the header as the
+                // only source of the session ID. Keep it until close or handoff.
+                HTTP_INITIALIZE.scope(startup.clone(), post).await
             } else {
                 post.await
             }

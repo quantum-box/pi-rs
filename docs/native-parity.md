@@ -1991,6 +1991,11 @@ and Sign out for a live OAuth connection. Sign-in opens the browser, checks
 the applied configuration before saving credentials, and reconnects the
 server. If HTTP tool discovery fails after sign-in, the manager waits for
 session cleanup before reporting the failure.
+If a legacy HTTP `initialize` response supplies a session ID in its JSON
+response headers and the body is cut short, native attempts to close that
+session before returning the initialization error. Cancelling the initial
+OAuth challenge probe leaves its session cleanup tracked, so a reconnect
+waits for that cleanup too.
 Sign-in can validate a read-only trusted project without creating
 a project lock file there. Sign-out cancels pending tool discovery, removes the
 server's live tools, and closes its connection before clearing its stored OAuth

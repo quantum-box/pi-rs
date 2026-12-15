@@ -139,6 +139,55 @@ async fn cancelled_attempt<C: StreamableHttpClient + Sync>(
     }
 }
 
+async fn disconnected_body_attempt<C: StreamableHttpClient + Sync>(
+    listener: &TcpListener,
+    client: C,
+    config: StreamableHttpClientTransportConfig,
+    notifications: &mut HeaderNotifications,
+    auth: &str,
+) {
+    let mut close_startup = None;
+    let status = AtomicU16::new(0);
+    let mut start = std::pin::pin!(start_http_service(
+        NativeClient::default(),
+        client,
+        config,
+        Protocol::Implicit,
+        &status,
+        &mut close_startup,
+    ));
+    let mut initialize = tokio::select! {
+        request = Request::accept(listener) => request,
+        _ = &mut start => panic!("startup ended before initialize"),
+    };
+    assert_eq!(initialize.method, "POST");
+    assert_eq!(initialize.body["method"], "initialize");
+    assert_eq!(initialize.session(), None);
+    initialize.check_auth(auth);
+    initialize
+        .send(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\
+             Mcp-Session-Id: fixture-truncated\r\n\r\n{\"jsonrpc\":",
+        )
+        .await;
+    assert_eq!(notifications.response.recv().await, Some(()));
+    assert_eq!(notifications.saved.recv().await, Some(()));
+    drop(initialize);
+
+    let mut delete = tokio::select! {
+        _ = &mut start => panic!("startup reported the body error before sending DELETE"),
+        request = Request::accept(listener) => request,
+    };
+    assert_eq!(delete.method, "DELETE");
+    assert_eq!(delete.session(), Some("fixture-truncated"));
+    delete.check_auth(auth);
+    assert!(futures_util::poll!(&mut start).is_pending());
+    delete
+        .send("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        .await;
+    assert!(start.await.is_err());
+}
+
 async fn completed_attempt<C: StreamableHttpClient + Sync>(
     listener: &TcpListener,
     client: C,
@@ -252,6 +301,14 @@ async fn check_attempts<C: StreamableHttpClient + Sync>(
         )
         .await;
     }
+    disconnected_body_attempt(
+        listener,
+        client.clone(),
+        config.clone(),
+        notifications,
+        auth,
+    )
+    .await;
     completed_attempt(listener, client, config, auth).await;
     assert!(
         timeout(Duration::from_millis(100), listener.accept())
