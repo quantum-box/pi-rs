@@ -623,6 +623,27 @@ pub struct Limits {
 }
 
 impl Limits {
+    fn request_limit(&self, active: &Self) -> usize {
+        self.model_requests.min(active.model_requests)
+    }
+
+    fn remaining_output(&self, active: &Self, remaining: u32) -> u32 {
+        remaining.saturating_sub(
+            self.output_tokens_per_run
+                .saturating_sub(active.output_tokens_per_run),
+        )
+    }
+
+    fn request_allowance(&self, active: &Self, used: usize, remaining: u32) -> Result<u32> {
+        let output = self
+            .remaining_output(active, remaining)
+            .min(active.output_tokens_per_request);
+        if used >= self.request_limit(active) || output == 0 {
+            return Err(Error::Budget);
+        }
+        Ok(output)
+    }
+
     fn run_budget(
         &self,
         branch: &[&Record],
@@ -1124,6 +1145,21 @@ impl<'agent> Agent<'agent> {
             .await
     }
 
+    fn check_next_request_budget(&self, session: &Session, run_id: Option<Uuid>) -> Result<()> {
+        let selection = session
+            .live_model
+            .as_ref()
+            .and_then(crate::LiveModelControl::selection);
+        let active = selection
+            .as_ref()
+            .map_or(&self.limits, |next| &next.selection.limits);
+        let (used, remaining) = run_id.map_or((0, self.limits.output_tokens_per_run), |id| {
+            self.limits.run_budget(&session.branch(), id, [None; 2])
+        });
+        self.limits.request_allowance(active, used, remaining)?;
+        Ok(())
+    }
+
     /// Move queued input into a settled session synchronously.
     /// Use [Self::apply_queued_inputs_with_lifecycle] to run asynchronous message hooks.
     pub fn apply_queued_inputs(
@@ -1132,6 +1168,9 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
         ensure_queued_inputs_can_apply(session)?;
+        if crate::extension_boundary::has_activity_queue(session) {
+            self.check_next_request_budget(session, None)?;
+        }
         apply_inputs(session, true, observer)
     }
 
@@ -1143,6 +1182,9 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
         ensure_queued_inputs_can_apply(session)?;
+        if !cancel.is_cancelled() && crate::extension_boundary::has_activity_queue(session) {
+            self.check_next_request_budget(session, None)?;
+        }
         self.deliver_inputs(session, true, cancel, observer).await
     }
 
@@ -1993,14 +2035,8 @@ impl<'agent> Agent<'agent> {
                             && input.delivery == crate::CustomMessageDelivery::Steer
                     }))
             {
-                let (requests_used, remaining) =
-                    self.limits.run_budget(&session.branch(), run_id, [None; 2]);
-                if requests_used >= self.limits.model_requests
-                    || remaining == 0
-                    || self.limits.output_tokens_per_request == 0
-                {
-                    // Leave the accepted messages queued for a future run.
-                    result = Err(Error::Budget);
+                if let Err(error) = self.check_next_request_budget(session, Some(run_id)) {
+                    result = Err(error);
                 } else {
                     force_request = true;
                     start_new_activity = false;
@@ -2063,11 +2099,15 @@ impl<'agent> Agent<'agent> {
                 } else if has_activity_queue(session)
                     || continuation_is_runnable(session, should_continue, observer)
                 {
-                    force_request = true;
-                    start_new_activity = true;
-                    in_process_continuation = true;
-                    settled_previous_pass = result.is_ok();
-                    continue;
+                    if let Err(error) = self.check_next_request_budget(session, Some(run_id)) {
+                        result = Err(error);
+                    } else {
+                        force_request = true;
+                        start_new_activity = true;
+                        in_process_continuation = true;
+                        settled_previous_pass = result.is_ok();
+                        continue;
+                    }
                 }
             }
             let finish = self
@@ -2619,11 +2659,10 @@ impl<'agent> Agent<'agent> {
             Ok(()) => match self.migrate(session, observer) {
                 Ok(states) => states,
                 Err(error) => {
-                    // A host may already have acknowledged this image prompt.
-                    // Keep it in the transcript even when migration fails before
-                    // the normal delivery point. Do not dispatch a model turn.
+                    // Keep an admitted image prompt on migration failure, and
+                    // retain admitted text when cancellation also arrived.
                     if let Some((content, images)) = input
-                        && !images.is_empty()
+                        && (!images.is_empty() || cancel.is_cancelled())
                     {
                         let event = Session::user_input_event(content, images, Some(run_id))?;
                         let event = if input_finalized {
@@ -2692,6 +2731,7 @@ impl<'agent> Agent<'agent> {
         let captures_next_turn = plan
             .as_ref()
             .is_some_and(|(_, plan)| plan.captures_next_turn);
+        let resuming = input.is_none();
         if !recovering_compaction {
             // The trigger UUID is its run ID, so a restart resumes the same run.
             if let Some((_, message)) =
@@ -2748,11 +2788,9 @@ impl<'agent> Agent<'agent> {
                 }
             }
             if let Some((content, images)) = input {
-                // The host has accepted the image prompt. Cancellation during
-                // migration still leaves its message in the conversation.
-                if images.is_empty() && cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
+                // Admission has already succeeded. Edit and save text before
+                // honoring cancellation at this boundary.
+                let cancelled_text = images.is_empty() && cancel.is_cancelled();
                 let event = if images.is_empty() {
                     Event::User {
                         content,
@@ -2771,6 +2809,9 @@ impl<'agent> Agent<'agent> {
                     self.edit_input_event(session, event, observer).await
                 };
                 commit(session, event, observer)?;
+                if cancelled_text {
+                    return Err(Error::Cancelled);
+                }
             }
             // Only messages queued before this run's initial user entry belong to it.
             // This also covers image prompts and avoids consuming newly queued next-turn
@@ -2831,19 +2872,27 @@ impl<'agent> Agent<'agent> {
         let mut pending = pending_reply(session, run_id);
         queue_inputs(session, followups, observer)?;
         refresh_extension_states(session, &mut state_record_count, &mut states);
-        if pending.is_none() && !recovering_compaction {
-            let accepted = self
-                .deliver_inputs(session, false, cancel, observer)
-                .await?;
-            if force_request && !accepted {
-                self.deliver_inputs(session, true, cancel, observer).await?;
-            }
-        }
         let current_entries: std::collections::HashSet<_> = session
             .current_message_entries()
             .into_iter()
             .map(|(id, _)| id)
             .collect();
+        // A host can apply queued input before starting the run. A restarted
+        // run can also have committed its batch before dispatching the request.
+        let mut inputs_delivered =
+            resuming && has_unanswered_queue_delivery(session, &current_entries);
+        let mut allow_followups = force_request
+            || (!recovering_compaction
+                && !session.branch().iter().any(|record| {
+                    current_entries.contains(&record.id)
+                        && matches!(
+                            record.event,
+                            Event::User { .. }
+                                | Event::UserWithImages { .. }
+                                | Event::CustomMessage { .. }
+                                | Event::CustomMessageDelivered { .. }
+                        )
+                }));
         let failed_assistants = crate::journal::failed_assistant_records(&session.branch());
         let trigger_unanswered = has_trigger_message(session, run_id)
             && !session.branch().iter().any(|record| {
@@ -2876,27 +2925,18 @@ impl<'agent> Agent<'agent> {
                 _ => None,
             })
             .flatten()
-            .filter(|_| !trigger_unanswered && !force_request)
+            .filter(|_| pending.is_none() && !trigger_unanswered && !force_request)
         {
             if recovering_compaction {
                 self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
             }
-            if !self.deliver_inputs(session, true, cancel, observer).await? {
+            if !crate::extension_boundary::has_activity_queue(session) {
                 if !recovering_compaction {
                     self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
                 }
                 return Ok(answer);
             }
-        } else if !recovering_compaction && !session.branch().iter().any(|record| {
-            matches!(
-                record.event,
-                Event::User { .. }
-                    | Event::UserWithImages { .. }
-                    | Event::CustomMessage { .. }
-                    | Event::CustomMessageDelivered { .. }
-            ) && current_entries.contains(&record.id)
-        }) {
-            self.deliver_inputs(session, true, cancel, observer).await?;
+            allow_followups = true;
         }
 
         let mut runtime_registry = self.registry.clone();
@@ -3023,6 +3063,8 @@ impl<'agent> Agent<'agent> {
                 model_name,
                 limits: limits.clone(),
             };
+            let request_limit = self.limits.request_limit(&active.limits);
+            let remaining_output = self.limits.remaining_output(&active.limits, budget);
             // A recorded provider overflow survives process interruption. The
             // marker is committed before compaction so recovery is attempted at
             // most once, including after reopening the journal.
@@ -3097,12 +3139,12 @@ impl<'agent> Agent<'agent> {
                     active.compaction_tokens(session).keep_recent_tokens,
                     1,
                 )?;
-                let summary_limit = if next_request_index < active.limits.model_requests {
+                let summary_limit = if next_request_index < request_limit {
                     active
                         .limits
                         .output_tokens_per_request
                         .min(512)
-                        .min(budget / 2)
+                        .min(remaining_output / 2)
                 } else {
                     0
                 };
@@ -3116,11 +3158,8 @@ impl<'agent> Agent<'agent> {
                             instructions: None,
                             output_limit: summary_limit,
                             retry_budget: (
-                                active
-                                    .limits
-                                    .model_requests
-                                    .saturating_sub(next_request_index.saturating_add(1)),
-                                budget
+                                request_limit.saturating_sub(next_request_index.saturating_add(1)),
+                                remaining_output
                                     .saturating_sub(summary_limit)
                                     .saturating_sub(active.model.minimum_output_tokens().max(1)),
                             ),
@@ -3202,13 +3241,21 @@ impl<'agent> Agent<'agent> {
                     allowance,
                 )
             } else {
-                let max_output_tokens = active.limits.output_tokens_per_request.min(budget);
-                if max_output_tokens == 0 {
-                    return Err(Error::Budget);
+                let max_output_tokens =
+                    self.limits
+                        .request_allowance(&active.limits, request_index, budget)?;
+                if !inputs_delivered {
+                    // Select one batch from the current journal after preparation
+                    // and budget checks. Steering takes precedence over follow-ups.
+                    inputs_delivered = active
+                        .deliver_inputs(session, false, cancel, observer)
+                        .await?;
+                    if allow_followups && !inputs_delivered {
+                        inputs_delivered = active
+                            .deliver_inputs(session, true, cancel, observer)
+                            .await?;
+                    }
                 }
-                active
-                    .deliver_inputs(session, false, cancel, observer)
-                    .await?;
                 observer(Notification::ModelContext {
                     system_prompt: active.system_prompt,
                     registry: active.registry,
@@ -3324,7 +3371,7 @@ impl<'agent> Agent<'agent> {
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
                             && retry_attempt < retry_control.settings().max_retries
-                            && request_index + 1 < active.limits.model_requests =>
+                            && request_index + 1 < request_limit =>
                     {
                         failed_route = route
                             .as_ref()
@@ -3404,7 +3451,7 @@ impl<'agent> Agent<'agent> {
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
                             && retry_attempt < retry_control.settings().max_retries
-                            && request_index + 1 < active.limits.model_requests =>
+                            && request_index + 1 < request_limit =>
                     {
                         failed_route = route
                             .as_ref()
@@ -3494,14 +3541,14 @@ impl<'agent> Agent<'agent> {
                     .extensions
                     .iter()
                     .any(|extension| extension.handles_before_summary_compaction());
-                let summary_budget = max_output_tokens.min(512).min(budget / 2);
+                let summary_budget = max_output_tokens.min(512).min(remaining_output / 2);
                 let summary_minimum = if route.is_some() {
                     selected_agent.model.minimum_output_tokens()
                 } else {
                     active.model.minimum_output_tokens()
                 };
-                let model_summary_available = summary_budget >= summary_minimum
-                    && request_index + 1 < active.limits.model_requests;
+                let model_summary_available =
+                    summary_budget >= summary_minimum && request_index + 1 < request_limit;
                 if exceeds
                     || (control.enabled()
                         && !compacted
@@ -3551,13 +3598,13 @@ impl<'agent> Agent<'agent> {
                                 instructions: None,
                                 output_limit: summary_limit,
                                 retry_budget: (
-                                    active
-                                        .limits
-                                        .model_requests
+                                    request_limit
                                         .saturating_sub(next_request_index.saturating_add(1)),
-                                    budget.saturating_sub(summary_limit).saturating_sub(
-                                        active.model.minimum_output_tokens().max(1),
-                                    ),
+                                    remaining_output
+                                        .saturating_sub(summary_limit)
+                                        .saturating_sub(
+                                            active.model.minimum_output_tokens().max(1),
+                                        ),
                                 ),
                                 cancellation: cancel,
                                 reason: crate::CompactionTrigger::Threshold,
@@ -3639,7 +3686,7 @@ impl<'agent> Agent<'agent> {
                 if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
                     && crate::retry::context_overflow_error(message)
                     && session.auto_compaction_control().enabled()
-                    && request_index + 1 < active.limits.model_requests
+                    && request_index + 1 < request_limit
                     && !overflow_recovery_attempted(session, run_id)
                     && configured_retention(
                         session,
@@ -3667,7 +3714,7 @@ impl<'agent> Agent<'agent> {
                     && !crate::retry::context_overflow_error(message)
                     && settings.enabled
                     && retry_attempt < settings.max_retries
-                    && request_index + 1 < active.limits.model_requests
+                    && request_index + 1 < request_limit
                 {
                     // Persist the omission before notifying the caller or entering
                     // cancellable backoff. The failed completion remains in history.
@@ -3737,7 +3784,7 @@ impl<'agent> Agent<'agent> {
                 });
             if recoverable_length
                 && session.auto_compaction_control().enabled()
-                && request_index + 1 < active.limits.model_requests
+                && request_index + 1 < request_limit
                 && !overflow_recovery_attempted(session, run_id)
                 && configured_retention(
                     session,
@@ -3905,19 +3952,20 @@ impl<'agent> Agent<'agent> {
                 }
             }
 
-            if let Some(answer) = answer {
+            if answer.is_some() {
                 commit(session, Event::TurnFinished { assistant_record }, observer)?;
-                queue_inputs(session, followups, observer)?;
-                if cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
+            }
+            queue_inputs(session, followups, observer)?;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            inputs_delivered = false;
+            allow_followups = answer.is_some();
+
+            if let Some(answer) = answer {
+                if crate::extension_boundary::has_activity_queue(session) {
+                    continue;
                 }
-                let next_output_limit = session
-                    .live_model
-                    .as_ref()
-                    .and_then(crate::LiveModelControl::selection)
-                    .map_or(limits.output_tokens_per_request, |next| {
-                        next.selection.limits.output_tokens_per_request
-                    });
                 let current_agent = Agent {
                     registry: &runtime_registry,
                     system_prompt: &runtime_prompt,
@@ -3925,23 +3973,6 @@ impl<'agent> Agent<'agent> {
                     model_name,
                     limits,
                 };
-                // A delivery record consumes the input. Only deliver it when
-                // this run has budget for the request that will use it.
-                if next_request_index >= self.limits.model_requests
-                    || budget.min(next_output_limit) == 0
-                {
-                    if crate::extension_boundary::has_activity_queue(session) {
-                        return Err(Error::Budget);
-                    }
-                } else if current_agent
-                    .deliver_inputs(session, false, cancel, observer)
-                    .await?
-                    || current_agent
-                        .deliver_inputs(session, true, cancel, observer)
-                        .await?
-                {
-                    continue;
-                }
                 if !crate::extension_boundary::turn_continuation_is_runnable(
                     session, requested, observer,
                 ) {
@@ -10907,6 +10938,38 @@ fn ensure_queued_inputs_can_apply(session: &Session) -> Result<()> {
     ensure_settled(session.operations())
 }
 
+fn has_unanswered_queue_delivery(session: &Session, current_entries: &HashSet<u64>) -> bool {
+    let branch = session.branch();
+    let delivered: HashSet<_> = branch
+        .iter()
+        .rev()
+        .take_while(|record| !matches!(record.event, Event::Assistant { .. }))
+        .filter(|record| current_entries.contains(&record.id))
+        .filter_map(|record| match record.event {
+            Event::User { input_id, .. } | Event::UserWithImages { input_id, .. } => input_id,
+            Event::CustomMessageDelivered { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    if delivered.is_empty() {
+        return false;
+    }
+
+    branch.iter().any(|record| match &record.event {
+        Event::InputQueued { input } => delivered.contains(&input.id),
+        Event::InputQueuedWithImages { input } => delivered.contains(&input.input.id),
+        Event::CustomMessageQueued { input }
+            if matches!(
+                input.delivery,
+                crate::CustomMessageDelivery::Steer | crate::CustomMessageDelivery::FollowUp
+            ) =>
+        {
+            delivered.contains(&input.id)
+        }
+        _ => false,
+    })
+}
+
 fn pending_input_events(
     session: &Session,
     include_followups: bool,
@@ -15525,6 +15588,7 @@ mod tree_tests {
     struct LateCommandModel {
         requests: std::sync::Mutex<Vec<ModelRequest>>,
         hold_first_response: bool,
+        first_tool: Option<crate::ToolCall>,
         first_response_started: tokio::sync::Notify,
         release_first_response: tokio::sync::Notify,
         hold_capacity: std::sync::atomic::AtomicBool,
@@ -15547,7 +15611,11 @@ mod tree_tests {
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(ModelEvent::Text("answer".into())),
                 Ok(ModelEvent::Complete {
-                    calls: vec![],
+                    calls: if first {
+                        self.first_tool.iter().cloned().collect()
+                    } else {
+                        vec![]
+                    },
                     usage: Some(Usage {
                         input_tokens: 10,
                         output_tokens: 2,
@@ -15819,6 +15887,450 @@ mod tree_tests {
                 );
             }
         }
+    }
+
+    fn queue_fixture_image() -> crate::ImageContent {
+        crate::ImageContent {
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+            mime_type: "image/png".into(),
+        }
+    }
+
+    #[derive(Default)]
+    struct SettleQueueGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        seen: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Extension for SettleQueueGate {
+        fn id(&self) -> &str {
+            "settle-queue-gate"
+        }
+
+        fn handles_agent_before_settle(&self) -> bool {
+            true
+        }
+
+        async fn agent_before_settle(
+            &self,
+            _: &crate::AgentBeforeSettle,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::BoundaryDecision> {
+            if !self.seen.swap(true, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(crate::BoundaryDecision::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_before_settle_delivers_followup_only_with_budget_for_a_continuation() {
+        for (model_requests, output_tokens_per_run) in [(1, 6), (3, 2), (3, 6)] {
+            let gate = Arc::new(SettleQueueGate::default());
+            let mut registry = Registry::default();
+            registry.register(gate.clone()).unwrap();
+            let model = LateCommandModel::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    model_requests,
+                    output_tokens_per_run,
+                    ..Limits::default()
+                },
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            session
+                .set_queue_mode(InputKind::FollowUp, crate::QueueMode::OneAtATime)
+                .unwrap();
+            let run_id = Uuid::new_v4();
+            let cancel = CancellationToken::new();
+            let (sender, mut inputs) = mpsc::channel(2);
+            let message = QueuedMessage {
+                input: crate::QueuedInput {
+                    id: Uuid::new_v4(),
+                    kind: InputKind::FollowUp,
+                    content: "image follow-up during settlement".into(),
+                },
+                images: vec![queue_fixture_image()],
+            };
+            let later = QueuedMessage::from(crate::QueuedInput {
+                id: Uuid::new_v4(),
+                kind: InputKind::FollowUp,
+                content: "text follow-up during settlement".into(),
+            });
+            let mut observer = |_: Notification<'_>| {};
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        run_id,
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        gate.entered.notified().await;
+                        let mut acknowledgements = Vec::new();
+                        for input in [&message, &later] {
+                            let (reply, acknowledged) = oneshot::channel();
+                            sender
+                                .send(AgentInput::Enqueue {
+                                    message: input.clone(),
+                                    reply,
+                                })
+                                .await
+                                .unwrap();
+                            acknowledgements.push(acknowledged);
+                        }
+                        // The owner drains these submissions after the hook returns.
+                        gate.release.notify_one();
+                        for acknowledged in acknowledgements {
+                            acknowledged.await.unwrap().unwrap();
+                        }
+                    }
+                )
+            })
+            .await
+            .unwrap();
+
+            if model_requests == 1 || output_tokens_per_run == 2 {
+                assert!(matches!(result, Err(Error::Budget)));
+                let mut reopened = Session::from_records(session.records().to_vec()).unwrap();
+                // A resume with the original run ID must still account for the first request.
+                let resumed = agent
+                    .run_correlated(
+                        &mut reopened,
+                        run_id,
+                        None,
+                        &mut inputs,
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .await;
+                assert!(matches!(resumed, Err(Error::Budget)));
+                assert_eq!(model.requests.lock().unwrap().len(), 1);
+                assert_eq!(
+                    reopened.clear_queued_inputs().unwrap(),
+                    [message.clone(), later.clone()]
+                );
+                assert!(!reopened.records().iter().any(|record| matches!(
+                    record.event,
+                    Event::User { input_id: Some(id), .. }
+                        | Event::UserWithImages { input_id: Some(id), .. }
+                        if id == message.input.id || id == later.input.id
+                )));
+                continue;
+            }
+
+            assert_eq!(result.unwrap(), "answer");
+            assert!(session.queued_inputs().is_empty());
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].messages.contains(&Message::UserWithImages {
+                content: message.input.content,
+                images: message.images,
+            }));
+            let later = Message::User {
+                content: later.input.content,
+            };
+            assert!(!requests[1].messages.contains(&later));
+            assert!(requests[2].messages.contains(&later));
+            assert!(session.records().iter().all(|record| {
+                !matches!(record.event, Event::ModelRequested { .. })
+                    || record.run_id == Some(run_id)
+            }));
+        }
+    }
+
+    struct RpcSteeringCommand(crate::ImageContent);
+
+    #[async_trait::async_trait]
+    impl crate::Extension for RpcSteeringCommand {
+        fn id(&self) -> &str {
+            "rpc-steering-command"
+        }
+
+        fn command_names(&self) -> Vec<&str> {
+            vec!["steer-twice"]
+        }
+
+        fn command_accepts_active_input(&self, name: &str) -> bool {
+            name == "steer-twice"
+        }
+
+        fn command_effects(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+            let image = &self.0;
+            let actions = [
+                crate::ContextContent::Blocks(vec![
+                    crate::ContentBlock::Text {
+                        text: "image steering".into(),
+                        text_signature: None,
+                    },
+                    crate::ContentBlock::Image {
+                        data: image.data.clone(),
+                        mime_type: image.mime_type.clone(),
+                    },
+                ]),
+                crate::ContextContent::Text("text steering".into()),
+            ]
+            .into_iter()
+            .map(|content| crate::ExtensionCommandAction::SendUserMessage {
+                message: crate::ExtensionUserMessage {
+                    content,
+                    deliver_as: Some(crate::UserMessageDelivery::Steer),
+                },
+            })
+            .collect();
+            Ok(crate::ExtensionCommandEffects {
+                state: None,
+                actions,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_extension_steering_uses_one_batch_per_turn_with_or_without_tools() {
+        for (with_tool, model_requests, output_tokens_per_run) in
+            [(false, 3, 6), (true, 3, 6), (true, 1, 6), (true, 3, 2)]
+        {
+            let image = queue_fixture_image();
+            let mut registry = Registry::default();
+            registry
+                .register(Arc::new(RpcSteeringCommand(image.clone())))
+                .unwrap();
+            if with_tool {
+                registry.register(Arc::new(ArgumentHook("first"))).unwrap();
+            }
+            let model = LateCommandModel {
+                hold_first_response: true,
+                first_tool: with_tool.then(|| crate::ToolCall {
+                    id: "fixture-call".into(),
+                    name: "fixture".into(),
+                    arguments: r#"{"path":"original"}"#.into(),
+                }),
+                ..Default::default()
+            };
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    model_requests,
+                    output_tokens_per_run,
+                    ..Limits::default()
+                },
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            session
+                .set_queue_mode(InputKind::Steer, crate::QueueMode::OneAtATime)
+                .unwrap();
+            let run_id = Uuid::new_v4();
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let (sender, mut inputs) = mpsc::channel(2);
+            let mut observer = |_: Notification<'_>| {};
+            let (result, messages) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        run_id,
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        model.first_response_started.notified().await;
+                        let (command, args) =
+                            registry.resolve_extension_command("/steer-twice").unwrap();
+                        let admission = scope.admit(run_id).unwrap();
+                        let messages: Vec<_> = registry
+                            .dispatch_active_input_command(
+                                &command,
+                                args,
+                                &ExtensionStates::new(),
+                                true,
+                                Some(admission.cancellation()),
+                            )
+                            .unwrap()
+                            .unwrap()
+                            .into_iter()
+                            .map(|event| QueuedMessage {
+                                input: crate::QueuedInput {
+                                    id: Uuid::new_v4(),
+                                    kind: event.streaming_behavior.unwrap(),
+                                    content: event.text,
+                                },
+                                images: event.images,
+                            })
+                            .collect();
+                        admission
+                            .try_enqueue_user_inputs(&sender, messages.clone())
+                            .unwrap()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        model.release_first_response.notify_one();
+                        messages
+                    }
+                )
+            })
+            .await
+            .unwrap();
+
+            let requests = model.requests.lock().unwrap();
+            if model_requests == 1 || output_tokens_per_run == 2 {
+                assert!(matches!(result, Err(Error::Budget)));
+                assert_eq!(requests.len(), 1);
+                assert_eq!(session.queued_inputs(), messages);
+                assert!(session.operations().iter().any(|(_, state)| {
+                    matches!(state, OperationState::Finished(Outcome::Succeeded(_)))
+                }));
+                continue;
+            }
+
+            assert_eq!(result.unwrap(), "answer");
+            assert_eq!(requests.len(), 3);
+            assert!(session.queued_inputs().is_empty());
+            let first = Message::UserWithImages {
+                content: "image steering".into(),
+                images: vec![image],
+            };
+            let second = Message::User {
+                content: "text steering".into(),
+            };
+            let delivered = requests
+                .iter()
+                .map(|request| {
+                    request
+                        .messages
+                        .iter()
+                        .filter(|m| **m == first || **m == second)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(delivered, [vec![], vec![&first], vec![&first, &second]]);
+            if with_tool {
+                let messages = &requests[1].messages;
+                let tool = messages
+                    .iter()
+                    .position(|m| matches!(m, Message::Tool { .. }));
+                let steering = messages.iter().position(|m| m == &first);
+                assert!(tool.unwrap() < steering.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_queued_resume_uses_the_batch_already_in_the_journal() {
+        let model = LateCommandModel::default();
+        let registry = Registry::default();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .set_queue_mode(InputKind::Steer, crate::QueueMode::OneAtATime)
+            .unwrap();
+        let first = QueuedMessage {
+            input: crate::QueuedInput {
+                id: Uuid::new_v4(),
+                kind: InputKind::Steer,
+                content: "queued image".into(),
+            },
+            images: vec![queue_fixture_image()],
+        };
+        let second = QueuedMessage::from(crate::QueuedInput {
+            id: Uuid::new_v4(),
+            kind: InputKind::Steer,
+            content: "queued text".into(),
+        });
+        for message in [&first, &second] {
+            queue_message(&mut session, message.clone(), &mut |_| {}).unwrap();
+        }
+        let cancel = CancellationToken::new();
+
+        for limits in [
+            Limits {
+                model_requests: 0,
+                ..Limits::default()
+            },
+            Limits {
+                output_tokens_per_run: 0,
+                ..Limits::default()
+            },
+            Limits {
+                output_tokens_per_request: 0,
+                ..Limits::default()
+            },
+        ] {
+            let limited = Agent { limits, ..agent };
+            assert!(matches!(
+                limited.apply_queued_inputs(&mut session, &mut |_| {}),
+                Err(Error::Budget)
+            ));
+            assert!(matches!(
+                limited
+                    .apply_queued_inputs_with_lifecycle(&mut session, &cancel, &mut |_| {})
+                    .await,
+                Err(Error::Budget)
+            ));
+            assert_eq!(session.queued_inputs(), [first.clone(), second.clone()]);
+        }
+
+        assert!(
+            agent
+                .apply_queued_inputs_with_lifecycle(&mut session, &cancel, &mut |_| {})
+                .await
+                .unwrap()
+        );
+        let mut session = Session::from_records(session.records().to_vec()).unwrap();
+        assert_eq!(session.queued_inputs(), [second.clone()]);
+        let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+        assert_eq!(
+            agent
+                .run_correlated(
+                    &mut session,
+                    Uuid::new_v4(),
+                    None,
+                    &mut inputs,
+                    &cancel,
+                    &mut |_| {}
+                )
+                .await
+                .unwrap(),
+            "answer"
+        );
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = Message::UserWithImages {
+            content: first.input.content,
+            images: first.images,
+        };
+        let second = Message::User {
+            content: second.input.content,
+        };
+        assert!(requests[0].messages.contains(&first));
+        assert!(!requests[0].messages.contains(&second));
+        assert!(requests[1].messages.contains(&second));
+        assert!(session.queued_inputs().is_empty());
     }
 
     #[tokio::test]

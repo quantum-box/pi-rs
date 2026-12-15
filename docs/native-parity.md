@@ -910,7 +910,9 @@ remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
 An image prompt acknowledged as started remains in the conversation if
-extension migration fails, including when cancellation arrives during migration.
+extension migration fails. If abort or shutdown arrives during extension
+migration after RPC acknowledges a prompt as started, the conversation retains
+one copy of the prompt with any message lifecycle edits applied.
 
 When resuming queued text and image prompts together, RPC emits each
 message's start and end in queue order after `agent_start`, with one

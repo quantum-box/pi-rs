@@ -4028,6 +4028,14 @@ fn abort_during_migration_retains_an_accepted_image_prompt() {
 
 #[cfg(unix)]
 #[test]
+fn interruption_during_migration_retains_an_accepted_text_prompt() {
+    for hook in ["migrate", "migrate_error", "migrate_shutdown"] {
+        shutdown_during_run_hook(hook, false);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_image_continuation_cannot_bypass_failed_migration() {
     shutdown_during_run_hook("migrate_error_continue", true);
 }
@@ -4042,6 +4050,8 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let migrating = hook.starts_with("migrate");
+    let retained_text = migrating && !with_image;
+    let edited_text = "redacted text prompt";
     let admitted_start = with_image && hook.starts_with("agent_start");
     std::fs::write(root.join("gate"), hook).unwrap();
     std::fs::write(
@@ -4102,6 +4112,9 @@ elif request["type"] == "message_lifecycle":
             wait_for_release("prompt")
         else:
             result = dict(event["message"], content="redacted image prompt")
+    elif event["type"] == "message_end" and event["message"]["role"] == "user" and gate.startswith("migrate"):
+        assert (root / "release").exists()
+        result = dict(event["message"], content="redacted text prompt")
 print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
     )
@@ -4216,6 +4229,70 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         assert!(root.join("migration-retried").exists());
         rpc.send(json!({"type":"shutdown","id":"shutdown"}));
         assert_eq!(rpc.response("shutdown")["success"], true);
+    } else if retained_text {
+        let interruption = if hook == "migrate_shutdown" {
+            // Shutdown cancels the run while an accepted thinking change is
+            // waiting for the journal owner to apply it.
+            rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+            "shutdown"
+        } else {
+            "abort"
+        };
+        rpc.send(json!({"type":interruption,"id":interruption}));
+        // This reply comes from the control reader after cancellation.
+        rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+        loop {
+            let event = rpc.next();
+            assert_ne!(event["type"], "agent_settled", "{event}");
+            if event["type"] == "response" {
+                assert_eq!(event["id"], "barrier", "{event}");
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        std::fs::write(root.join("release"), "").unwrap();
+
+        let content = json!([{"type":"text","text":edited_text}]);
+        let mut order = Vec::new();
+        loop {
+            let event = rpc.next();
+            let stage = match event["type"].as_str() {
+                Some("request") => panic!("model called after interrupted migration: {event}"),
+                Some(kind @ ("message_start" | "message_end")) => {
+                    assert_eq!(event["message"]["role"], "user", "{event}");
+                    assert_eq!(event["message"]["content"], content, "{event}");
+                    kind
+                }
+                Some("agent_end") => {
+                    let messages = event["messages"].as_array().unwrap();
+                    assert_eq!(messages.len(), 1, "{event}");
+                    assert_eq!(messages[0]["content"], content, "{event}");
+                    "agent_end"
+                }
+                Some("agent_settled") => {
+                    assert_eq!(event["aborted"], hook != "migrate_error", "{event}");
+                    "agent_settled"
+                }
+                Some("response") if event["id"] == interruption => {
+                    if interruption == "abort" {
+                        assert_abort_response(&event, json!("abort"));
+                    } else {
+                        assert_eq!(event["success"], true, "{event}");
+                    }
+                    break;
+                }
+                _ => continue,
+            };
+            order.push(stage.to_owned());
+        }
+        assert_eq!(
+            order,
+            ["message_start", "message_end", "agent_end", "agent_settled"]
+        );
+        if interruption == "abort" {
+            rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+            assert_eq!(rpc.response("shutdown")["success"], true);
+        }
     } else if migrating {
         // Migration occupies the worker runtime. Send cancellation directly
         // and use the control reader as a barrier before releasing the hook.
@@ -4304,6 +4381,19 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         );
     });
     let mut resumed = Rpc::start_inner(root, false, &args);
+    if retained_text {
+        resumed.send(json!({"type":"get_messages","id":"history"}));
+        let history = resumed.response("history");
+        assert_eq!(history["success"], true, "{history}");
+        let messages = history["data"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{history}");
+        assert_eq!(messages[0]["role"], "user", "{history}");
+        assert_eq!(
+            messages[0]["content"],
+            json!([{"type":"text","text":edited_text}]),
+            "{history}"
+        );
+    }
     resumed.send(json!({"type":"prompt","id":"next","message":"next prompt"}));
     let started = resumed.response("next");
     assert_eq!(started["data"]["disposition"], "started", "{started}");
@@ -4311,7 +4401,12 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     let messages = request["messages"].to_string();
     assert!(messages.contains("next prompt"), "{request}");
     assert!(!messages.contains("gated prompt"), "{request}");
-    let retained_image = migrating || admitted_start;
+    assert_eq!(
+        messages.matches(edited_text).count(),
+        usize::from(retained_text),
+        "{request}"
+    );
+    let retained_image = (migrating && with_image) || admitted_start;
     assert_eq!(
         messages.matches("redacted image prompt").count(),
         usize::from(retained_image),
