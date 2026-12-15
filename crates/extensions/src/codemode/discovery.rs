@@ -2056,22 +2056,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loose_flat_alias_rejects_a_published_tool_from_another_owner() {
+    async fn loose_aliases_at_each_scope_reject_a_published_tool_from_another_owner() {
         let host = Late::with_ready_tool(&["Docs"], Some(("mcp__docs__lookup", "mcp__docs")));
         let reject_aliases = r#"
-            for (const alias of ["McpDocsLookup", "McpDocs__Lookup"]) {
+            for (const [target, alias] of [
+                [tools, "McpDocsLookup"],
+                [tools, "McpDocs__Lookup"],
+                [mcp, "DocsLookup"],
+            ]) {
                 let error;
-                try { await tools[alias](); } catch (caught) { error = caught; }
+                try { target[alias]; } catch (caught) { error = caught; }
                 if (!(error instanceof TypeError) || !error.message.includes("Ambiguous tool")) {
-                    throw Error("accepted an ambiguous flat alias " + alias);
+                    throw Error("accepted an ambiguous alias " + alias);
                 }
             }
         "#;
         host.run(
             &[
                 r#"
+                const mcp = tools.mcp;
                 if (ALL_TOOLS.some(tool => tool.name === "mcp__Docs__lookup") ||
-                    await tools.McpDocsLookup() !== "static") {
+                    await tools.McpDocsLookup() !== "static" ||
+                    await mcp.DocsLookup() !== "static") {
                     throw Error("missing the only visible alias before publication");
                 }
                 if (!(await api("mcp__Docs")).includes("tools.mcp__Docs__lookup(")) {
@@ -2088,6 +2094,7 @@ mod tests {
         host.run(
             &[
                 r#"
+                const mcp = tools.mcp;
                 for (const name of ["mcp__docs__lookup", "mcp__Docs__lookup"]) {
                     if (!ALL_TOOLS.some(tool => tool.name === name)) throw Error("missing " + name);
                 }
@@ -2095,6 +2102,7 @@ mod tests {
                 reject_aliases,
                 r#"
                 if (await tools.mcp__docs__lookup() !== "static" ||
+                    await mcp.docs__Lookup() !== "static" ||
                     await tools.MCP.docs.Lookup() !== "static" ||
                     await tools.mcp__Docs__lookup({path: "flat"}) !== "arrived" ||
                     await tools.MCP.Docs.Lookup({path: "dotted"}) !== "arrived") {

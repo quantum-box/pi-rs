@@ -236,17 +236,21 @@
                         return routedTool(prefix + key, selectedOwner, false);
                     }
                 }
-                if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length === 1 &&
-                    (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
-                    const name = matches[0].name;
-                    // Published names use separate routes and are absent from the startup alias candidates.
-                    if (prefix === "" && [...publishedOwners.keys()].some(published =>
-                        published !== aliases.get(name) && comparable(published) === wanted)) {
+                if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length) {
+                    // Include published names, even when the namespace was cached
+                    // before discovery. Compare within the resolved namespace.
+                    if (prefix !== undefined && [...publishedOwners].some(([published, owner]) =>
+                        published.startsWith(prefix) && (selectedOwner === undefined || owner === selectedOwner) &&
+                        comparable(published.slice(prefix.length)) === wanted &&
+                        matches.some(({ name }) => published !== (aliases.get(prefix + name) ?? prefix + name)))) {
                         throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                     }
-                    checkMemberPath(prefix, name, label + "." + key);
-                    // Loose aliases do not inherit a ready tool's flat pending route.
-                    return prefix === "" ? tools[name] : object[name];
+                    const { name } = matches[0];
+                    if (matches.length === 1 && (prefix === undefined || aliases.get(prefix + name) !== null)) {
+                        checkMemberPath(prefix, name, label + "." + key);
+                        // Loose aliases do not inherit a ready tool's flat pending route.
+                        return prefix === "" ? tools[name] : object[name];
+                    }
                 }
                 if (prefix !== undefined && key.includes("___")) {
                     throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
