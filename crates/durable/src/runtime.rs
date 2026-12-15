@@ -6614,6 +6614,51 @@ impl Harness {
         result
     }
 
+    fn compaction_hook_input(
+        &self,
+        state: &Conversation,
+        preparation: &crate::compact::Preparation,
+        reason: crate::extension::CompactionReason,
+        selected: &crate::extension::Resolved,
+    ) -> Result<crate::extension::CompactionInput, Error> {
+        let mut input = preparation.hook_input(reason);
+        let Some(cursor) = state.transcript.clone().filter(|_| selected.has_hooks()) else {
+            return Ok(input);
+        };
+        let occurrences = self.resolved_occurrences(state.id, cursor)?;
+        let target = occurrences
+            .get(preparation.summarized_range())
+            .ok_or(crate::transcript::Error::Corrupt)?;
+        if target
+            .iter()
+            .map(|(message, _)| message)
+            .ne(&input.messages)
+        {
+            return Err(crate::transcript::Error::Corrupt.into());
+        }
+
+        // Forks clear local submissions, so read each occurrence's original observation.
+        let mut by_commit = HashMap::<_, HashMap<_, _>>::new();
+        for (index, (message, history)) in target.iter().enumerate() {
+            if let (Message::User { .. }, Some(history)) = (message, history) {
+                by_commit
+                    .entry((history.origin, history.commit))
+                    .or_default()
+                    .insert(history.id, index);
+            }
+        }
+        for ((origin, commit), positions) in by_commit {
+            for entry in self.session_messages_in_observation(origin, commit)? {
+                if let (Some(&index), Some(metadata)) =
+                    (positions.get(&entry.history.id), entry.input_entry)
+                {
+                    input.input_entries.insert(index, metadata);
+                }
+            }
+        }
+        Ok(input)
+    }
+
     pub(crate) async fn run_independent_before_compact(
         &self,
         operation: Uuid,
@@ -6654,7 +6699,12 @@ impl Harness {
             snapshot: &checkpoint.snapshot,
             memo: &memo,
         };
-        let input = preparation.hook_input(crate::extension::CompactionReason::Manual);
+        let input = self.compaction_hook_input(
+            &state,
+            preparation,
+            crate::extension::CompactionReason::Manual,
+            &selected,
+        )?;
         let gate = self.owner.conversation_controls().get(conversation).gate;
         let (decision, reports) = fenced_poll(
             selected.before_compact(&input, &context),
@@ -13261,6 +13311,19 @@ impl Harness {
         source: Uuid,
         record: &crate::observer::Record,
     ) -> Result<Vec<SessionMessageBatch>, Error> {
+        let summary: Option<SessionBranchSummary> = serde_json::from_value(
+            record
+                .value
+                .get("session_branch_summary")
+                .cloned()
+                .unwrap_or_default(),
+        )?;
+        // Observer streams also contain host records without a transcript cursor.
+        let Some(mut position): Option<crate::transcript::Cursor> =
+            serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?
+        else {
+            return Ok(Vec::new());
+        };
         let observation = record.cursor.0;
         let mut input_entries = HashMap::new();
         let mut input_entry_ids = HashSet::new();
@@ -13292,18 +13355,6 @@ impl Harness {
                 }
             }
         }
-        let summary: Option<SessionBranchSummary> = serde_json::from_value(
-            record
-                .value
-                .get("session_branch_summary")
-                .cloned()
-                .unwrap_or_default(),
-        )?;
-        let Some(mut position): Option<crate::transcript::Cursor> =
-            serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?
-        else {
-            return Ok(Vec::new());
-        };
         let store = self.owner.store();
         let transcript = crate::transcript::Transcript::new(store, source);
         let mut batches = Vec::new();
@@ -24284,7 +24335,7 @@ impl Harness {
                         snapshot: &snapshot,
                         memo: &memo,
                     };
-                    let input = preparation.hook_input(reason);
+                    let input = self.compaction_hook_input(&c, &preparation, reason, &selected)?;
                     let (decision, reports) = fenced_poll(
                         selected.before_compact(&input, &context),
                         self.execution_gate.as_ref(),
@@ -40861,6 +40912,116 @@ mod scheduler_tests {
             );
         }
     }
+    #[tokio::test]
+    async fn before_compact_receives_input_entries_from_the_selected_fork_prefix() {
+        use crate::extension::BeforeCompact;
+        use crate::input_entry::InputEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = Arc::new(AutoBlockModel {
+            window: None,
+            summaries: std::sync::Mutex::new(vec![]),
+        });
+        let adapter = Arc::new(AutoBlockAdapter {
+            calls: AtomicUsize::new(0),
+            overflow: false,
+            requests: std::sync::Mutex::new(vec![]),
+        });
+        let first = InputEntry {
+            kind: "app.first".into(),
+            data: Some(serde_json::json!({"private": "hook-only data"})),
+        };
+        let explicit_null = InputEntry {
+            kind: "app.null".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        let retained = InputEntry {
+            kind: "app.retained".into(),
+            data: None,
+        };
+        let cancel = CancellationToken::new();
+        let fork = {
+            let mut h = Harness::open_paused(&path, auto_options(model.clone())).unwrap();
+            h.install_provider_adapter(adapter.clone()).unwrap();
+            let parent = h.create_conversation(config()).unwrap();
+            h.select_provider_adapter(parent, true).unwrap();
+            for (text, metadata) in [
+                ("same body", Some(first.clone())),
+                ("same body", None),
+                ("same body", Some(explicit_null.clone())),
+                ("retained body", Some(retained)),
+            ] {
+                if let Some(entry) = metadata {
+                    h.submit_with_entry(
+                        parent,
+                        None,
+                        text.into(),
+                        AdmissionOptions::default(),
+                        entry,
+                    )
+                    .unwrap();
+                } else {
+                    h.submit(parent, None, text.into()).unwrap();
+                }
+                h.resume_conversation(parent, &cancel).await.unwrap();
+            }
+            let fork = h.fork(parent).unwrap();
+            h.install_extension(block_compact_extension(Arc::new(LegacyCompactHook)))
+                .unwrap();
+            h.select_extensions(fork, vec!["block-hook".into()])
+                .unwrap();
+            h.request_manual_compaction(fork, 0, None).unwrap().unwrap();
+            fork
+        };
+
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let mut h = Harness::open_paused(&path, auto_options(model.clone())).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        h.install_extension(block_compact_extension(block_hook(
+            BeforeCompact::Pass,
+            seen.clone(),
+            Arc::new(Semaphore::new(0)),
+            false,
+            "first",
+        )))
+        .unwrap();
+        h.resume_conversation(fork, &cancel).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        let [input] = seen.as_slice() else {
+            panic!("expected exactly one compaction hook");
+        };
+        assert_eq!(input.first_kept, 6);
+        assert_eq!(
+            input.input_entries,
+            [(0, first), (4, explicit_null)].into_iter().collect()
+        );
+        for index in [0, 2, 4] {
+            assert!(
+                matches!(&input.messages[index], Message::User { content } if content == "same body")
+            );
+        }
+        let summaries = model.summaries.lock().unwrap();
+        let [request] = summaries.as_slice() else {
+            panic!("expected exactly one model summary request");
+        };
+        let [Message::System { .. }, Message::User { content }] = request.messages.as_slice()
+        else {
+            panic!("expected a system prompt and a transcript");
+        };
+        assert_eq!(content.matches("[User]: same body").count(), 3);
+        for excluded in [
+            "app.first",
+            "app.null",
+            "app.retained",
+            "hook-only data",
+            "retained body",
+        ] {
+            assert!(!content.contains(excluded));
+        }
+    }
+
     #[tokio::test]
     async fn block_before_compact_runs_for_threshold_and_overflow() {
         use crate::extension::{BeforeCompact, CompactionReason};
