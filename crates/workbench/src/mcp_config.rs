@@ -645,18 +645,20 @@ impl BackgroundDiscovery {
         let task = tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
-                _ = cancelled.cancelled() => {
-                    // The connect future has been dropped. If HTTP initialization
-                    // finished, keep the session alive until its close completes.
-                    if let Ok(connection) = connection.try_recv() {
-                        connection.close().await;
-                    }
-                    return;
-                }
-                result = connect => result,
+                _ = cancelled.cancelled() => None,
+                result = connect => Some(result),
             };
+            // Keep the initialized HTTP session until close completes on failure
+            // or cancellation. A replacement can join this task during cleanup.
+            if !matches!(&result, Some(Ok(_)))
+                && let Ok(connection) = connection.try_recv()
+            {
+                connection.close().await;
+            }
             drop(connection);
-            sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
+            if let Some(result) = result {
+                sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
+            }
         });
         Self {
             config,

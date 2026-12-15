@@ -1889,7 +1889,8 @@ The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
 Enable and Reconnect start connections in the background. A replacement
-connection waits for cleanup of the same server's previous session. Users
+connection waits for cleanup of the same server's previous session. The manager
+shows a background HTTP tool discovery failure after session cleanup. Users
 can inspect or manage other servers during the wait and connection. The
 manager shows the connection progress and the latest failure. Exposure
 changes saved in the manager apply to the pending connection. The catalog checks the current
