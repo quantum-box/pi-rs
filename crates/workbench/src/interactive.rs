@@ -1787,7 +1787,7 @@ struct View {
     resources: super::resources::Resources,
     model_list: Option<ModelDiscovery>,
     openrouter_refresh: Option<OpenRouterRefresh>,
-    openrouter_preview: Option<openrouter_catalog::Update>,
+    idle_model_picker: Option<ModelListIntent>,
     llama: llama::Manager,
     remote_task: Option<RemoteTask>,
     pending_share: Option<PendingShare>,
@@ -1917,7 +1917,7 @@ impl View {
 
     fn cancel_model_discovery(&mut self) {
         self.model_list = None;
-        self.openrouter_preview = None;
+        self.idle_model_picker = None;
         if self
             .openrouter_refresh
             .as_ref()
@@ -1931,16 +1931,7 @@ impl View {
         if !self.async_transitions || !openrouter_catalog::eligible(args) {
             return false;
         }
-        if source != OpenRouterRefreshSource::Picker {
-            self.openrouter_preview = None;
-        }
-        if let Some(refresh) = &mut self.openrouter_refresh {
-            if refresh.source == OpenRouterRefreshSource::Picker
-                || source == OpenRouterRefreshSource::Credentials
-            {
-                refresh.source = source;
-            }
-        } else {
+        if self.openrouter_refresh.is_none() || source == OpenRouterRefreshSource::Credentials {
             self.openrouter_refresh = Some(OpenRouterRefresh::start(args, source));
         }
         true
@@ -1957,30 +1948,28 @@ impl View {
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
         };
         self.openrouter_refresh = None;
-        let picker_waiting = self
-            .model_list
-            .as_ref()
-            .is_some_and(|discovery| discovery.intent.refreshes_openrouter());
+        let picker_active = self.picker.as_ref().is_some_and(is_catalog_picker)
+            || self
+                .model_list
+                .as_ref()
+                .is_some_and(|discovery| discovery.intent.refreshes_openrouter());
+        if source == OpenRouterRefreshSource::Picker && !picker_active {
+            return false;
+        }
         match result {
-            OpenRouterRefreshResult::Ready(update) => {
-                let refreshed = match update {
-                    Some(update) if source == OpenRouterRefreshSource::Picker && picker_waiting => {
-                        self.openrouter_preview = Some(update);
-                        true
+            OpenRouterRefreshResult::Ready(Some(update)) => {
+                if self.publish_openrouter(args, update) {
+                    self.refresh_idle_model_picker(args);
+                    if picker_active {
+                        self.show_status(args.tui_mode, "Model catalogs refreshed.".into());
                     }
-                    Some(update) if source != OpenRouterRefreshSource::Picker => {
-                        self.publish_openrouter(args, update)
-                    }
-                    _ => false,
-                };
-                if refreshed && picker_waiting {
-                    self.show_status(args.tui_mode, "Model catalogs refreshed.".into());
                 }
             }
+            OpenRouterRefreshResult::Ready(None) => return false,
             failure => {
                 let timed_out = matches!(failure, OpenRouterRefreshResult::TimedOut);
                 let message = match (source, timed_out) {
-                    (OpenRouterRefreshSource::Background, _) if !picker_waiting => return false,
+                    (OpenRouterRefreshSource::Background, _) if !picker_active => return false,
                     (
                         OpenRouterRefreshSource::Background | OpenRouterRefreshSource::Picker,
                         true,
@@ -2025,15 +2014,39 @@ impl View {
         }
     }
 
-    fn publish_openrouter_preview(&mut self, args: &mut Cli) -> Result<()> {
-        if let Some(update) = self.openrouter_preview.take()
-            && !self.publish_openrouter(args, update)
-        {
-            return Err(Error::Config(
-                "OpenRouter catalog changed; reopen the model picker.".into(),
-            ));
+    fn cached_model_picker_rows(&self, args: &Cli) -> Vec<String> {
+        if self.available_models.is_empty() {
+            super::model_selection::configured_model_references(args)
+        } else {
+            self.available_models.clone()
         }
-        Ok(())
+    }
+
+    fn open_cached_model_picker(&mut self, args: &Cli, intent: &ModelListIntent) {
+        if matches!(intent, ModelListIntent::Scope)
+            || matches!(intent, ModelListIntent::Select { query } if query.is_empty())
+        {
+            self.open_catalog_picker(args, intent, self.cached_model_picker_rows(args));
+        }
+    }
+
+    fn open_catalog_picker(&mut self, args: &Cli, intent: &ModelListIntent, models: Vec<String>) {
+        self.picker = Some(match intent {
+            ModelListIntent::Select { query } => model_selector_picker(args, self, models, query).0,
+            ModelListIntent::Scope => model_scope_picker(args, models),
+            _ => return,
+        });
+        self.idle_model_picker = Some(intent.clone());
+    }
+
+    fn refresh_idle_model_picker(&mut self, args: &Cli) {
+        // Replacing a Picker resets its search editor and navigation state.
+        // Once input starts, keep its rows stable until the picker closes.
+        if let Some(intent) = self.idle_model_picker.clone()
+            && self.picker.as_ref().is_some_and(is_catalog_picker)
+        {
+            self.open_catalog_picker(args, &intent, self.cached_model_picker_rows(args));
+        }
     }
 
     fn invalidate_model_catalog(&mut self) {
@@ -2043,13 +2056,11 @@ impl View {
         self.openrouter_refresh = None;
         if self.thinking_settings.take().is_some()
             || self.picker.as_ref().is_some_and(|picker| {
-                matches!(
-                    picker.title.as_str(),
-                    "Select model"
-                        | "Model Configuration"
-                        | "Loading thinking models"
-                        | "Thinking: select model"
-                )
+                is_catalog_picker(picker)
+                    || matches!(
+                        picker.title.as_str(),
+                        "Loading thinking models" | "Thinking: select model"
+                    )
             })
         {
             self.picker = None;
@@ -8161,14 +8172,15 @@ pub(super) async fn run(
         {
             dirty |= view.poll_openrouter_refresh(&mut args);
         }
+        let catalog_picker_open = view.picker.as_ref().is_some_and(is_catalog_picker);
         if (view.picker.is_none()
+            || catalog_picker_open
             || view
                 .picker
                 .as_ref()
                 .is_some_and(|picker| picker.title == "Loading thinking models"))
             && view.dialog().is_none()
             && let Some(discovery) = &view.model_list
-            && !(view.openrouter_refresh.is_some() && discovery.intent.refreshes_openrouter())
         {
             let intent = discovery.intent.clone();
             let rebase_openrouter = discovery.rebase_openrouter;
@@ -8179,28 +8191,25 @@ pub(super) async fn run(
                     llama_chat,
                 })) => {
                     view.model_list = None;
-                    let preview = preview_openrouter(&args, view.openrouter_preview.as_ref());
-                    if preview.is_none() {
-                        view.openrouter_preview = None;
-                    }
-                    if let Some(preview) = &preview {
-                        replace_openrouter_models(&mut models, &openrouter_model_ids(preview));
-                    } else if rebase_openrouter {
+                    if rebase_openrouter {
                         replace_openrouter_models(&mut models, &openrouter_model_ids(&args));
                         provider_count = Some(model_provider_count(&models));
                     }
                     if let Some(catalog) = llama_chat {
                         args.llama_chat_catalog = Some(catalog);
                     }
-                    if preview.is_none() && provider_count.is_some() {
+                    if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
-                    if models.is_empty()
+                    if catalog_picker_open {
+                        view.available_models = models;
+                        view.refresh_idle_model_picker(&args);
+                    } else if models.is_empty()
                         && !matches!(&intent, ModelListIntent::Select { query }
                             if !args.model_scope.is_empty()
                                 || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
                     {
-                        view.openrouter_preview = None;
+                        view.cancel_model_discovery();
                         if let Some(mut state) = view.thinking_settings.take() {
                             state
                                 .parent
@@ -8227,24 +8236,8 @@ pub(super) async fn run(
                                 view.picker = Some(picker);
                             }
                             ModelListIntent::Scope => {
-                                let enabled = if args.model_scope.is_empty() {
-                                    models.clone()
-                                } else {
-                                    args.model_scope
-                                        .iter()
-                                        .map(super::model_selection::ScopedChoice::qualified)
-                                        .collect()
-                                };
-                                let presentation = model_picker_presentation(
-                                    preview.as_ref().unwrap_or(&args),
-                                    &models,
-                                );
-                                view.picker = Some(Picker::scoped_models(
-                                    args.provider.id(),
-                                    models,
-                                    enabled,
-                                    presentation,
-                                ));
+                                view.available_models.clone_from(&models);
+                                view.open_catalog_picker(&args, &intent, models);
                             }
                             ModelListIntent::Cycle { reverse } => {
                                 view.available_models = models;
@@ -8262,7 +8255,7 @@ pub(super) async fn run(
                                     models,
                                     query,
                                 ) {
-                                    view.openrouter_preview = None;
+                                    view.cancel_model_discovery();
                                     view.append(&error.to_string());
                                 }
                             }
@@ -8271,29 +8264,40 @@ pub(super) async fn run(
                     dirty = true;
                 }
                 Ok(Err(error)) => {
-                    view.cancel_model_discovery();
-                    model_discovery_failed(
-                        &mut args,
-                        &mut view,
-                        worker.as_mut(),
-                        &intent,
-                        &error.to_string(),
-                    );
-                    dirty = true;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    view.cancel_model_discovery();
-                    if view.thinking_settings.is_some()
-                        || matches!(&intent, ModelListIntent::Select { .. } if !args.model_scope.is_empty())
-                    {
+                    if catalog_picker_open {
+                        view.model_list = None;
+                        if let Some(picker) = &mut view.picker {
+                            picker.show_feedback(Err(error.to_string()));
+                        }
+                    } else {
+                        view.cancel_model_discovery();
                         model_discovery_failed(
                             &mut args,
                             &mut view,
                             worker.as_mut(),
                             &intent,
-                            "Model discovery stopped",
+                            &error.to_string(),
                         );
-                        dirty = true;
+                    }
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if catalog_picker_open {
+                        view.model_list = None;
+                    } else {
+                        view.cancel_model_discovery();
+                        if view.thinking_settings.is_some()
+                            || matches!(&intent, ModelListIntent::Select { .. } if !args.model_scope.is_empty())
+                        {
+                            model_discovery_failed(
+                                &mut args,
+                                &mut view,
+                                worker.as_mut(),
+                                &intent,
+                                "Model discovery stopped",
+                            );
+                            dirty = true;
+                        }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -9182,6 +9186,7 @@ pub(super) async fn run(
                         Event::Key(KeyEvent::new(KeyCode::F(255), KeyModifiers::NONE))
                     }
                     MouseInput::Changed => {
+                        view.idle_model_picker = None;
                         last_idle_interrupt = None;
                         dirty = true;
                         continue;
@@ -9240,6 +9245,7 @@ pub(super) async fn run(
                 } else if let Some(picker) = &mut view.picker
                     && !picker.is_completion()
                 {
+                    view.idle_model_picker = None;
                     picker.paste(&text);
                 } else {
                     view.paste_editor_text(&text);
@@ -9489,6 +9495,7 @@ pub(super) async fn run(
                 }
                 let mut completion_submit_action = None;
                 if let Some(mut picker) = view.picker.take() {
+                    view.idle_model_picker = None;
                     let input = if mouse_activate {
                         picker.activate_mouse_selection(&keys)
                     } else {
@@ -9505,11 +9512,8 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Cancel => {
-                            if matches!(
-                                picker.title.as_str(),
-                                "Select model" | "Model Configuration"
-                            ) {
-                                view.openrouter_preview = None;
+                            if is_catalog_picker(&picker) {
+                                view.cancel_model_discovery();
                             }
                             if llama::cancel(&mut view, &picker) {
                                 continue;
@@ -9620,36 +9624,10 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::UpdateModelScope { save } => {
-                            if let Some((catalog, enabled)) = picker.model_scope() {
-                                // Rows from an unpublished refresh become live only when saved.
-                                if !save && view.openrouter_preview.is_some() {
-                                    view.picker = Some(picker);
-                                    continue;
-                                }
-                                if let Err(error) = view.publish_openrouter_preview(&mut args) {
-                                    view.append_entry(Entry::Warning(error.to_string()));
-                                    continue;
-                                }
-                                let result = update_model_scope(
-                                    &mut args, &mut view, catalog, enabled, save,
-                                );
-                                if save {
-                                    picker.show_feedback(
-                                        result
-                                            .map(|()| "Model selection saved to settings".into())
-                                            .map_err(|error| error.to_string()),
-                                    );
-                                }
-                            }
+                            update_model_scope(&mut args, &mut picker, save);
                             view.picker = Some(picker);
                         }
                         Input::Save(selection) => {
-                            if matches!(&selection, Selection::Model(_))
-                                && let Err(error) = view.publish_openrouter_preview(&mut args)
-                            {
-                                view.append_entry(Entry::Warning(error.to_string()));
-                                continue;
-                            }
                             let result = save_picker_selection(
                                 selection,
                                 &mut args,
@@ -9659,14 +9637,13 @@ pub(super) async fn run(
                             if let Err(error) = result {
                                 picker.show_feedback(Err(error.to_string()));
                                 view.picker = Some(picker);
+                            } else if is_catalog_picker(&picker) {
+                                view.cancel_model_discovery();
                             }
                         }
                         Input::Select(selection) => {
-                            if matches!(&selection, Selection::Model(_))
-                                && let Err(error) = view.publish_openrouter_preview(&mut args)
-                            {
-                                view.append_entry(Entry::Warning(error.to_string()));
-                                continue;
+                            if is_catalog_picker(&picker) {
+                                view.cancel_model_discovery();
                             }
                             view.tree_confirmation = None;
                             match selection {
@@ -10876,10 +10853,21 @@ fn model_provider_count(models: &[String]) -> usize {
         .len()
 }
 
-fn preview_openrouter(args: &Cli, update: Option<&openrouter_catalog::Update>) -> Option<Cli> {
-    let update = update?;
-    let mut args = args.clone();
-    update.preview(&mut args).then_some(args)
+fn is_catalog_picker(picker: &Picker) -> bool {
+    matches!(picker.title.as_str(), "Select model" | "Model Configuration")
+}
+
+fn model_scope_picker(args: &Cli, models: Vec<String>) -> Picker {
+    let enabled = if args.model_scope.is_empty() {
+        models.clone()
+    } else {
+        args.model_scope
+            .iter()
+            .map(super::model_selection::ScopedChoice::qualified)
+            .collect()
+    };
+    let presentation = model_picker_presentation(args, &models);
+    Picker::scoped_models(args.provider.id(), models, enabled, presentation)
 }
 
 fn model_picker_presentation(
@@ -11002,15 +10990,8 @@ fn finish_model_selector(
     models: Vec<String>,
     query: String,
 ) -> Result<()> {
-    let preview = preview_openrouter(args, view.openrouter_preview.as_ref());
-    if preview.is_none() {
-        view.openrouter_preview = None;
-        view.available_models.clone_from(&models);
-    }
-    let display = preview.as_ref().unwrap_or(args);
-    if let Some((provider, model)) = exact_model_query(display, &query, &models)? {
-        view.publish_openrouter_preview(args)?;
-        view.available_models = models;
+    view.available_models.clone_from(&models);
+    if let Some((provider, model)) = exact_model_query(args, &query, &models)? {
         return select_model(
             args,
             view,
@@ -11024,32 +11005,41 @@ fn finish_model_selector(
         );
     }
 
-    let provider = super::model_selection::qualified_model(&query, &display.model_profiles)
-        .map(|(provider, _)| provider);
-    let scoped_models: Vec<_> = display
+    let (picker, has_match) = model_selector_picker(args, view, models, &query);
+    if !has_match {
+        // A qualified ID outside the catalog can still target a native custom route.
+        return select_model_input(args, view, worker, &query, false);
+    }
+    view.picker = Some(picker);
+    view.idle_model_picker = Some(ModelListIntent::Select { query });
+    Ok(())
+}
+
+fn model_selector_picker(
+    args: &Cli,
+    view: &View,
+    models: Vec<String>,
+    query: &str,
+) -> (Picker, bool) {
+    let scoped_models: Vec<_> = args
         .model_scope
         .iter()
         .map(super::model_selection::ScopedChoice::qualified)
         .collect();
-    let mut presentation = model_picker_presentation(display, &models);
-    presentation.extend(model_picker_presentation(display, &scoped_models));
+    let mut presentation = model_picker_presentation(args, &models);
+    presentation.extend(model_picker_presentation(args, &scoped_models));
     let current = view.model_choice(args);
     let current = format!("{}/{}", current.provider.id(), current.model);
-    let mut picker = Picker::select_models(models, presentation, query.clone())
+    let mut picker = Picker::select_models(models, presentation, query.into())
         .with_model_picker_scope(scoped_models, current);
-    if let Some(provider) = provider {
-        let provider = provider.id();
-        // Keep qualified queries working across providers when the active scope has no match.
-        let has_match = picker.focus_model_provider(provider)
-            || (picker.toggle_model_picker_scope() && picker.focus_model_provider(provider));
-        if !has_match {
-            // A qualified ID outside the catalog can still target a native custom route.
-            view.publish_openrouter_preview(args)?;
-            return select_model_input(args, view, worker, &query, false);
-        }
-    }
-    view.picker = Some(picker);
-    Ok(())
+    let has_match = super::model_selection::qualified_model(query, &args.model_profiles)
+        .is_none_or(|(provider, _)| {
+            // Keep qualified queries working across providers when the active scope has no match.
+            let provider = provider.id();
+            picker.focus_model_provider(provider)
+                || (picker.toggle_model_picker_scope() && picker.focus_model_provider(provider))
+        });
+    (picker, has_match)
 }
 
 fn save_picker_selection(
@@ -11852,10 +11842,13 @@ fn start_radius_logout(view: &mut View, settings: &crate::config::Settings) -> R
 
 fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
     let picker = intent.refreshes_openrouter();
+    if let Some(discovery) = &view.model_list
+        && (!picker || matches!(discovery.intent, ModelListIntent::ThinkingSettings))
+    {
+        return;
+    }
+    view.open_cached_model_picker(args, &intent);
     if let Some(discovery) = &mut view.model_list {
-        if !picker || matches!(discovery.intent, ModelListIntent::ThinkingSettings) {
-            return;
-        }
         let was_picker = discovery.intent.refreshes_openrouter();
         discovery.intent = intent;
         if !was_picker && view.start_openrouter_refresh(args, OpenRouterRefreshSource::Picker) {
@@ -11922,14 +11915,11 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
     });
 }
 
-fn update_model_scope(
-    args: &mut Cli,
-    view: &mut View,
-    catalog: &[String],
-    enabled: &[String],
-    save: bool,
-) -> Result<()> {
+fn update_model_scope(args: &mut Cli, picker: &mut Picker, save: bool) {
     use super::model_selection::{ScopedChoice, qualified_model};
+    let Some((catalog, enabled)) = picker.model_scope() else {
+        return;
+    };
     let unrestricted = enabled.is_empty()
         || (enabled == catalog
             && args
@@ -11961,11 +11951,15 @@ fn update_model_scope(
     };
     if save {
         let patterns: Vec<_> = scope.iter().map(ScopedChoice::pattern).collect();
-        args.settings.set_user("enabledModels", json!(patterns))?;
+        match args.settings.set_user("enabledModels", json!(patterns)) {
+            Ok(()) => picker.show_feedback(Ok("Model selection saved to settings".into())),
+            Err(error) => {
+                picker.show_feedback(Err(error.to_string()));
+                return;
+            }
+        }
     }
     args.model_scope = scope;
-    view.available_models = catalog.to_vec();
-    Ok(())
 }
 
 fn reopen_tree(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
@@ -19375,6 +19369,104 @@ exit {exit}
     }
 
     #[test]
+    fn model_pickers_show_cached_rows_while_refresh_is_pending() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "openrouter",
+            "--api-key",
+            "fixture",
+            "--model",
+            "openai/gpt-6.2-sol",
+        ]);
+        args.model_profiles = super::super::model_profiles::Profiles::default()
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        let expected = "openrouter/openai/gpt-6.2-sol";
+
+        for intent in [
+            ModelListIntent::Select {
+                query: String::new(),
+            },
+            ModelListIntent::Scope,
+        ] {
+            let (_discovery, discovery_receiver) = std::sync::mpsc::channel();
+            let (_refresh, refresh_receiver) = std::sync::mpsc::channel();
+            let (cancel, _cancelled) = tokio::sync::oneshot::channel();
+            let mut view = View {
+                model_list: Some(ModelDiscovery {
+                    receiver: discovery_receiver,
+                    intent: ModelListIntent::Cycle { reverse: false },
+                    rebase_openrouter: false,
+                }),
+                openrouter_refresh: Some(OpenRouterRefresh {
+                    source: OpenRouterRefreshSource::Picker,
+                    receiver: refresh_receiver,
+                    _cancel: cancel,
+                }),
+                ..Default::default()
+            };
+
+            start_model_picker(&args, &mut view, intent);
+            let picker = view.picker.as_ref().expect("cached picker");
+            if let Some((catalog, enabled)) = picker.model_scope() {
+                assert!(catalog.iter().any(|model| model == expected));
+                assert_eq!(enabled, catalog);
+            } else {
+                assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == expected));
+            }
+            assert!(view.model_list.is_some());
+            assert!(view.openrouter_refresh.is_some());
+        }
+    }
+
+    #[test]
+    fn scoped_model_toggle_remains_live_after_refresh_and_escape() {
+        use super::*;
+        use clap::Parser;
+
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join("settings.json");
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.settings =
+            crate::config::Settings::load_from_paths(home.path(), false, &settings).unwrap();
+        let mut view = View {
+            available_models: vec!["openrouter/fixture/old".into()],
+            ..Default::default()
+        };
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+
+        replace_openrouter_models(
+            &mut view.available_models,
+            &["fixture/new-a".into(), "fixture/new-b".into()],
+        );
+        view.refresh_idle_model_picker(&args);
+
+        let keys = Keys::default();
+        let mut picker = view.picker.take().unwrap();
+        let confirm = keys.first_binding("tui.select.confirm").unwrap();
+        let Input::UpdateModelScope { save } = picker.input(confirm, &keys) else {
+            panic!("expected the scope picker to toggle a refreshed row");
+        };
+        assert!(!save);
+        update_model_scope(&mut args, &mut picker, save);
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].qualified(), "openrouter/fixture/new-b");
+
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(picker.input(escape, &keys), Input::Cancel));
+        view.cancel_model_discovery();
+        assert_eq!(args.model_scope[0].qualified(), "openrouter/fixture/new-b");
+        assert!(!settings.exists());
+    }
+
+    #[test]
     fn cancelling_model_discovery_only_stops_picker_owned_openrouter_refresh() {
         use super::*;
 
@@ -19382,7 +19474,7 @@ exit {exit}
             OpenRouterRefreshSource::Picker,
             OpenRouterRefreshSource::Background,
         ] {
-            let (_, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver) = std::sync::mpsc::channel();
             let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
             let mut view = View {
                 openrouter_refresh: Some(OpenRouterRefresh {
@@ -19396,6 +19488,7 @@ exit {exit}
             view.cancel_model_discovery();
             if source == OpenRouterRefreshSource::Picker {
                 assert!(view.openrouter_refresh.is_none());
+                assert!(sender.send(OpenRouterRefreshResult::Ready(None)).is_err());
                 assert!(matches!(
                     cancelled.try_recv(),
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed)

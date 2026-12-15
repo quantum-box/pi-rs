@@ -1104,7 +1104,11 @@ impl Cli {
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
-        let profiles = openrouter_catalog::cached(profiles);
+        let profiles = if openrouter_catalog::overridden(self, &profiles) {
+            profiles
+        } else {
+            openrouter_catalog::cached(profiles)
+        };
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
                 "model provider {} is no longer configured",
@@ -2432,13 +2436,15 @@ async fn run_cli(
         let decision = args.project_trust()?;
         args.trusted = decision.unwrap_or(false);
         args.trust_pending = decision.is_none();
+        let mut worker_catalog = None;
         args.settings = if matches!(args.command, Some(Command::Serve))
             && args.stdin_control
             && args.worker_settings_stdin
         {
-            let mut settings = process::read_settings_bootstrap()?;
-            settings.validate_worker_snapshot(&args.workspace, args.trusted)?;
-            settings
+            let mut frame = process::read_settings_bootstrap()?;
+            frame.settings.validate_worker_snapshot(&args.workspace, args.trusted)?;
+            worker_catalog = frame.openrouter_catalog;
+            frame.settings
         } else {
             config::Settings::load(&args.workspace, args.trusted)?
         };
@@ -2491,7 +2497,11 @@ async fn run_cli(
         } else {
             model_profiles::Profiles::load_for_cli(&args.model_keys)?
         };
-        args.model_profiles = openrouter_catalog::cached(args.model_profiles);
+        args.model_profiles = if args.worker_settings_stdin {
+            args.model_profiles.with_openrouter_catalog(worker_catalog.as_ref())?
+        } else {
+            openrouter_catalog::cached(args.model_profiles)
+        };
         if args.worker_settings_stdin
             && std::env::var_os(process::MODEL_PROFILE_REVISION_ENV)
                 .is_some_and(|expected| expected != std::ffi::OsStr::new(args.model_profiles.revision()))
@@ -2608,6 +2618,9 @@ async fn run_cli(
             args.endpoint = args.model_profiles.endpoint(&args.provider).into();
         }
         args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        if !args.worker_settings_stdin && openrouter_catalog::overridden(&args, &args.model_profiles) {
+            args.model_profiles = args.model_profiles.with_openrouter_catalog(None)?;
+        }
         let require_builtin =
             catalog_fallback && args.model_explicit && !explicit_endpoint && !managed_worker;
         let explicit_custom_endpoint = explicit_endpoint

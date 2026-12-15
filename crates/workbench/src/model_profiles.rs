@@ -894,6 +894,7 @@ pub(super) fn cloudflare_workers_chat_account(endpoint: &str) -> Option<&str> {
 }
 
 struct OpenRouterCatalog {
+    snapshot: Value,
     models: Vec<ConfiguredModel>,
     revision: String,
 }
@@ -1066,6 +1067,7 @@ impl Profiles {
         revision.update(b":openrouter:");
         revision.update(serde_json::to_vec(&updates)?);
         profiles.openrouter_catalog = Some(Arc::new(OpenRouterCatalog {
+            snapshot: serde_json::to_value(updates)?,
             models,
             revision: format!("{:x}", revision.finalize()),
         }));
@@ -2476,6 +2478,10 @@ impl Profiles {
             .get(provider.id())
             .into_iter()
             .flat_map(|profile| profile.models.iter().map(|model| model.id.as_str()))
+    }
+
+    pub(super) fn openrouter_snapshot(&self) -> Option<&Value> {
+        self.openrouter_catalog.as_ref().map(|catalog| &catalog.snapshot)
     }
 
     pub(super) fn has_openrouter_catalog(&self) -> bool {

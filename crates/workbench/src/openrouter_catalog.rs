@@ -81,8 +81,18 @@ pub(super) fn cached(profiles: Profiles) -> Profiles {
     profiles
 }
 
+pub(super) fn overridden(args: &Cli, profiles: &Profiles) -> bool {
+    profiles.provider("openrouter").is_some_and(|provider| {
+        args.explicit_endpoint_for(&provider)
+            .is_some_and(|endpoint| endpoint != profiles.endpoint(&provider))
+    })
+}
+
 pub(super) fn eligible(args: &Cli) -> bool {
-    if args.offline || args.model_profiles.warning().is_some() {
+    if args.offline
+        || args.model_profiles.warning().is_some()
+        || overridden(args, &args.model_profiles)
+    {
         return false;
     }
     let Some(provider) = args.model_profiles.provider("openrouter") else {
@@ -169,6 +179,7 @@ fn fingerprint(bytes: Option<&[u8]>) -> Option<[u8; 32]> {
 impl Update {
     fn profiles(&self, args: &Cli) -> Result<Option<Profiles>> {
         if args.offline
+            || overridden(args, &args.model_profiles)
             || args.model_profiles.revision() != self.profile_revision
             || args.model_keys.revision() != self.key_revision
         {
@@ -178,15 +189,6 @@ impl Update {
         args.model_profiles
             .with_openrouter_catalog((!models.is_null()).then_some(models))
             .map(Some)
-    }
-
-    pub(super) fn preview(&self, args: &mut Cli) -> bool {
-        if let Ok(Some(profiles)) = self.profiles(args) {
-            args.model_profiles = profiles;
-            args.thinking_profile = None;
-            return true;
-        }
-        false
     }
 
     fn save(&self, path: &Path) -> Result<bool> {
@@ -203,6 +205,12 @@ impl Update {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        // The caller's in-memory revision alone does not notice a successful
+        // login in another process while the HTTP request was in flight.
+        let auth = path.with_file_name("auth.json");
+        if model_auth::Keys::load_path(&auth)?.revision() != self.key_revision {
+            return Ok(false);
         }
         let current = read_cache(path)?;
         if current
@@ -316,6 +324,29 @@ mod tests {
     }
 
     #[test]
+    fn a_late_response_from_an_older_login_cannot_win_the_cache_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let auth = dir.path().join("auth.json");
+        let login = |key: &str| {
+            let data = json!({"openrouter":{"type":"api_key","key":key}});
+            config::write_json(&auth, &data).unwrap();
+            Update {
+                profile_revision: String::new(),
+                key_revision: model_auth::Keys::parse(&data).revision().to_owned(),
+                previous: None,
+                document: json!({"version":1,"route":"local","models":{}}),
+            }
+        };
+        let stale = login("fixture-previous");
+        let current = login("fixture-current");
+        assert!(!stale.save(&path).unwrap());
+        assert!(!path.exists());
+        assert!(current.save(&path).unwrap());
+        assert!(!stale.save(&path).unwrap());
+    }
+
+    #[test]
     fn cache_distinguishes_empty_access_from_fallback_and_rejects_stale_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models.json");
@@ -323,7 +354,7 @@ mod tests {
         let b = models_url("https://example.org/b/chat/completions").unwrap();
         let mut update = Update {
             profile_revision: String::new(),
-            key_revision: String::new(),
+            key_revision: model_auth::Keys::parse(&json!({})).revision().to_owned(),
             previous: None,
             document: json!({"version":1, "route":route(&a), "models":{}}),
         };

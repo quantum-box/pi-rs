@@ -2545,7 +2545,7 @@ mod openrouter_catalog_update {
             assert!(!discovered, "update used the ordinary /models endpoint");
         }
 
-        async fn list(&self, offline: bool) -> BTreeMap<String, Value> {
+        async fn list(&self, offline: bool, personalized: bool) -> BTreeMap<String, Value> {
             let mut args = vec![
                 "--provider",
                 "openrouter",
@@ -2558,7 +2558,12 @@ mod openrouter_catalog_update {
             }
             let (output, discovered) = self.run(&args, None).await;
             assert!(output.status.success(), "{output:?}");
-            if !offline {
+            if personalized {
+                assert!(
+                    !discovered,
+                    "a generic catalog must not widen the account list"
+                );
+            } else if !offline {
                 assert!(discovered, "missing ordinary /models discovery");
             }
             String::from_utf8(output.stdout)
@@ -2583,7 +2588,7 @@ mod openrouter_catalog_update {
         fixture.update(true, None, true).await;
         assert!(!snapshot.exists());
 
-        let bundled = fixture.list(false).await;
+        let bundled = fixture.list(false, false).await;
         assert!(bundled.contains_key(ALLOWED) && bundled.contains_key(BLOCKED));
 
         fixture
@@ -2620,13 +2625,9 @@ mod openrouter_catalog_update {
         filetime::set_file_mtime(&snapshot, old_time).unwrap();
         fixture.update(true, None, true).await;
         for offline in [false, true] {
-            let models = fixture.list(offline).await;
+            let models = fixture.list(offline, true).await;
             let row = &models[ALLOWED];
-            let catalog_ids: Vec<_> = models
-                .keys()
-                .map(String::as_str)
-                .filter(|id| *id != DISCOVERED)
-                .collect();
+            let catalog_ids: Vec<_> = models.keys().map(String::as_str).collect();
             assert_eq!(catalog_ids, [ALLOWED]);
             assert_eq!(row["name"], bundled[ALLOWED]["name"]);
             assert_eq!(row["contextWindow"], 262_144);
@@ -2635,9 +2636,7 @@ mod openrouter_catalog_update {
             assert_eq!(row["cost"]["output"].as_f64(), Some(15.0));
             assert_eq!(row["cost"]["cacheRead"].as_f64(), Some(1.0));
             assert_eq!(row["cost"]["cacheWrite"].as_f64(), Some(2.0));
-            if !offline {
-                assert!(models.contains_key(DISCOVERED));
-            }
+            assert!(!models.contains_key(DISCOVERED));
         }
         assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), saved);
         assert_eq!(
@@ -2645,27 +2644,51 @@ mod openrouter_catalog_update {
             old_time
         );
 
+        // A one-off CLI endpoint must not inherit the configured account's
+        // list or disable ordinary discovery on another relay.
+        let endpoint = format!("{}/alternate/v1/chat/completions", fixture.url);
+        let (output, discovered) = fixture
+            .run(
+                &[
+                    "--provider",
+                    "openrouter",
+                    "--endpoint",
+                    &endpoint,
+                    "--api-key",
+                    KEY,
+                    "--mode",
+                    "json",
+                    "--list-models",
+                ],
+                None,
+            )
+            .await;
+        assert!(output.status.success(), "{output:?}");
+        assert!(discovered);
+        let alternate = String::from_utf8(output.stdout).unwrap();
+        assert!(alternate.contains(BLOCKED) && alternate.contains(DISCOVERED));
+
         fixture.configure("alternate", true);
-        assert_eq!(fixture.list(false).await, bundled);
+        assert_eq!(fixture.list(false, false).await, bundled);
         assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), saved);
     }
 
     #[tokio::test]
     async fn keeps_the_last_catalog_on_errors_and_restores_the_bundle_on_fallback() {
         let fixture = Fixture::new().await;
-        let bundled = fixture.list(false).await;
+        let bundled = fixture.list(false, false).await;
         fixture
             .update(false, Some((200, account_models())), true)
             .await;
         let snapshot = fixture.snapshot();
         let saved = std::fs::read(&snapshot).unwrap();
-        let filtered = fixture.list(false).await;
+        let filtered = fixture.list(false, true).await;
         assert!(!filtered.contains_key(BLOCKED));
 
         for (status, body) in [(500, json!({})), (200, json!({"data": {}}))] {
             fixture.update(false, Some((status, body)), false).await;
             assert_eq!(std::fs::read(&snapshot).unwrap(), saved);
-            assert_eq!(fixture.list(false).await, filtered);
+            assert_eq!(fixture.list(false, true).await, filtered);
         }
 
         for status in [Some(401), Some(403), Some(404), None] {
@@ -2675,7 +2698,11 @@ mod openrouter_catalog_update {
             fixture
                 .update(false, status.map(|code| (code, json!({}))), true)
                 .await;
-            assert_eq!(fixture.list(false).await, bundled, "status {status:?}");
+            assert_eq!(
+                fixture.list(false, false).await,
+                bundled,
+                "status {status:?}"
+            );
             if status.is_some() {
                 fixture
                     .update(false, Some((200, account_models())), true)
