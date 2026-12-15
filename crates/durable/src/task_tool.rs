@@ -26,6 +26,8 @@ pub struct TaskTool {
 pub struct NestedTaskCall {
     parent: uuid::Uuid,
     task_id: uuid::Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_key: Option<String>,
 }
 
 /// The durable terminal state of a task-backed nested tool.
@@ -41,7 +43,20 @@ impl NestedTaskCall {
         self.parent == parent
     }
     pub(crate) fn new(parent: uuid::Uuid, task_id: uuid::Uuid) -> Self {
-        Self { parent, task_id }
+        Self {
+            parent,
+            task_id,
+            admission_key: None,
+        }
+    }
+
+    pub(crate) fn with_admission_key(mut self, key: String) -> Self {
+        self.admission_key = Some(key);
+        self
+    }
+
+    pub(crate) fn admission_key(&self) -> Option<&str> {
+        self.admission_key.as_deref()
     }
     pub fn task_id(&self) -> uuid::Uuid {
         self.task_id
@@ -70,6 +85,10 @@ impl NestedTaskCall {
 }
 
 impl TaskTool {
+    pub(crate) fn spec_ref(&self) -> &ToolSpec {
+        &self.spec
+    }
+
     /// `definition_version` must be nonzero and must change whenever the
     /// handler's behavior or interpretation of its checkpoint changes. Register
     /// the same kind, version, policy and handler with the task driver.
@@ -157,10 +176,10 @@ impl TaskTool {
         key: &str,
         input: Value,
     ) -> Result<NestedTaskCall, String> {
-        Ok(NestedTaskCall {
-            parent: parent.id(),
-            task_id: self.stage_child(parent, documents, key, input)?,
-        })
+        Ok(NestedTaskCall::new(
+            parent.id(),
+            self.stage_child(parent, documents, key, input)?,
+        ))
     }
 
     /// Stage this adapter as a keyed direct child of the running task. The

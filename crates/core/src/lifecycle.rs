@@ -404,7 +404,7 @@ pub async fn notify_with_outcome(
         event,
         states,
         timeout,
-        (observer, &mut |_| true, None, None),
+        (observer, &mut |_| true, None, None, None),
         None,
         None,
     )
@@ -425,7 +425,7 @@ pub async fn notify_filtered(
         event,
         states,
         timeout,
-        (observer, &mut include, None, None),
+        (observer, &mut include, None, None, None),
         None,
         None,
     )
@@ -447,11 +447,63 @@ pub async fn notify_filtered_with_ui(
         event,
         states,
         timeout,
-        (observer, &mut include, registry.ui.as_ref(), None),
+        (observer, &mut include, registry.ui.as_ref(), None, None),
         None,
         None,
     )
     .await;
+}
+
+type UsageRequest = (
+    crate::UsageRecord,
+    crate::CancellationToken,
+    tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
+);
+
+/// Deliver a lifecycle event while its caller commits usage through the session owner.
+#[doc(hidden)]
+pub async fn notify_with_usage<Fut>(
+    registry: &Registry,
+    event: LifecycleEvent,
+    states: &ExtensionStates,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    with_ui: bool,
+    mut append: impl FnMut(crate::UsageRecord, crate::CancellationToken) -> Fut + Send,
+) -> LifecycleNotificationOutcome
+where
+    Fut: std::future::Future<Output = crate::ExtensionResult<()>> + Send,
+{
+    let (sender, mut requests) = tokio::sync::mpsc::channel::<UsageRequest>(32);
+    let mut include = |_: &str| true;
+    let ui = if with_ui { registry.ui.as_ref() } else { None };
+    let future = notify_inner(
+        registry,
+        event,
+        states,
+        timeout,
+        (observer, &mut include, ui, None, Some(&sender)),
+        None,
+        None,
+    );
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut future => return outcome,
+            Some((record, scope, reply)) = requests.recv() => {
+                if reply.is_closed() || scope.is_cancelled() {
+                    continue;
+                }
+                let result = tokio::select! {
+                    biased;
+                    outcome = &mut future => return outcome,
+                    result = append(record, scope) => result,
+                };
+                let _ = reply.send(result);
+            }
+        }
+    }
 }
 
 struct LifecycleUiHost {
@@ -459,6 +511,7 @@ struct LifecycleUiHost {
     ui: Option<std::sync::Arc<dyn crate::ExtensionUi>>,
     classifier: Option<std::sync::Arc<dyn crate::Classifier>>,
     cancellation: crate::CancellationToken,
+    usage: Option<tokio::sync::mpsc::Sender<UsageRequest>>,
 }
 
 #[async_trait::async_trait]
@@ -483,6 +536,30 @@ impl ToolHost for LifecycleUiHost {
 
     async fn call(&self, _: &str, _: serde_json::Value) -> crate::Outcome {
         crate::Outcome::Skipped("nested tools are unavailable in this lifecycle callback".into())
+    }
+
+    fn supports_usage_records(&self) -> bool {
+        self.usage.as_ref().is_some_and(|usage| !usage.is_closed())
+            && !self.cancellation.is_cancelled()
+    }
+
+    async fn append_usage(&self, record: crate::UsageRecord) -> crate::ExtensionResult<()> {
+        let sender = self
+            .usage
+            .as_ref()
+            .ok_or("session usage recording is unavailable")?;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err("extension callback has ended".into()),
+            sent = sender.send((record, self.cancellation.clone(), reply)) =>
+                sent.map_err(|_| "session usage recording is unavailable".to_owned())?,
+        }
+        tokio::select! {
+            biased;
+            result = response => result.map_err(|_| "usage recording response lost".to_owned())?,
+            _ = self.cancellation.cancelled() => Err("extension callback has ended".into()),
+        }
     }
 
     fn has_ui(&self) -> bool {
@@ -630,7 +707,7 @@ pub(crate) async fn notify_with_active_host(
         event,
         states,
         timeout,
-        (observer, &mut |_| true, None, progress),
+        (observer, &mut |_| true, None, progress, None),
         Some(host),
         None,
     )
@@ -752,6 +829,7 @@ async fn notify_session_callback(
     let states = session.extension_states();
     let (sender, mut incoming) = tokio::sync::mpsc::channel(32);
     let host = std::sync::Arc::new(crate::agent::LifecycleMessageHost {
+        usage_scope: None,
         sender,
         idle,
         classifier: registry.classifier.clone(),
@@ -778,7 +856,7 @@ async fn notify_session_callback(
                         event,
                         &states,
                         timeout,
-                        (&mut collect, &mut include_all, None, None),
+                        (&mut collect, &mut include_all, None, None, None),
                         Some(ActiveHost::Shared(host)),
                         compaction,
                     )
@@ -795,17 +873,8 @@ async fn notify_session_callback(
             tokio::select! {
                 biased;
                 Some((input, reply)) = incoming.recv() => {
-                    let result = if !idle || matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                        crate::agent::queue_custom_message(session, input, observer)
-                    } else {
-                        session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                    };
-                    match result {
-                        Ok(()) => { let _ = reply.send(Ok(())); }
-                        Err(error) => {
-                            let _ = reply.send(Err(error.to_string()));
-                            if host_error.is_none() { host_error = Some(error); }
-                        }
+                    if let Err(error) = input.acknowledge(session, observer, idle, reply) {
+                        host_error.get_or_insert(error);
                     }
                 }
                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
@@ -837,7 +906,93 @@ pub(crate) async fn notify_idle_session_entries(
     timeout: Duration,
     observer: &mut Observer<'_>,
     limit: Option<usize>,
-    mut on_entry: Option<&mut CommittedEntryObserver<'_>>,
+    on_entry: Option<&mut CommittedEntryObserver<'_>>,
+) -> crate::Result<()> {
+    notify_entry_hooks(
+        registry,
+        session,
+        event,
+        timeout,
+        observer,
+        limit,
+        EntryScope::Owned(on_entry),
+    )
+    .await
+}
+
+// A persistent frontend can still be accepting UI actions during startup.
+// Only acquire the journal for an individual request, never across a hook.
+enum EntryScope<'a, 'b> {
+    Owned(Option<&'a mut CommittedEntryObserver<'b>>),
+    Worker {
+        interactive: bool,
+        open: &'a mut (dyn FnMut(bool) -> crate::Result<Session> + Send),
+    },
+}
+
+impl EntryScope<'_, '_> {
+    fn access<'s>(
+        &mut self,
+        session: &'s mut Session,
+        lease: &'s mut Option<Session>,
+        write: bool,
+    ) -> crate::Result<&'s mut Session> {
+        match self {
+            Self::Owned(_) => Ok(session),
+            Self::Worker { open, .. } => {
+                let current = open(write)?;
+                if current.session_id() != session.session_id() || current.host_binding().is_some()
+                {
+                    return Err(crate::Error::Session(
+                        "worker session changed during startup".into(),
+                    ));
+                }
+                Ok(lease.insert(current))
+            }
+        }
+    }
+}
+
+/// Deliver a persistent frontend's startup hook. The opener returns a fresh
+/// snapshot for reads and an existing, exclusively held journal for writes.
+#[doc(hidden)]
+pub async fn notify_worker_session_start(
+    registry: &Registry,
+    snapshot: &mut Session,
+    event: LifecycleEvent,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    interactive: bool,
+    mut open: impl FnMut(bool) -> crate::Result<Session> + Send,
+) -> crate::Result<()> {
+    if !matches!(event, LifecycleEvent::SessionStart { .. }) || snapshot.host_binding().is_some() {
+        return Err(crate::Error::Session(
+            "expected an unmanaged worker session start".into(),
+        ));
+    }
+    notify_entry_hooks(
+        registry,
+        snapshot,
+        event,
+        timeout,
+        observer,
+        None,
+        EntryScope::Worker {
+            interactive,
+            open: &mut open,
+        },
+    )
+    .await
+}
+
+async fn notify_entry_hooks(
+    registry: &Registry,
+    session: &mut Session,
+    event: LifecycleEvent,
+    timeout: Duration,
+    observer: &mut Observer<'_>,
+    limit: Option<usize>,
+    mut access: EntryScope<'_, '_>,
 ) -> crate::Result<()> {
     use crate::extension::{SessionEntryHost, SessionEntryRequest, branch_custom_entries};
     let states = session.extension_states();
@@ -852,26 +1007,47 @@ pub(crate) async fn notify_idle_session_entries(
     {
         let (sender, mut messages) = tokio::sync::mpsc::channel(32);
         let (entry_sender, mut entries) = tokio::sync::mpsc::channel(32);
+        let cancellation = crate::CancellationToken::new();
+        let _lifetime = cancellation.clone().drop_guard();
         let host = std::sync::Arc::new(SessionEntryHost {
-            messages: std::sync::Arc::new(crate::agent::LifecycleMessageHost {
-                classifier: registry.classifier.clone(),
-                sender,
-                idle: true,
-            }),
+            usage_scope: Some(cancellation.clone()),
+            messages: match &access {
+                EntryScope::Owned(_) => std::sync::Arc::new(crate::agent::LifecycleMessageHost {
+                    usage_scope: None,
+                    classifier: registry.classifier.clone(),
+                    sender,
+                    idle: true,
+                }),
+                EntryScope::Worker { interactive, .. } => std::sync::Arc::new(LifecycleUiHost {
+                    extension: std::sync::Arc::downgrade(extension),
+                    ui: registry.ui.clone().filter(|_| *interactive),
+                    classifier: registry.classifier.clone(),
+                    cancellation,
+                    usage: None,
+                }),
+            },
             entries: entry_sender,
         });
         enum Request {
             Entry(SessionEntryRequest),
             Message(
-                crate::QueuedCustomMessage,
+                crate::agent::CallbackWrite,
                 tokio::sync::oneshot::Sender<crate::ExtensionResult<()>>,
             ),
         }
         let result = {
+            let registration = (matches!(event, LifecycleEvent::SessionStart { .. })
+                && extension.supports_tool_registration_on_start())
+            .then(|| crate::extension::RegistrationScope::new(registry, extension.id()))
+            .flatten();
             let future = platform_time::timeout_at(
                 deadline,
                 crate::sdk::scope_extension_callback(host.callback_scope_owner(), async {
                     let host = crate::sdk::scope_callback_host(host);
+                    let host = registration.as_ref().map_or_else(
+                        || host.clone(),
+                        |registration| registration.host(Some(host.clone())),
+                    );
                     if let Some(scope) = registry.mcp_callback_scope(extension.as_ref()) {
                         extension
                             .lifecycle_with_mcp_registry(
@@ -902,21 +1078,27 @@ pub(crate) async fn notify_idle_session_entries(
                     } => match request {
                         Request::Entry(SessionEntryRequest::Append(entry, reply)) => {
                             if reply.is_closed() { continue; }
-                            if let Err(error) = session.ensure_settled() { let _ = reply.send(Err(error.to_string())); continue; }
-                            let result = session.append_custom_entry(entry).map(|()| {
-                                let record = session.records().last().expect("appended custom entry");
-                                if let Some(on_entry) = &mut on_entry {
+                            let mut lease = None;
+                            let session = match access.access(session, &mut lease, true) {
+                                Ok(session) => session,
+                                Err(error) => { let _ = reply.send(Err(error.to_string())); continue; }
+                            };
+                            if let Err(error) = entry.acknowledge(session, reply, |session, record| {
+                                if let EntryScope::Owned(Some(on_entry)) = &mut access {
                                     on_entry(session, record);
                                 }
                                 observer(Notification::Committed(record));
-                            });
-                            match result {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); if host_error.is_none() { host_error = Some(error); } }
+                            }) {
+                                host_error.get_or_insert(error);
                             }
                         }
                         Request::Entry(SessionEntryRequest::List(custom_type, mut reply)) => {
                             if reply.is_closed() { continue; }
+                            let mut lease = None;
+                            let session = match access.access(session, &mut lease, false) {
+                                Ok(session) => session,
+                                Err(error) => { let _ = reply.send(Err(error.to_string())); continue; }
+                            };
                             tokio::select! {
                                 biased;
                                 result = &mut future => break 'callback result,
@@ -925,14 +1107,8 @@ pub(crate) async fn notify_idle_session_entries(
                             }
                         }
                         Request::Message(input, reply) => {
-                            let result = if matches!(input.delivery, crate::CustomMessageDelivery::NextTurn | crate::CustomMessageDelivery::TriggerTurn) {
-                                crate::agent::queue_custom_message(session, input, observer)
-                            } else {
-                                session.append_custom_message(input.message).map(|()| observer(Notification::Committed(session.records().last().expect("appended custom message"))))
-                            };
-                            match result {
-                                Ok(()) => { let _ = reply.send(Ok(())); }
-                                Err(error) => { let _ = reply.send(Err(error.to_string())); if host_error.is_none() { host_error = Some(error); } }
+                            if let Err(error) = input.acknowledge(session, observer, true, reply) {
+                                host_error.get_or_insert(error);
                             }
                         }
                     }
@@ -952,8 +1128,15 @@ pub(crate) async fn notify_idle_session_entries(
             message,
         });
     }
-    let change_result =
-        notify_mcp_registrations_in_session(registry, session, timeout, observer).await;
+    let change_result = match access {
+        EntryScope::Owned(_) => {
+            notify_mcp_registrations_in_session(registry, session, timeout, observer).await
+        }
+        EntryScope::Worker { .. } => {
+            deliver_mcp_changes(registry, &states, timeout, observer, None).await;
+            Ok(())
+        }
+    };
     match host_error {
         Some(error) => Err(error),
         None => change_result,
@@ -965,6 +1148,7 @@ type LifecycleObservers<'a, 'observer> = (
     &'a mut (dyn FnMut(&str) -> bool + Send + 'a),
     Option<&'a std::sync::Arc<dyn crate::ExtensionUi>>,
     Option<&'a std::sync::atomic::AtomicUsize>,
+    Option<&'a tokio::sync::mpsc::Sender<UsageRequest>>,
 );
 
 async fn notify_inner(
@@ -972,7 +1156,7 @@ async fn notify_inner(
     event: LifecycleEvent,
     states: &ExtensionStates,
     timeout: Duration,
-    (observer, include, ui, progress): LifecycleObservers<'_, '_>,
+    (observer, include, ui, progress, usage): LifecycleObservers<'_, '_>,
     host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
 ) -> LifecycleNotificationOutcome {
@@ -981,7 +1165,7 @@ async fn notify_inner(
         event,
         states,
         timeout,
-        (observer, include, ui, progress),
+        (observer, include, ui, progress, usage),
         host.clone(),
         compaction,
     )
@@ -1024,7 +1208,13 @@ async fn deliver_mcp_changes(
             },
             states,
             remaining,
-            (observer, &mut |_| true, None, Some(&change.completed_hooks)),
+            (
+                observer,
+                &mut |_| true,
+                None,
+                Some(&change.completed_hooks),
+                None,
+            ),
             host.clone().map(ActiveHost::Shared),
             None,
         )
@@ -1039,7 +1229,7 @@ async fn notify_inner_once(
     event: LifecycleEvent,
     states: &ExtensionStates,
     timeout: Duration,
-    (observer, include, ui, progress): LifecycleObservers<'_, '_>,
+    (observer, include, ui, progress, usage): LifecycleObservers<'_, '_>,
     host: Option<ActiveHost>,
     compaction: Option<(crate::CompactionTrigger, Option<serde_json::Value>)>,
 ) -> LifecycleNotificationOutcome {
@@ -1067,20 +1257,34 @@ async fn notify_inner_once(
                     if !include(extension.id()) {
                         return Ok(());
                     }
+                    let registration = (matches!(event, LifecycleEvent::SessionStart { .. })
+                        && extension.supports_tool_registration_on_start())
+                    .then(|| crate::extension::RegistrationScope::new(registry, extension.id()))
+                    .flatten();
                     match &host {
                         Some(host) => {
                             let _lifetime;
                             let scoped = match host {
-                                ActiveHost::Shared(host) => crate::sdk::scope_callback_host(
-                                    host.for_extension(extension.id())
-                                        .unwrap_or_else(|| host.clone()),
-                                ),
+                                ActiveHost::Shared(host) => {
+                                    let lifetime = crate::CancellationToken::new();
+                                    _lifetime = lifetime.clone().drop_guard();
+                                    let host = host
+                                        .for_extension(extension.id())
+                                        .unwrap_or_else(|| host.clone());
+                                    let scoped =
+                                        host.with_callback_lifetime(lifetime).unwrap_or(host);
+                                    crate::sdk::scope_callback_host(scoped)
+                                }
                                 ActiveHost::AgentStart { scoped: host, .. } => {
                                     let lifetime = host.cancellation.child_token();
                                     _lifetime = lifetime.clone().drop_guard();
                                     host.for_extension(extension.id(), lifetime, started, budget)
                                 }
                             };
+                            let scoped = registration.as_ref().map_or_else(
+                                || scoped.clone(),
+                                |registration| registration.host(Some(scoped.clone())),
+                            );
                             if let Some((trigger, metadata)) = &compaction {
                                 extension
                                     .compaction_lifecycle_with_host(
@@ -1112,6 +1316,7 @@ async fn notify_inner_once(
                             let cancellation = crate::CancellationToken::new();
                             let _lifetime = cancellation.clone().drop_guard();
                             let ui_host = (ui.is_some()
+                                || usage.is_some()
                                 || (registry.classifier.is_some()
                                     && extension.supports_lifecycle_classification()))
                             .then(|| {
@@ -1120,9 +1325,14 @@ async fn notify_inner_once(
                                     ui: ui.cloned(),
                                     classifier: registry.classifier.clone(),
                                     cancellation,
+                                    usage: usage.cloned(),
                                 })
                                     as std::sync::Arc<dyn crate::ToolHost>
                             });
+                            let ui_host = match &registration {
+                                Some(registration) => Some(registration.host(ui_host)),
+                                None => ui_host,
+                            };
                             if let Some(scope) = registry.mcp_callback_scope(extension.as_ref()) {
                                 extension
                                     .lifecycle_with_mcp_registry(

@@ -1,5 +1,6 @@
 //! Terminal presentation over the same journaled CLI used by automation.
 mod autocomplete;
+mod llama;
 mod radius_intro;
 
 use std::cell::{Cell, RefCell};
@@ -54,7 +55,7 @@ use crate::ui::cell_width::{grapheme_width, text_width};
 mod durable;
 pub(super) use durable::run as run_durable;
 
-fn plain_notice_text(text: &str) -> String {
+pub(crate) fn plain_notice_text(text: &str) -> String {
     // Keep U+0085 for transcript search. Span rendering strips it from terminal output.
     text.chars()
         .filter(|character| !character.is_control() || matches!(*character, '\n' | '\t' | '\u{85}'))
@@ -105,6 +106,14 @@ pub(super) fn session_path(
         .join(format!("{}.jsonl", uuid::Uuid::new_v4()))
 }
 
+fn session_workspace_matches(session: &Session, workspace: &Path) -> bool {
+    session
+        .working_directory()
+        .and_then(|cwd| pi_rs_workbench::resolve_session_workspace(cwd).ok())
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .is_some_and(|cwd| cwd == workspace)
+}
+
 pub(super) fn latest_session(
     example: &std::path::Path,
     workspace: &std::path::Path,
@@ -123,12 +132,7 @@ pub(super) fn latest_session(
         })
         .filter(|entry| {
             Session::snapshot(entry.path()).is_ok_and(|session| {
-                session.host_binding().is_none()
-                    && session.working_directory().is_some_and(|cwd| {
-                        std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace)
-                    })
+                session.host_binding().is_none() && session_workspace_matches(&session, &workspace)
             })
         })
         .filter_map(|entry| {
@@ -699,6 +703,7 @@ struct RegularLayout {
     hide_thinking: bool,
     output: TranscriptOptions<'static>,
     code_block_indent: String,
+    link_cwd: PathBuf,
 }
 
 struct RegularOverlay {
@@ -714,6 +719,7 @@ struct RegularState {
     // Rows already written above the mutable region, but still subject to
     // streaming Markdown, tool updates, or changes to the layout.
     live_prefix: Vec<Line>,
+    live_cache_warm: Option<usize>,
     max_rows: usize,
     cursor_row: usize,
     region_height: usize,
@@ -735,6 +741,7 @@ impl RegularState {
 }
 
 enum LocalEditor {
+    LlamaHubInput { search: bool },
     Setting(String),
     BranchSummary(u64),
     ProviderKey(super::Provider),
@@ -746,6 +753,7 @@ enum LocalEditor {
     OpenRouterCode(Option<tokio::sync::oneshot::Sender<String>>),
     AnthropicCode(Option<tokio::sync::oneshot::Sender<String>>),
     CodexCode(Option<tokio::sync::oneshot::Sender<String>>),
+    RadiusRedirect(Option<radius_auth::ManualRedirect>),
     GoogleAiUltraRedirect(Option<super::google_ai_ultra_auth::ManualRedirect>),
 }
 
@@ -841,6 +849,7 @@ enum RemoteEvent {
     OpenRouterCode(tokio::sync::oneshot::Sender<String>),
     AnthropicCode(tokio::sync::oneshot::Sender<String>),
     CodexCode(tokio::sync::oneshot::Sender<String>),
+    RadiusRedirect(reqwest::Url, radius_auth::ManualRedirect),
     GoogleAiUltraRedirect {
         authorization_url: reqwest::Url,
         input: super::google_ai_ultra_auth::ManualRedirect,
@@ -1712,6 +1721,7 @@ struct View {
     session_name: Option<String>,
     resources: super::resources::Resources,
     model_list: Option<ModelDiscovery>,
+    llama: llama::Manager,
     remote_task: Option<RemoteTask>,
     pending_share: Option<PendingShare>,
     available_models: Vec<String>,
@@ -1748,6 +1758,7 @@ struct View {
     scrollbar_dragging: bool,
     flash: Option<(String, Instant)>,
     tokens: u64,
+    usage_cost: f64,
     cache_stats: super::cache_stats::Tracker,
     pending_reasoning_drop: Option<(uuid::Uuid, ReasoningDrop)>,
     pending_aborted_turn_partial: Option<(u64, uuid::Uuid)>,
@@ -2523,16 +2534,23 @@ impl View {
             return crate::ui::render::extension_rows_bounded(rows, theme, width, max.min(16));
         }
         let model = self.model_display(args);
+        let mut totals = format!("{} tokens", self.tokens);
+        if self.usage_cost > 0.0 {
+            let cost = format!(" · ${:.3}", self.usage_cost);
+            if fullscreen || text_width(&format!("↑↓ {totals}{cost} · {model}")) <= width {
+                totals.push_str(&cost);
+            }
+        }
         let usage = if fullscreen {
             let model_width = text_width(&model);
             let usage = clip(
-                &format!("↑↓ 確定 {} tokens", self.tokens),
+                &format!("↑↓ 確定 {totals}"),
                 width.saturating_sub(model_width + 1),
             );
             let padding = width.saturating_sub(text_width(&usage) + model_width);
             format!("{usage}{}{model}", " ".repeat(padding))
         } else {
-            format!("↑↓ {} tokens · {model}", self.tokens)
+            format!("↑↓ {totals} · {model}")
         };
         vec![
             Line::themed(&args.workspace.display().to_string(), theme, "dim"),
@@ -2946,6 +2964,7 @@ impl View {
             }
         }
         self.regular.committed = self.regular.committed.saturating_sub(removed);
+        self.regular.live_cache_warm = self.regular.live_cache_warm.and_then(|index| index.checked_sub(removed));
     }
 
     fn show_custom_entry(&mut self, id: u64, entry: &pi_rs::CustomEntry) {
@@ -3784,22 +3803,32 @@ impl View {
     }
 
     fn observe_cache(&mut self, record: &pi_rs::Record, args: &Cli) {
-        let Some(text) = self.cache_stats.observe(record, &args.model_profiles) else {
-            return;
-        };
-        if matches!(
-            record.event,
-            pi_rs::Event::SourceEntry { .. } | pi_rs::Event::CacheWarm { .. }
-        ) {
-            self.append_entry(Entry::TranscriptNotice {
-                kind: NoticeKind::CacheWarming,
-                text: plain_notice_text(&text),
-            });
-        } else {
-            self.lines.push(Entry::TranscriptNotice {
+        use super::cache_stats::Notice;
+
+        match self.cache_stats.observe(record, &args.model_profiles) {
+            Some(Notice::Warm { cost, note }) => {
+                let tail = self.lines.len().checked_sub(1);
+                let tail_is_mutable = (self.lines.len() > self.regular.committed
+                    && tail != self.regular.live_cache_warm)
+                    || !args.settings.notices().shows(NoticeKind::CacheWarming);
+                if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
+                    self.lines.last_mut()
+                    && previous_note.as_deref() == note
+                    && previous_cost.is_some() == cost.is_some()
+                    && tail_is_mutable
+                {
+                    if let (Some(previous), Some(cost)) = (previous_cost.as_mut(), cost) {
+                        *previous = pi_rs::add_reported_cost(*previous, cost);
+                    }
+                } else {
+                    self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
+                }
+            }
+            Some(Notice::Miss(text)) => self.lines.push(Entry::TranscriptNotice {
                 kind: NoticeKind::CacheMisses,
                 text,
-            });
+            }),
+            None => {}
         }
     }
 
@@ -4230,7 +4259,12 @@ impl View {
             self.complete_queue_restore(value, args.tui_mode);
             return;
         }
+        let parent_totals = value.get("review_child_session").map(|_| (self.tokens, self.usage_cost));
         self.receive(&value);
+        if let Some((tokens, cost)) = parent_totals {
+            self.tokens = tokens;
+            self.usage_cost = cost;
+        }
         if value["type"] == "record"
             && (matches!(
                 value["record"]["event"]["type"].as_str(),
@@ -4239,6 +4273,7 @@ impl View {
                         | "model_requested"
                         | "model_finished"
                         | "cache_warm"
+                        | "usage_recorded"
                         | "assistant"
                         | "compacted"
                         | "branch_summary"
@@ -4246,9 +4281,39 @@ impl View {
                         | "custom_message_delivered"
                         | "custom_entry"
                 )
-            ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial")
+            ) || value["record"]["event"]["format"] == "pi-rs:aborted-turn-partial"
+                || (value["record"]["event"]["format"] == "pi"
+                    && value["record"]["event"]["entry"]["type"] == "usage"))
             && let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].take())
         {
+            if parent_totals.is_none() {
+                match &record.event {
+                    pi_rs::Event::UsageRecorded { record } => {
+                        self.tokens = self
+                            .tokens
+                            .saturating_add(record.usage.input_with_cache())
+                            .saturating_add(record.usage.output);
+                        self.usage_cost = pi_rs::add_reported_cost(
+                            self.usage_cost, record.usage.cost.reported_total().unwrap_or_default());
+
+                    }
+                    pi_rs::Event::CacheWarm { metadata, .. }
+                    | pi_rs::Event::ModelFinished {
+                        metadata,
+                        usage: pi_rs::UsageReport::Measured { .. },
+                        ..
+                    } => {
+                        let cost = metadata.cost_usd.as_ref()
+                            .and_then(serde_json::Number::as_f64).unwrap_or_default();
+                        self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, cost);
+                    }
+                    _ => {}
+                }
+                if let Some((usage, None)) = record.summary_usage(&[]) {
+                    // Model-backed summaries carry the already-accounted request's metadata.
+                    self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
+                }
+            }
             if let pi_rs::Event::CustomMessage { message }
             | pi_rs::Event::CustomMessageDelivered { message, .. } = &record.event
             {
@@ -4302,6 +4367,7 @@ impl View {
         self.graphics.reset();
         self.session_name = session.name().map(str::to_owned);
         self.regular.committed = 0;
+        self.regular.live_cache_warm = None;
         self.regular.redraw = true;
         self.lines.clear();
         self.clear_markdown_renderings();
@@ -4342,7 +4408,6 @@ impl View {
         self.footer_data.update_statuses(&self.ui_status);
         self.widgets.clear();
         self.history_index = None;
-        self.tokens = 0;
         self.cache_stats = super::cache_stats::Tracker::default();
         self.pending_reasoning_drop = None;
         self.pending_aborted_turn_partial = None;
@@ -4486,7 +4551,6 @@ impl View {
                 }
                 pi_rs::Event::ModelFinished {
                     metadata,
-                    usage,
                     request_id,
                     ..
                 } => {
@@ -4504,18 +4568,6 @@ impl View {
                             expanded: None,
                         });
                     }
-                    if let pi_rs::UsageReport::Measured { usage } = usage {
-                        self.tokens = self
-                            .tokens
-                            .saturating_add(usage.input_tokens)
-                            .saturating_add(usage.output_tokens);
-                    }
-                }
-                pi_rs::Event::CacheWarm { usage, .. } => {
-                    self.tokens = self
-                        .tokens
-                        .saturating_add(usage.input_tokens)
-                        .saturating_add(usage.output_tokens);
                 }
                 pi_rs::Event::Assistant {
                     content,
@@ -4560,6 +4612,9 @@ impl View {
             self.observe_cache(record, args);
             self.observe_reasoning_drop(record);
         }
+        let usage = sessions::summary(&args.session, session);
+        self.tokens = usage.total_tokens;
+        self.usage_cost = usage.cost;
         if show_startup_header(args) {
             self.append(if crate::ui::keys::windows_keybindings() {
                 "Enter to send · Ctrl+Q to queue · Ctrl+O tools · Ctrl+T thinking · /help"
@@ -4626,6 +4681,7 @@ impl View {
         if self.model_operations.remove(operation) {
             if let Some(usage) = pi_rs_extensions::codemode::ModelUsage::from_outcome(outcome) {
                 self.tokens = self.tokens.saturating_add(usage.total_tokens);
+                self.usage_cost = pi_rs::add_reported_cost(self.usage_cost, usage.cost.total);
             }
             return;
         }
@@ -5316,13 +5372,25 @@ render_call_id: None,
         true
     }
 
+    fn write_radius_url_copy(&mut self, out: &mut impl Write) -> Result<()> {
+        if let Some(sequence) = self
+            .dialog_mut()
+            .and_then(crate::ui::dialog::Dialog::take_authorization_url_osc52)
+        {
+            out.write_all(sequence.as_bytes())?;
+        }
+        Ok(())
+    }
+
     fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<()> {
         let _strike_budget = crate::ui::strike::frame_budget();
-        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         self.expand_key = keys.first_binding("app.tools.expand");
         if args.tui_mode == Some(TuiMode::Regular) {
-            return self.draw_regular(args, theme, busy, keys, color_mode);
+            return self.draw_regular(args, theme, busy, keys, terminal::size()?, || {
+                std::io::stdout().lock()
+            });
         }
+        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
         if let Some(intro) = &self.radius_intro {
@@ -5668,6 +5736,7 @@ render_call_id: None,
                 queue!(out, Show)?;
             }
         }
+        self.write_radius_url_copy(&mut out)?;
         out.finish()?;
         Ok(())
     }
@@ -5717,6 +5786,7 @@ render_call_id: None,
         TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, streaming)
         }
     }
@@ -5736,6 +5806,8 @@ render_call_id: None,
             hidden_thinking_label: None,
             code_block_indent: None,
             hyperlinks,
+            link_cwd: None,
+            show_link_urls: args.settings.show_link_urls(),
             notices: args.settings.notices(),
             inline_images: self.inline_image_options(args),
             padding: args.settings.output_padding(),
@@ -5892,6 +5964,7 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..self.base_transcript_options(args, false)
         };
         let (width, height) = terminal::size()?;
@@ -5965,15 +6038,16 @@ render_call_id: None,
         }
     }
 
-    fn draw_regular(
+    fn draw_regular<W: Write>(
         &mut self,
         args: &Cli,
         theme: &Theme,
         busy: bool,
         keys: &Keys,
-        color_mode: ColorMode,
+        (width, height): (u16, u16),
+        open_output: impl FnOnce() -> W,
     ) -> Result<()> {
-        let (width, height) = terminal::size()?;
+        let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         let width = usize::from(width.max(1));
         let screen_rows = usize::from(height.max(1));
         let height = screen_rows.max(7);
@@ -5989,6 +6063,7 @@ render_call_id: None,
             hide_thinking: self.hide_thinking,
             output: base_output,
             code_block_indent: args.settings.code_block_indent().to_owned(),
+            link_cwd: args.workspace.clone(),
         };
         // An image setting can change without affecting any rows in the
         // restored transcript. Keep scrollback in that case.
@@ -6035,16 +6110,25 @@ render_call_id: None,
         let output = TranscriptOptions {
             hidden_thinking_label: self.extension_chrome.hidden_thinking_label.as_deref(),
             code_block_indent: Some(args.settings.code_block_indent()),
+            link_cwd: Some(&args.workspace),
             ..base_output
         };
         let render_entry = |entry: &Entry| {
             entry.render(theme, width, self.expand_tools, !self.hide_thinking, output)
         };
         let committing = !busy && !modal;
-        // A trailing status can still be replaced by another status.
-        let trailing_status = matches!(self.lines.last(), Some(Entry::Status(_)));
+        // A status can be replaced and a cache warming receipt can accumulate cost.
+        let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
+            && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
+        let warm_fits = trailing_warm && self.lines.last().is_some_and(|entry| {
+            let body_rows = height.saturating_sub(editor_region + below.len());
+            let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+            render_entry(entry).len() <= body_rows.saturating_sub(above.len())
+                && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
+        });
+        let mutable_tail = warm_fits || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
-            (self.lines.len() - usize::from(trailing_status)).max(self.regular.committed)
+            (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
         } else {
             self.regular.committed
         };
@@ -6054,13 +6138,20 @@ render_call_id: None,
             .iter()
             .flat_map(render_entry)
             .collect();
-        let mut active: Vec<_> = self.lines[commit_end..]
-            .iter()
-            .flat_map(render_entry)
-            .collect();
+        let mut active = Vec::new();
+        let mut warm_start = None;
+        for (offset, entry) in self.lines[commit_end..].iter().enumerate() {
+            if trailing_warm && commit_end + offset + 1 == self.lines.len() {
+                warm_start = Some(active.len());
+            }
+            active.extend(render_entry(entry));
+        }
         if !committing {
             active.extend(self.render_live_markdown(args, theme, width, true));
-            active.extend(self.render_live_markdown(args, theme, width, false));
+            // An assistant record can clear the live text before the turn settles.
+            if !self.streaming.is_empty() {
+                active.extend(self.render_live_markdown(args, theme, width, false));
+            }
             for entry in self.streaming_tool_entries() {
                 active.extend(render_entry(&entry));
             }
@@ -6121,9 +6212,8 @@ render_call_id: None,
             line.mark_cursor(column);
         }
         let region_height = active.len() + editor_region + below.len();
-        let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
-            stdout.lock(),
+            open_output(),
             !cfg!(windows),
             synchronized_updates_supported(),
         )?;
@@ -6183,6 +6273,9 @@ render_call_id: None,
             }
             self.regular.live_prefix = live_prefix;
         }
+        self.regular.live_cache_warm = warm_start
+            .filter(|start| *start < self.regular.live_prefix.len())
+            .and_then(|_| self.lines.len().checked_sub(1));
         let total_rows =
             self.regular.committed_rows + self.regular.live_prefix.len() + region_height;
         self.regular.max_rows = if redraw {
@@ -6244,6 +6337,7 @@ render_call_id: None,
             queue!(out, Hide)?;
         }
         self.regular.started = true;
+        self.write_radius_url_copy(&mut out)?;
         out.finish()?;
         Ok(())
     }
@@ -6340,7 +6434,7 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
     outcome.tool_content()
 }
 
-const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
+const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /llama  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
 fn slash(
@@ -6365,14 +6459,17 @@ fn slash(
         }
         "/session" => {
             let session = Session::snapshot(&args.session)?;
-            view.append(&serde_json::to_string_pretty(&sessions::summary(
-                &args.session,
-                &session,
-            ))?);
+            let summary = sessions::summary(&args.session, &session);
+            view.append(&serde_json::to_string_pretty(&summary)?);
+            let breakdown = sessions::usage_breakdown(&session, &summary);
+            if !breakdown.is_empty() {
+                view.append("Usage by model");
+                view.append(&serde_json::to_string_pretty(&breakdown)?);
+            }
             view.append(&super::cache_warming::status::describe(
                 view.cache_warming_status.as_ref(),
                 args.settings.cache_warming_mode(),
-                session.head(),
+                &session,
             ));
             let stats = &view.cache_stats;
             if stats.miss_count > 0 {
@@ -6652,6 +6749,7 @@ fn slash(
                 }
             }
         }
+        "/llama" => view.llama.open(args, &mut view.picker),
         "/scoped-models" => {
             view.reload_model_profiles(args)?;
             if let Some(warning) = args.model_profiles.warning() {
@@ -7037,9 +7135,7 @@ fn slash(
                             .collect::<Vec<_>>()
                             .join(" ");
                         let cwd = session.working_directory().unwrap_or_default();
-                        let local = std::path::Path::new(cwd)
-                            .canonicalize()
-                            .is_ok_and(|cwd| cwd == workspace);
+                        let local = session_workspace_matches(&session, &workspace);
                         let mut document = super::ui::session_search::Document::from_session(
                             &session,
                             cwd.into(),
@@ -7205,7 +7301,7 @@ fn slash(
 
 // Resolve each theme independently: a malformed resource should not hide a
 // valid selected theme or prevent opening a session.
-fn load_resolved_theme(
+pub(super) fn load_resolved_theme(
     name: &str,
     paths: &[PathBuf],
     workspace: &Path,
@@ -7646,6 +7742,8 @@ pub(super) async fn run(
     let mut radius_startup_checked = false;
     let mut radius_waiting_for_backend = false;
     let mut radius_save: Option<RadiusIntroSave> = None;
+    let radius_copy_terminal = std::io::stdout().is_terminal();
+    let radius_copy_remote = super::clipboard::remote_terminal();
     let mut last_idle_interrupt: Option<Instant> = None;
     let mut last_clear: Option<Instant> = None;
     let mut theme_watcher = ThemeWatcher::new(&theme);
@@ -7855,6 +7953,7 @@ pub(super) async fn run(
                 }
             }
         }
+        dirty |= view.llama.poll(&mut view.picker);
         if (view.picker.is_none()
             || view
                 .picker
@@ -8374,6 +8473,10 @@ pub(super) async fn run(
                     ));
                     dirty = true;
                 }
+                Ok(RemoteEvent::RadiusRedirect(authorization_url, input)) => {
+                    show_radius_redirect(&mut view, authorization_url, input);
+                    dirty = true;
+                }
                 Ok(RemoteEvent::GoogleAiUltraRedirect {
                     authorization_url,
                     input,
@@ -8407,21 +8510,12 @@ pub(super) async fn run(
                     dirty = true;
                 }
                 Ok(RemoteEvent::Finished(result)) => {
-                    view.remote_task = None;
-                    clear_openrouter_editor(&mut view);
-                    match result {
-                        Ok(lines) => {
-                            for line in lines {
-                                view.append(&line);
-                            }
-                        }
-                        Err(error) => view.append(&error.to_string()),
-                    }
+                    finish_remote_task(&mut view, result);
                     dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     view.remote_task = None;
-                    clear_openrouter_editor(&mut view);
+                    clear_auth_editor(&mut view);
                     view.append("Operation stopped");
                     dirty = true;
                 }
@@ -8440,6 +8534,9 @@ pub(super) async fn run(
             });
             dirty = true;
         }
+        dirty |= view.dialog_mut().is_some_and(|dialog| {
+            dialog.poll_authorization_url_copy(radius_copy_terminal, radius_copy_remote)
+        });
         dirty |= view.poll_clipboard();
         dirty |= view.expire_flash();
         if view
@@ -8935,6 +9032,14 @@ pub(super) async fn run(
                     }
                     continue;
                 }
+                if handle_radius_redirect_key(
+                    &mut view,
+                    key,
+                    &keys,
+                    super::clipboard::start_radius_url_copy,
+                ) {
+                    continue;
+                }
                 if view.remote_task.is_some() && view.dialogs.is_empty() {
                     if keys.action(key, true) == Some("app.interrupt") {
                         interrupt_remote_task(&mut view);
@@ -8988,6 +9093,9 @@ pub(super) async fn run(
                     match dialog.input(key, &keys) {
                         Some(pi_rs::UiResponse::Text(text)) => {
                             let result = match &mut editor {
+                                LocalEditor::LlamaHubInput { search } => {
+                                    view.llama.submit_input(&args, &mut view.picker, &text, *search)
+                                }
                                 LocalEditor::Setting(name) => serde_json::from_str(&text)
                                     .map_err(Error::from)
                                     .and_then(|value| {
@@ -9022,6 +9130,7 @@ pub(super) async fn run(
                                     if let Some(sender) = sender.take() { let _ = sender.send(text); }
                                     Ok(())
                                 }
+                                LocalEditor::RadiusRedirect(_) => unreachable!("handled above"),
                                 LocalEditor::GoogleAiUltraRedirect(sender) => {
                                     if let Some(sender) = sender.take() {
                                         let _ = sender.send(Ok(text));
@@ -9158,6 +9267,9 @@ pub(super) async fn run(
                             view.picker = Some(picker);
                         }
                         Input::Cancel => {
+                            if llama::cancel(&mut view, &picker) {
+                                continue;
+                            }
                             if picker.title == BUG_REPORT_PICKER_TITLE {
                                 view.append("Bug report cancelled");
                                 continue;
@@ -9292,6 +9404,36 @@ pub(super) async fn run(
                         }
                         Input::Select(selection) => {
                             view.tree_confirmation = None;
+                            match selection {
+                                Selection::LlamaDownloadInput | Selection::LlamaSearch => {
+                                    view.picker = Some(picker);
+                                    llama::edit(
+                                        &mut view,
+                                        matches!(selection, Selection::LlamaSearch),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                Selection::LlamaSearchResult(id) => {
+                                    view.picker = Some(picker);
+                                    llama::edit(&mut view, false, Some(id));
+                                    continue;
+                                }
+                                Selection::LlamaStopDownload => {
+                                    view.llama.confirm_stop(&mut view.picker, picker);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            if let Selection::LlamaStatus {
+                                id,
+                                action: Some(action),
+                                ..
+                            } = selection
+                            {
+                                view.llama.confirm(&mut view.picker, picker, action, id);
+                                continue;
+                            }
                             // A leading slash word opens the command-name menu.
                             // File completions elsewhere can also start with "/".
                             let submits_command = if picker.is_extension_completion() {
@@ -9906,7 +10048,7 @@ pub(super) async fn run(
                             || (input.starts_with('/')
                                 && matches!(
                                     input.split_whitespace().next(),
-                                    Some("/model" | "/thinking")
+                                    Some("/model" | "/thinking" | "/llama")
                                 )
                                 && (!is_busy(&worker)
                                     || worker.as_ref().is_some_and(|active| active.busy))))
@@ -11224,8 +11366,15 @@ fn interrupt_remote_task(view: &mut View) {
     if task.cancel_before_commit() {
         let message = task.cancelled;
         view.remote_task = None;
-        clear_openrouter_editor(view);
+        clear_auth_editor(view);
         view.append(message);
+    } else if task.status == "Signing in to Radius" {
+        if let Some((LocalEditor::RadiusRedirect(sender), dialog)) = &mut view.local_editor {
+            *sender = None;
+            dialog.wait_for_browser_sign_in();
+        } else {
+            view.append("Radius sign-in is completing and will report its result");
+        }
     } else if task.meta_login_control.is_some() {
         view.append(if task.status == "Signing in to xAI" {
             "xAI sign-in is completing; waiting for the result"
@@ -11245,13 +11394,27 @@ fn interrupt_remote_task(view: &mut View) {
     }
 }
 
-fn clear_openrouter_editor(view: &mut View) {
+fn finish_remote_task(view: &mut View, result: Result<Vec<String>>) {
+    view.remote_task = None;
+    clear_auth_editor(view);
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                view.append(&line);
+            }
+        }
+        Err(error) => view.append(&error.to_string()),
+    }
+}
+
+fn clear_auth_editor(view: &mut View) {
     if matches!(
         view.local_editor,
         Some((
             LocalEditor::OpenRouterCode(_)
                 | LocalEditor::AnthropicCode(_)
                 | LocalEditor::CodexCode(_)
+                | LocalEditor::RadiusRedirect(_)
                 | LocalEditor::GoogleAiUltraRedirect(_),
             _
         ))
@@ -11260,24 +11423,85 @@ fn clear_openrouter_editor(view: &mut View) {
     }
 }
 
+fn show_radius_redirect(
+    view: &mut View,
+    authorization_url: reqwest::Url,
+    input: radius_auth::ManualRedirect,
+) {
+    view.local_editor = Some((
+        LocalEditor::RadiusRedirect(Some(input)),
+        crate::ui::dialog::Dialog::browser_sign_in(
+            "Sign in to Radius".into(),
+            radius_auth::MANUAL_REDIRECT_PROMPT,
+            authorization_url,
+        ),
+    ));
+}
+
+fn handle_radius_redirect_key(
+    view: &mut View,
+    key: KeyEvent,
+    keys: &Keys,
+    start_copy: impl FnOnce(String) -> tokio::sync::oneshot::Receiver<bool>,
+) -> bool {
+    let Some((LocalEditor::RadiusRedirect(sender), dialog)) = &mut view.local_editor else {
+        return false;
+    };
+    if keys.action(key, true) == Some("app.interrupt") || keys.matches("tui.select.cancel", key) {
+        interrupt_remote_task(view);
+    } else if keys.matches("app.message.copy", key) {
+        dialog.start_authorization_url_copy(start_copy);
+    } else if let Some(pi_rs::UiResponse::Text(text)) = dialog.input(key, keys)
+        && let Some(sender) = sender.take()
+    {
+        dialog.wait_for_browser_sign_in();
+        let _ = sender.send(Ok(text));
+    }
+    true
+}
+
+fn radius_login_task<F, Fut>(login: F) -> RemoteTask
+where
+    F: FnOnce(super::meta_auth::LoginControl, std::sync::mpsc::Sender<RemoteEvent>) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let control = super::meta_auth::LoginControl::default();
+    let task_control = control.clone();
+    let mut task = RemoteTask::start(
+        "Signing in to Radius",
+        "Radius login cancelled",
+        move |sender| async move {
+            login(task_control, sender).await?;
+            Ok(vec!["Signed in to Radius".into()])
+        },
+    );
+    task.meta_login_control = Some(control);
+    task
+}
+
 fn start_radius_login(
     view: &mut View,
     settings: &crate::config::Settings,
     method: radius_auth::Method,
 ) -> Result<()> {
     let gateway = radius_auth::Gateway::configured_with_settings(settings)?;
-    view.remote_task = Some(RemoteTask::start(
-        "Signing in to Radius",
-        "Radius login cancelled",
-        move |sender| async move {
-            gateway
-                .login(method, |notice| {
-                    let _ = sender.send(RemoteEvent::Notice(notice.to_string()));
-                })
-                .await?;
-            Ok(vec!["Signed in to Radius".into()])
-        },
-    ));
+    view.remote_task = Some(radius_login_task(move |control, sender| async move {
+        gateway
+            .login(method, control, |notice| {
+                let event = match notice {
+                    radius_auth::Notice::Browser(url, input) => {
+                        RemoteEvent::RadiusRedirect(url, input)
+                    }
+                    notice @ radius_auth::Notice::Device { .. } => {
+                        RemoteEvent::Notice(notice.to_string())
+                    }
+                };
+                let _ = sender.send(event);
+            })
+            .await
+    }));
     Ok(())
 }
 
@@ -11712,6 +11936,15 @@ fn settings_wheel_lines(value: &Value) -> Option<u64> {
         .map(|value| value.clamp(1.0, 100.0).floor() as u64)
 }
 
+fn project_sets_show_link_urls(args: &Cli) -> bool {
+    args.trusted
+        && args
+            .settings
+            .stored_layer(&args.workspace.join(".pi"))
+            .and_then(|layer| layer["markdown"]["showLinkUrls"].as_bool())
+            .is_some()
+}
+
 fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item> {
     let cache_mode = args.settings.cache_warming_mode();
     let next_cache_mode = match cache_mode {
@@ -11957,6 +12190,21 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         },
         Item {
             label: format!(
+                "Show link URLs · {}{}",
+                args.settings.show_link_urls(),
+                if project_sets_show_link_urls(args) {
+                    " (project)"
+                } else {
+                    ""
+                },
+            ),
+            selection: Selection::Setting(
+                "markdown.showLinkUrls".into(),
+                json!(!args.settings.show_link_urls()),
+            ),
+        },
+        Item {
+            label: format!(
                 "Collapse changelog · {}",
                 args.settings.boolean("collapseChangelog").unwrap_or(false)
             ),
@@ -12198,6 +12446,27 @@ fn select(
             }
         }
         Selection::CancelBugReport => view.append("Bug report cancelled"),
+        Selection::LlamaStatus {
+            id, status, source, ..
+        } => {
+            let mut description = format!("{id} · {status}");
+            if let Some(source) = source {
+                description.push_str(" · ");
+                description.push_str(&source);
+            }
+            view.append(&description);
+        }
+        Selection::RefreshLlamaStatus => view.llama.start(args, &mut view.picker, None),
+        Selection::ConfirmLlamaChange { action, id } => {
+            view.llama.start(args, &mut view.picker, Some((action, id)));
+        }
+        Selection::CancelLlamaChange => view.llama.back(&mut view.picker),
+        Selection::ConfirmLlamaDownload(id) => view.llama.download(args, &mut view.picker, id),
+        Selection::ConfirmLlamaStopDownload => view.llama.stop_download(&mut view.picker),
+        Selection::LlamaDownloadInput
+        | Selection::LlamaSearch
+        | Selection::LlamaSearchResult(_)
+        | Selection::LlamaStopDownload => {}
         Selection::RenameSession(path, name) => {
             let path = args.canonical_resume_path(path);
             let mut session = open_picker_session(args, &path)?;
@@ -12487,6 +12756,11 @@ fn select(
                 args.settings
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
+                if member == "showLinkUrls" && project_sets_show_link_urls(args) {
+                    return Err(Error::Config(
+                        "Show link URLs is set by the project".into(),
+                    ));
+                }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("warnings.") {
@@ -12792,16 +13066,14 @@ fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> 
 }
 pub(super) fn restore_workspace(args: &mut Cli) -> Result<()> {
     let session = args.open_session()?;
+    restore_workspace_from_session(args, session)
+}
+
+pub(super) fn restore_workspace_from_session(args: &mut Cli, session: Session) -> Result<()> {
     if let Some((_, workspace)) = args.bound_resume_paths(&args.session) {
         args.workspace = workspace.to_owned();
     } else if let Some(cwd) = session.working_directory() {
-        let path = PathBuf::from(cwd);
-        if !path.is_dir() {
-            return Err(Error::Config(
-                "session working directory no longer exists".into(),
-            ));
-        }
-        args.workspace = path;
+        args.workspace = pi_rs_workbench::resolve_session_workspace(cwd)?;
     }
     let decision = args.project_trust()?;
     args.trusted = decision.unwrap_or(false);
@@ -13372,6 +13644,7 @@ fn builtin_candidates(
             ("/resume", "Resume another session"),
             ("/reload", "Reload keybindings, resources, and extensions"),
             ("/quit", "Exit pi-rs"),
+            ("/llama", "Manage llama.cpp router models"),
             ("/help", "Show common commands and controls"),
             ("/checkout", "Switch to a session entry"),
             ("/extensions", "List loaded extensions"),
@@ -14182,6 +14455,448 @@ mod tests {
             dialog.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &Keys::default()),
             Some(pi_rs::UiResponse::Text(value)) if value.is_empty()
         ));
+    }
+
+    #[test]
+    fn extension_usage_updates_live_and_restored_footer_without_chat_rows() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("question".into(), vec![], None)
+            .unwrap();
+        let parent = session.head();
+        let usage = json!({"input":10,"output":20,"cacheRead":30,"cacheWrite":40,"totalTokens":100,
+                           "cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1}});
+        for (index, kind) in ["subagent", "cache_warm", "cache_warm"]
+            .into_iter()
+            .enumerate()
+        {
+            let record = session
+                .append_usage(
+                    serde_json::from_value(json!({
+                        "kind":kind,"provider":"fixture","model":"child","usage":usage,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            assert_eq!(view.tokens, (index as u64 + 1) * 100);
+            assert_eq!(view.usage_cost, (index + 1) as f64);
+            if kind == "subagent" {
+                assert!(view.lines.is_empty());
+            } else {
+                assert!(matches!(view.lines.as_slice(),
+                    [Entry::CacheWarm { cost: Some(cost), note: None }] if *cost == index as f64
+                ));
+            }
+        }
+        session.checkout(parent).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.tokens, 300);
+        assert_eq!(view.usage_cost, 3.0);
+        assert!(
+            !view
+                .lines
+                .iter()
+                .any(|entry| matches!(entry, Entry::CacheWarm { .. }))
+        );
+
+        let negative = session.append_usage(serde_json::from_value(json!({
+            "kind":"subagent","provider":"fixture","model":"child",
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
+        })).unwrap()).unwrap();
+        view.receive_worker(json!({"type":"record","record":negative}), &mut args);
+        assert_eq!(view.usage_cost, 3.0);
+        assert_eq!(session.statistics().cost, None);
+        view.restore_session(&args, &session).unwrap();
+        assert_eq!(view.usage_cost, 3.0);
+    }
+
+    #[tokio::test]
+    async fn usage_totals_include_billed_assistants_and_extensions_on_sibling_branches() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelEvent, ModelMetadata, ResolvedModelIdentity, Usage};
+
+        struct BilledModel;
+        #[async_trait::async_trait]
+        impl pi_rs::Model for BilledModel {
+            async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+                let routed = request.model == "routed";
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Metadata(ModelMetadata {
+                        resolved_model: (!routed).then(|| ResolvedModelIdentity {
+                            provider: "fixture".into(),
+                            model: request.model.clone(),
+                        }),
+                        replay_identity: routed.then(|| ResolvedModelIdentity {
+                            provider: pi_rs::endpoint_replay_scope("llama.cpp", "http://fixture"),
+                            model: request.model,
+                        }),
+                        cost_usd: json!(0.25).as_number().cloned(),
+                        ..Default::default()
+                    })),
+                    Ok(ModelEvent::Text("answer".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(Usage {input_tokens:4, output_tokens:6}),
+                    }),
+                ])))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.session = directory.path().join("test.jsonl");
+        let mut session = Session::open(&args.session).unwrap();
+        let root = session.head();
+        let registry = pi_rs::Registry::default();
+        let mut view = View::default();
+        let mut leaves = Vec::new();
+        for (branch, provider, model) in [(1u64, "external", "child"), (2, "llama.cpp", "routed")] {
+            if branch == 2 {
+                session.checkout(root).unwrap();
+                session.record_request_identity(provider, model).unwrap();
+                view.restore_session(&args, &session).unwrap();
+            }
+            let agent = pi_rs::Agent {
+                model: &BilledModel,
+                model_name: if branch == 1 { "chat" } else { model },
+                registry: &registry,
+                system_prompt: "",
+                limits: pi_rs::Limits::default(),
+            };
+            let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
+            agent.run_with_events(
+                &mut session, Some(format!("branch {branch}")), &mut inputs,
+                &pi_rs::CancellationToken::new(), &mut |event| {
+                    if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(record)) = event {
+                        view.receive_worker(json!({"type":"record","record":record}), &mut args);
+                    }
+                },
+            ).await.unwrap();
+            let record = session.append_usage(serde_json::from_value(json!({
+                "kind":"delegate","provider":provider,"model":model,"note":"accounting only",
+                "usage":{"input":branch * 10,"output":branch * 20,"cacheRead":branch * 30,
+                         "cacheWrite":branch * 40,"totalTokens":branch * 100,
+                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":branch}}
+            })).unwrap()).unwrap();
+            leaves.push(record.id);
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            assert_eq!(view.tokens, if branch == 1 { 110 } else { 320 });
+            assert_eq!(view.usage_cost, if branch == 1 { 1.25 } else { 3.5 });
+        }
+
+        let assert_session_totals = |view: &mut View, args: &mut Cli| {
+            let rows = view.footer_lines(args, &Theme::system(), 100, 2, false);
+            let footer: String = rows.into_iter().flat_map(|line| line.spans).map(|span| span.text).collect();
+            assert!(footer.contains("320 tokens · $3.500"), "{footer}");
+            let before = view.lines.len();
+            slash("/session", args, view, None).unwrap();
+            let Entry::Notice(summary) = &view.lines[before] else { panic!("missing session totals"); };
+            let summary: Value = serde_json::from_str(summary).unwrap();
+            assert_eq!(summary["input_tokens"], 248);
+            assert_eq!(summary["output_tokens"], 72);
+            assert_eq!(summary["cost"], 3.5);
+            let Entry::Notice(breakdown) = &view.lines[before + 2] else { panic!("missing model totals"); };
+            assert_eq!(serde_json::from_str::<Value>(breakdown).unwrap(), json!([
+                {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
+                {"key":"external/child","tokens":100,"cost":1.0},
+                {"key":"fixture/chat","tokens":10,"cost":0.25},
+            ]));
+        };
+        assert_session_totals(&mut view, &mut args);
+        let html = pi_rs_workbench::session_html::render(&session);
+        assert!(html.contains("Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"), "{html}");
+        assert!(html.contains("branch 2") && !html.contains("branch 1"));
+        assert!(!html.contains("accounting only"));
+
+        session.checkout(leaves[0]).unwrap();
+        view.restore_session(&args, &session).unwrap();
+        assert_session_totals(&mut view, &mut args);
+        let html = pi_rs_workbench::session_html::render(&session);
+        assert!(html.contains("Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"), "{html}");
+        assert!(html.contains("branch 1") && !html.contains("branch 2"));
+        drop(session);
+
+        let mut resumed = View::default();
+        resumed.restore(&args).unwrap();
+        assert_session_totals(&mut resumed, &mut args);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_footer_keeps_the_model_prefix_at_25_columns_and_the_cost_when_it_fits() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--tui-mode", "regular"]);
+        args.provider = Provider::Ollama;
+        args.thinking = None;
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let draw = |args: &Cli, width| {
+            let mut view = View {
+                tokens: 100,
+                usage_cost: 0.250,
+                ..View::default()
+            };
+            let mut output = Vec::new();
+            view.draw_regular(args, &theme, false, &Keys::default(), (width, 16), || {
+                &mut output
+            })
+            .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let plain = crate::ui::render::strip_shell_ansi(&output);
+            plain.lines().last().unwrap().to_owned()
+        };
+
+        args.model = "fixture-model".into();
+        assert_eq!(draw(&args, 25), "↑↓ 100 tokens · fixture-m");
+
+        // The model and its thinking label occupy 70 cells, leaving exactly
+        // 25 cells for the priced prefix and separator.
+        args.model = "界".repeat(30);
+        assert_eq!(
+            draw(&args, 95),
+            format!("↑↓ 100 tokens · $0.250 · {} · default", args.model)
+        );
+    }
+
+    #[test]
+    fn footer_preserves_codemode_billed_attempts_and_extension_compaction_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{Invocation, ModelMetadata, Outcome, Record, ToolCall, Usage, UsageReport};
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut records = Session::with_store(pi_rs::MemoryStore::default()).unwrap().records().to_vec();
+        let mut view = View::default();
+        let parent = uuid::Uuid::new_v4();
+        let child = uuid::Uuid::new_v4();
+        let invocation = |operation_id, name: &str| Invocation {
+            operation_id,
+            call: ToolCall { id: operation_id.to_string(), name: name.into(), arguments: "{}".into() },
+        };
+        for event in [
+            pi_rs::Event::ModelFinished {
+                request_id: uuid::Uuid::new_v4(),
+                metadata: ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+                usage: UsageReport::Measured { usage: Usage { input_tokens:2, output_tokens:3 } },
+                failure: None,
+                partial: String::new(),
+                reply: None,
+            },
+            pi_rs::Event::Assistant {
+                content: String::new(),
+                invocations: vec![invocation(parent, "codemode")],
+                usage: None,
+                request_id: None,
+            },
+            pi_rs::Event::ToolStarted { operation_id: parent, tool_execution: None },
+            pi_rs::Event::ToolPlanned {
+                invocation: invocation(child, super::super::operation_models::TOOL),
+                parent_operation: parent,
+            },
+            pi_rs::Event::ToolStarted { operation_id: child, tool_execution: None },
+            pi_rs::Event::ToolFinished {
+                operation_id: child,
+                outcome: Outcome::Structured {
+                    data: json!({"usage":{"input":1,"output":3,"cacheRead":1,"cacheWrite":0,"totalTokens":9,
+                                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.125}}}),
+                    attachments: Vec::new(),
+                },
+                states: Default::default(),
+            },
+            pi_rs::Event::ToolFinished {
+                operation_id: parent,
+                outcome: Outcome::Succeeded("done".into()),
+                states: Default::default(),
+            },
+            pi_rs::Event::Compacted {
+                summary: "extension summary".into(),
+                system_prompt: None,
+                retain_from: None,
+                tokens_before: Some(100),
+                states: Default::default(),
+                usage: Some(Usage { input_tokens: 10, output_tokens: 2 }),
+                usage_metadata: None,
+            },
+        ] {
+            let last = records.last().unwrap();
+            let record = Record {
+                id: last.id + 1, parent: Some(last.id), version: last.version,
+                timestamp: None, run_id: None, event,
+            };
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+            if matches!(record.event, pi_rs::Event::ModelFinished { .. }) {
+                view.receive_worker(json!({"type":"record","record":record, "review_child_session":"child"}), &mut args);
+            }
+            records.push(record);
+        }
+        assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
+        let directory = tempfile::tempdir().unwrap();
+        args.session = directory.path().join("native.jsonl");
+        Session::from_records(records).unwrap().export_jsonl(&args.session).unwrap();
+        view.restore(&args).unwrap();
+        assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
+
+        let session = Session::snapshot(&args.session).unwrap();
+        let summary = sessions::summary(&args.session, &session);
+        assert_eq!(summary.operation_usage.as_ref().unwrap().total_tokens, 9);
+        assert_eq!((summary.total_tokens, summary.cost), (26, 0.375));
+    }
+
+    #[test]
+    fn cache_warming_notices_merge_imported_builtin_and_extension_usage_live_and_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelMetadata, Usage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upstream.jsonl");
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.session = directory.path().join("native.jsonl");
+        let entries = [
+            json!({"type":"session","version":3}),
+            json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"hello"}}),
+            json!({"type":"usage","id":"w","parentId":"u","kind":"cache_warm","provider":"fixture",
+                   "model":"chat","note":"shared","usage":{"input":5,"output":1,"cacheRead":0,
+                   "cacheWrite":0,"totalTokens":6,"cost":{"total":0.125}}}),
+        ];
+        std::fs::write(&path, entries.iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
+        super::super::session_import::read(&path).unwrap().export_jsonl(&args.session).unwrap();
+        let mut session = Session::open(&args.session).unwrap();
+        let mut view = View::default();
+        let imported = session.records().iter().find(|record| {
+            matches!(&record.event, pi_rs::Event::SourceEntry { entry, .. } if entry["id"] == "w")
+        }).unwrap();
+        view.receive_worker(json!({"type":"record","record":imported}), &mut args);
+        assert!(!args.settings.notices().shows(NoticeKind::CacheWarming));
+        view.regular.committed = view.lines.len();
+        view.regular.redraw = false;
+
+        let built_in = session.record_cache_warm_with_note(
+            session.session_id(), session.head(),
+            ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+            Usage { input_tokens: 5, output_tokens: 1 }, Some("shared".into()),
+        ).unwrap().unwrap();
+        view.receive_worker(json!({"type":"record","record":built_in}), &mut args);
+        assert!(!view.regular.redraw);
+
+        for (note, cost) in [("shared", 0.5), ("distinct", 0.25)] {
+            let record = session.append_usage(serde_json::from_value(json!({
+                "kind":"cache_warm","provider":"fixture","model":"chat","note":note,
+                "usage":{"input":5,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":6,
+                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":cost}}
+            })).unwrap()).unwrap();
+            view.receive_worker(json!({"type":"record","record":record}), &mut args);
+        }
+
+        let assert_notices = |view: &View| {
+            let warm: Vec<_> = view.lines.iter().filter_map(|entry| match entry {
+                Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
+                _ => None,
+            }).collect();
+            assert_eq!(warm, [(Some(0.875), Some("shared")), (Some(0.25), Some("distinct"))]);
+        };
+        assert_notices(&view);
+        drop(session);
+        view.restore(&args).unwrap();
+        assert_notices(&view);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_cache_warming_notices_separate_known_and_unknown_costs_live_and_on_resume() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{ModelMetadata, Usage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"quietStartup":true,"notices":{"cacheWarming":true},"terminal":{"hyperlinks":false,"images":false}}"#,
+        )
+        .unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline", "--tui-mode", "regular"]);
+        args.workspace = directory.path().to_owned();
+        args.session = directory.path().join("native.jsonl");
+        args.settings =
+            crate::config::Settings::load_from_paths(&args.workspace, false, &settings).unwrap();
+
+        let mut session = Session::open(&args.session).unwrap();
+        let mut live = View::default();
+        for cost in [None, None, Some(0.125), Some(0.25), None, Some(0.0)] {
+            let metadata = ModelMetadata {
+                cost_usd: cost.and_then(serde_json::Number::from_f64),
+                ..ModelMetadata::default()
+            };
+            let record = session
+                .record_cache_warm_with_note(
+                    session.session_id(),
+                    session.head(),
+                    metadata,
+                    Usage {
+                        input_tokens: 5,
+                        output_tokens: 1,
+                    },
+                    Some("shared".into()),
+                )
+                .unwrap()
+                .unwrap();
+            live.receive_worker(json!({"type":"record","record":record}), &mut args);
+        }
+        drop(session);
+
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let assert_rendered = |view: &mut View| {
+            let mut output = Vec::new();
+            view.draw_regular(&args, &theme, false, &Keys::default(), (31, 20), || {
+                &mut output
+            })
+            .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let plain = crate::ui::render::strip_shell_ansi(&output);
+            let rows: Vec<_> = plain.lines().collect();
+            let notices: Vec<_> = rows
+                .windows(2)
+                .filter(|pair| pair[1].contains("Cache warmed"))
+                .map(|pair| {
+                    assert!(pair[0].trim().is_empty(), "{plain}");
+                    pair[1]
+                })
+                .collect();
+            assert_eq!(
+                notices,
+                [
+                    " Cache warmed (shared)         ",
+                    " Cache warmed (shared): $0.375 ",
+                    " Cache warmed (shared)         ",
+                    " Cache warmed (shared): $0.000 ",
+                ],
+                "{plain}"
+            );
+            let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
+            let dim = crossterm::style::SetForegroundColor(color_mode.encode(theme.color("dim")))
+                .to_string();
+            assert!(
+                output
+                    .lines()
+                    .filter(|row| row.contains("Cache warmed"))
+                    .all(|row| row.contains(&dim))
+            );
+        };
+        assert_rendered(&mut live);
+
+        let mut resumed = View::default();
+        resumed.restore(&args).unwrap();
+        assert_rendered(&mut resumed);
     }
 
     #[test]
@@ -15539,6 +16254,79 @@ mod tests {
         assert!(view.thinking_items.is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn regular_scrollback_keeps_prefix_between_assistant_record_and_settle() {
+        use super::*;
+        use clap::Parser;
+
+        const HEAD: &str = "Scrolled answer head";
+        const TAIL: &str = "Visible answer tail";
+        const PURGE: &str = "\x1b[3J";
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"quietStartup":true,"terminal":{"clearOnShrink":true,"hyperlinks":false,"images":false}}"#,
+        )
+        .unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline", "--tui-mode", "regular"]);
+        args.workspace = directory.path().to_owned();
+        args.settings =
+            crate::config::Settings::load_from_paths(&args.workspace, false, &settings_path)
+                .unwrap();
+        assert!(args.settings.clear_terminal_on_shrink());
+        let theme = Theme::parse(include_str!("../assets/themes/dark.json"), None).unwrap();
+        let keys = Keys::default();
+        let size = (96, 18);
+        let draw = |view: &mut View, busy, size| {
+            let mut output = Vec::new();
+            view.draw_regular(&args, &theme, busy, &keys, size, || &mut output)
+                .unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let mut view = View::default();
+        let paragraphs: String = (0..20)
+            .map(|index| format!("Terminal paragraph {index}\n\n"))
+            .collect();
+        let answer = format!("{HEAD}\n\n{paragraphs}{TAIL}");
+        view.receive(&json!({"type":"text_delta","delta":answer}));
+        let streamed = draw(&mut view, true, size);
+        assert!(streamed.contains(HEAD) && streamed.contains(TAIL));
+        assert!(!view.regular.live_prefix.is_empty());
+        let streamed_rows = view.regular.max_rows;
+
+        view.receive(&json!({"type":"record","record":{"event":{
+            "type":"assistant","content":answer,"invocations":[]
+        }}}));
+        assert!(view.streaming.is_empty());
+        // Force a frame after the assistant record and before agent_settled.
+        let recorded = draw(&mut view, true, size);
+        let recorded_rows = view.regular.max_rows;
+        view.settle();
+        let settled = draw(&mut view, false, size);
+
+        for (stage, frame) in [("recorded", recorded), ("settled", settled)] {
+            assert!(frame.contains(TAIL), "{stage}: {frame:?}");
+            assert!(!frame.contains(PURGE), "{stage}: {frame:?}");
+            assert!(!frame.contains(HEAD), "{stage}: {frame:?}");
+        }
+        assert_eq!(recorded_rows, streamed_rows);
+        assert_eq!(view.regular.max_rows, streamed_rows);
+        assert!(view.regular.live_prefix.is_empty());
+        assert_eq!(view.regular.committed, 1);
+
+        // Real shrink and subsequent resize still rebuild the retained transcript.
+        view.editor.insert("Draft line one\nDraft line two");
+        draw(&mut view, false, size);
+        view.editor = Editor::default();
+        let shrunk = draw(&mut view, false, size);
+        assert!(shrunk.split_once(PURGE).unwrap().1.contains(HEAD));
+        let resized = draw(&mut view, false, (78, 12));
+        assert!(resized.split_once(PURGE).unwrap().1.contains(HEAD));
+    }
+
     #[test]
     fn streaming_markdown_isolated_by_role_and_cleared_on_session_restore() {
         use clap::Parser;
@@ -16121,6 +16909,493 @@ exit {exit}
             if replace {
                 assert!(view.remote_task.is_some());
             }
+        }
+    }
+
+    #[test]
+    fn radius_redirect_dialog_shows_url_masks_paste_and_clears_on_escape() {
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        let keys = super::Keys::default();
+        let theme = super::Theme::system();
+        let mut view = super::View::default();
+
+        for _ in 0..2 {
+            let attempt_url = url.clone();
+            view.remote_task = Some(super::radius_login_task(move |_, events| async move {
+                let (input, manual) = tokio::sync::oneshot::channel();
+                events
+                    .send(super::RemoteEvent::RadiusRedirect(attempt_url, input))
+                    .unwrap();
+                let _ = manual.await;
+                Ok(())
+            }));
+            let super::RemoteEvent::RadiusRedirect(url, input) = view
+                .remote_task
+                .as_ref()
+                .unwrap()
+                .receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected Radius redirect prompt");
+            };
+            super::show_radius_redirect(&mut view, url.clone(), input);
+
+            // Full-screen mode renders these dialog rows in place of the transcript.
+            let render = |dialog: &crate::ui::dialog::Dialog| -> String {
+                dialog
+                    .render(&theme, 80, 20, &keys)
+                    .into_iter()
+                    .flat_map(|line| line.spans.into_iter().map(|span| span.text))
+                    .collect()
+            };
+            let dialog = view.dialog_mut().unwrap();
+            let rendered = render(dialog);
+            assert!(rendered.contains(url.as_str()));
+            assert!(rendered.contains(super::radius_auth::MANUAL_REDIRECT_PROMPT));
+            let pasted = "http://127.0.0.1:1456/oauth/callback?code=fixture-code&state=fixture";
+            dialog.paste(pasted);
+            let rendered = render(dialog);
+            assert!(rendered.contains(url.as_str()));
+            assert!(rendered.contains(&"•".repeat(pasted.len())));
+            assert!(!rendered.contains("fixture-code"));
+
+            super::interrupt_remote_task(&mut view);
+            assert!(view.dialog().is_none());
+            assert!(view.remote_task.is_none());
+            assert!(matches!(view.lines.last(), Some(super::Entry::Notice(text))
+                if text == "Radius login cancelled"));
+        }
+    }
+
+    #[test]
+    fn radius_redirect_small_dialog_copies_full_authorization_url_only_on_request() {
+        let url = reqwest::Url::parse(&format!(
+            "https://radius.example/authorize?response_type=code&state={}",
+            "fixture-state-".repeat(20)
+        ))
+        .unwrap();
+        let pasted = "http://127.0.0.1:1456/oauth/callback?code=private-fixture&state=fixture";
+        let keys = super::Keys::default();
+        let copy = keys.first_binding("app.message.copy").unwrap();
+        let copy_hint = format!("{} copy URL", crate::ui::keys::binding_hint(Some(copy)));
+        let input_hint = "Enter send · Esc cancel";
+
+        for source in [
+            include_str!("../assets/themes/dark.json"),
+            include_str!("../assets/themes/light.json"),
+        ] {
+            let theme = super::Theme::parse(source, None).unwrap();
+            let mut view = super::View::default();
+            let (input, mut manual) = tokio::sync::oneshot::channel();
+            super::show_radius_redirect(&mut view, url.clone(), input);
+            view.dialog_mut().unwrap().paste(pasted);
+            assert!(super::handle_radius_redirect_key(
+                &mut view,
+                super::KeyEvent::new(super::KeyCode::Left, super::KeyModifiers::NONE),
+                &keys,
+                |_| panic!("navigation must not copy"),
+            ));
+            assert!(matches!(
+                manual.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+
+            // A short full-screen window can leave just three rows for the modal.
+            for width in [24, 40, 80] {
+                let rows = view.dialog().unwrap().render(&theme, width, 3, &keys);
+                assert_eq!(rows.len(), 3);
+                assert!(
+                    rows[0]
+                        .spans
+                        .iter()
+                        .any(|span| { span.text == copy_hint && span.color == theme.color("dim") })
+                );
+                assert_eq!(rows[2].spans[0].text, input_hint);
+                assert_eq!(rows[2].spans[0].color, theme.color("dim"));
+                let mut terminal = Vec::new();
+                for row in &rows {
+                    row.draw(&mut terminal, width, super::ColorMode::TrueColor)
+                        .unwrap();
+                }
+                let terminal = String::from_utf8(terminal).unwrap();
+                assert!(terminal.contains(&copy_hint));
+                assert!(terminal.contains(input_hint));
+                assert!(!terminal.contains(url.as_str()));
+                assert!(!terminal.contains("private-fixture"));
+                assert!(!terminal.contains("127.0.0.1"));
+            }
+
+            let mut copied = None;
+            let (send_result, copy_result) = tokio::sync::oneshot::channel();
+            assert!(super::handle_radius_redirect_key(
+                &mut view,
+                copy,
+                &keys,
+                |value| {
+                    copied = Some(value);
+                    copy_result
+                }
+            ));
+            assert_eq!(copied.as_deref(), Some(url.as_str()));
+            assert!(
+                !view
+                    .dialog_mut()
+                    .unwrap()
+                    .poll_authorization_url_copy(true, true)
+            );
+            assert!(super::handle_radius_redirect_key(
+                &mut view,
+                copy,
+                &keys,
+                |_| panic!("only one copy can be in progress"),
+            ));
+            send_result.send(false).unwrap();
+            assert!(
+                view.dialog_mut()
+                    .unwrap()
+                    .poll_authorization_url_copy(true, true)
+            );
+            let rows = view.dialog().unwrap().render(&theme, 40, 3, &keys);
+            assert!(
+                rows[0]
+                    .spans
+                    .iter()
+                    .any(|span| span.text == " · OSC 52 sent")
+            );
+            assert_eq!(rows[2].spans[0].text, input_hint);
+            let rows = view.dialog().unwrap().render(&theme, 80, 12, &keys);
+            assert!(
+                rows[1].spans[0]
+                    .text
+                    .starts_with("https://radius.example/authorize")
+            );
+            assert_eq!(rows[1].spans[0].color, theme.color("accent"));
+        }
+    }
+
+    #[test]
+    fn radius_redirect_guides_and_copy_feedback_fit_compact_terminal() {
+        let keys = super::Keys::default();
+        let theme = super::Theme::system();
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        for (width, guide) in [(20, "↵ send · Esc cancel"), (24, "Enter send · Esc cancel")] {
+            let mut view = super::View::default();
+            let (input, _manual) = tokio::sync::oneshot::channel();
+            super::show_radius_redirect(&mut view, url.clone(), input);
+            let dialog = view.dialog_mut().unwrap();
+            let draw = |dialog: &crate::ui::dialog::Dialog| {
+                let mut terminal = Vec::new();
+                let rows = dialog.render(&theme, width, 3, &keys);
+                assert_eq!(rows.len(), 3);
+                for row in rows {
+                    row.draw(&mut terminal, width, super::ColorMode::TrueColor)
+                        .unwrap();
+                }
+                String::from_utf8(terminal).unwrap()
+            };
+            let idle = draw(dialog);
+            assert!(idle.contains("Ctrl+X copy URL"));
+            assert!(idle.contains(guide));
+            for (copied_natively, terminal, feedback) in [
+                (false, true, "OSC 52 sent"),
+                (false, false, "Copy failed"),
+                (true, true, "Copied"),
+            ] {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                dialog.start_authorization_url_copy(|_| receiver);
+                let copying = draw(dialog);
+                assert!(copying.contains("Copying…"));
+                assert!(copying.contains(guide));
+
+                sender.send(copied_natively).unwrap();
+                assert!(dialog.poll_authorization_url_copy(terminal, false));
+                let copied = draw(dialog);
+                assert!(copied.contains("Ctrl+X"));
+                assert!(copied.contains(feedback));
+                assert!(copied.contains(guide));
+                assert!(!copied.contains(url.as_str()));
+                let _ = dialog.take_authorization_url_osc52();
+            }
+            dialog.wait_for_browser_sign_in();
+            let submitted = draw(dialog);
+            assert!(submitted.contains("Signing in…"));
+            assert!(submitted.contains("Esc cancel"));
+        }
+    }
+
+    #[test]
+    fn radius_redirect_remapped_copy_failure_shows_retry_key_at_compact_widths() {
+        let mut keys = super::Keys::default();
+        let theme = super::Theme::system();
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        let mut view = super::View::default();
+        let (input, _manual) = tokio::sync::oneshot::channel();
+        super::show_radius_redirect(&mut view, url, input);
+        let dialog = view.dialog_mut().unwrap();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        dialog.start_authorization_url_copy(|_| receiver);
+        sender.send(false).unwrap();
+        assert!(dialog.poll_authorization_url_copy(false, false));
+
+        for (binding, width, label) in [
+            ("ctrl+shift+x", 20, "✗ Ctrl+Shift+X retry"),
+            ("ctrl+shift+x", 24, "✗ Ctrl+Shift+X retry"),
+            ("ctrl+shift+delete", 17, "Copy failed"),
+            ("ctrl+shift+delete", 18, "Copy failed"),
+            ("ctrl+shift+delete", 19, "✗ Ctrl+Shift+Delete"),
+            ("ctrl+shift+delete", 20, "✗ Ctrl+Shift+Delete"),
+            ("ctrl+shift+delete", 24, "✗ Ctrl+Shift+Delete"),
+            ("ctrl+shift+delete", 25, "✗ Ctrl+Shift+Delete retry"),
+        ] {
+            keys.set_test_binding("app.message.copy", binding);
+            let mut frame = Vec::new();
+            for row in dialog.render(&theme, width, 3, &keys) {
+                row.draw(&mut frame, width, super::ColorMode::TrueColor)
+                    .unwrap();
+            }
+            let frame = String::from_utf8(frame).unwrap();
+            assert!(frame.contains(label), "{binding} at {width}: {frame:?}");
+            let guide = match width {
+                17 => "↵ · Esc cancel",
+                18 => "↵ send  Esc cancel",
+                19 | 20 => "↵ send · Esc cancel",
+                _ => "Enter send · Esc cancel",
+            };
+            assert!(frame.contains(guide), "{binding} at {width}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn radius_redirect_osc52_is_written_once_in_the_frame_after_native_completion() {
+        use std::io::Write;
+
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        let osc52 = crate::clipboard::osc52_sequence(url.as_str()).unwrap();
+        assert!(osc52.starts_with("\x1b]52;c;"));
+        assert!(osc52.ends_with('\x07'));
+        for buffered in [false, true] {
+            for (copied, terminal, remote, sends_osc52) in [
+                (true, true, true, true),
+                (false, true, true, true),
+                (false, true, false, true),
+                (true, true, false, false),
+                (false, false, true, false),
+            ] {
+                let mut view = super::View::default();
+                let (input, _manual) = tokio::sync::oneshot::channel();
+                super::show_radius_redirect(&mut view, url.clone(), input);
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                view.dialog_mut()
+                    .unwrap()
+                    .start_authorization_url_copy(|_| receiver);
+                let mut output = Vec::new();
+                view.write_radius_url_copy(&mut output).unwrap();
+                assert!(output.is_empty());
+                sender.send(copied).unwrap();
+                assert!(
+                    view.dialog_mut()
+                        .unwrap()
+                        .poll_authorization_url_copy(terminal, remote)
+                );
+
+                let mut frame = super::FrameWriter::new(&mut output, buffered, false).unwrap();
+                frame.write_all(b"content").unwrap();
+                view.write_radius_url_copy(&mut frame).unwrap();
+                view.write_radius_url_copy(&mut frame).unwrap();
+                frame.finish().unwrap();
+                let expected = if sends_osc52 { osc52.as_str() } else { "" };
+                assert_eq!(output.as_slice(), format!("content{expected}").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn radius_redirect_discards_copy_on_submission_escape_or_sign_in_result() {
+        let keys = super::Keys::default();
+        let copy = keys.first_binding("app.message.copy").unwrap();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        let escape = keys.first_binding("tui.select.cancel").unwrap();
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        for end in [Some(enter), Some(escape), None] {
+            for completed in [false, true] {
+                let mut view = super::View::default();
+                if end == Some(escape) {
+                    view.remote_task =
+                        Some(super::radius_login_task(|_, _| std::future::pending()));
+                }
+                let (input, mut manual) = tokio::sync::oneshot::channel();
+                super::show_radius_redirect(&mut view, url.clone(), input);
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                assert!(super::handle_radius_redirect_key(
+                    &mut view,
+                    copy,
+                    &keys,
+                    |_| receiver
+                ));
+                let pending = if completed {
+                    sender.send(false).unwrap();
+                    assert!(
+                        view.dialog_mut()
+                            .unwrap()
+                            .poll_authorization_url_copy(true, true)
+                    );
+                    None
+                } else {
+                    Some(sender)
+                };
+
+                let pasted = "http://127.0.0.1:1456/oauth/callback?code=fixture&state=fixture";
+                if end == Some(enter) {
+                    view.dialog_mut().unwrap().paste(pasted);
+                }
+                if let Some(key) = end {
+                    assert!(super::handle_radius_redirect_key(
+                        &mut view,
+                        key,
+                        &keys,
+                        |_| { panic!("submission and cancellation must not copy") }
+                    ));
+                } else {
+                    super::finish_remote_task(&mut view, Ok(vec!["Signed in to Radius".into()]));
+                }
+
+                assert!(pending.is_none_or(|sender| sender.send(false).is_err()));
+                if end == Some(enter) {
+                    assert_eq!(manual.try_recv().unwrap().unwrap(), pasted);
+                    assert!(view.dialog().unwrap().cursor(40, 3).is_none());
+                    assert!(super::handle_radius_redirect_key(
+                        &mut view,
+                        copy,
+                        &keys,
+                        |_| { panic!("a submitted redirect must not start a copy") }
+                    ));
+                } else {
+                    assert!(view.dialog().is_none());
+                }
+                let mut output = Vec::new();
+                view.write_radius_url_copy(&mut output).unwrap();
+                assert!(output.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn radius_redirect_submit_keeps_safe_progress_until_result() {
+        let url = reqwest::Url::parse("https://radius.example/authorize?state=fixture").unwrap();
+        let pasted = "http://127.0.0.1:1456/oauth/callback?code=private-fixture&state=fixture";
+        let keys = super::Keys::default();
+        let enter = super::KeyEvent::new(super::KeyCode::Enter, super::KeyModifiers::NONE);
+        let theme = super::Theme::system();
+        for (result, expected) in [
+            (
+                Ok(vec!["Signed in to Radius".into()]),
+                "Signed in to Radius",
+            ),
+            (
+                Err(pi_rs::Error::Config("fixture save failed".into())),
+                "fixture save failed",
+            ),
+        ] {
+            let mut view = super::View::default();
+            let (input, mut manual) = tokio::sync::oneshot::channel();
+            super::show_radius_redirect(&mut view, url.clone(), input);
+            view.dialog_mut().unwrap().paste(pasted);
+            assert!(super::handle_radius_redirect_key(
+                &mut view,
+                enter,
+                &keys,
+                |_| { panic!("submission must not copy") }
+            ));
+            assert_eq!(manual.try_recv().unwrap().unwrap(), pasted);
+
+            view.dialog_mut().unwrap().paste("ignored-while-waiting");
+            let dialog = view.dialog().expect("keep the pending dialog");
+            assert!(dialog.external_editor_text().is_empty());
+            assert!(dialog.cursor(40, 3).is_none());
+            let rows = dialog.render(&theme, 40, 3, &keys);
+            assert_eq!(rows[1].spans[0].text, "Signing in…");
+            assert_eq!(rows[1].spans[0].color, theme.color("dim"));
+            let mut terminal = Vec::new();
+            for row in &rows {
+                row.draw(&mut terminal, 40, super::ColorMode::TrueColor)
+                    .unwrap();
+            }
+            let terminal = String::from_utf8(terminal).unwrap();
+            assert!(terminal.contains("Signing in…"));
+            assert!(!terminal.contains("127.0.0.1"));
+            assert!(!terminal.contains("private-fixture"));
+            assert!(!terminal.contains("ignored-while-waiting"));
+            assert!(view.lines.is_empty());
+
+            super::finish_remote_task(&mut view, result);
+            assert!(view.dialog().is_none());
+            assert!(matches!(view.lines.last(), Some(super::Entry::Notice(text))
+                if text.contains(expected)));
+        }
+    }
+
+    #[test]
+    fn radius_login_escape_preserves_the_result_after_commit_begins() {
+        for fails in [false, true] {
+            let (started, committing) = std::sync::mpsc::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            let task = super::radius_login_task(move |control, _| async move {
+                control.begin_commit()?;
+                started.send(()).unwrap();
+                resume.await.unwrap();
+                if fails {
+                    Err(pi_rs::Error::Config("fixture save failed".into()))
+                } else {
+                    Ok(())
+                }
+            });
+            let mut view = super::View {
+                remote_task: Some(task),
+                ..Default::default()
+            };
+
+            committing
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let (input, _manual) = tokio::sync::oneshot::channel();
+            super::show_radius_redirect(
+                &mut view,
+                reqwest::Url::parse("https://radius.example/authorize").unwrap(),
+                input,
+            );
+            let escape = super::KeyEvent::new(super::KeyCode::Esc, super::KeyModifiers::NONE);
+            assert!(super::handle_radius_redirect_key(
+                &mut view,
+                escape,
+                &super::Keys::default(),
+                |_| panic!("cancellation must not copy"),
+            ));
+            let pending = view.dialog().expect("keep the committing dialog");
+            assert!(pending.cursor(80, 3).is_none());
+            assert!(view.lines.is_empty());
+            let task = view
+                .remote_task
+                .as_ref()
+                .expect("committing task must stay observed");
+            release.send(()).unwrap();
+            let super::RemoteEvent::Finished(result) = task
+                .receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected final Radius result");
+            };
+            super::finish_remote_task(&mut view, result);
+            assert!(view.remote_task.is_none());
+            assert!(view.dialog().is_none());
+            let expected = if fails {
+                "fixture save failed"
+            } else {
+                "Signed in to Radius"
+            };
+            assert!(matches!(view.lines.last(), Some(super::Entry::Notice(text))
+                if text.contains(expected)));
         }
     }
 
