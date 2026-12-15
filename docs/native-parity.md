@@ -875,7 +875,9 @@ A concurrent prompt accepted as `queued` during an RPC input hook can start a
 turn automatically if the hook handles the original prompt without starting
 the model, including when the concurrent hook finishes after the worker returns
 to idle. Clearing the inputs that scheduled a continuation cancels that
-continuation.
+continuation. A pending `clear_queue` applies before a later prompt can
+start a new turn, including when the preceding prompt settles while the
+clear is waiting behind an input hook.
 Successful RPC steering and follow-up mode changes omit `data`, matching Pi.
 Native applies mode changes in order and persists their settings in the same
 order. Unlike Pi's asynchronously queued settings save, native reports a mode
@@ -889,8 +891,9 @@ the mode without native's enum validation. This bound applies
 to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
 while abort and extension UI responses remain available. If pending input
 holds up mode application, the five-second input grace starts when RPC accepts
-shutdown. Pi's JSONL reader dispatches lines without waiting for earlier
-command handlers and does not promise FIFO ordering for all RPC responses.
+shutdown or reaches stdin EOF. Pi's JSONL reader dispatches lines without
+waiting for earlier command handlers and does not promise FIFO ordering for
+all RPC responses.
 Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this

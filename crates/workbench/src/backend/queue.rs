@@ -171,6 +171,7 @@ pub(super) struct ModeCoordinator(Mutex<Option<mode_coordinator::Coordinator>>);
 enum Work {
     Request(Box<(Request, Option<PendingActiveInput>)>),
     IdleClear(oneshot::Sender<oneshot::Sender<()>>),
+    ActiveClear(Option<Value>, oneshot::Sender<()>),
 }
 
 pub(super) struct Dispatcher {
@@ -210,15 +211,30 @@ impl Dispatcher {
         }
     }
 
-    pub fn submit_idle_clear(&self, commands: &mpsc::Sender<Request>, id: Option<Value>) {
+    pub fn submit_clear(
+        &self,
+        commands: &mpsc::Sender<Request>,
+        id: Option<Value>,
+        idle: bool,
+    ) {
         // Reserve both slots so a rejected clear leaves neither FIFO waiting.
         let (Ok(command), Ok(work)) = (commands.try_reserve(), self.requests.try_reserve()) else {
             reject(Request::ClearQueue { id });
             return;
         };
-        let (ready, wait) = oneshot::channel();
-        command.send(Request::IdleClearQueue { id, ready: wait });
-        work.send((Work::IdleClear(ready), self.pending.clone()));
+        let item = if idle {
+            let (ready, wait) = oneshot::channel();
+            command.send(Request::IdleClearQueue { id, ready: wait });
+            Work::IdleClear(ready)
+        } else {
+            // The active run can apply the clear through its input channel.
+            // If it settles first, the journal owner must drain that channel
+            // through the clear before it starts another operation.
+            let (ready, wait) = oneshot::channel();
+            command.send(Request::WaitForQueueClear { ready: wait });
+            Work::ActiveClear(id, ready)
+        };
+        work.send((item, self.pending.clone()));
     }
 }
 
@@ -235,6 +251,10 @@ impl Processor {
                     if ready.send(applied).is_ok() {
                         let _ = wait.await;
                     }
+                }
+                Work::ActiveClear(id, ready) => {
+                    self.clear(id);
+                    let _ = ready.send(());
                 }
             }
         }

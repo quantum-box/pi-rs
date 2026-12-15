@@ -503,6 +503,16 @@ pub(super) fn run(
                     break None;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // A mode behind an input hook can keep the normal EOF
+                    // drain from reaching the worker stop path.
+                    if input_pending_before_mode {
+                        shutdown_deadline.get_or_insert_with(|| {
+                            if let Some(active) = &mut worker {
+                                let _ = active.send(json!({"type":"stop_prompt_preparation"}));
+                            }
+                            Instant::now() + SHUTDOWN_INPUT_GRACE
+                        });
+                    }
                     // Do not drop accepted model-list requests when a batch client
                     // closes stdin before discovery finishes.
                     std::thread::sleep(Duration::from_millis(20));

@@ -499,17 +499,23 @@ fn failed_settings_write_reports_error_but_preserves_applied_cache() {
 #[cfg(unix)]
 #[test]
 fn shutdown_drains_mode_behind_gated_hook_while_abort_is_serviced() {
-    shutdown_with_input_blocking_mode(true);
+    shutdown_with_input_blocking_mode(true, false);
 }
 
 #[cfg(unix)]
 #[test]
 fn shutdown_starts_input_grace_while_mode_waits_for_gated_hook() {
-    shutdown_with_input_blocking_mode(false);
+    shutdown_with_input_blocking_mode(false, false);
 }
 
 #[cfg(unix)]
-fn shutdown_with_input_blocking_mode(release_hook: bool) {
+#[test]
+fn eof_starts_input_grace_while_mode_waits_for_gated_hook() {
+    shutdown_with_input_blocking_mode(false, true);
+}
+
+#[cfg(unix)]
+fn shutdown_with_input_blocking_mode(release_hook: bool, close_stdin: bool) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("hook.py");
@@ -546,19 +552,26 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         Duration::from_secs(20),
     );
     rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
-    let shutdown_sent = Instant::now();
-    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    let shutdown_started = Instant::now();
+    if !close_stdin {
+        rpc.send(json!({"type":"shutdown","id":"stop"}));
+    }
     rpc.send(json!({"type":"abort","id":"abort"}));
-    let deadline = shutdown_sent + Duration::from_secs(12);
+    if close_stdin {
+        drop(rpc.input.take());
+    }
+    let deadline = shutdown_started + Duration::from_secs(12);
     let mut replies = Vec::new();
     let mut abort_seen = false;
     loop {
-        let event = rpc
+        let event = match rpc
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|error| {
-                panic!("shutdown did not drain input and mode: {error}; {replies:?}")
-            });
+        {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Disconnected) if close_stdin => break,
+            Err(error) => panic!("RPC exit did not drain input and mode: {error}; {replies:?}"),
+        };
         if event["type"] != "response" {
             continue;
         }
@@ -569,14 +582,21 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 std::fs::write(dir.path().join("hook-release"), "").unwrap();
             }
         } else if event["id"] == "stop" {
+            assert!(!close_stdin, "{event}");
             assert_eq!(event["success"], true, "{event}");
             break;
         } else {
             if !release_hook {
-                assert!(shutdown_sent.elapsed() >= Duration::from_secs(5), "{event}");
+                assert!(
+                    shutdown_started.elapsed() >= Duration::from_secs(5),
+                    "{event}"
+                );
             }
             replies.push(event);
         }
+    }
+    if close_stdin {
+        assert!(rpc.child.wait().unwrap().success());
     }
     assert!(abort_seen);
     assert_eq!(replies.len(), 2, "{replies:?}");
@@ -1857,7 +1877,7 @@ elif r["type"] == "input":
                 calls.write("called\n")
         if text in ("first", "follow-up"):
             wait_for_release(text)
-        result = {"action":"continue" if text in ("follow-up", "probe", "after clear") else "handled"}
+        result = {"action":"continue" if text in ("follow-up", "probe", "after clear", "queued steering") else "handled"}
     elif r["event"]["text"] == "hold shutdown grace":
         wait_for_release("steer")
         result = {"action":"handled"}
@@ -2105,6 +2125,98 @@ fn explicit_queued_input_does_not_resume_a_handled_prompt() {
             "called\n"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_clear_applies_before_prompt_after_agent_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut rpc, requests, server) = command_boundary_fixture(root, "handled_prompt", false, 1);
+    rpc.send(json!({"type":"steer","id":"steer","message":"queued steering"}));
+    assert_eq!(rpc.response("steer")["data"]["disposition"], "queued");
+
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    wait_for_callback_file(
+        root,
+        "first input",
+        "first-started",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({"type":"follow_up","id":"queued","message":"follow-up"}));
+    wait_for_callback_file(
+        root,
+        "follow-up input",
+        "follow-up-started",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    rpc.send(json!({"type":"abort_retry","id":"clear-barrier"}));
+    assert_eq!(rpc.response("clear-barrier")["success"], true);
+
+    std::fs::write(root.join("release-first"), "").unwrap();
+    assert_eq!(rpc.response("first")["data"]["disposition"], "handled");
+    while rpc.next()["type"] != "agent_settled" {}
+
+    rpc.send(json!({"type":"prompt","id":"probe","message":"probe"}));
+    rpc.send(json!({"type":"abort_retry","id":"probe-barrier"}));
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["id"], "probe", "{event}");
+        assert_ne!(event["id"], "clear", "{event}");
+        if event["id"] == "probe-barrier" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    std::fs::write(root.join("release-follow-up"), "").unwrap();
+
+    let (mut queued, mut cleared, mut started, mut settled) = (false, false, false, false);
+    while !(queued && cleared && started && settled) {
+        let event = rpc.next();
+        if event["type"] == "agent_settled" {
+            settled = true;
+        }
+        match event["id"].as_str() {
+            Some("queued") => {
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                queued = true;
+            }
+            Some("clear") => {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(
+                    event["data"]["steering"],
+                    json!(["queued steering"]),
+                    "{event}"
+                );
+                assert_eq!(event["data"]["followUp"], json!(["follow-up"]), "{event}");
+                cleared = true;
+            }
+            Some("probe") => {
+                assert_eq!(event["data"]["disposition"], "started", "{event}");
+                started = true;
+            }
+            _ => {}
+        }
+    }
+    let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    let users: Vec<_> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(users, ["probe"], "{request}");
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
 }
 
 #[cfg(all(unix, debug_assertions))]

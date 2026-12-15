@@ -228,6 +228,10 @@ enum Request {
         id: Option<serde_json::Value>,
         ready: oneshot::Receiver<oneshot::Sender<()>>,
     },
+    #[serde(skip)]
+    WaitForQueueClear {
+        ready: oneshot::Receiver<()>,
+    },
     SetSessionName {
         name: String,
         id: Option<serde_json::Value>,
@@ -1627,6 +1631,22 @@ async fn run_worker(
                 },
             }
         };
+        if let Request::WaitForQueueClear { ready } = request {
+            let _ = drain_queue_through_clear(
+                &args,
+                &snapshot,
+                &active,
+                IdleQueue {
+                    queued: &mut queued,
+                    resume_inputs: &mut resume_inputs,
+                    pending_trigger: &mut pending_discovery_trigger,
+                },
+                ready,
+                &stop,
+            )
+            .await;
+            continue;
+        }
         cache.clear(&args.session, "conversation context changed");
         if stopping.load(Ordering::SeqCst) {
             break;
@@ -2898,10 +2918,27 @@ async fn clear_idle_queue(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
     active: &Mutex<ControlState>,
-    IdleQueue { queued, resume_inputs, pending_trigger }: IdleQueue<'_>,
-    mut ready: oneshot::Receiver<oneshot::Sender<()>>,
+    queue: IdleQueue<'_>,
+    ready: oneshot::Receiver<oneshot::Sender<()>>,
     stop: &CancellationToken,
 ) -> Result<serde_json::Value> {
+    let applied =
+        drain_queue_through_clear(args, snapshot, active, queue, ready, stop).await?;
+    let (reply, mut receiver) = oneshot::channel();
+    apply_idle_queue(args, snapshot, AgentInput::ClearQueue { reply }, Some(stop))?;
+    let result = receiver.try_recv().map_err(|_| queue::channel_closed())?;
+    let _ = applied.send(());
+    result.map(queue::clear_payload)
+}
+
+async fn drain_queue_through_clear<T>(
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    active: &Mutex<ControlState>,
+    IdleQueue { queued, resume_inputs, pending_trigger }: IdleQueue<'_>,
+    mut ready: oneshot::Receiver<T>,
+    stop: &CancellationToken,
+) -> Result<T> {
     let mut apply = |first: Option<AgentInput>, queued: &mut mpsc::Receiver<AgentInput>| {
         if stop.is_cancelled() {
             return Err(Error::Cancelled);
@@ -2918,10 +2955,9 @@ async fn clear_idle_queue(
         )
         .map(|(_, trigger)| *pending_trigger = trigger)
     };
-    // Earlier input hooks can still need the idle journal owner while the
-    // processor is preparing their enqueues. Drain those inputs while waiting
-    // and keep the processor paused until the clear has been applied.
-    let applied = loop {
+    // Earlier input hooks can need the journal owner while preparing enqueues.
+    // Apply their inputs while waiting for the dispatcher to reach the clear.
+    let delivered = loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => return Err(Error::Cancelled),
@@ -2932,11 +2968,7 @@ async fn clear_idle_queue(
     if !queued.is_empty() {
         apply(None, queued)?;
     }
-    let (reply, mut receiver) = oneshot::channel();
-    apply_idle_queue(args, snapshot, AgentInput::ClearQueue { reply }, Some(stop))?;
-    let result = receiver.try_recv().map_err(|_| queue::channel_closed())?;
-    let _ = applied.send(());
-    result.map(queue::clear_payload)
+    Ok(delivered)
 }
 
 fn apply_idle_inputs(
@@ -4023,9 +4055,9 @@ fn read_requests(
                     }
                     if let Request::ClearQueue { id } = &request {
                         let state = active.lock().expect("worker control");
-                        if state.token.is_none() && state.queued == 0 {
-                            // Reserve its place relative to Configure at stdin receipt.
-                            queue_requests.submit_idle_clear(&commands, id.clone());
+                        let idle = state.token.is_none() && state.queued == 0;
+                        if idle || rpc_phase.is_some() {
+                            queue_requests.submit_clear(&commands, id.clone(), idle);
                             continue;
                         }
                     }
