@@ -4044,9 +4044,9 @@ authorized path, and the diagnostic or notice can be clipped to the rows below
 it. The frontend acknowledges the frame when at least one nonblank heading or
 preview row remains visible. If the terminal dimensions change between layout
 and the post-flush check, the frontend schedules another frame and defers
-acknowledgement. A one- or two-row fullscreen frame reserves its
-rows for input and leaves the edit waiting for a larger frame, timeout, or
-cancellation.
+acknowledgement. With the transcript in focus, a one- or two-row fullscreen
+frame reserves its rows for input and leaves the edit waiting for a larger
+frame, timeout, or cancellation.
 If the diff exceeds the space beneath its heading, the live frame shows a
 numbered excerpt including both additions and deletions when present. The 50 KiB preview limit also retains both kinds of changes when
 present. The user's scroll position is preserved. A picker,

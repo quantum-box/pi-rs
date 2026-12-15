@@ -5662,13 +5662,6 @@ render_call_id: None,
             .unwrap_or("auto");
         let height = usize::from(height.max(1));
         let hardware_cursor = args.settings.show_hardware_cursor();
-        let (prompt, cursor_row, column) = self.prompt_rows(args, width, height);
-        let prompt_height = prompt.len();
-        // Keep the editor on screen and give the transcript a row before adding
-        // the lower border. At two rows the upper border still shows busy status.
-        let top_border = usize::from(height > 1);
-        let bottom_border = usize::from(height > 3);
-        let dock_height = prompt_height + top_border + bottom_border;
         let dialog = self.dialog().is_some();
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
@@ -5696,6 +5689,19 @@ render_call_id: None,
         } else {
             1
         };
+        // Give focused controls their rows before fitting the inactive editor
+        // and its borders. In the transcript, keep the editor on screen.
+        let dock_space = if modal || searching {
+            height.saturating_sub(min_body)
+        } else {
+            height
+        };
+        let (mut prompt, cursor_row, column) = self.prompt_rows(args, width, height);
+        prompt.truncate(dock_space);
+        let prompt_height = prompt.len();
+        let top_border = usize::from(height > 1 && dock_space > prompt_height);
+        let bottom_border = usize::from(height > 3 && dock_space > prompt_height + top_border);
+        let dock_height = prompt_height + top_border + bottom_border;
         let chrome_space = height.saturating_sub(dock_height + min_body);
         let limit_chrome = height < 7 || modal || searching || previewing;
         let footer_limit = chrome_space.saturating_sub(usize::from(!modal));
@@ -19001,6 +19007,77 @@ exit {exit}
 
     #[cfg(unix)]
     #[test]
+    fn four_row_fullscreen_keeps_focused_controls_visible() {
+        use super::*;
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline", "--tui-mode", "fullscreen"]);
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let moves = regex::Regex::new(r"\x1b\[(\d+);\d+H").unwrap();
+        let draw = |view: &mut View| {
+            let mut output = Vec::new();
+            view.draw_fullscreen(&args, &theme, false, &keys, || Ok((80, 4)), || &mut output)
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                moves.captures_iter(&output).all(|position| {
+                    (1..=4).contains(&position[1].parse::<u16>().unwrap())
+                }),
+                "{output:?}"
+            );
+            crate::ui::render::strip_shell_ansi(&output)
+        };
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut view = View::default();
+        view.editor.replace("saved draft".into());
+        let id = uuid::Uuid::new_v4();
+        let request = json!({
+            "type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "Continue?", "message": "Continue this operation?"
+        });
+        assert!(view.ui_request(&request).unwrap().is_none());
+
+        let frame = draw(&mut view);
+        assert!(frame.contains("Continue?"), "{frame:?}");
+        assert!(frame.contains("› Yes    No"), "{frame:?}");
+        assert!(
+            view.dialog_mut()
+                .unwrap()
+                .input(key(KeyCode::Right), &keys)
+                .is_none()
+        );
+        let frame = draw(&mut view);
+        assert!(frame.contains("Yes  › No"), "{frame:?}");
+        assert_eq!(
+            view.dialog_mut().unwrap().input(key(KeyCode::Enter), &keys),
+            Some(pi_rs::UiResponse::Confirmed(false))
+        );
+        view.cancel_extension_dialog(&request["id"]);
+
+        view.picker = Some(Picker::new(
+            "Report",
+            vec![Item {
+                label: "Cancel report".into(),
+                selection: Selection::CancelBugReport,
+            }],
+        ));
+        let frame = draw(&mut view);
+        assert!(frame.contains("Cancel report"), "{frame:?}");
+        view.picker = None;
+
+        view.search = Some(Search::default());
+        let frame = draw(&mut view);
+        assert!(frame.contains("Find in transcript"), "{frame:?}");
+        assert!(frame.contains("┘"), "{frame:?}");
+        view.search = None;
+
+        let frame = draw(&mut view);
+        assert!(frame.contains("saved draft"), "{frame:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fullscreen_edit_preview_waits_for_a_visible_frame_after_a_resize() {
         use super::*;
         use clap::Parser;
@@ -19019,7 +19096,7 @@ exit {exit}
             "text":"-1 before\n+1 after"
         }));
 
-        let size = Cell::new((80, 6));
+        let size = Cell::new((80, 4));
         let draw = |view: &mut View, resize_before_output| {
             let mut output = Vec::new();
             let size_queries = Cell::new(0);
@@ -19050,10 +19127,13 @@ exit {exit}
         assert!(stale.ready_edit_previews.is_empty());
         assert!(stale.redraw);
 
-        let (too_short, output, _) = draw(&mut view, None);
-        assert!(!output.contains("sample.txt"));
-        assert!(too_short.ready_edit_previews.is_empty());
-        assert!(!too_short.redraw);
+        for height in [1, 2] {
+            size.set((80, height));
+            let (too_short, output, _) = draw(&mut view, None);
+            assert!(!output.contains("sample.txt"));
+            assert!(too_short.ready_edit_previews.is_empty());
+            assert!(!too_short.redraw);
+        }
 
         size.set((80, 3));
         let (visible, output, _) = draw(&mut view, None);
