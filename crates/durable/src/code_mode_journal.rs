@@ -80,6 +80,8 @@ pub struct CodeModeJournal {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     namespace_deadlines: BTreeMap<u32, i64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    foreground_deadlines: BTreeMap<u32, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     child_deadlines: BTreeMap<u32, i64>,
 }
 
@@ -103,6 +105,12 @@ pub struct CodeModeDelivery {
 pub enum CodeModeDeliveryResult {
     /// Keep the owned child handle and reread its authenticated outcome.
     Tool(AsyncTaskCall),
+    /// Keep the owned submission receipt reference for deterministic replay.
+    Foreground(crate::owned_subagent::CodeModeForegroundCall),
+    /// Its original call deadline passed before the parent observed an answer.
+    ForegroundTimedOut,
+    /// A foreground call failed before an owned submission was admitted.
+    ForegroundRejected(String),
     /// No task was admitted for an unavailable namespace member. The script
     /// still observes a recorded result at this delivery position.
     NamespaceUnavailable(String),
@@ -134,6 +142,7 @@ pub struct CodeModeJournalBatch {
     /// Identities of newly acknowledged calls, starting after the saved prefix.
     pub call_fingerprints: Vec<String>,
     pub namespace_deadlines: Vec<(u32, i64)>,
+    pub foreground_deadlines: Vec<(u32, i64)>,
     /// Absolute deadlines established before first attempting child admission.
     pub child_deadlines: Vec<(u32, i64)>,
 }
@@ -166,6 +175,19 @@ impl CodeModeJournal {
 
     pub(crate) fn namespace_deadline(&self, id: u32) -> Option<i64> {
         self.namespace_deadlines.get(&id).copied()
+    }
+
+    pub(crate) fn foreground_deadline(&self, id: u32) -> Option<i64> {
+        self.foreground_deadlines.get(&id).copied()
+    }
+
+    pub(crate) fn foreground_deadlines_reached(
+        &self,
+        cutoff: i64,
+    ) -> impl Iterator<Item = u32> + '_ {
+        self.foreground_deadlines
+            .iter()
+            .filter_map(move |(&id, &at)| (at <= cutoff).then_some(id))
     }
 
     pub(crate) fn child_deadline(&self, id: u32) -> Option<i64> {
@@ -241,18 +263,20 @@ impl CodeModeJournal {
             return Err("Code Mode acknowledged calls without matching identities".into());
         }
 
-        for &(id, deadline) in &batch.namespace_deadlines {
-            if id == 0
-                || id > issued
-                || deadline < 0
-                || next
-                    .namespace_deadlines
-                    .get(&id)
-                    .is_some_and(|old| *old != deadline)
-            {
-                return Err("invalid or changed Code Mode namespace deadline".into());
+        for (saved, deadlines) in [
+            (&mut next.namespace_deadlines, &batch.namespace_deadlines),
+            (&mut next.foreground_deadlines, &batch.foreground_deadlines),
+        ] {
+            for &(id, deadline) in deadlines {
+                if id == 0
+                    || id > issued
+                    || deadline < 0
+                    || saved.get(&id).is_some_and(|old| *old != deadline)
+                {
+                    return Err("invalid or changed Code Mode call deadline".into());
+                }
+                saved.insert(id, deadline);
             }
-            next.namespace_deadlines.insert(id, deadline);
         }
         for &(id, at) in &batch.child_deadlines {
             if id == 0 || id > issued || at < 0 || next.child_deadlines.insert(id, at).is_some() {
@@ -276,6 +300,13 @@ impl CodeModeJournal {
                 return Err("invalid or duplicate Code Mode delivery".into());
             }
             match &delivery.result {
+                CodeModeDeliveryResult::ForegroundTimedOut
+                    if next
+                        .foreground_deadline(delivery.call_id)
+                        .is_none_or(|at| delivery.at_millis < at) =>
+                {
+                    return Err("Code Mode foreground delivery precedes its deadline".into());
+                }
                 CodeModeDeliveryResult::Tool(call) if !children.insert(call.task_id()) => {
                     return Err("Code Mode delivery reused a child".into());
                 }
@@ -1688,7 +1719,22 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(next, first);
-            assert_eq!(next.deadline_millis().unwrap(), Some(125));
+            let rounds = pi_rs_core::CodeModeStart {
+                fingerprint: "bridge-script-with-rounds".into(),
+                ..next.clone()
+            };
+            assert!(host.code_mode_start(rounds.clone()).await.is_err());
+            assert!(
+                host.code_mode_start_compatible(rounds.clone(), Some("different-script".into()),)
+                    .await
+                    .is_err()
+            );
+            let resumed = host
+                .code_mode_start_compatible(rounds, Some(first.fingerprint.clone()))
+                .await
+                .unwrap();
+            assert_eq!(resumed, first);
+            assert_eq!(resumed.deadline_millis().unwrap(), Some(125));
             Outcome::Succeeded("bridged".into())
         }
     }

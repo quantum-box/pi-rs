@@ -610,6 +610,21 @@ tool, or is still connecting at the lookup deadline, the resulting script
 error is recorded before delivery. Readers need the new combined wait
 variant to open a database that has used this path.
 
+Native Code Mode can also call `foreground_subagent` when a Rust
+conversation host configures `checkpointable_tool_with_foreground_subagent`.
+The host chooses the model and allowed tools. Calls with the same explicit key
+and prompt share one owned conversation and submission. The parent releases
+its worker while it waits for the submission, and can also wait on direct task
+tools and namespace publication. The submission settles with a durable receipt.
+Task completions and submission receipts share commit ordering, with call order
+breaking ties within a commit. Each call keeps the host's foreground timeout
+across a restart. A call timeout reaches the script while the child stays
+attached to its parent. The original script deadline still bounds the whole
+script. A restarted parent restores its calls and uses the recorded receipts.
+Foreground scripts started through the earlier live-call host retain that
+execution path on resume. Readers of databases with an active combined wait
+or recorded foreground delivery need a version that supports those records.
+
 ### Parallel parked nested calls: compatibility boundary
 
 Compared with upstream pi at [`c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0`](https://github.com/earendil-works/pi/blob/c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0/packages/durable/README.md#tools-that-park), this is not just a concurrency restriction. Upstream starts or finds each nested call as a caller-owned tool task with `executeTool(..., { key, wait: false })`; the returned task ID can be used in a parent park with an `any` wait. A wake re-enters the parent with its checkpoint and ended task IDs. Explicit keys are required after a wake, and a parked parent retains its children across restart, including when the parent is replay-unsafe. Settlement or abort handles its remaining children; parking does not settle them. A normal awaited nested call instead keeps the parent invocation alive.

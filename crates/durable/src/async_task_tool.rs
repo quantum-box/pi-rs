@@ -914,6 +914,13 @@ pub enum DurableWait {
         observed: uuid::Uuid,
         until_millis: i64,
     },
+    /// Park a Code Mode parent on task and foreground submission results.
+    CodeModeWork {
+        calls: Vec<CodeModeChild>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_until_millis: Option<i64>,
+        registry: Option<(uuid::Uuid, i64)>,
+    },
     /// Park a replay-safe tool until a registry publication, a scheduler reopen,
     /// or the persisted absolute Unix millisecond deadline.
     RegistryChange {
@@ -970,6 +977,14 @@ pub(crate) fn durable_progress_key(task: uuid::Uuid, attempt: uuid::Uuid) -> Vec
 
 pub(crate) use replay_safe::live_checkpointable_progress;
 
+/// Child references available to a replayed Code Mode invocation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CodeModeChild {
+    Task(AsyncTaskCall),
+    Foreground(crate::owned_subagent::CodeModeForegroundCall),
+}
+
 /// Start one foreground conversation owned by the current checkpointable task.
 pub struct ForegroundSubagentRequest {
     /// Stable key within the owning task.
@@ -1017,6 +1032,35 @@ pub trait DurableTaskHost: Send + Sync {
         _request: ForegroundSubagentRequest,
     ) -> Result<crate::owned_subagent::Admission, String> {
         Err("foreground subagent admission is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn start_code_mode_foreground(
+        &self,
+        _request: ForegroundSubagentRequest,
+    ) -> Result<crate::owned_subagent::CodeModeForegroundCall, String> {
+        Err("Code Mode foreground subagent admission is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn code_mode_foreground_result(
+        &self,
+        _child: &crate::owned_subagent::CodeModeForegroundCall,
+    ) -> Result<Option<Outcome>, String> {
+        Err("Code Mode foreground subagent result is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    fn admitted_code_mode_foreground(
+        &self,
+        _request: &ForegroundSubagentRequest,
+    ) -> Result<Option<crate::owned_subagent::CodeModeForegroundCall>, String> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn code_mode_submission_deadline_reached(&self) -> Option<i64> {
+        None
     }
 
     /// Wait for the owned submission's settled answer. A timeout leaves the
@@ -1114,6 +1158,15 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     /// Read the Code Mode journal under this replay-safe execution reservation.
+    #[doc(hidden)]
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        _legacy_fingerprint: Option<String>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.code_mode_start(candidate).await
+    }
+
     async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
         Err("durable Code Mode journal is unavailable".into())
     }
@@ -1176,6 +1229,14 @@ pub trait DurableTaskHost: Send + Sync {
         _calls: &[AsyncTaskCall],
     ) -> Result<(Vec<uuid::Uuid>, bool), String> {
         Err("durable Code Mode child wait is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn code_mode_work_snapshot(
+        &self,
+        _calls: &[CodeModeChild],
+    ) -> Result<(Option<usize>, bool), String> {
+        Err("Code Mode foreground wait is unavailable".into())
     }
 
     /// Wait for an immediately admitted child while keeping this attempt
@@ -1271,9 +1332,9 @@ pub fn checkpointable_tool_with_foreground_subagent(
     })
 }
 
-const FOREGROUND_SUBAGENT: &str = "foreground_subagent";
+pub(crate) const FOREGROUND_SUBAGENT: &str = "foreground_subagent";
 
-struct ForegroundSubagent {
+pub(crate) struct ForegroundSubagent {
     config: crate::runtime::Config,
     allowed_tools: Vec<String>,
 }
@@ -1308,7 +1369,10 @@ impl ForegroundSubagent {
         }
     }
 
-    fn request(&self, arguments: serde_json::Value) -> Result<ForegroundSubagentRequest, String> {
+    pub(crate) fn request(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Result<ForegroundSubagentRequest, String> {
         let arguments: ForegroundArguments = serde_json::from_value(arguments)
             .map_err(|_| "foreground subagent requires a key and prompt")?;
         if arguments.key.trim().is_empty()
@@ -1338,10 +1402,11 @@ enum ToolHostRequest {
         pi_rs_core::CodeModeRound,
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeNext>>,
     ),
-    CodeModeStart(
-        Box<pi_rs_core::CodeModeStart>,
-        tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart>>,
-    ),
+    CodeModeStart {
+        candidate: Box<pi_rs_core::CodeModeStart>,
+        legacy_fingerprint: Option<String>,
+        reply: tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart>>,
+    },
     Progress(
         DurableToolProgress,
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<()>>,
@@ -1411,9 +1476,21 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         &self,
         candidate: pi_rs_core::CodeModeStart,
     ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart> {
+        self.code_mode_start_compatible(candidate, None).await
+    }
+
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        legacy_fingerprint: Option<String>,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.requests
-            .send(ToolHostRequest::CodeModeStart(Box::new(candidate), reply))
+            .send(ToolHostRequest::CodeModeStart {
+                candidate: Box::new(candidate),
+                legacy_fingerprint,
+                reply,
+            })
             .await
             .map_err(|_| "durable tool invocation ended")?;
         result.await.map_err(|_| "durable tool invocation ended")?
@@ -1618,8 +1695,7 @@ impl CheckpointableTool {
             tools.push(ForegroundSubagent::spec());
         }
         let code_mode_start = host.supports_code_mode_start();
-        let code_mode_rounds =
-            code_mode_start && self.child_timeout.is_some() && !has_foreground_subagent;
+        let code_mode_rounds = code_mode_start && self.child_timeout.is_some();
         let code_mode_namespaces = if code_mode_rounds {
             host.code_mode_namespaces()?
         } else {
@@ -1662,9 +1738,11 @@ impl CheckpointableTool {
                 outcome = &mut invocation => break outcome,
                 _ = calls.next(), if !calls.is_empty() => {}
                 request = incoming.recv(), if requests_open && calls.len() < 16 => match request {
-                    Some(ToolHostRequest::CodeModeStart(candidate, reply)) => {
+                    Some(ToolHostRequest::CodeModeStart {
+                        candidate, legacy_fingerprint, reply,
+                    }) => {
                         if !reply.is_closed() {
-                            let restored = host.code_mode_start(*candidate).await;
+                            let restored = host.code_mode_start_compatible(*candidate, legacy_fingerprint).await;
                             if let Ok(start) = &restored {
                                 script_start = Some(start.clone());
                             }
@@ -1685,7 +1763,7 @@ impl CheckpointableTool {
                                 let child_timeout = self.child_timeout.ok_or("missing Code Mode child timeout")?;
                                 dispatch = Some(CodeModeDispatch::load(host, start, child_timeout).await?);
                             }
-                            match dispatch.as_mut().expect("initialized dispatch").advance(host, round).await? {
+                            match dispatch.as_mut().expect("initialized dispatch").advance(host, self.foreground.as_ref().zip(self.child_timeout), round).await? {
                                 DispatchNext::Vm(next) => Ok(next),
                                 DispatchNext::Park(wait) => {
                                     park = Some(wait);
