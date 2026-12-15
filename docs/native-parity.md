@@ -4031,7 +4031,9 @@ Alt+V for this action. Clipboard reads run off the UI thread and report progress
 Images use the same bounded PNG preparation as local file reads, retain alpha,
 and can be sent alone or with text as a prompt, steering input or follow-up.
 Prompt-template and skill expansion retain draft images. Ctrl+C clears an idle
-draft, including its attachments. User keybindings can override the action.
+draft, including its attachments. With the text field empty, Backspace removes
+the last attached image. Repeat events reported by the terminal only edit
+text. User keybindings can override these actions.
 
 Tests cover pixel validation, alpha preservation, draft delivery and image-only
 input validation. Native drafts hold the prepared image in memory. Pi v1.5.0
@@ -4517,11 +4519,13 @@ the same database transaction as the withdrawal. If the reply is interrupted,
 original deferred text and images to the editor in that conversation. If a
 previously saved draft exceeds the RPC limit, `/recover-withdrawn next` restores
 one input that fits. If even one legacy input exceeds the current request limit,
-an empty editor can open it for editing. Shorten the text or remove an image
-before sending. After sending or clearing it, run the command again for the
-remaining inputs. A successful fork from the durable TUI session tree clears
-the restored draft. A failed fork keeps it in the source editor. The companion
-removes each restored input or the whole draft after the TUI confirms receipt.
+an empty editor can open it for editing. Shorten the text to fit. When the text
+field is empty, Backspace (or the configured backward-delete key) removes the
+last attached image. After sending or clearing the draft, run the command again
+for the remaining inputs. A successful fork from the durable TUI session tree
+clears the restored draft. A failed fork keeps it in the source editor. The
+companion removes each restored input or the whole draft after the TUI confirms
+receipt.
 A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,

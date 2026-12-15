@@ -2746,6 +2746,19 @@ impl View {
         editor.map_or(default, |editor| editor.action(key, default))
     }
 
+    fn draft_editor_action(&mut self, action: &str, key: KeyEvent) -> bool {
+        if self.editor.jump_key(action, key) {
+            return true;
+        }
+        if action == "tui.editor.deleteCharBackward"
+            && key.kind == KeyEventKind::Press
+            && self.editor.text.is_empty()
+        {
+            self.draft_images.pop();
+        }
+        self.editor.action(action)
+    }
+
     fn draft_receives_interrupt(&self, args: &Cli, keys: &Keys, key: KeyEvent) -> bool {
         // These states handle input before draft dispatch.
         if self.picker.is_some()
@@ -9811,9 +9824,7 @@ async fn run_terminal(
                 if action != "app.interrupt" || is_busy(&worker) {
                     last_idle_interrupt = None;
                 }
-                if completion_submit_action.is_none()
-                    && (view.editor.jump_key(action, key) || view.editor.action(action))
-                {
+                if completion_submit_action.is_none() && view.draft_editor_action(action, key) {
                     if refresh_extension_completion
                         && !view.request_dynamic_suggestions(&args, worker.as_mut(), false, true)
                     {
@@ -22870,6 +22881,46 @@ exit {exit}
     }
 
     use super::*;
+    #[test]
+    fn backward_delete_edits_text_before_removing_draft_images() {
+        let mut view = View::default();
+        let mut keys = Keys::default();
+        keys.set_test_binding("tui.editor.deleteCharBackward", "alt+h");
+        let key = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT);
+        let action = keys.action(key, false).unwrap();
+        let first = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "YWJj".into(),
+        };
+        let last = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "ZGVm".into(),
+        };
+        view.draft_images = vec![first.clone(), last.clone()];
+        view.editor.replace("a".into());
+
+        view.editor.cursor = 0;
+        assert!(view.draft_editor_action(action, key));
+        assert_eq!(view.editor.text, "a");
+        assert_eq!(view.draft_images, [first.clone(), last.clone()]);
+
+        view.editor.cursor = 1;
+        assert!(view.draft_editor_action(action, key));
+        assert!(view.editor.text.is_empty());
+        let repeat = KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key
+        };
+        assert!(view.draft_editor_action(action, repeat));
+        assert_eq!(view.draft_images, [first.clone(), last]);
+
+        assert!(view.draft_editor_action(action, key));
+        assert!(view.draft_editor_action(action, repeat));
+        assert_eq!(view.draft_images, [first]);
+        assert!(view.draft_editor_action(action, key));
+        assert!(view.draft_images.is_empty());
+    }
+
     #[test]
     fn clipboard_results_update_the_draft_and_keep_image_only_input_valid() {
         let mut view = View::default();
