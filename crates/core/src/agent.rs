@@ -385,6 +385,32 @@ pub async fn with_agent_activity_callback<F: std::future::Future>(
         .await
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RunStatus(Arc<AtomicBool>);
+
+impl RunStatus {
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn begin(&self) -> RunActivity {
+        self.0.store(true, Ordering::Release);
+        RunActivity(self.clone())
+    }
+
+    fn settle(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) struct RunActivity(RunStatus);
+
+impl Drop for RunActivity {
+    fn drop(&mut self) {
+        self.0.settle();
+    }
+}
+
 pub type Observer<'a> = dyn for<'event> FnMut(Notification<'event>) + Send + 'a;
 
 /// An ordered agent notification or a provider reasoning item event.
@@ -1103,6 +1129,7 @@ impl<'agent> Agent<'agent> {
             }
         };
         session.set_run_id(Some(run_id));
+        let activity = session.run_status.begin();
         observer(Notification::RunStarted { run_id });
         let branch_agent = Agent {
             model: model
@@ -1130,6 +1157,7 @@ impl<'agent> Agent<'agent> {
                 tool_call_sink,
             )
             .await;
+        drop(activity);
         session.set_run_id(None);
         if let Some((return_to, _)) = handoff
             && let Err(error) = finish_tree_handoff(session, return_to, observer)
@@ -1173,6 +1201,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             session.set_run_id(Some(trigger_id));
+            let activity = session.run_status.begin();
             observer(Notification::RunStarted { run_id: trigger_id });
             let branch_model =
                 handoff.and_then(|_| session.model_selection().map(|selection| selection.0));
@@ -1186,6 +1215,7 @@ impl<'agent> Agent<'agent> {
             }) {
                 Ok(model) => model,
                 Err(error) => {
+                    drop(activity);
                     session.set_run_id(None);
                     let error = if let Some(return_to) = handoff {
                         finish_tree_handoff(session, return_to, observer)
@@ -1229,6 +1259,7 @@ impl<'agent> Agent<'agent> {
                     tool_call_sink,
                 )
                 .await;
+            drop(activity);
             session.set_run_id(None);
             if let Some(return_to) = handoff
                 && let Err(error) = finish_tree_handoff(session, return_to, observer)
@@ -1566,6 +1597,7 @@ impl<'agent> Agent<'agent> {
         ) {
             return Ok(());
         }
+        session.run_status.settle();
         let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
         if lifecycle {
             crate::lifecycle::notify_idle_with_host(
