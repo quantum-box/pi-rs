@@ -3676,8 +3676,10 @@ open the all-model list when its provider has a match there and none in
 scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
 clamps the selected row to the restored list. Ctrl+C on an empty query closes
 the picker. If model discovery fails, the picker uses the running scope and
-any cached catalog. In a short terminal the search field, caret and selected
-row take precedence over error feedback and key hints. Confirming or saving a
+any cached catalog. An OpenRouter search with cached matches opens while
+discovery runs. Refresh preserves the current query, caret, visible scope and
+selected model when it is still visible. In a short terminal the search field,
+caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
 thinking levels.
 [Pi cached model picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L157-L162)
@@ -8046,6 +8048,12 @@ and `pi update --models` refresh the configured OpenRouter account's
 window, output limit and prices override the bundled values. Local model
 definitions and explicit overrides retain their usual precedence. Image and
 decision models use their existing operation catalogs.
+
+The built-in OpenRouter provider accepts its standard and documented
+[US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
+for chat completions and messages. A key explicitly bound to a single endpoint
+remains bound there. Interactive logout uses the saved post-logout revision
+when refreshing the list.
 
 The native workbench starts from its pinned model snapshot. It does not download
 a newer pi.dev catalog during refresh. The agent directory's

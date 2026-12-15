@@ -1959,7 +1959,7 @@ impl View {
         match result {
             OpenRouterRefreshResult::Ready(Some(update)) => {
                 if self.publish_openrouter(args, update) {
-                    self.refresh_idle_model_picker(args);
+                    self.refresh_catalog_picker(args);
                     if picker_active {
                         self.show_status(args.tui_mode, "Model catalogs refreshed.".into());
                     }
@@ -2023,9 +2023,23 @@ impl View {
     }
 
     fn open_cached_model_picker(&mut self, args: &Cli, intent: &ModelListIntent) {
-        if matches!(intent, ModelListIntent::Scope)
-            || matches!(intent, ModelListIntent::Select { query } if query.is_empty())
+        if let ModelListIntent::Select { query } = intent
+            && !query.is_empty()
         {
+            let provider = super::model_selection::qualified_model(query, &args.model_profiles)
+                .map_or_else(
+                    || self.model_choice(args).provider.clone(),
+                    |(provider, _)| provider,
+                );
+            if provider.id() == "openrouter" {
+                let (picker, has_match) =
+                    model_selector_picker(args, self, self.cached_model_picker_rows(args), query);
+                if has_match && picker.selected().is_some() {
+                    self.picker = Some(picker);
+                    self.idle_model_picker = Some(intent.clone());
+                }
+            }
+        } else if intent.refreshes_openrouter() {
             self.open_catalog_picker(args, intent, self.cached_model_picker_rows(args));
         }
     }
@@ -2039,14 +2053,55 @@ impl View {
         self.idle_model_picker = Some(intent.clone());
     }
 
-    fn refresh_idle_model_picker(&mut self, args: &Cli) {
-        // Replacing a Picker resets its search editor and navigation state.
-        // Once input starts, keep its rows stable until the picker closes.
-        if let Some(intent) = self.idle_model_picker.clone()
-            && self.picker.as_ref().is_some_and(is_catalog_picker)
+    fn refresh_catalog_picker(&mut self, args: &Cli) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        if picker.title == "Select model" {
+            let (replacement, _) =
+                model_selector_picker(args, self, self.cached_model_picker_rows(args), "");
+            if let Some(picker) = &mut self.picker {
+                picker.refresh_model_selector(replacement);
+            }
+        } else if picker.title == "Model Configuration"
+            && matches!(self.idle_model_picker, Some(ModelListIntent::Scope))
         {
-            self.open_catalog_picker(args, &intent, self.cached_model_picker_rows(args));
+            self.open_catalog_picker(
+                args,
+                &ModelListIntent::Scope,
+                self.cached_model_picker_rows(args),
+            );
         }
+    }
+
+    fn accept_discovered_picker_models(
+        &mut self,
+        args: &mut Cli,
+        worker: Option<&mut Worker>,
+        models: Vec<String>,
+    ) -> Result<()> {
+        self.available_models = models;
+        self.refresh_catalog_picker(args);
+        // Discovery can resolve an untouched command to an exact model.
+        if let Some(ModelListIntent::Select { query }) = &self.idle_model_picker
+            && !query.is_empty()
+            && let Some((provider, model)) = exact_model_query(args, query, &self.available_models)?
+        {
+            select_model(
+                args,
+                self,
+                worker,
+                provider,
+                super::model_selection::Choice {
+                    model,
+                    thinking: None,
+                },
+                false,
+            )?;
+            self.cancel_model_discovery();
+            self.picker = None;
+        }
+        Ok(())
     }
 
     fn invalidate_model_catalog(&mut self) {
@@ -8202,8 +8257,12 @@ pub(super) async fn run(
                         view.footer_data.catalog_provider_count = provider_count;
                     }
                     if catalog_picker_open {
-                        view.available_models = models;
-                        view.refresh_idle_model_picker(&args);
+                        if let Err(error) =
+                            view.accept_discovered_picker_models(&mut args, worker.as_mut(), models)
+                            && let Some(picker) = &mut view.picker
+                        {
+                            picker.show_feedback(Err(error.to_string()));
+                        }
                     } else if models.is_empty()
                         && !matches!(&intent, ModelListIntent::Select { query }
                             if !args.model_scope.is_empty()
@@ -10792,12 +10851,17 @@ fn advance_cloudflare_login(
 }
 
 fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut View) -> Result<()> {
-    let removed = super::model_auth::remove(&provider)?;
-    let mut keys = args.model_keys.clone();
-    keys.forget(provider.id());
+    let (removed, stored) = super::model_auth::remove_with_keys(&provider)?;
+    let keys = if provider.id() == "openrouter" {
+        stored
+    } else {
+        let mut keys = args.model_keys.clone();
+        keys.forget(provider.id());
+        keys
+    };
     let result = args.replace_model_keys(keys);
     view.invalidate_model_catalog();
-    if result.is_ok() && removed && provider.id() == "openrouter" {
+    if result.is_ok() && provider.id() == "openrouter" {
         view.start_openrouter_refresh(args, OpenRouterRefreshSource::Credentials);
     }
     if provider.is_google_ai_ultra() {
@@ -19390,11 +19454,26 @@ exit {exit}
         args.endpoint = args.model_profiles.endpoint(&args.provider).into();
         let expected = "openrouter/openai/gpt-6.2-sol";
 
-        for intent in [
-            ModelListIntent::Select {
-                query: String::new(),
-            },
-            ModelListIntent::Scope,
+        for (intent, search) in [
+            (
+                ModelListIntent::Select {
+                    query: String::new(),
+                },
+                "",
+            ),
+            (
+                ModelListIntent::Select {
+                    query: "gpt-6.2".into(),
+                },
+                "gpt-6.2",
+            ),
+            (
+                ModelListIntent::Select {
+                    query: "openrouter/openai/gpt-6.2".into(),
+                },
+                "openrouter/openai/gpt-6.2",
+            ),
+            (ModelListIntent::Scope, ""),
         ] {
             let (_discovery, discovery_receiver) = std::sync::mpsc::channel();
             let (_refresh, refresh_receiver) = std::sync::mpsc::channel();
@@ -19420,10 +19499,88 @@ exit {exit}
                 assert_eq!(enabled, catalog);
             } else {
                 assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == expected));
+                let lines = picker.render(&Theme::system(), 80, 10, &Keys::default());
+                let heading: String =
+                    lines[0].spans.iter().map(|span| span.text.as_str()).collect();
+                assert_eq!(heading.trim_end(), format!("Select model · {search}").trim_end());
             }
             assert!(view.model_list.is_some());
             assert!(view.openrouter_refresh.is_some());
         }
+    }
+
+    #[test]
+    fn openrouter_picker_refresh_preserves_the_edited_search_selection_and_scope() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--provider",
+            "openrouter",
+            "--api-key",
+            "fixture",
+            "--model",
+            "fixture/chat-a",
+        ]);
+        let scoped = "openrouter/fixture/chat-a";
+        let selected = "openrouter/fixture/chat-b";
+        args.model_scope = vec![super::super::model_selection::ScopedChoice {
+            provider: args.provider.clone(),
+            model: "fixture/chat-a".into(),
+            thinking: Some("low".into()),
+        }];
+        let mut view = View {
+            available_models: vec![scoped.into(), selected.into(), "ollama/relay-only".into()],
+            ..Default::default()
+        };
+        view.open_cached_model_picker(
+            &args,
+            &ModelListIntent::Select {
+                query: String::new(),
+            },
+        );
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let tab = keys.first_binding("tui.input.tab").unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let picker = view.picker.as_mut().unwrap();
+        picker.input(tab, &keys);
+        picker.paste("cha");
+        picker.input(key(KeyCode::Char('t')), &keys);
+        let end = picker.input_cursor(80, 10).unwrap();
+        picker.input(key(KeyCode::Left), &keys);
+        picker.input(key(KeyCode::Down), &keys);
+        let cursor = picker.input_cursor(80, 10).unwrap();
+        assert_eq!(cursor, (end.0, end.1 - 1));
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == selected));
+
+        // Keyboard and paste events clear the idle marker before applying input.
+        view.idle_model_picker = None;
+        replace_openrouter_models(
+            &mut view.available_models,
+            &["fixture/chat-b".into(), "fixture/chat-c".into()],
+        );
+        view.refresh_catalog_picker(&args);
+
+        let picker = view.picker.as_mut().unwrap();
+        assert_eq!(picker.input_cursor(80, 10), Some(cursor));
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == selected));
+        let lines = picker.render(&theme, 80, 10, &keys);
+        assert!(lines[0].spans.iter().any(|span| span.text.contains("chat")));
+        assert_eq!(lines[1].spans[1].color, theme.color("accent"));
+        assert_eq!(lines[1].spans[3].color, theme.color("muted"));
+        let rows: String = lines[2..]
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
+            .collect();
+        assert!(rows.contains("fixture/chat-c"));
+        assert!(!rows.contains("fixture/chat-a"));
+
+        picker.input(tab, &keys);
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == scoped));
+        assert_eq!(args.model_scope[0].pattern(), "openrouter/fixture/chat-a:low");
     }
 
     #[test]
@@ -19446,7 +19603,7 @@ exit {exit}
             &mut view.available_models,
             &["fixture/new-a".into(), "fixture/new-b".into()],
         );
-        view.refresh_idle_model_picker(&args);
+        view.refresh_catalog_picker(&args);
 
         let keys = Keys::default();
         let mut picker = view.picker.take().unwrap();

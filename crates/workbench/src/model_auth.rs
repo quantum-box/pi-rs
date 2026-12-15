@@ -941,8 +941,17 @@ fn save_bedrock_profile_at(path: &std::path::Path, profile: Option<&str>) -> Res
 }
 
 pub(super) fn remove(provider: &Provider) -> Result<bool> {
+    remove_with_keys(provider).map(|(removed, _)| removed)
+}
+
+pub(super) fn remove_with_keys(provider: &Provider) -> Result<(bool, Keys)> {
+    remove_at(&config::agent_dir().join("auth.json"), provider)
+}
+
+fn remove_at(path: &std::path::Path, provider: &Provider) -> Result<(bool, Keys)> {
     let mut removed = false;
-    config::update_object(&config::agent_dir().join("auth.json"), |data| {
+    let mut snapshot = None;
+    config::update_object(path, |data| {
         let kind = data
             .get(provider.id())
             .and_then(|value| value["type"].as_str());
@@ -960,9 +969,12 @@ pub(super) fn remove(provider: &Provider) -> Result<bool> {
             data.remove(provider.id());
             removed = true;
         }
+        // Use exactly the revision written under the auth lock. A synthetic
+        // in-memory revision cannot validate a post-logout catalog refresh.
+        snapshot = Some(Keys::parse(&Value::Object(data.clone())));
         Ok(())
     })?;
-    Ok(removed)
+    Ok((removed, snapshot.expect("successful auth update ran its callback")))
 }
 
 pub(super) use pi_rs_workbench::auth_factory::valid_api_key as valid_key;
@@ -1705,6 +1717,54 @@ mod tests {
                 .credential(&provider, "https://attacker.example/v1/responses")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn openrouter_logout_snapshot_matches_the_committed_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let data = json!({
+            "openrouter":{"type":"api_key","key":"first-fixture"},
+            "unrelated":{"type":"api_key","key":"another-fixture"}
+        });
+        super::config::write_json(&path, &data).unwrap();
+        let provider = Provider::named("openrouter").unwrap();
+        let (removed, keys) = super::remove_at(&path, &provider).unwrap();
+        assert!(removed);
+        assert_ne!(keys.revision(), Keys::parse(&data).revision());
+        assert_eq!(keys.revision(), Keys::load_path(&path).unwrap().revision());
+        assert!(keys.get(&provider, provider.default_endpoint()).is_none());
+        let (removed, again) = super::remove_at(&path, &provider).unwrap();
+        assert!(!removed);
+        assert_eq!(again.revision(), keys.revision());
+    }
+
+    #[test]
+    fn openrouter_regions_match_only_the_documented_api_paths() {
+        let provider = Provider::named("openrouter").unwrap();
+        let builtin = super::super::builtin_chat::find("openrouter").unwrap();
+        let default = provider.default_endpoint();
+        let bound = Keys::parse(
+            &json!({"openrouter":{"type":"api_key","key":"fixture","endpoint":default}}),
+        );
+        let ambient = Keys::parse(&json!({"openrouter":{"type":"api_key","key":"fixture"}}));
+        for region in ["us", "eu"] {
+            for suffix in ["chat/completions", "messages"] {
+                let path = format!("https://{region}.openrouter.ai/api/v1/{suffix}");
+                assert!(builtin.is_official_endpoint(&path));
+                assert_eq!(ambient.get(&provider, &path), Some("fixture"));
+                assert!(bound.get(&provider, &path).is_none());
+            }
+        }
+        for endpoint in [
+            "https://us.openrouter.ai/proxy/api/v1/messages",
+            "https://us.openrouter.ai.example.org/api/v1/chat/completions",
+            "http://eu.openrouter.ai/api/v1/chat/completions",
+            "https://eu.openrouter.ai/api/v1/messages?other=1",
+        ] {
+            assert!(!builtin.is_official_endpoint(endpoint));
+            assert!(ambient.get(&provider, endpoint).is_none());
+        }
     }
 
     #[test]

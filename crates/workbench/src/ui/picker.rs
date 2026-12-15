@@ -568,6 +568,42 @@ impl Picker {
         self
     }
 
+    pub(crate) fn refresh_model_selector(&mut self, mut replacement: Self) {
+        let scoped = self
+            .model_picker_scope
+            .as_ref()
+            .is_some_and(|scope| scope.scoped);
+        if replacement
+            .model_picker_scope
+            .as_ref()
+            .is_some_and(|scope| scope.scoped != scoped)
+        {
+            replacement.toggle_model_picker_scope();
+        }
+        let selected = match self.selected() {
+            Some(Selection::Model(model)) => Some(model),
+            _ => None,
+        };
+        self.items = replacement.items;
+        self.model_picker_scope = replacement.model_picker_scope;
+        self.model_presentation = replacement.model_presentation;
+        self.mouse_pressed = None;
+        let matches = self.matches();
+        self.selected = selected
+            .and_then(|selected| {
+                matches.iter().position(
+                    |item| matches!(&item.selection, Selection::Model(id) if id == &selected),
+                )
+            })
+            .unwrap_or_else(|| {
+                if self.query.text.is_empty() {
+                    self.selected.min(matches.len().saturating_sub(1))
+                } else {
+                    0
+                }
+            });
+    }
+
     pub(crate) fn toggle_model_picker_scope(&mut self) -> bool {
         let Some(scope) = &mut self.model_picker_scope else {
             return false;
