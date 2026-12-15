@@ -1394,7 +1394,11 @@ fn canonical(model: String, ids: &[String], aliases: &[(String, String)]) -> Str
     if id == model { model } else { id.to_owned() }
 }
 
-pub fn next_model(
+pub fn next_model(args: &Cli, available: &[ScopedChoice], reverse: bool) -> Option<ScopedChoice> {
+    next_model_from(args, (&args.provider, &args.model), available, reverse)
+}
+
+pub(super) fn next_model_from(
     args: &Cli,
     current: (&Provider, &str),
     available: &[ScopedChoice],
@@ -2447,7 +2451,7 @@ mod tests {
             thinking: None,
         });
         let next = |model: &str, available: &[ScopedChoice], reverse| {
-            next_model(&args, (&Provider::Ollama, model), available, reverse)
+            next_model_from(&args, (&Provider::Ollama, model), available, reverse)
                 .map(|choice| choice.model)
         };
         assert_eq!(next("missing", &choices, false).as_deref(), Some("first"));

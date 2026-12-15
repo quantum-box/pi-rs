@@ -11279,7 +11279,7 @@ fn cycle_model(
     worker: &mut Option<Worker>,
     reverse: bool,
 ) -> Result<()> {
-    use super::model_selection::{ScopedChoice, next_model, qualified_model};
+    use super::model_selection::{ScopedChoice, next_model_from, qualified_model};
     view.supersede_model_selection();
     let current = view.model_choice(args);
     let discovered;
@@ -11302,7 +11302,7 @@ fn cycle_model(
     } else {
         args.model_scope.as_slice()
     };
-    let Some(choice) = next_model(args, (&current.provider, &current.model), choices, reverse)
+    let Some(choice) = next_model_from(args, (&current.provider, &current.model), choices, reverse)
     else {
         let text = if args.model_scope.is_empty() {
             "Only one model available"
