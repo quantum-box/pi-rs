@@ -307,6 +307,144 @@ fn responses_rejects_task_image_overflow_against_target_context() {
     }
 }
 
+#[cfg(all(feature = "builtin-images", feature = "openai-responses"))]
+#[test]
+fn responses_checks_task_followup_with_image_at_commit() {
+    use durable_store::Store;
+    use pi_rs_durable::{
+        document::{Documents, TaskDocuments},
+        images::BuiltinImageProcessor,
+        openai_responses::OpenAiResponsesAdapter,
+        runtime::AdmissionOptions,
+        task::{
+            Checkpoint, Task, TaskOwner, TaskState,
+            scheduler::{Handler, Registry, Step},
+        },
+    };
+
+    struct SubmitImageThenText {
+        image: Value,
+        duplicate: bool,
+    }
+
+    impl Handler for SubmitImageThenText {
+        fn run(&self, _: &Task) -> Result<Step, String> {
+            unreachable!()
+        }
+
+        fn run_with_documents(
+            &self,
+            _: &Task,
+            docs: &mut TaskDocuments<'_>,
+        ) -> Result<Step, String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let fit = UserImageAdmission::new(Arc::new(BuiltinImageProcessor));
+            runtime
+                .block_on(docs.submit_fitted_user_blocks(
+                    Some("task-image".into()),
+                    vec![self.image.clone()],
+                    &fit,
+                    AdmissionOptions::default(),
+                    None,
+                    None,
+                    &CancellationToken::new(),
+                ))
+                .expect("the image alone fits");
+            let request_id = if self.duplicate {
+                "task-image"
+            } else {
+                "task-follow-up"
+            };
+            docs.submit_input(request_id.into(), "x".repeat(2 * 1024 * 1024))
+                .expect("the follow-up is staged before the commit check");
+            if self.duplicate {
+                docs.submit_input("task-follow-up".into(), "short follow-up".into())
+                    .unwrap();
+            }
+            let address = tx_address();
+            docs.get(&address).unwrap();
+            docs.put(
+                &address,
+                json!({"staged":true}).as_object().unwrap().clone(),
+            )
+            .unwrap();
+            Ok(Step::Succeed(json!(null)))
+        }
+    }
+
+    let image = responses_test_image(800);
+    for (queued, duplicate) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let adapter = Arc::new(
+            OpenAiResponsesAdapter::new("http://127.0.0.1:1/v1/responses", "fixture".into())
+                .unwrap(),
+        );
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        let id = h.create_conversation(config("gpt-4.1")).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        if queued {
+            h.submit(id, None, "keep this turn active".into()).unwrap();
+        }
+        let before = h.conversation(id).unwrap();
+        let mut registry = Registry::default();
+        registry.register(
+            "image-then-text",
+            true,
+            SubmitImageThenText {
+                image: image.clone(),
+                duplicate,
+            },
+        );
+        let mut tasks = h.attach_tasks(registry).unwrap();
+        let task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Conversation(id),
+            Checkpoint {
+                phase: "start".into(),
+                data: json!(null),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("image-then-text".into(), true);
+        tasks.submit(&task).unwrap();
+        assert!(tasks.tick(0).unwrap());
+        let task = tasks.get(task.id()).unwrap().unwrap();
+        if duplicate {
+            assert!(matches!(task.state(), TaskState::Succeeded(_)));
+        } else {
+            assert!(
+                matches!(task.state(), TaskState::Failed(reason)
+                    if reason.contains("Responses request size limit")),
+                "queued={queued}: {:?}",
+                task.state()
+            );
+        }
+        drop(tasks);
+        drop(h);
+
+        let reopened = Harness::open_paused(&path, options()).unwrap();
+        let after = reopened.conversation(id).unwrap();
+        let store = Store::open(&path).unwrap();
+        let document = Documents::new(&store).get(&tx_address()).unwrap();
+        if duplicate {
+            assert_eq!(after.submissions.len(), 2);
+            assert!(after.submissions[0].input_blocks.is_some());
+            assert_eq!(after.submissions[1].content, "short follow-up");
+            assert!(document.is_some());
+        } else {
+            assert_eq!(after.submissions.len(), before.submissions.len());
+            assert_eq!(after.messages, before.messages);
+            assert!(after.content_blocks.is_empty());
+            assert!(document.is_none());
+        }
+    }
+}
+
 struct Switch;
 impl pi_rs_durable::task::scheduler::Handler for Switch {
     fn run(
