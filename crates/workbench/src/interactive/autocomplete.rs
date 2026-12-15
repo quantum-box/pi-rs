@@ -852,13 +852,7 @@ impl View {
             .suggestion_fallback(args, &self.editor, &draft.text, force, false)
             .map_or(
                 (None, SlashCompletion::None, FileCompletion::None),
-                |fallback| {
-                    (
-                        Some(fallback.reply),
-                        fallback.slash,
-                        fallback.file_completion,
-                    )
-                },
+                |fallback| (Some(fallback.reply), fallback.slash, fallback.file_completion),
             );
         let call = AutocompleteCall::GetSuggestions { draft, force };
         // A wrapper can delegate to current-line commands even when the editor
@@ -867,7 +861,8 @@ impl View {
             && !force
             && completion_prefix(&self.editor).is_some_and(|(boundary, line)| {
                 boundary > 0 && self.editor.completion_starts_at_line(boundary) && slash_name(&line)
-            }) {
+            })
+        {
             self.delegated_fallback(args, &call).map(|(reply, _)| reply)
         } else {
             None
@@ -1575,13 +1570,7 @@ mod tests {
         // The moved caret cannot split a code point or enter the collapsed payload.
         for cursor in [moved.cursor + 1, 1] {
             assert_eq!(
-                apply(
-                    AutocompleteDraft {
-                        cursor,
-                        ..draft.clone()
-                    },
-                    "@src/r"
-                ),
+                apply(AutocompleteDraft { cursor, ..draft.clone() }, "@src/r"),
                 None
             );
         }
@@ -2068,10 +2057,7 @@ mod tests {
         );
         let plain = view.delegated_fallback(
             &args,
-            &AutocompleteCall::GetSuggestions {
-                draft,
-                force: false,
-            },
+            &AutocompleteCall::GetSuggestions { draft, force: false },
         );
         let Some((AutocompleteReply::Suggestions { prefix, items }, false)) = plain else {
             panic!("expected delegated commands on the current line");

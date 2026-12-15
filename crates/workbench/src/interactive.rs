@@ -2805,8 +2805,7 @@ impl View {
             return Line::themed(&format!("{status}{rule}"), theme, "border");
         }
         let mut line = Line::themed(status, theme, "warning");
-        line.spans
-            .extend(Line::themed(&rule, theme, "border").spans);
+        line.spans.extend(Line::themed(&rule, theme, "border").spans);
         line
     }
 
@@ -2972,10 +2971,7 @@ impl View {
             }
         }
         self.regular.committed = self.regular.committed.saturating_sub(removed);
-        self.regular.live_cache_warm = self
-            .regular
-            .live_cache_warm
-            .and_then(|index| index.checked_sub(removed));
+        self.regular.live_cache_warm = self.regular.live_cache_warm.and_then(|index| index.checked_sub(removed));
     }
 
     fn show_custom_entry(&mut self, id: u64, entry: &pi_rs::CustomEntry) {
@@ -3822,10 +3818,8 @@ impl View {
                 let tail_is_mutable = (self.lines.len() > self.regular.committed
                     && tail != self.regular.live_cache_warm)
                     || !args.settings.notices().shows(NoticeKind::CacheWarming);
-                if let Some(Entry::CacheWarm {
-                    cost: previous_cost,
-                    note: previous_note,
-                }) = self.lines.last_mut()
+                if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
+                    self.lines.last_mut()
                     && previous_note.as_deref() == note
                     && previous_cost.is_some() == cost.is_some()
                     && tail_is_mutable
@@ -3834,10 +3828,7 @@ impl View {
                         *previous = pi_rs::add_reported_cost(*previous, cost);
                     }
                 } else {
-                    self.append_entry(Entry::CacheWarm {
-                        cost,
-                        note: note.map(str::to_owned),
-                    });
+                    self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
                 }
             }
             Some(Notice::Miss(text)) => self.lines.push(Entry::TranscriptNotice {
@@ -4275,9 +4266,7 @@ impl View {
             self.complete_queue_restore(value, args.tui_mode);
             return;
         }
-        let parent_totals = value
-            .get("review_child_session")
-            .map(|_| (self.tokens, self.usage_cost));
+        let parent_totals = value.get("review_child_session").map(|_| (self.tokens, self.usage_cost));
         self.receive(&value);
         if let Some((tokens, cost)) = parent_totals {
             self.tokens = tokens;
@@ -4666,9 +4655,7 @@ impl View {
     fn show_user_record(&mut self, record: &pi_rs::Record, restored: bool) {
         let (content, images) = match &record.event {
             pi_rs::Event::User { content, .. } => (content, None),
-            pi_rs::Event::UserWithImages {
-                content, images, ..
-            } => (content, Some(images)),
+            pi_rs::Event::UserWithImages { content, images, .. } => (content, Some(images)),
             _ => return,
         };
         self.lines
@@ -6167,13 +6154,12 @@ render_call_id: None,
         // A status can be replaced and a cache warming receipt can accumulate cost.
         let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
             && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
-        let warm_fits = trailing_warm
-            && self.lines.last().is_some_and(|entry| {
-                let body_rows = height.saturating_sub(editor_region + below.len());
-                let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-                render_entry(entry).len() <= body_rows.saturating_sub(above.len())
-                    && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
-            });
+        let warm_fits = trailing_warm && self.lines.last().is_some_and(|entry| {
+            let body_rows = height.saturating_sub(editor_region + below.len());
+            let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+            render_entry(entry).len() <= body_rows.saturating_sub(above.len())
+                && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
+        });
         let mutable_tail = warm_fits || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
             (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
@@ -6220,10 +6206,8 @@ render_call_id: None,
         if !committing {
             live_prefix_len = images::history_boundary(&active, hidden);
         }
-        let projected_region = (active.len() - hidden).max(overlay.len())
-            + widgets.len()
-            + editor_region
-            + below.len();
+        let projected_region =
+            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
         let projected_rows =
             self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
         let redraw = redraw
@@ -6297,7 +6281,8 @@ render_call_id: None,
                 .flat_map(render_entry)
             {
                 line.draw(&mut out, width, color_mode)?;
-                self.graphics.paint_history(&line, &mut out, screen_rows)?;
+                self.graphics
+                    .paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -6306,7 +6291,8 @@ render_call_id: None,
             let already_written = self.regular.live_prefix.len();
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
-                self.graphics.paint_history(line, &mut out, screen_rows)?;
+                self.graphics
+                    .paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -12826,7 +12812,9 @@ fn select(
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
                 if member == "showLinkUrls" && project_sets_show_link_urls(args) {
-                    return Err(Error::Config("Show link URLs is set by the project".into()));
+                    return Err(Error::Config(
+                        "Show link URLs is set by the project".into(),
+                    ));
                 }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
@@ -13844,13 +13832,12 @@ fn builtin_candidates(
             let mut ranked: Vec<_> = candidates
                 .into_iter()
                 .filter_map(|item| {
-                    autocomplete::command_completion_rank(&query, &item.0).map(|rank| (rank, item))
+                    autocomplete::command_completion_rank(&query, &item.0)
+                        .map(|rank| (rank, item))
                 })
                 .collect();
             ranked.sort_by(|(left, _), (right, _)| {
-                left.0
-                    .cmp(&right.0)
-                    .then_with(|| left.1.total_cmp(&right.1))
+                left.0.cmp(&right.0).then_with(|| left.1.total_cmp(&right.1))
             });
             candidates = ranked.into_iter().map(|(_, item)| item).collect();
         }
@@ -14179,10 +14166,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let models = vec![
-            "relay/query-v2".to_owned(),
-            "gateway/relay/query".to_owned(),
-        ];
+        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
         let mut view = View::default();
         let keys = Keys::default();
 
@@ -14190,16 +14174,12 @@ mod tests {
             ("relay/query", "relay/query-v2"),
             ("query", "gateway/relay/query"),
         ] {
-            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into())
-                .unwrap();
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
             let picker = view.picker.as_mut().unwrap();
-            assert!(
-                matches!(
-                    picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
-                    Input::Select(Selection::Model(model)) if model == expected
-                ),
-                "{query}"
-            );
+            assert!(matches!(
+                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                Input::Select(Selection::Model(model)) if model == expected
+            ), "{query}");
         }
     }
 
@@ -14637,16 +14617,11 @@ mod tests {
                 .any(|entry| matches!(entry, Entry::CacheWarm { .. }))
         );
 
-        let negative = session
-            .append_usage(
-                serde_json::from_value(json!({
-                    "kind":"subagent","provider":"fixture","model":"child",
-                    "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
-                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        let negative = session.append_usage(serde_json::from_value(json!({
+            "kind":"subagent","provider":"fixture","model":"child",
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
+        })).unwrap()).unwrap();
         view.receive_worker(json!({"type":"record","record":negative}), &mut args);
         assert_eq!(view.usage_cost, 3.0);
         assert_eq!(session.statistics().cost, None);
@@ -14681,10 +14656,7 @@ mod tests {
                     Ok(ModelEvent::Text("answer".into())),
                     Ok(ModelEvent::Complete {
                         calls: vec![],
-                        usage: Some(Usage {
-                            input_tokens: 4,
-                            output_tokens: 6,
-                        }),
+                        usage: Some(Usage {input_tokens:4, output_tokens:6}),
                     }),
                 ])))
             }
@@ -14712,26 +14684,14 @@ mod tests {
                 limits: pi_rs::Limits::default(),
             };
             let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
-            agent
-                .run_with_events(
-                    &mut session,
-                    Some(format!("branch {branch}")),
-                    &mut inputs,
-                    &pi_rs::CancellationToken::new(),
-                    &mut |event| {
-                        if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(
-                            record,
-                        )) = event
-                        {
-                            view.receive_worker(
-                                json!({"type":"record","record":record}),
-                                &mut args,
-                            );
-                        }
-                    },
-                )
-                .await
-                .unwrap();
+            agent.run_with_events(
+                &mut session, Some(format!("branch {branch}")), &mut inputs,
+                &pi_rs::CancellationToken::new(), &mut |event| {
+                    if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(record)) = event {
+                        view.receive_worker(json!({"type":"record","record":record}), &mut args);
+                    }
+                },
+            ).await.unwrap();
             let record = session.append_usage(serde_json::from_value(json!({
                 "kind":"delegate","provider":provider,"model":model,"note":"accounting only",
                 "usage":{"input":branch * 10,"output":branch * 20,"cacheRead":branch * 30,
@@ -14746,41 +14706,25 @@ mod tests {
 
         let assert_session_totals = |view: &mut View, args: &mut Cli| {
             let rows = view.footer_lines(args, &Theme::system(), 100, 2, false);
-            let footer: String = rows
-                .into_iter()
-                .flat_map(|line| line.spans)
-                .map(|span| span.text)
-                .collect();
+            let footer: String = rows.into_iter().flat_map(|line| line.spans).map(|span| span.text).collect();
             assert!(footer.contains("320 tokens · $3.500"), "{footer}");
             let before = view.lines.len();
             slash("/session", args, view, None).unwrap();
-            let Entry::Notice(summary) = &view.lines[before] else {
-                panic!("missing session totals");
-            };
+            let Entry::Notice(summary) = &view.lines[before] else { panic!("missing session totals"); };
             let summary: Value = serde_json::from_str(summary).unwrap();
             assert_eq!(summary["input_tokens"], 248);
             assert_eq!(summary["output_tokens"], 72);
             assert_eq!(summary["cost"], 3.5);
-            let Entry::Notice(breakdown) = &view.lines[before + 2] else {
-                panic!("missing model totals");
-            };
-            assert_eq!(
-                serde_json::from_str::<Value>(breakdown).unwrap(),
-                json!([
-                    {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
-                    {"key":"external/child","tokens":100,"cost":1.0},
-                    {"key":"fixture/chat","tokens":10,"cost":0.25},
-                ])
-            );
+            let Entry::Notice(breakdown) = &view.lines[before + 2] else { panic!("missing model totals"); };
+            assert_eq!(serde_json::from_str::<Value>(breakdown).unwrap(), json!([
+                {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
+                {"key":"external/child","tokens":100,"cost":1.0},
+                {"key":"fixture/chat","tokens":10,"cost":0.25},
+            ]));
         };
         assert_session_totals(&mut view, &mut args);
         let html = pi_rs_workbench::session_html::render(&session);
-        assert!(
-            html.contains(
-                "Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"
-            ),
-            "{html}"
-        );
+        assert!(html.contains("Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"), "{html}");
         assert!(html.contains("branch 2") && !html.contains("branch 1"));
         assert!(!html.contains("accounting only"));
 
@@ -14788,12 +14732,7 @@ mod tests {
         view.restore_session(&args, &session).unwrap();
         assert_session_totals(&mut view, &mut args);
         let html = pi_rs_workbench::session_html::render(&session);
-        assert!(
-            html.contains(
-                "Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"
-            ),
-            "{html}"
-        );
+        assert!(html.contains("Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"), "{html}");
         assert!(html.contains("branch 1") && !html.contains("branch 2"));
         drop(session);
 
@@ -14847,34 +14786,19 @@ mod tests {
         use pi_rs::{Invocation, ModelMetadata, Outcome, Record, ToolCall, Usage, UsageReport};
 
         let mut args = Cli::parse_from(["pi", "--offline"]);
-        let mut records = Session::with_store(pi_rs::MemoryStore::default())
-            .unwrap()
-            .records()
-            .to_vec();
+        let mut records = Session::with_store(pi_rs::MemoryStore::default()).unwrap().records().to_vec();
         let mut view = View::default();
         let parent = uuid::Uuid::new_v4();
         let child = uuid::Uuid::new_v4();
         let invocation = |operation_id, name: &str| Invocation {
             operation_id,
-            call: ToolCall {
-                id: operation_id.to_string(),
-                name: name.into(),
-                arguments: "{}".into(),
-            },
+            call: ToolCall { id: operation_id.to_string(), name: name.into(), arguments: "{}".into() },
         };
         for event in [
             pi_rs::Event::ModelFinished {
                 request_id: uuid::Uuid::new_v4(),
-                metadata: ModelMetadata {
-                    cost_usd: json!(0.25).as_number().cloned(),
-                    ..Default::default()
-                },
-                usage: UsageReport::Measured {
-                    usage: Usage {
-                        input_tokens: 2,
-                        output_tokens: 3,
-                    },
-                },
+                metadata: ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+                usage: UsageReport::Measured { usage: Usage { input_tokens:2, output_tokens:3 } },
                 failure: None,
                 partial: String::new(),
                 reply: None,
@@ -14885,18 +14809,12 @@ mod tests {
                 usage: None,
                 request_id: None,
             },
-            pi_rs::Event::ToolStarted {
-                operation_id: parent,
-                tool_execution: None,
-            },
+            pi_rs::Event::ToolStarted { operation_id: parent, tool_execution: None },
             pi_rs::Event::ToolPlanned {
                 invocation: invocation(child, super::super::operation_models::TOOL),
                 parent_operation: parent,
             },
-            pi_rs::Event::ToolStarted {
-                operation_id: child,
-                tool_execution: None,
-            },
+            pi_rs::Event::ToolStarted { operation_id: child, tool_execution: None },
             pi_rs::Event::ToolFinished {
                 operation_id: child,
                 outcome: Outcome::Structured {
@@ -14917,38 +14835,25 @@ mod tests {
                 retain_from: None,
                 tokens_before: Some(100),
                 states: Default::default(),
-                usage: Some(Usage {
-                    input_tokens: 10,
-                    output_tokens: 2,
-                }),
+                usage: Some(Usage { input_tokens: 10, output_tokens: 2 }),
                 usage_metadata: None,
             },
         ] {
             let last = records.last().unwrap();
             let record = Record {
-                id: last.id + 1,
-                parent: Some(last.id),
-                version: last.version,
-                timestamp: None,
-                run_id: None,
-                event,
+                id: last.id + 1, parent: Some(last.id), version: last.version,
+                timestamp: None, run_id: None, event,
             };
             view.receive_worker(json!({"type":"record","record":record}), &mut args);
             if matches!(record.event, pi_rs::Event::ModelFinished { .. }) {
-                view.receive_worker(
-                    json!({"type":"record","record":record, "review_child_session":"child"}),
-                    &mut args,
-                );
+                view.receive_worker(json!({"type":"record","record":record, "review_child_session":"child"}), &mut args);
             }
             records.push(record);
         }
         assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
         let directory = tempfile::tempdir().unwrap();
         args.session = directory.path().join("native.jsonl");
-        Session::from_records(records)
-            .unwrap()
-            .export_jsonl(&args.session)
-            .unwrap();
+        Session::from_records(records).unwrap().export_jsonl(&args.session).unwrap();
         view.restore(&args).unwrap();
         assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
 
@@ -14975,18 +14880,8 @@ mod tests {
                    "model":"chat","note":"shared","usage":{"input":5,"output":1,"cacheRead":0,
                    "cacheWrite":0,"totalTokens":6,"cost":{"total":0.125}}}),
         ];
-        std::fs::write(
-            &path,
-            entries
-                .iter()
-                .map(|entry| format!("{entry}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
-        super::super::session_import::read(&path)
-            .unwrap()
-            .export_jsonl(&args.session)
-            .unwrap();
+        std::fs::write(&path, entries.iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
+        super::super::session_import::read(&path).unwrap().export_jsonl(&args.session).unwrap();
         let mut session = Session::open(&args.session).unwrap();
         let mut view = View::default();
         let imported = session.records().iter().find(|record| {
@@ -14997,22 +14892,11 @@ mod tests {
         view.regular.committed = view.lines.len();
         view.regular.redraw = false;
 
-        let built_in = session
-            .record_cache_warm_with_note(
-                session.session_id(),
-                session.head(),
-                ModelMetadata {
-                    cost_usd: json!(0.25).as_number().cloned(),
-                    ..Default::default()
-                },
-                Usage {
-                    input_tokens: 5,
-                    output_tokens: 1,
-                },
-                Some("shared".into()),
-            )
-            .unwrap()
-            .unwrap();
+        let built_in = session.record_cache_warm_with_note(
+            session.session_id(), session.head(),
+            ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
+            Usage { input_tokens: 5, output_tokens: 1 }, Some("shared".into()),
+        ).unwrap().unwrap();
         view.receive_worker(json!({"type":"record","record":built_in}), &mut args);
         assert!(!view.regular.redraw);
 
@@ -15026,21 +14910,11 @@ mod tests {
         }
 
         let assert_notices = |view: &View| {
-            let warm: Vec<_> = view
-                .lines
-                .iter()
-                .filter_map(|entry| match entry {
-                    Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                warm,
-                [
-                    (Some(0.875), Some("shared")),
-                    (Some(0.25), Some("distinct"))
-                ]
-            );
+            let warm: Vec<_> = view.lines.iter().filter_map(|entry| match entry {
+                Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
+                _ => None,
+            }).collect();
+            assert_eq!(warm, [(Some(0.875), Some("shared")), (Some(0.25), Some("distinct"))]);
         };
         assert_notices(&view);
         drop(session);
@@ -18881,41 +18755,14 @@ exit {exit}
             .expect("built-in command suggestions");
         // Upstream's BUILTIN_SLASH_COMMANDS at 8d3d0b452.
         for command in [
-            "/settings",
-            "/model",
-            "/tree",
-            "/thinking",
-            "/scoped-models",
-            "/export",
-            "/import",
-            "/share",
-            "/bug",
-            "/copy",
-            "/name",
-            "/session",
-            "/changelog",
-            "/hotkeys",
-            "/fork",
-            "/clone",
-            "/trust",
-            "/login",
-            "/logout",
-            "/new",
-            "/compact",
-            "/resume",
-            "/reload",
-            "/quit",
+            "/settings", "/model", "/tree", "/thinking", "/scoped-models", "/export",
+            "/import", "/share", "/bug", "/copy", "/name", "/session", "/changelog",
+            "/hotkeys", "/fork", "/clone", "/trust", "/login", "/logout", "/new",
+            "/compact", "/resume", "/reload", "/quit",
         ] {
-            let found = suggestions
-                .iter()
-                .find(|item| item.value == command)
+            let found = suggestions.iter().find(|item| item.value == command)
                 .unwrap_or_else(|| panic!("missing built-in command {command}"));
-            assert!(
-                found
-                    .description
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty())
-            );
+            assert!(found.description.as_deref().is_some_and(|text| !text.is_empty()));
         }
 
         view.editor.replace("/think".into());
@@ -18962,17 +18809,7 @@ exit {exit}
             ("/mo\u{a0}del", &["/model", "/scoped-models"]),
             ("/mo\tdel", &["/model", "/scoped-models"]),
             ("/REV", &["/review", "/skill:review", "/approval-review"]),
-            (
-                "/skill",
-                &[
-                    "/skill-notes",
-                    "/SKILL:mo",
-                    "/skill:review",
-                    "/skill:zebra",
-                    "/skill:bb-aab",
-                    "/skill:bbba-b",
-                ],
-            ),
+            ("/skill", &["/skill-notes", "/SKILL:mo", "/skill:review", "/skill:zebra", "/skill:bb-aab", "/skill:bbba-b"]),
             ("/ab", &["/skill:bbba-b", "/skill:bb-aab"]),
             ("/skill:ze", &["/skill:zebra"]),
             ("/zxq", &[]),
@@ -18983,25 +18820,18 @@ exit {exit}
                 .map(|(_, items)| items)
                 .unwrap_or_default();
             assert_eq!(
-                items
-                    .iter()
-                    .map(|item| item.value.as_str())
-                    .collect::<Vec<_>>(),
+                items.iter().map(|item| item.value.as_str()).collect::<Vec<_>>(),
                 expected,
                 "{prefix}",
             );
         }
-        let mut view = View {
-            resources,
-            ..View::default()
-        };
+        let mut view = View { resources, ..View::default() };
         view.editor.replace("/ThK".into());
         complete_input(&args, &mut view);
         assert_eq!(view.editor.text, "/thinking");
         for prefix in ["/mo", "/\u{feff}model", "\u{feff}/mo"] {
             view.editor.replace(prefix.into());
-            let (range, items) =
-                builtin_candidates(&args, &view.editor, &view.resources, true).unwrap();
+            let (range, items) = builtin_candidates(&args, &view.editor, &view.resources, true).unwrap();
             assert!(prefix[range].starts_with('/'));
             assert_eq!(items[0].value, "/model", "{prefix:?}");
         }
@@ -19018,24 +18848,17 @@ exit {exit}
         std::fs::write(&first, "First template").unwrap();
         std::fs::write(&second, "Second template").unwrap();
         let args = Cli::parse_from([
-            "pi",
-            "--no-prompt-templates",
-            "--prompt-template",
-            first.to_str().unwrap(),
-            "--prompt-template",
-            second.to_str().unwrap(),
+            "pi", "--no-prompt-templates", "--prompt-template", first.to_str().unwrap(),
+            "--prompt-template", second.to_str().unwrap(),
         ]);
         let resources = crate::resources::Resources::load(&args).unwrap();
         let mut editor = Editor::default();
         editor.replace("/pt".into());
         let (_, items) = builtin_candidates(&args, &editor, &resources, true).unwrap();
-        let templates: Vec<_> = items
-            .iter()
-            .filter_map(|item| match item.value.as_str() {
-                value @ ("/zapt" | "/aapt") => Some(value),
-                _ => None,
-            })
-            .collect();
+        let templates: Vec<_> = items.iter().filter_map(|item| match item.value.as_str() {
+            value @ ("/zapt" | "/aapt") => Some(value),
+            _ => None,
+        }).collect();
         assert_eq!(templates, ["/zapt", "/aapt"]);
     }
 
