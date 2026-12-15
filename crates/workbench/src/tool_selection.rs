@@ -21,6 +21,7 @@ pub struct Selection {
     allow: Option<Vec<regex::Regex>>,
     exclude: Vec<regex::Regex>,
     mcp_names: BTreeMap<String, String>,
+    mcp_owners: BTreeMap<String, Option<String>>,
     mcp_modifiers: Vec<String>,
     removed: BTreeSet<String>,
     no_tools: bool,
@@ -29,7 +30,8 @@ pub struct Selection {
 }
 impl Selection {
     pub fn new(args: &Cli) -> Result<Self> {
-        let defaults = args.settings.value().get("defaultTools");
+        let defaults = args.settings.value().get("defaultTools")
+            .filter(|_| !args.no_tools && !args.no_builtin_tools);
         let mut active: BTreeSet<String> = if args.no_tools || args.no_builtin_tools {
             BTreeSet::new()
         } else if let Some(defaults) = defaults {
@@ -108,6 +110,7 @@ impl Selection {
                     .unwrap_or_default(),
             )?,
             mcp_names: BTreeMap::new(),
+            mcp_owners: BTreeMap::new(),
             no_tools: args.no_tools,
             no_builtin: args.no_builtin_tools,
             mcp_selected: entries
@@ -126,28 +129,40 @@ impl Selection {
     pub fn register_mcp_aliases<'a>(&mut self, aliases: impl Iterator<Item = (&'a str, &'a str)>) {
         for (published, logical) in aliases {
             self.mcp_names.insert(published.to_owned(), logical.to_owned());
-            if let Some(entry) = self.mcp_modifiers.iter().rev().find(|entry| {
-                let key = &entry[1..];
-                key == published || key == logical
-            }) {
-                if entry.starts_with('-') {
-                    self.removed.insert(published.to_owned());
-                    self.active.remove(published);
-                } else {
-                    self.removed.remove(published);
-                    self.active.insert(published.to_owned());
-                }
+            // Different pairs of server and tool names may join to the same
+            // long key. Never use that key to opt in to either tool.
+            let owner = self.mcp_owners.entry(logical.to_owned())
+                .or_insert_with(|| Some(published.to_owned()));
+            if owner.as_deref() != Some(published) {
+                *owner = None;
             }
         }
     }
+    fn unique_mcp_key(&self, name: &str) -> Option<&str> {
+        let key = self.mcp_names.get(name)?;
+        self.mcp_owners.get(key)?.as_ref().map(|_| key.as_str())
+    }
+    fn mcp_modifier(&self, name: &str) -> Option<bool> {
+        let key = self.mcp_names.get(name)?;
+        self.mcp_modifiers.iter().rev().find_map(|entry| {
+            let enable = entry.starts_with('+');
+            let target = &entry[1..];
+            (target == name || (target == key && (!enable || self.unique_mcp_key(name).is_some())))
+                .then_some(enable)
+        })
+    }
     fn matches(&self, patterns: &[regex::Regex], name: &str) -> bool {
-        let logical = self.mcp_names.get(name);
+        let logical = self.unique_mcp_key(name);
         patterns.iter().any(|pattern| {
             pattern.is_match(name) || logical.is_some_and(|alias| pattern.is_match(alias))
         })
     }
     fn is_excluded(&self, name: &str) -> bool {
-        self.matches(&self.exclude, name)
+        // Exclude every matching owner, even for an ambiguous key.
+        self.exclude.iter().any(|pattern| {
+            pattern.is_match(name)
+                || self.mcp_names.get(name).is_some_and(|key| pattern.is_match(key))
+        })
     }
     pub fn callable(&self, name: &str) -> bool {
         if self.is_excluded(name) {
@@ -162,7 +177,14 @@ impl Selection {
         true
     }
     pub fn includes(&self, name: &str) -> bool {
-        if self.is_excluded(name) || self.removed.contains(name) {
+        if self.is_excluded(name) {
+            return false;
+        }
+        if let Some(enabled) = self.mcp_modifier(name) {
+            if !enabled || self.allow.is_none() {
+                return enabled;
+            }
+        } else if self.removed.contains(name) {
             return false;
         }
         if let Some(allow) = &self.allow {
@@ -279,6 +301,44 @@ mod tests {
             selection.register_mcp_aliases([(registered.as_str(), logical.as_str())].into_iter());
             assert_eq!(selection.includes(&registered), expected, "{changes}");
         }
+    }
+    #[test]
+    fn ambiguous_overlength_mcp_keys_cannot_select_multiple_owners() {
+        let logical = format!("mcp__docs__v2__{}", "a".repeat(60));
+        let a = format!("mcp__docs__v2__{}_ab012345", "a".repeat(40));
+        let b = format!("mcp__docs__v2__{}_cd678901", "a".repeat(40));
+        let selection = |flags: &[&str]| {
+            let args = Cli::try_parse_from(std::iter::once("pi").chain(flags.iter().copied())).unwrap();
+            let mut selection = Selection::new(&args).unwrap();
+            for name in [&a, &b, &a] {
+                selection.register_mcp_aliases(std::iter::once((name.as_str(), logical.as_str())));
+            }
+            selection
+        };
+        let allow = selection(&["--tools", &format!("codemode,{logical}")]);
+        let exclude = selection(&["--exclude-tools", &logical]);
+        let enable = selection(&["--no-tools", &format!("--tools=+{logical}")]);
+        for name in [&a, &b] {
+            assert!(!allow.includes(name) && !allow.callable(name));
+            assert!(!exclude.includes(name) && !exclude.callable(name));
+            assert!(!enable.includes(name));
+        }
+        let allow = selection(&["--tools", &a]);
+        assert!(allow.callable(&a) && !allow.callable(&b));
+    }
+    #[test]
+    fn no_tools_ignores_default_modifiers_for_shortened_mcp_tools() {
+        let logical = format!("mcp__{}__read_resource", "s".repeat(54));
+        let published = format!("mcp__{}_5ef8d296", "s".repeat(50));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let defaults = serde_json::json!({"defaultTools":[format!("+{logical}")]});
+        std::fs::write(&path, defaults.to_string()).unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--no-tools"]).unwrap();
+        args.settings = super::super::config::Settings::load_from_paths(root.path(), false, &path).unwrap();
+        let mut selection = Selection::new(&args).unwrap();
+        selection.register_mcp_aliases(std::iter::once((published.as_str(), logical.as_str())));
+        assert!(!selection.includes(&published));
     }
     #[test]
     fn startup_selection_supports_defaults_modifiers_and_mcp_patterns() {
