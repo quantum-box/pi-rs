@@ -38,7 +38,13 @@ class OAuth(http.server.BaseHTTPRequestHandler):
     bearer_requests = 0
     disconnected = False
     fail_next_listing = False
-    failed_session_started = threading.Event()
+    hold_initialized = False
+    hold_listing = False
+    session_started = threading.Event()
+    initialized = threading.Event()
+    release_initialized = threading.Event()
+    listing = threading.Event()
+    release_listing = threading.Event()
     initialize_before_delete = threading.Event()
     deleting = threading.Event()
     release_delete = threading.Event()
@@ -75,7 +81,7 @@ class OAuth(http.server.BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         assert self.path == "/mcp"
-        assert self.headers.get("Mcp-Session-Id") == "fixture-failed-sign-in"
+        assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
         assert self.headers.get("Authorization") == "Bearer fixture-access"
         self.deleting.set()
         assert self.release_delete.wait(4), "session cleanup response was never released"
@@ -108,21 +114,33 @@ class OAuth(http.server.BaseHTTPRequestHandler):
         req = json.loads(body)
         headers = None
         if req["method"] == "initialize":
-            if self.fail_next_listing and not self.deleted.is_set():
-                if self.failed_session_started.is_set():
+            use_session = self.fail_next_listing or self.hold_initialized or self.hold_listing
+            if use_session and not self.deleted.is_set():
+                if self.session_started.is_set():
                     self.initialize_before_delete.set()
                     self.reply(409, {"error": "previous session still active"})
                     return
-                self.failed_session_started.set()
-                headers = {"Mcp-Session-Id": "fixture-failed-sign-in"}
+                self.session_started.set()
+                headers = {"Mcp-Session-Id": "fixture-sign-in"}
             result = {
                 "protocolVersion": req["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fixture", "version": "1"},
             }
+        elif req["method"] == "notifications/initialized":
+            if self.hold_initialized and not self.deleted.is_set():
+                assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
+                self.initialized.set()
+                assert self.release_initialized.wait(8), "initialized response was never released"
+            self.reply(202)
+            return
         elif req["method"] == "tools/list":
+            if self.hold_listing and not self.deleted.is_set():
+                assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
+                self.listing.set()
+                assert self.release_listing.wait(8), "tool listing response was never released"
             if self.fail_next_listing and not self.deleted.is_set():
-                assert self.headers.get("Mcp-Session-Id") == "fixture-failed-sign-in"
+                assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
                 self.reply(200, {
                     "jsonrpc": "2.0",
                     "id": req["id"],
@@ -247,20 +265,37 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         time.sleep(.7)
         assert len(Chat.offered) == previous + 1, Chat.offered
         return {tool for tool in Chat.offered[-1] if tool.startswith("mcp__")}
-    def interrupt_first_prompt():
-        OAuth.fail_next_listing = True
+    def interrupt_first_prompt(stage):
+        OAuth.fail_next_listing = stage == "interrupt-first-prompt"
+        OAuth.hold_initialized = stage == "interrupt-initialized"
+        OAuth.hold_listing = stage == "interrupt-rejected-connection"
         send(b"First prompt\r")
         expect("Sign in to MCP fixture", "Open the browser to connect")
         send(b"y")
-        assert OAuth.deleting.wait(8), "post-sign-in tool listing failure did not start cleanup"
+        if OAuth.hold_initialized:
+            assert OAuth.initialized.wait(8), "initialized notification did not arrive"
+        else:
+            if OAuth.hold_listing:
+                assert OAuth.listing.wait(8), "post-sign-in tool listing did not arrive"
+                data = json.loads(saved)
+                data["mcpServers"]["fixture"]["exposure"] = "hidden"
+                config.write_text(json.dumps(data))
+                OAuth.release_listing.set()
+            assert OAuth.deleting.wait(8), "post-sign-in session cleanup did not start"
         assert OAuth.token_requests == 1
 
         send(b"\x1b[27u")
         expect("execution cancelled", timeout=2)
         assert not Chat.offered, Chat.offered
+        if OAuth.hold_listing:
+            config.write_bytes(saved)
         manager("Reconnect")
         send(b"r")
         expect("Status · connecting", timeout=2)
+        if OAuth.hold_initialized:
+            assert not OAuth.initialize_before_delete.wait(.3), "initialize raced the notification"
+            OAuth.release_initialized.set()
+            assert OAuth.deleting.wait(2), "initialized session did not start cleanup"
         assert not OAuth.initialize_before_delete.wait(.3), "initialize raced the pending DELETE"
         assert not OAuth.deleted.is_set()
 
@@ -321,11 +356,13 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
 
     try:
         expect("Enter to send")
-        if sys.argv[2:] == ["interrupt-first-prompt"]:
-            interrupt_first_prompt()
+        if len(sys.argv) > 2:
+            interrupt_first_prompt(sys.argv[2])
         else:
             manager_sign_in_and_sign_out()
     finally:
+        OAuth.release_initialized.set()
+        OAuth.release_listing.set()
         OAuth.release_delete.set()
         try:
             os.killpg(process.pid, signal.SIGTERM)

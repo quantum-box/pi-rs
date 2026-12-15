@@ -13076,6 +13076,14 @@ fn mcp_reconnect_waits_for_interrupted_first_prompt_sign_in_cleanup() {
     run_mcp_manager_oauth_fixture(&["interrupt-first-prompt"]);
 }
 
+fn mcp_reconnect_waits_for_interrupted_initialized_notification() {
+    run_mcp_manager_oauth_fixture(&["interrupt-initialized"]);
+}
+
+fn mcp_reconnect_waits_for_interrupted_rejected_connection_cleanup() {
+    run_mcp_manager_oauth_fixture(&["interrupt-rejected-connection"]);
+}
+
 fn run_mcp_manager_oauth_fixture(args: &[&str]) {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mcp_manager_oauth.py");
@@ -14306,5 +14314,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
         mcp_reconnect_waits_for_interrupted_first_prompt_sign_in_cleanup,
+        mcp_reconnect_waits_for_interrupted_initialized_notification,
+        mcp_reconnect_waits_for_interrupted_rejected_connection_cleanup,
     }
 }

@@ -12,7 +12,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
 
 #[derive(Clone, Subcommand)]
 pub enum McpCommand {
@@ -601,13 +600,14 @@ impl BackgroundDiscovery {
         wait_for_close: impl Future<Output = Result<()>> + Send + 'static,
     ) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, false, |initialized| async move {
+        Self::spawn(config, false, |startup| async move {
             let result = async {
                 wait_for_close.await?;
-                connect_for_discovery(&args, &name, &task_config, None, Some(initialized)).await
+                connect_for_discovery(&args, &name, &task_config, None, Some(startup)).await
             }
             .await;
             if let Err(error) = &result
+                && !matches!(error, Error::Cancelled)
                 && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
             {
                 eprintln!("MCP {name}: {}", startup_diagnostic(&name, error));
@@ -623,16 +623,16 @@ impl BackgroundDiscovery {
         wait_for_close: impl std::future::Future<Output = Result<()>> + Send + 'static,
     ) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, true, |initialized| async move {
+        Self::spawn(config, true, |startup| async move {
             wait_for_close.await?;
-            connect_for_discovery(&args, &name, &task_config, None, Some(initialized)).await
+            connect_for_discovery(&args, &name, &task_config, None, Some(startup)).await
         })
     }
 
     pub(super) fn spawn<F>(
         config: ServerConfig,
         reconnecting: bool,
-        connect: impl FnOnce(oneshot::Sender<McpStartupConnection>) -> F + Send + 'static,
+        connect: impl FnOnce(Arc<McpStartupConnection>) -> F + Send + 'static,
     ) -> Self
     where
         F: std::future::Future<Output = Result<McpExtension>> + Send + 'static,
@@ -1072,8 +1072,8 @@ pub(super) async fn connect(
     server: &ServerConfig,
     cancel: &CancellationToken,
 ) -> Result<McpExtension> {
-    connect_until_cancelled(cancel, |initialized| {
-        connect_for_discovery(args, name, server, None, Some(initialized))
+    connect_until_cancelled(cancel, |startup| {
+        connect_for_discovery(args, name, server, None, Some(startup))
     })
     .await
     .unwrap_or(Err(Error::Cancelled))
@@ -1081,23 +1081,28 @@ pub(super) async fn connect(
 
 async fn connect_until_cancelled<F>(
     cancel: &CancellationToken,
-    connect: impl FnOnce(oneshot::Sender<McpStartupConnection>) -> F,
+    connect: impl FnOnce(Arc<McpStartupConnection>) -> F,
 ) -> Option<Result<McpExtension>>
 where
     F: Future<Output = Result<McpExtension>>,
 {
-    let (initialized, mut connection) = oneshot::channel();
-    let result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => None,
-        result = connect(initialized) => Some(result),
+    let startup = Arc::new(McpStartupConnection::new(cancel.clone()));
+    let result = {
+        let mut connect = std::pin::pin!(connect(startup.clone()));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                // Let rmcp finish the initialized notification and hand off the HTTP session.
+                if startup.awaiting_initialized() {
+                    let _ = connect.await;
+                }
+                None
+            }
+            result = &mut connect => Some(result),
+        }
     };
-    // Keep the initialized HTTP session until close completes on failure
-    // or cancellation, before reporting the result to the caller.
-    if !matches!(&result, Some(Ok(_)))
-        && let Ok(connection) = connection.try_recv()
-    {
-        connection.close().await;
+    if !matches!(&result, Some(Ok(_))) {
+        startup.close().await;
     }
     result
 }
@@ -1107,7 +1112,7 @@ async fn connect_for_discovery(
     name: &str,
     server: &ServerConfig,
     share_services: Option<&super::runtime::ShareServices<'_>>,
-    initialized: Option<oneshot::Sender<McpStartupConnection>>,
+    startup: Option<Arc<McpStartupConnection>>,
 ) -> Result<McpExtension> {
     use pi_rs_workbench::mcp::TokenResolver;
     let resolver: Option<TokenResolver> = server.auth.as_ref().map(|auth| {
@@ -1158,7 +1163,7 @@ async fn connect_for_discovery(
         resolver,
         Some(super::http_proxy::configured_mcp(&args.settings)?),
         share_services.map(|services| &services.processes),
-        initialized,
+        startup,
     )
     .await
 }

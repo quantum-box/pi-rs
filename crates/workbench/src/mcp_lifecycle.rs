@@ -2,7 +2,10 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -142,6 +145,7 @@ pub(super) struct InitializeTransport<T> {
     returned: Arc<Mutex<Option<T>>>,
     observation: Arc<Mutex<InitializeObservation>>,
     initialize_id: Option<RequestId>,
+    awaiting_initialized: Option<Arc<AtomicBool>>,
 }
 
 impl<T> InitializeTransport<T> {
@@ -155,7 +159,13 @@ impl<T> InitializeTransport<T> {
             returned,
             observation,
             initialize_id: None,
+            awaiting_initialized: None,
         }
+    }
+
+    pub(super) fn track_initialized(mut self, awaiting: Option<Arc<AtomicBool>>) -> Self {
+        self.awaiting_initialized = awaiting;
+        self
     }
 }
 
@@ -177,7 +187,28 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for InitializeTransport<T> 
         {
             self.initialize_id = Some(request.id.clone());
         }
-        self.inner.as_mut().expect("MCP transport").send(message)
+        let awaiting = match &message {
+            ClientJsonRpcMessage::Notification(notification)
+                if matches!(
+                    notification.notification,
+                    ClientNotification::InitializedNotification(_)
+                ) =>
+            {
+                self.awaiting_initialized.take()
+            }
+            _ => None,
+        };
+        let send = self.inner.as_mut().expect("MCP transport").send(message);
+        async move {
+            if let Some(awaiting) = &awaiting {
+                awaiting.store(true, Ordering::Relaxed);
+            }
+            let result = send.await;
+            if let Some(awaiting) = awaiting {
+                awaiting.store(false, Ordering::Relaxed);
+            }
+            result
+        }
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
