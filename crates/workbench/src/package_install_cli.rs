@@ -771,6 +771,18 @@ pub async fn run(
     capture_package_command(command, source, cleanup, git, false).await
 }
 
+/// Capture a TUI availability probe without prompting or exposing diagnostics.
+pub async fn run_git_update_probe(
+    mut command: tokio::process::Command,
+    cleanup: &Children,
+) -> Result<Vec<u8>> {
+    command.env("GIT_TERMINAL_PROMPT", "0").env(
+        "GIT_SSH_COMMAND",
+        "ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no",
+    );
+    capture_package_command(command, "", Some(cleanup), true, true).await
+}
+
 async fn capture_package_command(
     mut command: tokio::process::Command,
     source: &str,
