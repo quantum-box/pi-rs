@@ -6,7 +6,7 @@ use super::{
     theme::Theme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 #[cfg(test)]
 use unicode_width::UnicodeWidthStr;
@@ -24,6 +24,24 @@ pub enum Selection {
     EditBranchSummary(u64),
     Fork(u64),
     Model(String),
+    LlamaStatus {
+        id: String,
+        status: String,
+        source: Option<Arc<str>>,
+        action: Option<crate::operation_models::LlamaRouterAction>,
+    },
+    RefreshLlamaStatus,
+    ConfirmLlamaChange {
+        action: crate::operation_models::LlamaRouterAction,
+        id: String,
+    },
+    CancelLlamaChange,
+    LlamaDownloadInput,
+    LlamaSearch,
+    LlamaSearchResult(String),
+    ConfirmLlamaDownload(String),
+    LlamaStopDownload,
+    ConfirmLlamaStopDownload,
     Completion {
         range: std::ops::Range<usize>,
         label: Option<String>,
@@ -1846,6 +1864,38 @@ impl Picker {
                 ));
                 continue;
             }
+            if let Selection::LlamaStatus { status, source, .. } = &item.selection {
+                let selected = index == self.selected;
+                let role = if selected { "accent" } else { "text" };
+                let prefix = if selected { "› " } else { "  " };
+                let primary_width = width.saturating_sub(2).saturating_mul(2) / 3;
+                let primary = clip_completion(&item.label, primary_width);
+                let detail_width = width.saturating_sub(5 + text_width(&primary));
+                let mut detail = clip_completion(status, detail_width);
+                if let Some(source) = source
+                    && detail.len() == status.len()
+                {
+                    let remaining = detail_width.saturating_sub(text_width(&detail));
+                    detail.push_str(&clip_completion(" · ", remaining));
+                    if remaining >= 3 {
+                        detail.push_str(&clip_completion(source, remaining - 3));
+                    }
+                }
+                lines.push(Line {
+                    spans: vec![
+                        Span::themed(prefix, theme, role),
+                        Span::themed(primary, theme, role),
+                        Span::themed(
+                            format!(" · {detail}"),
+                            theme,
+                            if selected { "accent" } else { "muted" },
+                        ),
+                    ],
+                    background: selected.then(|| theme.color("selectedBg")),
+                    image: None,
+                });
+                continue;
+            }
             if let Selection::Completion { description, .. } = &item.selection {
                 let selected = index == self.selected;
                 let role = if selected { "accent" } else { "text" };
@@ -2193,7 +2243,7 @@ impl FieldHeading {
     }
 }
 
-struct InputText {
+pub(super) struct InputText {
     text: String,
     cursor: usize,
     grapheme_width: usize,
@@ -2202,7 +2252,7 @@ struct InputText {
 }
 
 impl InputText {
-    fn new(editor: &Editor) -> Self {
+    pub(super) fn new(editor: &Editor) -> Self {
         let text = super::render::clean(&editor.text);
         let offset = super::render::clean(&editor.text[..editor.cursor]).len();
         let mut graphemes = text
@@ -2245,7 +2295,7 @@ impl InputText {
         }
     }
 
-    fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
+    pub(super) fn window(&self, prefix: &str, width: usize) -> (String, Option<usize>) {
         let prefix_width = text_width(prefix);
         let available = width.saturating_sub(prefix_width);
         if available == 0 {
@@ -2281,7 +2331,7 @@ impl InputText {
     }
 }
 
-fn edit_input(editor: &mut Editor, key: KeyEvent, keys: &Keys) {
+pub(super) fn edit_input(editor: &mut Editor, key: KeyEvent, keys: &Keys) {
     if let Some(action) = keys.editor_action(key) {
         editor.settings_search_action(action);
     } else if let KeyCode::Char(character) = key.code
@@ -2840,7 +2890,7 @@ fn trim_input_whitespace(text: &str) -> &str {
     text.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
 }
 
-fn clip_completion(text: &str, width: usize) -> String {
+pub(super) fn clip_completion(text: &str, width: usize) -> String {
     let mut result = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {

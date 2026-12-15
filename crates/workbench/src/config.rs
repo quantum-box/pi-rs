@@ -564,6 +564,10 @@ impl Settings {
             .unwrap_or("streaming")
     }
 
+    pub fn show_link_urls(&self) -> bool {
+        self.value["markdown"]["showLinkUrls"] == true
+    }
+
     pub fn clear_terminal_on_shrink(&self) -> bool {
         self.value["terminal"]["clearOnShrink"] == true
     }
@@ -2650,6 +2654,132 @@ mod tests {
     }
 
     #[test]
+    fn configured_theme_exclusions_resolve_parent_components_lexically() {
+        use super::super::resource_paths::{self, Kind};
+        use clap::Parser;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let project = workspace.path().join(".pi");
+        for directory in ["sub", "[legacy]"] {
+            std::fs::create_dir_all(project.join("custom").join(directory)).unwrap();
+        }
+        std::fs::write(project.join("custom/[file]"), "ordinary file").unwrap();
+        let target = project.join("custom/z.json");
+        std::fs::write(&target, "{}").unwrap();
+        let target = target.canonicalize().unwrap();
+
+        let mut args = super::super::Cli::try_parse_from(["pi"]).unwrap();
+        args.workspace = workspace.path().to_path_buf();
+        args.trusted = true;
+        args.settings = Settings {
+            resource_layers: vec![(project, json!({}))],
+            ..Settings::default()
+        };
+        let mut warnings = Vec::new();
+        for entry in [
+            "custom/sub/../z.json",
+            "custom/[legacy]/../z.json",
+            "custom/[file]/../z.json",
+            "custom/[legacy]/../z*.json",
+            "custom/[legacy]/../[z].json",
+            "custom/[legacy]/../{z,y}.json",
+            "custom/missing/../z*.json",
+        ] {
+            args.settings.resource_layers[0].1 = json!({"themes": [entry]});
+            let enabled =
+                resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+            assert_eq!(enabled.as_slice(), std::slice::from_ref(&target), "{entry}");
+
+            args.settings.resource_layers[0].1 = json!({"themes": [entry, "-custom/z.json"]});
+            let disabled =
+                resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+            assert!(disabled.is_empty(), "{entry}: {disabled:?}");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        for entry in [
+            "custom/missing-*/../z.json",
+            "custom/[missing]/../z.json",
+            "custom/[file]/../z*.json",
+            "custom/[file]/../?.json",
+            "custom/[file]/../[z].json",
+            "custom/[file]/../{z,y}.json",
+        ] {
+            args.settings.resource_layers[0].1 = json!({"themes": [entry]});
+            let unmatched =
+                resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+            assert!(unmatched.is_empty(), "{entry}: {unmatched:?}");
+        }
+
+        // The surviving last component can itself be a literal filename.
+        let literal = args.settings.resource_layers[0].0.join("custom/[z].json");
+        std::fs::write(&literal, "{}").unwrap();
+        args.settings.resource_layers[0].1 = json!({"themes":["custom/[file]/../[z].json"]});
+        let enabled = resource_paths::resolve(&args, Kind::Theme, &[], &[], &mut warnings).unwrap();
+        assert_eq!(enabled, vec![literal.canonicalize().unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_theme_exclusions_use_alias_spelling() {
+        use super::super::resource_paths::{self, Kind};
+        use clap::Parser;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let user = directory.path().join("agent");
+        let workspace = directory.path().join("work");
+        let project = workspace.join(".pi");
+        for base in [&user, &project] {
+            std::fs::create_dir_all(base.join("themes")).unwrap();
+        }
+        let target = project.join("themes/z.json");
+        std::fs::write(&target, "{}").unwrap();
+        symlink("z.json", project.join("themes/a.json")).unwrap();
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        std::fs::write(outside.join("a.json"), "{}").unwrap();
+        for directory in ["sub", "[legacy]"] {
+            symlink(
+                outside.join("nested"),
+                project.join("themes").join(directory),
+            )
+            .unwrap();
+        }
+        symlink(&target, user.join("themes/user-alias.json")).unwrap();
+        let package_alias = directory.path().join("package-alias.json");
+        symlink(&target, &package_alias).unwrap();
+        let packaged = std::slice::from_ref(&package_alias);
+        let target = target.canonicalize().unwrap();
+
+        let mut args = super::super::Cli::try_parse_from(["pi"]).unwrap();
+        args.workspace = workspace;
+        args.trusted = true;
+        args.settings = Settings {
+            resource_layers: vec![(user, json!({})), (project, json!({}))],
+            ..Settings::default()
+        };
+        let mut warnings = Vec::new();
+        for entry in [
+            "themes/a.json",
+            "themes/a*.json",
+            "themes/sub/../a.json",
+            "themes/[legacy]/../a.json",
+        ] {
+            args.settings.resource_layers[1].1 = json!({"themes": [entry, "-themes/z.json"]});
+            let enabled =
+                resource_paths::resolve(&args, Kind::Theme, packaged, &[], &mut warnings).unwrap();
+            assert_eq!(enabled.as_slice(), std::slice::from_ref(&target), "{entry}");
+
+            args.settings.resource_layers[1].1 = json!({"themes": [entry, "-themes/a.json"]});
+            let disabled =
+                resource_paths::resolve(&args, Kind::Theme, packaged, &[], &mut warnings).unwrap();
+            assert!(disabled.is_empty(), "{entry}: {disabled:?}");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
     fn automatic_prompts_are_visible_top_level_files_respecting_local_ignores() {
         use super::super::resource_paths::{self, Kind};
         use clap::Parser;
@@ -3180,6 +3310,27 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("/markdown/codeBlockIndent")
+        );
+    }
+
+    #[test]
+    fn markdown_show_link_urls_defaults_off_and_requires_a_boolean() {
+        let path = Path::new("settings.json");
+        assert!(!Settings::default().show_link_urls());
+        for show in [false, true] {
+            let settings = Settings {
+                value: json!({"markdown":{"showLinkUrls":show}}),
+                ..Settings::default()
+            };
+            validate_settings(settings.value(), path).unwrap();
+            assert_eq!(settings.show_link_urls(), show);
+        }
+        let invalid = json!({"markdown":{"showLinkUrls":"true"}});
+        assert!(
+            validate_settings(&invalid, path)
+                .unwrap_err()
+                .to_string()
+                .contains("/markdown/showLinkUrls")
         );
     }
 

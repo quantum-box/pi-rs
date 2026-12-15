@@ -176,6 +176,23 @@ impl RunningCase {
         gate.write_all(&[1])
     }
 
+    fn poll_exit(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if self.status.is_none() {
+            self.status = self.child.try_wait()?;
+            if self.status.is_some() {
+                let mut bytes = [0u8; 16];
+                if self.completion.rewind().is_ok()
+                    && self.completion.read_exact(&mut bytes).is_ok()
+                {
+                    let seconds = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+                    let nanos = i64::from_ne_bytes(bytes[8..].try_into().unwrap());
+                    self.completed_at = Some((seconds, nanos));
+                }
+            }
+        }
+        Ok(self.status)
+    }
+
     fn output(self, status: ExitStatus) -> std::io::Result<(bool, String)> {
         let Some(mut capture) = self.capture else {
             return Ok((status.success(), String::new()));
@@ -210,10 +227,20 @@ impl Drop for ActiveCases {
 
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
+fn pause_order_poll(directory: &std::path::Path) {
+    let release = directory.join("allow_poll");
+    std::fs::write(directory.join("poll_paused"), b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !release.exists() {
+        assert!(Instant::now() < deadline, "poll release timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn next_finished(
     active: &mut Vec<ActiveCase>,
     exit_order: &mut super::terminal_exit_order::ExitOrder,
-    poll_gate: &mut Option<std::path::PathBuf>,
+    pause_after_first_poll: &mut Option<&std::path::Path>,
 ) -> Option<(&'static str, FinishedCase)> {
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
@@ -261,41 +288,20 @@ fn next_finished(
                             case.pending_case_signal = None;
                         }
                     }
-                    if case.status.is_none() {
-                        match case.child.try_wait() {
-                            Ok(status) => {
-                                case.status = status;
-                                if status.is_some() {
-                                    let mut bytes = [0u8; 16];
-                                    if case.completion.rewind().is_ok()
-                                        && case.completion.read_exact(&mut bytes).is_ok()
-                                    {
-                                        let seconds =
-                                            i64::from_ne_bytes(bytes[..8].try_into().unwrap());
-                                        let nanos =
-                                            i64::from_ne_bytes(bytes[8..].try_into().unwrap());
-                                        case.completed_at = Some((seconds, nanos));
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                finished.push((index, true, None));
-                                continue;
-                            }
+                    let status = match case.poll_exit() {
+                        Ok(status) => status,
+                        Err(_) => {
+                            finished.push((index, true, None));
+                            continue;
                         }
-                    }
-                    match case.status {
+                    };
+                    match status {
                         Some(status) => !status.success(),
                         None => {
                             if index == 0
-                                && let Some(directory) = poll_gate.take()
+                                && let Some(directory) = pause_after_first_poll.take()
                             {
-                                std::fs::write(directory.join("first_polled"), b"").unwrap();
-                                let deadline = Instant::now() + Duration::from_secs(10);
-                                while !directory.join("allow_poll").exists() {
-                                    assert!(Instant::now() < deadline, "poll release timed out");
-                                    std::thread::sleep(Duration::from_millis(2));
-                                }
+                                pause_order_poll(directory);
                             }
                             continue;
                         }
@@ -315,11 +321,16 @@ fn next_finished(
         };
         // An exit can arrive after its status was polled. Include that case
         // before reporting a later completion or starting another case.
-        if active.iter().enumerate().any(|(index, case)| {
-            observed_order(case).is_some()
-                && finished
-                    .binary_search_by_key(&index, |&(index, _, _)| index)
-                    .is_err()
+        if active.iter_mut().enumerate().any(|(index, (_, case))| {
+            finished
+                .binary_search_by_key(&index, |&(index, _, _)| index)
+                .is_err()
+                && case.as_mut().is_ok_and(|case| match case.exit_token {
+                    Some(token) => exit_order.order(token).is_some(),
+                    // A second nonblocking poll covers exits missed during
+                    // the sweep on platforms without a watcher for this case.
+                    None => !finished.is_empty() && !matches!(case.poll_exit(), Ok(None)),
+                })
         }) {
             continue;
         }
@@ -791,9 +802,13 @@ pub(super) fn run(mut cases: Vec<Case>) {
     });
     let disable_exit_watch =
         order_fixture.is_some() && std::env::var_os("PI_RS_TEST_DISABLE_EXIT_WATCH").is_some();
-    let mut poll_gate = order_fixture
-        .clone()
-        .filter(|_| std::env::var_os("PI_RS_TEST_PAUSE_AFTER_POLL").is_some());
+    let poll_pause = std::env::var("PI_RS_TEST_ORDER_POLL_PAUSE");
+    let mut pause_before_poll = order_fixture
+        .as_deref()
+        .filter(|_| poll_pause.as_deref() == Ok("before"));
+    let mut pause_after_first_poll = order_fixture
+        .as_deref()
+        .filter(|_| poll_pause.as_deref() == Ok("after-first"));
     let mut passed = 0;
     let mut failed = Vec::new();
     let mut successes = Vec::new();
@@ -921,7 +936,11 @@ pub(super) fn run(mut cases: Vec<Case>) {
                 if active.is_empty() || INTERRUPTED.load(Ordering::Relaxed) != 0 {
                     break;
                 }
-                let Some((name, result)) = next_finished(active, &mut exit_order, &mut poll_gate)
+                if let Some(directory) = pause_before_poll.take() {
+                    pause_order_poll(directory);
+                }
+                let Some((name, result)) =
+                    next_finished(active, &mut exit_order, &mut pause_after_first_poll)
                 else {
                     continue;
                 };

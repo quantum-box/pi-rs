@@ -108,13 +108,24 @@ impl Scope {
         match self {
             Self::Streaming(request_id) => session.cache_request_current(id, request_id),
             Self::Idle(head) => {
-                session.session_id() == id
-                    && session.head() == head
-                    && session
-                        .records()
-                        .last()
-                        .is_some_and(|record| record.id == head)
-                    && session.host_binding().is_none()
+                if session.session_id() != id || session.host_binding().is_some() {
+                    return false;
+                }
+                // Billing can advance the head while leaving the warm request valid.
+                let mut expected = Some(session.head());
+                for record in session.records().iter().rev() {
+                    if expected != Some(record.id) {
+                        return false;
+                    }
+                    if record.id == head {
+                        return true;
+                    }
+                    if !matches!(record.event, Event::UsageRecorded { .. }) {
+                        return false;
+                    }
+                    expected = record.parent;
+                }
+                false
             }
         }
     }
@@ -528,6 +539,12 @@ impl Controller {
         }
     }
 
+    pub fn observe_idle_input(&self, path: &Path, input: &AgentInput) {
+        if !matches!(input, AgentInput::AppendUsage { .. }) {
+            self.clear(path, "conversation context changed");
+        }
+    }
+
     fn park(&self) {
         self.0.parked.store(true, Ordering::Relaxed);
     }
@@ -775,7 +792,7 @@ impl Receipt {
             return;
         }
         let scope = self.candidate.context.lock().expect("cache context").scope;
-        let Scope::Idle(head) = scope else {
+        let Scope::Idle(_) = scope else {
             return;
         };
         let Ok(mut session) = Session::open(path) else {
@@ -792,7 +809,7 @@ impl Receipt {
         }
         let Ok(Some(record)) = session.record_cache_warm_with_note(
             self.candidate.session,
-            head,
+            session.head(),
             self.metadata,
             self.usage,
             self.note,
@@ -1063,6 +1080,27 @@ mod tests {
         }
     }
 
+    fn record_input_usage(path: &Path, controller: &Controller) {
+        let mut session = Session::open(path).unwrap();
+        let record = serde_json::from_value(serde_json::json!({
+            "kind":"classifier", "provider":"fixture", "model":"input-check",
+            "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        }))
+        .unwrap();
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        let input = AgentInput::AppendUsage {
+            record,
+            session_id: Some(session.session_id()),
+            run: pi_rs::CancellationToken::new(),
+            callback: None,
+            reply,
+        };
+        controller.observe_idle_input(path, &input);
+        input.apply(&mut session, &mut |_| {}).unwrap();
+        result.try_recv().unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn cache_miss_reschedules_without_double_accounting() {
         let root = tempfile::tempdir().unwrap();
@@ -1109,12 +1147,28 @@ mod tests {
             })),
             timeout: Duration::from_secs(2),
         };
+        let decision = candidate.policy.decision(Scope::Idle(head), 1_000_000);
+        let warming_status = |session: &Session, head| {
+            status::describe(
+                Some(&status::State::Refreshing {
+                    decision,
+                    head: Some(head),
+                }),
+                "idle",
+                session,
+            )
+        };
         let controller = Controller::default();
         controller.set(candidate.schedule(now));
+        record_input_usage(&path, &controller);
+        assert!(controller.has_task());
+        let snapshot = Session::snapshot(&path).unwrap();
+        assert!(warming_status(&snapshot, head).contains("Warming cache"));
         let (receipt, ()) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(controller.wait(), async {
                 model.retry_started.notified().await;
                 assert_eq!(model.attempts.load(Ordering::SeqCst), 1);
+                record_input_usage(&path, &controller);
                 assert!(
                     !Session::snapshot(&path)
                         .unwrap()
@@ -1141,12 +1195,20 @@ mod tests {
             .unwrap();
         receipt.persist(&path, &controller, |_| {});
         assert_eq!(model.attempts.load(Ordering::SeqCst), 2);
+        let snapshot = Session::snapshot(&path).unwrap();
         assert_eq!(
-            Session::snapshot(&path)
-                .unwrap()
+            snapshot
                 .records()
                 .iter()
-                .filter(|r| matches!(r.event, Event::CacheWarm { .. }))
+                .filter(|record| matches!(record.event, Event::UsageRecorded { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            snapshot
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::CacheWarm { .. }))
                 .count(),
             2
         );
@@ -1154,6 +1216,7 @@ mod tests {
         changed
             .append_user_with_images("new context".into(), vec![], None)
             .unwrap();
+        assert!(warming_status(&changed, snapshot.head()).contains("conversation context changed"));
         drop(changed);
         assert!(
             tokio::time::timeout(Duration::from_secs(2), controller.wait())
@@ -1162,6 +1225,24 @@ mod tests {
                 .is_none()
         );
         assert_eq!(model.attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn idle_cache_context_rejects_usage_after_switching_branches() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        let fork_from = session.head();
+        session
+            .append_user_with_images("original branch".into(), vec![], None)
+            .unwrap();
+        let original = Scope::Idle(session.head());
+        let session_id = session.session_id();
+        session.checkout(fork_from).unwrap();
+        drop(session);
+
+        record_input_usage(&path, &Controller::default());
+        assert!(!original.current(&Session::snapshot(&path).unwrap(), session_id));
     }
 
     #[test]
