@@ -14,7 +14,7 @@ pub mod graph_revision;
 pub mod owner;
 pub mod transcript_packing;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     fmt,
     path::Path,
@@ -146,6 +146,8 @@ pub enum Error {
     Storage(rusqlite::Error),
     /// The SQLite writer lock was unavailable before a transaction began.
     WriteLockBusy(rusqlite::Error),
+    /// The guarded transaction was cancelled and rolled back before commit.
+    CommitCancelled,
     LockPoisoned,
     VersionExhausted,
     InvalidSnapshot,
@@ -160,6 +162,7 @@ impl fmt::Display for Error {
             Self::Conflict { key } => write!(f, "condition failed for key {key:?}"),
             Self::Storage(e) => write!(f, "storage error: {e}"),
             Self::WriteLockBusy(e) => write!(f, "writer lock unavailable before transaction: {e}"),
+            Self::CommitCancelled => write!(f, "commit cancelled before persistence"),
             Self::LockPoisoned => write!(f, "store lock poisoned"),
             Self::VersionExhausted => write!(f, "store version exhausted"),
             Self::MigrationOwnerUnavailable(reason) => write!(
@@ -1475,21 +1478,40 @@ impl Store {
             ")?;
             // A pre-existing table or trigger with this name must implement the exact fence.
             let history_schema: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='durable_graph_mutation_history'", [], |row| row.get(0)).optional()?;
-            if history_schema.as_deref() != Some("CREATE TABLE durable_graph_mutation_history (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL)") {
-            conn.execute_batch("ROLLBACK;")?;
-            return Err(Error::InvalidSnapshot);
-        }
-            for (name, expected) in [
-            ("durable_graph_mutation_insert", "CREATE TRIGGER durable_graph_mutation_insert AFTER INSERT ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END"),
-            ("durable_graph_mutation_update", "CREATE TRIGGER durable_graph_mutation_update AFTER UPDATE ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END"),
-            ("durable_graph_mutation_delete", "CREATE TRIGGER durable_graph_mutation_delete AFTER DELETE ON durable_store_entries WHEN substr(OLD.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(OLD.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(OLD.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(OLD.key); END"),
-        ] {
-            let actual: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [name], |row| row.get(0)).optional()?;
-            if actual.as_deref() != Some(expected) {
+            if history_schema.as_deref()
+                != Some(
+                    "CREATE TABLE durable_graph_mutation_history (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL)",
+                )
+            {
                 conn.execute_batch("ROLLBACK;")?;
                 return Err(Error::InvalidSnapshot);
             }
-        }
+            for (name, expected) in [
+                (
+                    "durable_graph_mutation_insert",
+                    "CREATE TRIGGER durable_graph_mutation_insert AFTER INSERT ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END",
+                ),
+                (
+                    "durable_graph_mutation_update",
+                    "CREATE TRIGGER durable_graph_mutation_update AFTER UPDATE ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END",
+                ),
+                (
+                    "durable_graph_mutation_delete",
+                    "CREATE TRIGGER durable_graph_mutation_delete AFTER DELETE ON durable_store_entries WHEN substr(OLD.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(OLD.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(OLD.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(OLD.key); END",
+                ),
+            ] {
+                let actual: Option<String> = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if actual.as_deref() != Some(expected) {
+                    conn.execute_batch("ROLLBACK;")?;
+                    return Err(Error::InvalidSnapshot);
+                }
+            }
             conn.execute_batch("COMMIT;")?;
         }
         #[cfg(any(test, feature = "experimental-graph-scope"))]
@@ -1499,7 +1521,14 @@ impl Store {
             conn.execute_batch("CREATE TABLE IF NOT EXISTS durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB);
             CREATE INDEX IF NOT EXISTS durable_graph_history_v2_revision ON durable_graph_history_v2(revision);")?;
             let table: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='durable_graph_history_v2'", [], |r| r.get(0)).optional()?;
-            if table.as_deref() != Some("CREATE TABLE durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB)") { conn.execute_batch("ROLLBACK;")?; return Err(Error::InvalidSnapshot); }
+            if table.as_deref()
+                != Some(
+                    "CREATE TABLE durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB)",
+                )
+            {
+                conn.execute_batch("ROLLBACK;")?;
+                return Err(Error::InvalidSnapshot);
+            }
             for (name, timing, action, row, before, after) in [
                 (
                     "durable_graph_history_v2_insert",
@@ -1526,7 +1555,9 @@ impl Store {
                     "NULL",
                 ),
             ] {
-                let definition = format!("CREATE TRIGGER {name} {timing} {action} ON durable_store_entries WHEN substr({row}.key,1,13)=CAST('durable/task/' AS BLOB) OR substr({row}.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr({row}.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_history_v2(key,before_value,after_value) VALUES(CASE WHEN length({row}.key)>512 THEN X'' ELSE {row}.key END,CASE WHEN length({before})>16384 THEN X'' ELSE {before} END,CASE WHEN length({after})>16384 THEN X'' ELSE {after} END); END");
+                let definition = format!(
+                    "CREATE TRIGGER {name} {timing} {action} ON durable_store_entries WHEN substr({row}.key,1,13)=CAST('durable/task/' AS BLOB) OR substr({row}.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr({row}.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_history_v2(key,before_value,after_value) VALUES(CASE WHEN length({row}.key)>512 THEN X'' ELSE {row}.key END,CASE WHEN length({before})>16384 THEN X'' ELSE {before} END,CASE WHEN length({after})>16384 THEN X'' ELSE {after} END); END"
+                );
                 let existing: Option<String> = conn
                     .query_row(
                         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
@@ -3135,7 +3166,7 @@ impl Store {
     /// All checks are evaluated against the pre-commit state; mutations apply
     /// in order. A failed check rolls back the complete batch.
     pub fn commit(&self, checks: &[Check], mutations: &[Mutation]) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], None, None)
+        self.commit_inner(checks, mutations, &[], None, None, None)
     }
 
     /// Replace an eligible inline running model partial with its expiration
@@ -3371,6 +3402,7 @@ impl Store {
                 terminal,
                 replacement,
             }),
+            None,
         )
     }
 
@@ -3384,7 +3416,14 @@ impl Store {
         prefixes: &[&[u8]],
         boundary: u64,
     ) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], Some((prefixes, boundary)), None)
+        self.commit_inner(
+            checks,
+            mutations,
+            &[],
+            Some((prefixes, boundary)),
+            None,
+            None,
+        )
     }
 
     /// Commit explicit document acquisitions with ordinary checked mutations.
@@ -3394,7 +3433,7 @@ impl Store {
         mutations: &[Mutation],
         acquisitions: &[TaskDocumentAcquisition],
     ) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, acquisitions, None, None)
+        self.commit_inner(checks, mutations, acquisitions, None, None, None)
     }
     /// As above, with a graph put fence for scheduler finalization.
     pub fn commit_task_documents_with_prefix_put_fence(
@@ -3405,12 +3444,35 @@ impl Store {
         prefixes: &[&[u8]],
         boundary: u64,
     ) -> Result<(), Error> {
+        self.commit_task_documents_with_cancel_check(
+            checks,
+            mutations,
+            acquisitions,
+            prefixes,
+            boundary,
+            None,
+        )
+    }
+
+    /// Check cancellation after SQLite grants the writer lock and again
+    /// immediately before COMMIT. The callback runs under the connection lock
+    /// and must not call back into the store.
+    pub fn commit_task_documents_with_cancel_check(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        acquisitions: &[TaskDocumentAcquisition],
+        prefixes: &[&[u8]],
+        boundary: u64,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error> {
         self.commit_inner(
             checks,
             mutations,
             acquisitions,
             Some((prefixes, boundary)),
             None,
+            is_cancelled,
         )
     }
 
@@ -3436,6 +3498,7 @@ impl Store {
         acquisitions: &[TaskDocumentAcquisition],
         prefix_fence: Option<(&[&[u8]], u64)>,
         inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
+        is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(), Error> {
         let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
         #[cfg(feature = "experimental-graph-revision")]
@@ -3453,6 +3516,10 @@ impl Store {
                 }
                 _ => Error::Storage(error),
             })?;
+        if is_cancelled.is_some_and(|check| check()) {
+            tx.rollback()?;
+            return Err(Error::CommitCancelled);
+        }
         #[cfg(feature = "experimental-graph-revision")]
         validate_owned_reservation(&tx, mutations)?;
         if let Some((prefixes, boundary)) = prefix_fence {
@@ -4043,6 +4110,10 @@ impl Store {
                 }
             }
         }
+        if is_cancelled.is_some_and(|check| check()) {
+            tx.rollback()?;
+            return Err(Error::CommitCancelled);
+        }
         tx.commit()?;
         if let Some(sequence) = sequence {
             self.commits.send_replace(sequence as u64);
@@ -4065,6 +4136,89 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod document_history_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_during_sqlite_writer_wait_prevents_commit() {
+        // SQLite calls this on the thread inside BEGIN IMMEDIATE. Releasing the
+        // competing writer here makes the original BEGIN succeed after waiting.
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Connection>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn release_writer(_: i32) -> bool {
+            WRITER.with(|writer| {
+                writer
+                    .borrow_mut()
+                    .take()
+                    .is_some_and(|connection| connection.execute_batch("ROLLBACK").is_ok())
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let before = store.put_version().unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        WRITER.with(|slot| *slot.borrow_mut() = Some(writer));
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .busy_handler(Some(release_writer))
+            .unwrap();
+        let is_cancelled = || WRITER.with(|writer| writer.borrow().is_none());
+        assert!(!is_cancelled());
+        assert!(matches!(
+            store.commit_task_documents_with_cancel_check(
+                &[],
+                &[Mutation::Put {
+                    key: b"cancelled".to_vec(),
+                    value: b"value".to_vec(),
+                }],
+                &[],
+                &[b"cancelled"],
+                before,
+                Some(&is_cancelled),
+            ),
+            Err(Error::CommitCancelled)
+        ));
+        assert!(is_cancelled());
+        assert_eq!(store.put_version().unwrap(), before);
+        assert!(store.get(b"cancelled").unwrap().is_none());
+    }
+
+    #[test]
+    fn cancellation_before_commit_rolls_back_writes_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let before = store.put_version().unwrap();
+        let mutation = Mutation::Put {
+            key: b"cancelled".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let checks = std::cell::Cell::new(0);
+        let cancel_at_commit = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        assert!(matches!(
+            store.commit_task_documents_with_cancel_check(
+                &[],
+                std::slice::from_ref(&mutation),
+                &[],
+                &[b"cancelled"],
+                before,
+                Some(&cancel_at_commit),
+            ),
+            Err(Error::CommitCancelled)
+        ));
+        assert_eq!(checks.get(), 2);
+        assert_eq!(store.put_version().unwrap(), before);
+        assert!(store.get(b"cancelled").unwrap().is_none());
+        store.commit(&[], &[mutation]).unwrap();
+        assert_eq!(store.get(b"cancelled").unwrap().unwrap().value, b"value");
+    }
 
     #[test]
     fn snapshot_stages_results_and_reads_live_key_at_same_boundary() {
@@ -4772,14 +4926,15 @@ mod document_history_tests {
             b"runtime/fork/kill/first".as_slice(),
             b"runtime/fork/kill/second".as_slice(),
         ] {
-            assert!(db
-                .runtime_snapshot_exact_at(
+            assert!(
+                db.runtime_snapshot_exact_at(
                     b"runtime/conversation/kill",
                     b"runtime/fork/kill/",
                     key,
                     sequence
                 )
-                .unwrap());
+                .unwrap()
+            );
         }
     }
 
@@ -4892,25 +5047,31 @@ mod document_history_tests {
         .unwrap();
         let root_version = db.get(&root).unwrap().unwrap().version;
         let sequence = db.commit_for_version(&root, root_version).unwrap().unwrap();
-        assert!(db
-            .runtime_snapshot_at(&root, prefix, sequence)
-            .unwrap()
-            .is_none());
-        assert!(db
-            .runtime_snapshot_exact_at(&root, prefix, &first, sequence)
-            .unwrap());
-        assert!(db
-            .runtime_snapshot_exact_at(&root, prefix, &second, sequence)
-            .unwrap());
-        assert!(!db
-            .runtime_snapshot_exact_at(&other_root, prefix, &first, sequence)
-            .unwrap());
-        assert!(!db
-            .runtime_snapshot_exact_at(&root, b"other/", &first, sequence)
-            .unwrap());
-        assert!(!db
-            .runtime_snapshot_exact_at(&root, prefix, &first, 0)
-            .unwrap());
+        assert!(
+            db.runtime_snapshot_at(&root, prefix, sequence)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.runtime_snapshot_exact_at(&root, prefix, &first, sequence)
+                .unwrap()
+        );
+        assert!(
+            db.runtime_snapshot_exact_at(&root, prefix, &second, sequence)
+                .unwrap()
+        );
+        assert!(
+            !db.runtime_snapshot_exact_at(&other_root, prefix, &first, sequence)
+                .unwrap()
+        );
+        assert!(
+            !db.runtime_snapshot_exact_at(&root, b"other/", &first, sequence)
+                .unwrap()
+        );
+        assert!(
+            !db.runtime_snapshot_exact_at(&root, prefix, &first, 0)
+                .unwrap()
+        );
         let revision = db.document_cut(&first).unwrap().unwrap();
         assert_eq!(db.document_cut(&second).unwrap(), Some(revision));
         db.commit(
@@ -4929,9 +5090,10 @@ mod document_history_tests {
         .unwrap();
         drop(db);
         let db = Store::open(&path).unwrap();
-        assert!(db
-            .runtime_snapshot_exact_at(&root, prefix, &first, sequence)
-            .unwrap());
+        assert!(
+            db.runtime_snapshot_exact_at(&root, prefix, &first, sequence)
+                .unwrap()
+        );
         assert_eq!(
             db.document_at(&doc, revision).unwrap().unwrap().value,
             b"before"
@@ -4944,12 +5106,14 @@ mod document_history_tests {
             }],
         )
         .unwrap();
-        assert!(!db
-            .runtime_snapshot_exact_at(&root, prefix, &first, sequence)
-            .unwrap());
-        assert!(db
-            .runtime_snapshot_exact_at(&root, prefix, &second, sequence)
-            .unwrap());
+        assert!(
+            !db.runtime_snapshot_exact_at(&root, prefix, &first, sequence)
+                .unwrap()
+        );
+        assert!(
+            db.runtime_snapshot_exact_at(&root, prefix, &second, sequence)
+                .unwrap()
+        );
         db.commit(
             &[],
             &[Mutation::Delete {
@@ -4957,9 +5121,10 @@ mod document_history_tests {
             }],
         )
         .unwrap();
-        assert!(!db
-            .runtime_snapshot_exact_at(&root, prefix, &second, sequence)
-            .unwrap());
+        assert!(
+            !db.runtime_snapshot_exact_at(&root, prefix, &second, sequence)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -5471,12 +5636,13 @@ mod graph_mutation_revision_tests {
         old.execute_batch("CREATE TABLE durable_store_entries (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL, version INTEGER NOT NULL CHECK(version>0)) WITHOUT ROWID;").unwrap();
         let store = Store::open(&path).unwrap();
         let key = b"durable/task/old".to_vec();
-        assert!(old
-            .execute(
+        assert!(
+            old.execute(
                 "INSERT INTO durable_store_entries(key,value,version) VALUES(?1,X'31',1)",
                 [&key]
             )
-            .is_err());
+            .is_err()
+        );
         let boundary = store.graph_mutation_revision().unwrap();
         store
             .commit(

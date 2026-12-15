@@ -5109,10 +5109,14 @@ pub(crate) struct TaskImageAdmissionGuard {
 }
 
 impl TaskImageAdmissionGuard {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancels.iter().any(|cancel| cancel.is_cancelled())
+    }
+
     pub(crate) fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
         // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
         self.profile_changed |= self.adapter.image_profile(&self.model) != self.profile;
-        if self.cancels.iter().any(|cancel| cancel.is_cancelled()) {
+        if self.is_cancelled() {
             return Err(TaskInputPreparationError::Rejected(
                 "image admission interrupted".into(),
             ));
