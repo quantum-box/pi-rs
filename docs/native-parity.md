@@ -364,13 +364,24 @@ Truncated compaction and branch summaries are rejected before changing the
 conversation branch.
 Model-generated compaction summaries include Pi-style `read-files` and
 `modified-files` sections for projected `read`, `write`, and `edit` calls in
-the summarized prefix, including native nested calls attached to a visible
-tool result. Modified files are excluded from the read-only list; paths are
-deduplicated and sorted using JavaScript string order. The generated file lists
-are retained as compaction `details` on metadata-capable stores and carried
-forward from earlier model-generated compactions. Extension-provided summaries
-and their details are preserved as supplied. Imported nested-call metadata not
-represented as native operations is not yet included.
+the summarized prefix, including native nested calls and Pi JSONL
+`toolResult.nestedCalls` from verified imports of visible tool results,
+including results kept by a prior compaction, even when a later edit omits
+the compacted-away assistant.
+Only nested calls with a recorded, nonempty string `arguments.path` contribute,
+regardless of the completeness flag or call status. Modified files are
+excluded from the read-only list. Paths are deduplicated and sorted using
+JavaScript string order. Verified nested calls on attributable and
+unattributed Pi tool results contribute file paths as historical metadata.
+Unattributed results keep their historical label. Compaction uses their
+nested paths solely for the file lists. Manual compaction verifies the selected
+import conversions before extension migration for both generated and
+caller-supplied summaries. A Pi session header identifies imported history.
+In a native session, a standalone Pi source beside a native result is
+unverified metadata. The generated file lists are retained as compaction
+`details` on metadata-capable stores and carried forward across compactions.
+Caller-supplied summary text is preserved subject to legacy compaction hooks.
+Extension-provided summaries and their details are preserved as supplied.
 If appending the complete file listing would exceed the native 64 KiB summary
 limit, native omits the listing from the summary but retains it in `details`
 on metadata-capable stores. Generated file details are bounded to at most 4 MiB
@@ -414,15 +425,20 @@ SDK `resume()` also finds a recoverable summary on the latest branch run after
 reopening, and resumes that run instead of starting an unrelated one. It also
 recognizes interrupted compaction markers before a summary is complete, and
 recognizes a durable overflow or length stop before its marker is written. It
-restores the branch model before checking the interrupted request's identity;
-queued trigger turns do not overtake an unresolved compaction recovery.
+restores the branch model before checking the interrupted request's model and
+its recorded provider. A temporary trigger branch is resumed through its
+recorded handoff before queued triggers on the selected branch run.
 Queued steering and other deferred context are held until interrupted
 compaction is resolved; an unresolved request leaves them queued.
-SDK recovery defers session-start callbacks until recovery succeeds; when
-extensions are registered it settles known and unconfirmed recovery usage using
-the restored model, then requires reconciliation before invoking them. An
-interrupted hard-overflow summary request is settled as unconfirmed before that
-reconciliation; it is never automatically resent.
+SDK recovery defers session-start callbacks until recovery succeeds. It
+settles known and unconfirmed usage on the recorded physical route or the
+restored model before requiring reconciliation for an interrupted extension
+callback or an incompatible extension configuration. A compatible saved
+summary can be reused before post-summary hooks start. For an in-flight
+silent-overflow summary on a temporary trigger branch, recovery can settle
+usage and record the skip before callbacks run. An interrupted hard-overflow
+summary request is settled as unconfirmed before reconciliation and is
+never automatically resent.
 Public startup and prompt paths also reject an unresolved recovery before
 callbacks or queued triggers run. For an ambiguous silent-overflow summary,
 resume retains the answer, settles any started summary request as unconfirmed
@@ -434,15 +450,22 @@ Ordinary silent-summary model or budget failures also record the skip before
 returning the answer. A saved summary's incurred usage is settled even when
 the restored run budget prevents further work.
 Saved summary usage is settled even when current request limits or the
-auto-compaction setting prevent replay. Cancellation during a silent summary
-returns cancellation and leaves the durable operation available for recovery.
+auto-compaction setting prevent replay. A run-wide SDK abort during a temporary
+trigger's silent summary settles the request and records the compaction skip
+even when the settled usage exceeds the output allowance. The saved answer
+stays on the trigger branch. If settlement fails, `resume()` retries it on
+that branch, including after an explicit checkout of the cancelled child,
+and returns cancellation after recording the skip. The trigger stays
+cancelled. Cancellation during a silent summary on the selected branch
+leaves its durable operation available for recovery.
 Explicit overflow recovery also settles durable failed, cancelled, truncated,
 empty, or oversized summary completions before deciding whether they can be
 reused; uncertain work still requires reconciliation rather than a resend.
 Saved silent-overflow recovery runs before checking the current auto-compaction
 setting or model window. A resumed run restores request and output limits from
-its journal; missing or unconfirmed usage reserves the request's full output
-allowance, while a replayed reply or summary is charged once.
+its journal. Missing or unconfirmed usage reserves the request's full output
+allowance, except for unconfirmed failures with a validated response retry
+marker. A replayed reply or summary is charged once.
 If cancellation arrives before silent recovery begins, it returns cancellation
 without delivering queued steering or marking the saved operation complete.
 Overflow recovery remains partial: when an
@@ -968,7 +991,9 @@ RPC `export_html` defaults to `pi-session-<session-basename>.html` in the
 invocation directory. An explicit output path selects the destination
 independently of its extension and can replace a previous export. The
 destination is written atomically, and the active session file is protected
-from being replaced by its own export. The export uses the native renderer.
+from being replaced by its own export. RPC waits for worker startup before
+taking the session snapshot, including when a later command starts a worker.
+The native renderer includes usage recorded by startup hooks.
 
 Native SDK HTML export requires a host-selected destination and atomically
 creates a new file. Both the owned SDK session and shared journal exporters
@@ -1120,6 +1145,68 @@ attempt is one-based, remains available while the retried response runs, and
 returns to zero after success, failure or cancellation. Compaction and branch
 summarization report their own retries through the existing event APIs.
 
+### SDK session activity
+
+Rust hosts can read `SessionControl::is_streaming()` and `is_idle()` while a prompt owns the
+journal. Streaming begins with the agent run, continues through run preparation,
+model and tool work, retry backoff, and post-run continuation, and clears before
+the settled lifecycle hook. Idle status also accounts for manual and automatic
+compaction and tree transitions.
+[Pi session activity](https://github.com/earendil-works/pi/blob/f7513e1fb8cd193ca30cecce3be3b79b17a89d42/packages/coding-agent/src/core/agent-session.ts#L1570-L1578)
+
+Rust hosts can await the same activity through `AgentSession::wait_for_idle()`
+or a cloned `SessionControl::wait_for_idle()`. The latter can run in a second
+IPC command while the prompt owns the session. A call made while idle returns
+immediately. A waiter already waiting on a run or tree transition resumes
+after its settlement callbacks. A waiter registered during tree navigation
+also waits for a turn started by the `session_tree` handler to settle.
+[Pi tree navigation](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/agent-session.ts#L4377-L4396)
+Manual compaction clears its busy status
+before publishing the terminal event, then releases existing waiters after
+publication and before any failure callback finishes. Several waiters can observe the same settlement, including
+when the operation is cancelled or its future is dropped.
+[Pi idle waiter and settlement](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L1147-L1188),
+[waitForIdle API](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L2686-L2705),
+[manual compaction boundary](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L3121-L3154).
+
+### SDK run settlement events
+
+Rust `AgentSession::subscribe_run_settlement()` exposes Pi's public
+`agent_settled` boundary, including `aborted` and the native `run_id`. The
+notification follows settled extension callbacks and precedes any new run
+triggered by those callbacks. Retries and continuations within the same run
+share the terminal notification. The subscription is separate from the legacy
+`SessionEvent` stream. It covers SDK runs that reach a terminal boundary with
+resolved tool operations. The idle waiter also covers standalone operations
+and the release of abandoned futures. Hosts using the Browser or Tauri
+fixtures can expose settlement through their own adapter.
+
+A run-wide `abort()` during `before_agent_start` publishes an aborted
+settlement for a recorded SDK run. Rust preserves cancellation of the pending
+hook and stops before dispatching a model request. Cancelling only the backoff
+with `abort_retry()` produces `aborted: false` on the SDK settlement stream.
+The prompt still returns `Error::Cancelled`, and the existing extension and
+RPC notifications keep their native cancellation reporting.
+[Pi startup abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
+[Pi retry abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
+
+Pi processes actions deferred by settled handlers after publishing settlement,
+including after an abort. The owned Rust SDK keeps its current operation
+cancelled and retains triggers in the journal for a later operation. The
+aborted run publishes its settlement before the idle waiter is released, with
+its queued triggers still pending. If the aborted run is itself an undelivered
+trigger, its ID stays pending for startup. The SDK releases idle waiters and
+defers the trigger's settlement until it reaches a terminal boundary.
+[Pi settlement dispatch](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+
+The Rust SDK's durable run IDs also support replay. A call that only returns
+a completed run's saved reply skips settlement publication, even when an
+idle `resume()` uses a fresh ID or a hook queues a next-turn message.
+Processing a queued follow-up, finishing an interrupted turn, or running
+overflow compaction on a saved answer can publish a settlement. Returning
+the answer again without additional work emits no further notification.
+[Pi prompt and continuation boundary](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)
+
 ### SDK compaction events
 
 The SDK's `SessionControl::is_compacting()` mirrors Pi's live status for manual
@@ -1128,6 +1215,25 @@ without holding the journal or subscribing to events. It includes summary
 backoff and clears on cancellation or when a pending future is dropped. A
 tree transition clears its status before notifying its completion callbacks.
 [Pi session status](https://github.com/earendil-works/pi/blob/7cf495dd7a90b837afe3ca5eaf35180f561e4b8f/packages/coding-agent/src/core/agent-session.ts#L1753-L1759)
+
+A host can call `SessionControl::abort_compaction()` from another task or
+Tauri command while manual or automatic compaction is preparing its commit.
+An aborted manual request returns cancellation. Aborting an optional threshold
+summary lets the active prompt proceed within its remaining limits, including
+after an interrupted extension continuation is reopened. The continuation
+retains its prepared virtual-model route when the selection is still current.
+Resume requires a recorded optional skip. A cancelled summary without that
+record, including an older journal or a required compaction, stays cancelled.
+Aborting overflow recovery ends that recovery attempt. A subsequent activity
+requested by an extension can proceed in the same run. If the provider already
+produced a successful answer, the answer stays available. If compaction cancellation
+coincides with a summary model preparation error, the SDK records the skipped
+recovery and returns that answer. Cancellation after the summary model reports
+an error or a truncated answer also skips recovery once usage settlement succeeds.
+A failed retention checkpoint reports the original journal error, even if the
+host requests cancellation during the write. Settlement failures and hard
+budget errors still propagate. Branch summaries use separate cancellation.
+[Pi compaction cancellation](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/agent-session.ts#L3157-L3170)
 
 The native SDK exposes live manual, threshold, and overflow compaction on
 `AgentSession::subscribe_compaction()`. Manual start precedes compaction
@@ -2389,9 +2495,16 @@ The checkpoint passed 76 workspace tests and all-target Clippy.
 
 ### Owned SDK checkpoint
 
-Native SDK hosts can expand prompt template arguments using the same Pi-style
-substitution implementation as the CLI, including quoted arguments, defaults,
-slices, and non-recursive insertion. The host chooses when to apply expansion.
+Native SDK hosts can expand slash commands against an already loaded
+`&[PromptTemplate]` with `template_resources::expand_prompt_template`.
+The SDK and CLI share exact, case-sensitive name matching and Pi-style quoted
+arguments, defaults, slices and non-recursive insertion. The SDK uses the first
+match in the supplied slice, and the CLI keeps its existing resource ordering
+and skill dispatch precedence. The Rust helper returns `None` for a non-match,
+so hosts can handle the original input according to their own dispatch policy.
+A matched empty body returns `Some(String::new())`. The helper only uses the
+in-memory snapshot. Hosts control resource grants and submission.
+[Pi prompt-template command expansion](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/prompt-templates.ts#L321-L341)
 
 `SessionBuilder` and `AgentSession` own a model, registry and journal across
 multiple prompts. `SessionControl` supports steering, follow-up input and abort
@@ -2530,18 +2643,47 @@ provider-qualified selection and thinking level with
 `AgentSession::select_virtual_model`. The selected identity remains visible
 through tool continuations, retries, compaction, checkout, forks, and native
 reopen. Each agent request routes to a physical identity. The completion records
-that physical model and context checks use its capacity.
+that physical model and context checks use its capacity. Length-stop recovery
+uses the routed model's output ceiling.
 
 The router receives the request reason, model-visible messages, the selected
 thinking level, the previous physical reply, retry information, and its JSON
-state on the current branch. A successful routing decision can update that
-state before dispatch. The SDK stores changes as `pi.virtual-model-state`
+state on the current branch. When SDK resume finds a pending provider retry, the
+router receives the recorded failed target and failure classification.
+On resume, the SDK counts validated scheduled failures toward the model-request
+limit. For those failures, unconfirmed usage leaves the same output budget as
+an uninterrupted retry. This also applies after dispatch if the SDK reopens
+a saved length-limited response before compaction. Measured and estimated
+usage still count. After a recorded optional threshold compaction skip,
+SDK resume preserves the pending response retry number for both physical and
+virtual models, including when steering queued during backoff was delivered
+in the same run before the resend. Resume polls steering at the retry request
+boundary, preserving one-at-a-time delivery. Summary requests still count
+toward the run's request and output limits. An older physical-model skip
+without request IDs or a callback can recover a single tool-free summary
+between a validated response retry marker and the skip. This covers a
+cancelled completion or a retryable completion with partial text and no
+turn-partial marker. With an empty retryable completion, additional
+dispatches, or a new run start in that interval, resume leaves the retry
+unrestored. For a retry marker without an attempt number, the saved
+before-agent-start plan bounds the search for earlier retries and excludes
+pre-start summary attempts. A retryable completion with no text within the
+response turn can make the count ambiguous unless the journal identifies it
+as a summary or records a validated retry marker.
+A successful routing decision can update that state before dispatch. The SDK stores changes as `pi.virtual-model-state`
 custom entries, so checkout restores older state and forks inherit only their
 ancestor state. Compaction and branch summaries route as direct requests and
 skip router state. A summary supplied by an extension requires no routing.
-When reopening interrupted compaction with extensions, the SDK settles
-recorded usage on the physical client before reporting that the existing
-extension reconciliation policy applies.
+SDK resume can reuse a stored overflow summary under its original virtual
+model selection and settle that request on the recorded physical client. With
+router extensions registered, reuse requires the recorded router extension
+configuration and a journal that was interrupted before post-summary
+compaction hooks started. Forks that could still resume the saved summary
+must retain its hook-start marker on the selected path. A fork after a new user
+turn carries the marker for a retained summary even if the hooks started on
+another branch. The marker still guards recovery if a later checkout or fork
+selects the summary again. Other registered extension configurations remain
+subject to reconciliation.
 
 A virtual declaration contains display metadata and a Rust router. The route
 names an exact physical model from the host's `ModelCatalog`; a host can
@@ -3201,9 +3343,11 @@ attachment notices in the terminal.
 ### Model scope checkpoint
 
 `--list-models [search]` lists models from available providers, with fuzzy
-filtering and JSON output support. `--models` selects an ordered, deduplicated
-scope using exact IDs, case-insensitive globs or fuzzy matches. The terminal
-picker and cycling use that scope. Known thinking suffixes such as `:high` are
+filtering and JSON output support. Account-backed listings use configured and
+cached catalog data without refreshing or saving sign-in credentials.
+`--models` selects an ordered, deduplicated scope using exact IDs,
+case-insensitive globs or fuzzy matches. The terminal picker and cycling use
+that scope. Known thinking suffixes such as `:high` are
 separated from the model ID, while Ollama tags such as `:4b` remain intact.
 An explicit `--thinking` overrides the startup suffix. Cross-provider lookup
 and capability-aware thinking still await the provider catalog.
@@ -3442,6 +3586,10 @@ A complete flag occupies two cells even when Markdown styling splits it over
 multiple spans. Mermaid and display math use the same cell widths for their
 internal layout and the terminal fit check.
 
+Upstream Pi #13078 enlarges its non-ASCII width cache. Native drawing gets the
+cell count directly from styled rows of printable ASCII and common Japanese
+characters that fit the terminal width. Other rows use grapheme-based clipping.
+
 ### Regular-mode redraw checkpoint
 
 Regular mode replays committed entries when visibility settings, theme colors
@@ -3552,8 +3700,10 @@ RPC clients can discover and cycle endpoint models, set or cycle thinking,
 inspect native entries and the session tree, retrieve forkable user messages,
 and clone, fork or switch sessions. Selection restores with the chosen branch.
 Forking returns the selected user text and starts its copy before that message.
-Source journals remain intact. `get_entries` accepts a native record ID in
-`since`; entries and tree nodes retain the native journal schema.
+Source journals remain intact. When replacement preparation or startup fails,
+RPC rejects queued session reads and writes before processing later commands
+for the source session. `get_entries` accepts a native record ID in `since`.
+Entries and tree nodes retain the native journal schema.
 
 The native `AgentSession::fork_messages` SDK method and RPC
 `get_fork_messages` use the same journal projection, matching Pi's all-branch
@@ -4048,7 +4198,9 @@ line endings, unchanged lines and failure atomicity through real tool calls.
 Explicit skill, prompt, theme and executable-extension paths accept glob and
 brace patterns. Matching directories contribute their supported resources.
 Configured positive patterns expand from their settings directory and coexist
-with exact paths and exclusion overrides. CLI selections still load when their
+with exact paths and exclusion overrides. Configured theme paths resolve dot
+components before following symlinks. Overrides match the resulting alias path,
+and theme precedence uses the real path. CLI selections still load when their
 automatic discovery is disabled.
 
 A CLI fixture combines a relative workspace, `--project`, explicit skill and
@@ -5417,9 +5569,13 @@ Pi's treatment of unsuccessful responses.
 Model metadata can retain an optional USD total, preserving old journals that
 omit it. Pi imports preserve the reported total for assistant and tool-result
 messages, standalone usage, compaction and branch summaries. Session statistics
-sum each measured request once across all branches. Missing prices, invalid
-negative prices or unconfirmed usage keep the total unknown instead of implying
-zero cost. An empty session has zero recorded cost.
+sum each measured request once across all branches and exclude duplicate
+imported usage completions before or after their tool result. When a Pi
+source supplies only cost components, statistics recover their sum after
+verifying the conversion against that source with the same duplicate filter.
+Other verified costs remain in the subtotal. Missing prices,
+invalid negative prices or unconfirmed usage keep the total unknown. An empty
+session has zero recorded cost.
 
 Tests verify reported costs across branches and compaction, file reopening,
 missing costs and invalid costs. The same fixture returns USD 0.9375 from both
@@ -5558,9 +5714,10 @@ Selected-branch forks resolve labels across the source journal, including
 updates and clears made on other branches, and retain the latest label timestamp.
 Imported Pi label entries are removed from the copied path and retained labels
 are recreated; compaction boundaries and retained record metadata are remapped.
-New Pi imports record conversion provenance. Forking rejects ambiguous legacy
-ownership or inconsistent provenance when it cannot safely reconstruct the
-selected history.
+New Pi imports record conversion provenance. A native journal ID for an
+imported Pi model change selects the verified converted position in checkout,
+tree navigation, and at-entry forks. Forking rejects ambiguous legacy ownership
+or inconsistent provenance when it cannot safely reconstruct the selected history.
 Provenance replay also rejects a source that branches before its parent source's
 conversion completes, or declares a conflicting existing Pi parent. Genuine
 orphans and parents removed when forking labels remain supported.
@@ -5969,6 +6126,60 @@ journal bookkeeping. A PTY fixture exercised all three interrupt settings,
 filter shortcuts and settings persistence, and the existing branch navigation
 fixture verified folding, label editing, checkout and terminal restoration.
 
+### Standalone package resource picker
+
+`pi config` opens the terminal picker for configured package resources in the
+active agent profile. It groups resources by package and kind, including
+disabled resources. Typing filters the list by name, package, kind, or path.
+When packages share a resource file, including through symbolic links, the picker
+shows the declaration that wins at startup. Theme edits apply to every path in
+that package that resolves to the selected theme. A disabled top-level theme
+still takes precedence over lower-priority aliases. The picker uses the configured
+theme in startup resource order and the configured selection keys. Space or
+Enter writes an individual package filter immediately. Escape or Ctrl+C closes
+the picker. Upstream uses a fixed minimum list height. The native compact view
+puts the package on each resource row. The selected row carries its package
+context at every height. The picker asks for a resize or a narrower search
+when clipped labels would make an edit ambiguous.
+
+With project trust, Tab switches scope and `pi config --local` starts in
+project scope. Project overrides cycle through inherited, load, and unload.
+The cycle uses the first remaining declaration in startup order after removing
+the individual override. This includes other project packages and directly
+registered global extensions. The selected resource keeps focus by kind and
+resolved path when its winning package changes and it still matches the search. A project
+delta uses the last matching pattern, including a glob after an exact selector.
+The picker shows the resulting load state and identifies when a project filter
+applies to the package as a whole. Upstream also loads resources using the last
+match in a delta, while its picker derives the override marker from exact
+entries. Autoloading declarations use
+the include, exclude, force-include, and force-exclude stages in both hosts.
+Returning to inherited removes the individual override. An empty override-only
+project entry is removed unless it shadows an earlier declaration of the same
+source. An empty allowlist remains the inherited baseline
+for individual resources in that declaration, keeping siblings and future
+resources disabled when the last exact override is removed. Upstream can remove
+the filter property in that case, enabling the other resources. `--approve` and
+`--no-approve` apply to this invocation and leave the saved trust decision alone.
+
+The native picker inspects local directories and installed package caches.
+Package installation and updates remain explicit operations. The picker opens
+before session or model setup and requires terminal stdin and stdout.
+Standalone resource paths are managed through settings. The picker follows
+native package manifest and executable rules, including theme-only discovery
+from explicit Pi `package.json` resource lists. Single-file native extensions
+bypass package filters, as direct local files do upstream. An earlier package
+declaration can still claim that path. Global mode writes the active profile's
+`packages` array. Project mode writes the approved workspace's
+`.pi/settings.json` package filters. The picker refuses to save through a symbolic link at
+`settings.json` or its lock path and displays an error. Upstream writes
+through a linked settings file. Filters for Cargo-built extensions use the
+native exact selectors `+cargo-bin:<filename>` and `-cargo-bin:<filename>`,
+which remain valid across installation generations, including when a local
+package contains the active profile's cache.
+[Pi config entry point](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/package-manager-cli.ts#L971-L1053)
+· [Pi resource selector](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/components/config-selector.ts)
+
 ### Offline startup and native package update checkpoint
 
 Native bare `pi update` and `pi update --extensions` reconcile configured
@@ -6212,8 +6423,16 @@ has no explicit provider, model, or endpoint override.
 including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
 RPC `get_available_models` returns the available catalogs independently of
-the cycling scope. Loopback tests exercised all three providers in one session
-and a PTY verified provider toggling, reordering, and persistence.
+the cycling scope. Account-backed routes use configured and cached catalog
+data and retain models discovered at startup. GitHub Copilot listings reread
+the saved subscription or API key. Concurrent listings serialize reads and
+snapshot updates, with a single 100 ms wait budget per caller.
+Read-only stores use the checked configuration snapshot. On read failure they
+reuse the last readable snapshot, initially the startup state. Radius checks
+the current account before reusing its catalog, so a busy sign-in store can
+temporarily omit the OAuth catalog. Local and API key routes retain live discovery.
+Loopback tests exercised all three providers in one session and a PTY verified
+provider toggling, reordering, and persistence.
 
 User-level `models.json` supports `providers.ollama`, `providers.anthropic`, and `providers.google`
 connection profiles with `baseUrl`, `api`, and `apiKey`. Profile keys can be
@@ -6698,13 +6917,37 @@ live OAuth endpoints.
 ### Radius OAuth
 
 `pi login radius` signs in through a local browser callback with PKCE
-and state validation. Use `--device-code` to sign in from another
-device. The terminal's `/login radius` offers both methods and Escape
-cancels the flow. `pi logout radius` and `/logout radius` clear the
-gateway's saved credentials.
+and state validation. Browser sign-in is the default in the CLI and
+in the terminal's `/login radius` picker. It listens on
+`127.0.0.1:1456` and asks the OS for a free port on that same address
+when port 1456 is already in use. The browser request and token exchange
+use the chosen redirect URI. If the browser cannot reach the listener,
+paste the full redirect URL into the masked terminal prompt. pi-rs
+requires the URL to match the callback origin, path, and state, with a
+single code or error parameter. Use `--device-code` to sign in from
+another device. The dialog uses the message-copy shortcut (Ctrl+X by
+default) to copy the complete authorization URL even when it does not fit
+on screen. Native copy runs in the background with a five-second deadline.
+For remote terminals (including Windows), or when native copy fails, the
+TUI sends OSC 52 in its normal frame output while the dialog is active.
+The dialog reports `OSC 52 sent` when that is the only available route.
+Submitting the redirect or dismissing the dialog drops any copy work or
+terminal request still pending and prevents delayed terminal output.
+Escape cancels the TUI flow before credential saving begins.
+Once saving starts, the TUI waits for the actual result. `pi logout radius`
+and `/logout radius` clear the gateway's saved credentials.
+
+Upstream Pi offers Radius an optional app callback catcher through
+`AuthInteraction.catchRedirect`. In the pi-rs Tauri and browser SDKs,
+the embedding application owns authentication and supplies the authorized
+route or gateway credentials. The built-in Radius browser flow belongs
+to the native CLI and TUI.
+[Pinned Pi Radius OAuth](https://github.com/earendil-works/pi/blob/fc3d954ebf0c8de7442e6286dbaadc43d0604263/packages/ai/src/auth/oauth/radius.ts)
 
 Credentials are private and bound to the configured `PI_RADIUS_GATEWAY`
-origin. Radius sharing refreshes expiring credentials, serializes
+origin. New sign-ins and refreshes record the origin without a trailing
+slash, as upstream does. Native also accepts its legacy spelling with one
+trailing slash. Radius sharing refreshes expiring credentials, serializes
 concurrent refreshes and saves rotated refresh tokens. A local OAuth
 fixture exercised both login methods, a rejected callback, cancellation,
 concurrent refresh, endpoint isolation, authenticated share and logout.
@@ -7082,6 +7325,38 @@ checkout, reopening, and an exported fork, and are consumed once across branch
 switches. If a tree-triggered run was started on another branch, recovery uses
 a journaled temporary handoff to resume there, then restores the selected branch
 on success, failure, or cancellation. Reopening repairs an interrupted handoff.
+A trigger accepted by an `agent_settled` hook during a handoff starts a
+separate run on the same temporary branch after the hook finishes and any
+parent settlement is published. The SDK queues buffered steering and follow-up
+input on its original branch before each handoff checkout, including recovery
+after the caller drops a run future. Submissions still in an input hook, waiting
+for the idle session owner, or waiting for channel capacity receive a
+branch-change error if the handoff proceeds before admission. A resumed replay
+of a saved reply still drains the hook's triggers. The SDK publishes settlement
+for those new runs and suppresses the replay's duplicate.
+The native drain carries only the triggers queued by the settled hook and
+runs them in journal order. If a hook queues A and B and A's settled hook
+queues C, native runs A, B, C. Pi awaits each deferred action through its own
+settlement before advancing, so Pi runs A, C, B. If A was delivered and
+settles after an ordinary provider reply failure, the native drain still
+runs B and C without restarting A. Abort, pre-delivery errors, and unresolved
+work retain their usual stop behavior. Startup resumes an undelivered trigger
+on its temporary branch with the same ID after cancellation or an interruption
+between its entry checkout and first run record. Recovery includes inputs saved
+on that branch during the handoff. If a child saved its reply before an
+automatic silent-overflow summary was interrupted, SDK resume checks the
+temporary branch's model against the request's recorded identity, settles the
+unconfirmed summary using its recorded route, and returns the saved reply.
+The selected branch is restored after recovery. A later checkout to one of
+those inputs honors the trigger's recorded delivery on that branch.
+Pending ordinary triggers remain local to their journal branch. Journal failures
+entering or restoring a handoff reach the caller, and reopen repairs the
+interrupted handoff. If the entry checkout failed to persist, reopening restores
+the selection and leaves the trigger on its original branch for manual recovery.
+[Pi provider failure handling](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/agent/src/agent.ts#L533-L557)
+[Pi settled callback ordering](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+[Pi run completion](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)
+
 The current branch's operations must be settled before the handoff. Branch
 extension state is refreshed at both boundaries. If the originating branch
 selected a different model, the host must register its model instance with
@@ -7163,8 +7438,18 @@ message identifies manual versus automatic threshold compaction, and aborted
 events omit the error message. Native compaction retains its existing
 preflight, error types, and extension replacement behavior. Manual and threshold
 compaction accept extension-provided summaries before model generation.
-Supported overflow recovery also invokes the hook; ambiguous interrupted
-requests or hooks are not automatically repeated.
+Supported overflow recovery also invokes the hook. Length-stop recovery
+validates the compaction prefix before recording that recovery has started.
+SDK resume with extensions can replay the saved length-stop reply before that
+marker exists. Resume retries unconfirmed usage settlement with the original
+request ID. For a failed run with recorded settlement, SDK resume returns a
+persistent prefix validation error before restarting only when the saved reply
+still qualifies for compact-and-retry under the current limits. Spending the
+remaining run output allowance on the saved reply skips compact-and-retry.
+A saved length reply without tool calls can finish the turn when prior requests
+have used all the model request slots, provided the reply fits the current
+output allowance. Ambiguous interrupted requests or hooks are not automatically
+repeated.
 For host-bound workbench sessions, resource discovery
 uses the state-only API and session transitions require the owning host. The
 state-only `Registry::discover_resources` and `session_transition_cancelled`
@@ -7180,7 +7465,32 @@ Idle session start, shutdown, and name-change notifications delivered through
 the session-owned lifecycle API also support custom entries. Single-command
 workbench startup and shutdown use this path. The owned SDK also exposes entry
 access to scoped startup and idle input callbacks through their session owner.
-Persistent workers and other callback types do not yet expose it.
+Terminal and RPC workers also expose both operations to `session_start`
+callbacks. When RPC has configured extensions, it starts their worker before
+the first session read. Each request uses the current branch, and a write
+holds the journal lock only while the worker commits it. When RPC replaces a
+worker for `new_session`, `switch_session`, `fork` or `clone`, it publishes the
+destination's startup `entry_appended` events in order after resource
+discovery releases its journal writer and the worker verifies the journal ID
+captured during preparation. The events precede the command response and the
+next session read.
+If a replacement command returns an error or the destination worker fails
+to start, RPC keeps or restores the previous selection, suppresses destination
+events and rejects destination requests accepted through the failure boundary.
+Cancellation requests still reach running shell or model operations on a
+surviving source worker.
+As in Pi, shutdown of the source precedes activation of the destination.
+If the source worker has already shut down, the next request that needs
+a worker starts a fresh one on the restored session. Its startup hooks
+run once for that worker. A new usage report from a hook counts as new
+work. Reading the restored journal alone does not replay hooks or writes.
+Aborting during startup cancels accepted prompts and compactions waiting for
+dispatch, including those still in the stdin queue at readiness.
+`abort_bash` also cancels earlier `bash` requests buffered during startup or
+replacement preparation, including when a replacement completes without
+starting a worker.
+Existing terminal UI actions remain available. Managed journals stay with their host. Persistent workers do not
+offer this entry access on shutdown or name changes.
 These callbacks can read active-branch custom entries, optionally filtered
 by type, including entries appended earlier in the callback. Responses over
 8 MiB are rejected. An executable
@@ -7642,7 +7952,9 @@ controls independent of the selected chat model.
 and opens the selected repository in the same editable input. A separate
 confirmation starts the router download with `POST /models` and the exact
 model ID. The picker follows selected-model SSE events and polls catalog status.
-Catalog polls update the displayed progress when the router provides it.
+Catalog polls read the selected model's `status.progress`, including after an
+SSE disconnect. Workbench also accepts the older model-level `progress` when
+the status has no progress object. A poll reports a single set of file totals.
 Workbench records the catalog before starting the download and reloads it on
 completion. If a bare repository ID disappears, a single newly completed
 cache row for that repository can confirm completion. This includes a
@@ -8724,7 +9036,8 @@ Native exchanges at the official Anthropic endpoint
 and shares the access token in memory. It rereads the identity file on
 exchange, starts a background exchange within 120 seconds of expiry,
 waits for a fresh token within 30 seconds, and invalidates a token rejected
-with HTTP 401 by Messages, model listing, or model lookup for the next request.
+with HTTP 401 by Messages, live catalog discovery, or model lookup for the
+next request.
 `pi auth check --no-refresh` checks the identity
 file locally or reports a configured authentication header without running
 its command. A regular check exchanges the assertion when needed, and
@@ -9916,18 +10229,28 @@ breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
 new entry through `entry_appended`. RPC dispatches startup hooks when its first
 worker-backed request starts the worker. Workbench input hooks can record usage
-for queued inputs and inputs submitted by extensions. Executable extensions that
-do not advertise support for usage entries receive a source-entry placeholder
-in tree and compaction hooks, with the journal IDs and parent links preserved.
+for queued inputs and inputs submitted by extensions. A queued input hook can
+record usage as its branch advances. The Workbench rejects a pending usage write
+when a checkout or another branch transition changes the selected branch, even
+if another process made the change. CLI prompt replays with an already
+recorded `--run-id` are rejected before their input hooks run. The same check
+runs before dispatching `pi extension` commands and covers image inputs saved
+before their run record was written.
+Executable extensions that do not advertise support for usage entries receive
+a source-entry placeholder in tree and compaction hooks, with the journal IDs
+and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
 selection or session shutdown. RPC selection hooks can commit usage while MCP
 catalog discovery holds the prompt. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
-Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
-with the same note share a cache warming notice, including native and imported
-entries. Regular terminal mode starts a new notice once an earlier one is part
-of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
+Native HTML exports show usage for the selected branch. Consecutive native and
+imported `cache_warm` entries with the same note share a dim, inset notice with a
+blank row above it when their costs are all known or all unknown. Known costs
+are summed. Regular terminal mode starts a new notice once an earlier one is
+part of terminal scrollback. Reopening the journal groups the consecutive records.
+Native extensions use an acknowledged asynchronous host call. A
 file-backed native journal writes the entry immediately, including before the
 first user or assistant message. Pi defers creating the session file until
 one of those messages exists. The terminal retains its native footer and
-session information layout.
+session information layout. In regular terminal mode, the footer shows the
+cost when the full model label fits alongside it.
