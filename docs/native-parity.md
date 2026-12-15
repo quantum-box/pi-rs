@@ -8481,9 +8481,10 @@ slash-led draft checks the full normalized command name in the worker,
 including a name such as `ops/status`.
 When a draft starts with whitespace or a BOM and command lookup misses,
 ordinary prompt handling receives the original draft, including all leading
-and trailing whitespace. This applies to both `/etc` and `/tmp/report.md`.
-A slash command typed without leading whitespace still reports
-`Unknown command. Use /help.` on a miss, even for a multi-component name.
+and trailing whitespace. Unregistered `/skill:name` invocations also keep
+their original whitespace, even without leading padding. Other unregistered
+slash commands without leading whitespace report `Unknown command. Use /help.`,
+including multi-component names.
 [Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
 
 Selecting a built-in `@` file completion removes the search trigger from

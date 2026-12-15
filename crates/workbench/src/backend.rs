@@ -2080,10 +2080,12 @@ async fn run_worker(
                                 }
                             }
                             Ok(None) => {
-                                if command_probe.is_some()
-                                    && let Some(input) = content.as_deref()
-                                {
-                                    output(json!({"type":"prompt_fallback","content":input}));
+                                if let Some(probe) = command_probe {
+                                    if runtime.resources.has_prompt_command(probe) {
+                                        content = Some(probe.to_owned());
+                                    } else if let Some(input) = content.as_deref() {
+                                        output(json!({"type":"prompt_fallback","content":input}));
+                                    }
                                 }
                             }
                         }

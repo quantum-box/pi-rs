@@ -6472,11 +6472,12 @@ const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scope
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
 fn slash(
-    input: &str,
+    draft: &str,
     args: &mut Cli,
     view: &mut View,
     worker: Option<&mut Option<Worker>>,
 ) -> Result<Option<Worker>> {
+    let input = draft.trim_matches(autocomplete::pi_whitespace);
     let (name, rest) = input
         .split_once(autocomplete::pi_whitespace)
         .unwrap_or((input, ""));
@@ -7319,12 +7320,16 @@ fn slash(
             view.restore(args)?;
         }
         _ => {
-            if input.starts_with("/skill:") || view.resources.expand(input).is_some() {
-                view.pending_request = Some(json!({"type":"prompt","content":input}));
-                return Ok(None);
-            }
-            view.pending_request =
-                Some(json!({"type":"prompt","content":input,"require_command":true}));
+            let require_command = !input.starts_with("/skill:")
+                && !draft.starts_with(autocomplete::pi_whitespace)
+                && !view.resources.has_prompt_command(input);
+            let request = if !require_command && draft != input {
+                // Let the worker resolve the normalized command before delivering the draft.
+                json!({"type":"prompt","content":draft,"_terminal_command_probe":input})
+            } else {
+                json!({"type":"prompt","content":input,"require_command":require_command})
+            };
+            view.pending_request = Some(request);
         }
     }
     Ok(None)
@@ -10200,22 +10205,12 @@ pub(super) async fn run(
                             view.append("Reloaded settings, context, skills, prompts, native extensions, MCP, keybindings and theme");
                             args.session_transition = Some(pi_rs::SessionStartReason::Reload);
                         } else if !command_name.is_empty() {
-                            match slash(command_input, &mut args, &mut view, Some(&mut worker)) {
+                            match slash(&input, &mut args, &mut view, Some(&mut worker)) {
                                 Ok(Some(next)) => worker = Some(next),
                                 Ok(None) => {
                                     if let Some(mut request) = view.pending_request.take() {
                                         let prompt = request["type"] == "prompt";
                                         if prompt {
-                                            // Probe using the normalized command, and keep the
-                                            // original padded draft if the worker has no match.
-                                            if request["require_command"] == true
-                                                && input.starts_with(autocomplete::pi_whitespace)
-                                            {
-                                                request["_terminal_command_probe"] =
-                                                    json!(command_input);
-                                                request["content"] = json!(input);
-                                                request["require_command"] = json!(false);
-                                            }
                                             request["images"] = json!(view.draft_images);
                                         }
                                         match start_request(&args, request, &mut worker) {

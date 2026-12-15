@@ -9479,17 +9479,46 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
 }
 
-fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
+fn padded_slash_prompt_submission_in_both_terminal_modes() {
+    const SKILL: &str = "/skill:fixture  keep  two spaces";
+    const TEMPLATE: &str = r#"/fixture-template "two words" '' tail"#;
+
     for mode in ["regular", "fullscreen"] {
-        for draft in [
-            " /etc ",
-            "\u{feff}/etc  ",
-            "  /tmp/report.md  ",
-            "\u{feff}\u{a0}/tmp/report.md  ",
+        for (draft, normalized) in [
+            (" /etc ", None),
+            ("\u{feff}/etc  ", None),
+            ("  /tmp/report.md  ", None),
+            ("\u{feff}\u{a0}/tmp/report.md  ", None),
+            (" /skill:missing  ", None),
+            ("/skill:missing  ", None),
+            ("\u{feff}/skill:missing  two words  ", None),
+            ("\u{a0}/skill:fixture  keep  two spaces  ", Some(SKILL)),
+            (
+                r#" /fixture-template "two words" '' tail  "#,
+                Some(TEMPLATE),
+            ),
         ] {
+            let hook_input = normalized.unwrap_or(draft);
             let root = tempfile::tempdir().unwrap();
             let journal = root.path().join("session.jsonl");
-            let (mut master, _process) = start_ui_extension(
+            let skill = root.path().join("fixture.md");
+            let template = root.path().join("fixture-template.md");
+            std::fs::write(
+                &skill,
+                "---\nname: fixture\ndescription: Fixture skill\n---\nskill body\n",
+            )
+            .unwrap();
+            std::fs::write(&template, "$1|$2|$3").unwrap();
+            let expected = match hook_input {
+                SKILL => format!(
+                    "<skill name=\"fixture\" location=\"{}\">\nReferences are relative to {}.\n\nskill body\n</skill>\n\nkeep  two spaces",
+                    skill.display(),
+                    root.path().display(),
+                ),
+                TEMPLATE => "two words||tail".into(),
+                _ => draft.to_owned(),
+            };
+            let (mut master, _process) = start_ui_extension_script(
                 root.path(),
                 &[
                     "--tui-mode",
@@ -9498,16 +9527,31 @@ fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
                     journal.to_str().unwrap(),
                     "--endpoint",
                     "http://127.0.0.1:9",
+                    "--skill",
+                    skill.to_str().unwrap(),
+                    "--prompt-template",
+                    template.to_str().unwrap(),
                 ],
-                "if event['type'] == 'session_start': notify('Padded path prompt ready')",
-                "",
+                r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"input-recorder","dependencies":[],"commands":[],"tools":[],"input_hook":True}
+elif request["type"] == "input":
+    Path(__file__).with_name("input.txt").write_text(request["event"]["text"], encoding="utf-8")
+    result = {"action":"continue"}
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
             );
-            wait_for_fixture_frame(&mut master, root.path(), mode, "Padded path prompt ready");
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
             write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
             read_terminal_until(
                 &mut master,
                 Duration::from_secs(10),
-                &format!("{mode} committed padded path prompt {draft:?}"),
+                &format!("{mode} committed padded slash prompt {draft:?}"),
                 |_| {
                     pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
                         let prompts: Vec<_> = session
@@ -9518,10 +9562,15 @@ fn padded_absolute_path_prompt_preserves_the_draft_in_both_modes() {
                                 _ => None,
                             })
                             .collect();
-                        prompts == [draft]
+                        prompts == [expected.as_str()]
                     })
                 },
                 String::new,
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("input.txt")).unwrap(),
+                hook_input,
+                "{mode} input hook for {draft:?}",
             );
         }
     }
@@ -15882,7 +15931,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_user_input_renders_and_preserves_active_drafts_in_both_modes,
         extension_initial_images_use_the_model_selected_during_preflight_in_both_modes,
         extension_followup_resizes_for_the_live_model_in_both_modes,
-        padded_absolute_path_prompt_preserves_the_draft_in_both_modes,
+        padded_slash_prompt_submission_in_both_terminal_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
         quoted_file_completion_keeps_native_edits_through_presentation_delegation_in_both_modes,
