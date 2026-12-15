@@ -19041,6 +19041,16 @@ exit {exit}
         let frame = draw(&mut view);
         assert!(frame.contains("Continue?"), "{frame:?}");
         assert!(frame.contains("Overwrite sample.txt?"), "{frame:?}");
+        let mut spaced = View::default();
+        let mut spaced_request = request.clone();
+        spaced_request["message"] = json!("\n   \nOverwrite sample.txt?");
+        assert!(spaced.ui_request(&spaced_request).unwrap().is_none());
+        let spaced_frame = draw(&mut spaced);
+        assert!(
+            spaced_frame.contains("Overwrite sample.txt?"),
+            "{spaced_frame:?}"
+        );
+        assert!(spaced_frame.contains("› Yes    No"), "{spaced_frame:?}");
         assert!(frame.contains("› Yes    No"), "{frame:?}");
         assert!(!frame.contains("Enter confirm"), "{frame:?}");
         assert!(

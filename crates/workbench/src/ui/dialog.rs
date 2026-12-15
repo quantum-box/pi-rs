@@ -501,9 +501,14 @@ impl Dialog {
                 } else {
                     available.saturating_sub(1)
                 };
+                let body = wrap(&[Span::themed(message, theme, "text")], width);
+                // Preserve intentional spacing when the whole body fits.
+                let clipped = body.len() > message_rows;
                 lines.extend(
-                    wrap(&[Span::themed(message, theme, "text")], width)
-                        .into_iter()
+                    body.into_iter()
+                        .skip_while(|line| {
+                            clipped && line.spans.iter().all(|span| span.text.trim().is_empty())
+                        })
                         .take(message_rows),
                 );
                 lines.push(Line::themed(
