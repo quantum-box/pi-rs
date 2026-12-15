@@ -536,6 +536,12 @@ impl ToolHost for SessionEntryHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
+    fn has_ui(&self) -> bool {
+        self.messages.has_ui()
+    }
+    async fn ui(&self, request: crate::UiRequest) -> ExtensionResult<crate::UiResponse> {
+        self.messages.ui(request).await
+    }
     async fn call(&self, name: &str, arguments: Value) -> Outcome {
         self.messages.call(name, arguments).await
     }
@@ -3878,6 +3884,7 @@ impl Registry {
             input: inputs,
             session_id: Some(session_id),
             custom_messages: false,
+            branch_input: None,
             run: run.clone(),
             callback: None,
         });
@@ -3901,7 +3908,7 @@ impl Registry {
         host: Arc<dyn ToolHost>,
         parent: &CancellationToken,
     ) -> Result<Option<InputEvent>> {
-        prepare_input_inner(&self.extensions, event, states, Some(host), Some(parent)).await
+        prepare_input_with_host_scoped(&self.extensions, event, states, host, parent).await
     }
 
     pub fn set_refresher(&mut self, refresher: Arc<dyn RegistryRefresher>) {
@@ -4454,6 +4461,16 @@ pub(crate) async fn prepare_input_with_host(
     host: Arc<dyn ToolHost>,
 ) -> Result<Option<InputEvent>> {
     prepare_input_inner(extensions, event, states, Some(host), None).await
+}
+
+pub(crate) async fn prepare_input_with_host_scoped(
+    extensions: &[Arc<dyn Extension>],
+    event: InputEvent,
+    states: &ExtensionStates,
+    host: Arc<dyn ToolHost>,
+    parent: &CancellationToken,
+) -> Result<Option<InputEvent>> {
+    prepare_input_inner(extensions, event, states, Some(host), Some(parent)).await
 }
 
 async fn prepare_input_inner(
