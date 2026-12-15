@@ -397,6 +397,7 @@ struct InitialSelection {
 struct CompleteCatalog {
     provider: Provider,
     endpoint: String,
+    ollama_scope: Option<rpc::ModelCacheScope>,
     models: Vec<String>,
     generation: u64,
 }
@@ -1525,6 +1526,11 @@ impl Cli {
         Some(CompleteCatalog {
             provider: catalog.provider.clone(),
             endpoint: self.endpoint_for(&catalog.provider).to_owned(),
+            ollama_scope: if catalog.provider == Provider::Ollama {
+                rpc::model_cache_scope(self, &catalog.provider, None)
+            } else {
+                None
+            },
             models: catalog.advertised_models.clone()?,
             generation,
         })
@@ -1644,6 +1650,7 @@ impl Cli {
         thinking: Option<String>,
         provider: Option<&str>,
     ) {
+        let mut relay_model_override = None;
         let unavailable = self
             .model_profiles
             .provider(provider.unwrap_or("ollama"))
@@ -1664,7 +1671,18 @@ impl Cli {
                     &model,
                 );
                 if retired && self.retirement_requires_relay_catalog(&provider) {
-                    return self.retired_model_is_missing(&provider, &model);
+                    if self.retired_model_is_missing(&provider, &model) {
+                        return true;
+                    }
+                    if !self.model_explicit
+                        && let Some(id) = self.advertised_retired_qwen_model(&provider, &model)
+                        && let Some(alias) = self.relay_model_override(&provider, &model, id)
+                        && alias.endpoint == self.endpoint_for(&provider)
+                    {
+                        model.clone_from(&alias.advertised);
+                        relay_model_override = Some(alias);
+                    }
+                    return false;
                 }
                 let endpoint = self.endpoint_for(&provider);
                 let known = self
@@ -1691,6 +1709,9 @@ impl Cli {
             });
         if unavailable || !self.restore_model_selection(model, thinking.clone(), provider, true) {
             self.restore_initial_selection(thinking);
+        } else if relay_model_override.is_some() {
+            self.model_profiles.relay_model_override = relay_model_override;
+            self.thinking_profile = None;
         }
     }
 
@@ -1809,12 +1830,27 @@ impl Cli {
                 && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
                     (Ok(previous), Ok(current)) if previous == current)
         });
-        if degraded || workspace_changed {
-            self.complete_catalogs.clear();
-        }
+        let ollama_scope = rpc::model_cache_scope(self, &Provider::Ollama, None);
+        let mut discarded_ollama_catalog = false;
+        self.complete_catalogs.retain(|catalog| {
+            if catalog.provider == Provider::Ollama {
+                let keep = !degraded
+                    && ollama_scope.is_some()
+                    && catalog.ollama_scope == ollama_scope;
+                discarded_ollama_catalog |= !keep;
+                keep
+            } else {
+                !degraded && !workspace_changed
+            }
+        });
         if workspace_changed {
             self.discovered_models.clear();
             self.model_scope.clear();
+        } else if discarded_ollama_catalog {
+            self.discovered_models
+                .retain(|(provider, _)| provider != Provider::Ollama.id());
+            self.model_scope
+                .retain(|choice| choice.provider != Provider::Ollama);
         }
         let mut catalogs = if degraded {
             Vec::new()
@@ -1936,15 +1972,21 @@ impl Cli {
                             let args = &args;
                             let refresh_relay = retired_relay_provider.as_ref() == Some(&provider);
                             async move {
-                                tokio::time::timeout(timeout, async {
+                                let result = tokio::time::timeout(timeout, async {
                                     if refresh_relay {
-                                        model_selection::workspace_relay_catalog(args, provider)
-                                            .await
+                                        model_selection::workspace_relay_catalog(
+                                            args,
+                                            provider.clone(),
+                                        )
+                                        .await
+                                    } else if provider == Provider::Ollama {
+                                        model_selection::workspace_ollama_catalog(args).await
                                     } else {
-                                        model_selection::catalog(args, provider, true).await
+                                        model_selection::catalog(args, provider.clone(), true).await
                                     }
                                 })
-                                .await
+                                .await;
+                                (provider, result)
                             }
                         }))
                         .await,
@@ -1956,13 +1998,39 @@ impl Cli {
             self.selection_discovery_pending = discovered.as_ref().map_or(true, |results| {
                 results
                     .iter()
-                    .any(|result| !matches!(result, Ok(Ok(catalog)) if catalog.advertised_models.is_some()))
+                    .any(|(_, result)| !matches!(result, Ok(Ok(catalog)) if catalog.advertised_models.is_some()))
             });
             if let Ok(results) = discovered {
-                for catalog in results
-                    .into_iter()
-                    .filter_map(|result| result.ok().and_then(Result::ok))
-                {
+                for (provider, result) in results {
+                    if provider == Provider::Ollama {
+                        catalogs.retain(|cached| cached.provider != provider);
+                    }
+                    let catalog = match result {
+                        Ok(Ok(catalog)) => catalog,
+                        failure if provider == Provider::Ollama => {
+                            let mut models = self.model_profiles.model_ids(&provider);
+                            if matches!(failure, Err(_) | Ok(Err(Error::RetryableModel(_)))) {
+                                if let Some(advertised) = self.advertised_models(&provider) {
+                                    for id in advertised {
+                                        if !models.contains(id)
+                                            && self.model_endpoint_for(&provider, Some(id))
+                                                == self.endpoint_for(&provider)
+                                        {
+                                            models.push(id.clone());
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.complete_catalogs
+                                    .retain(|catalog| catalog.provider != provider);
+                            }
+                            if models.is_empty() {
+                                continue;
+                            }
+                            model_selection::Catalog::static_models(self, provider, models)
+                        }
+                        _ => continue,
+                    };
                     if let Some(complete) = self.complete_catalog(&catalog, generation) {
                         self.remember_advertised_models(complete);
                         catalogs.retain(|cached| cached.provider != catalog.provider);

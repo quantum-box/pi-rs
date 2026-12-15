@@ -559,7 +559,9 @@ Startup and RPC `new_session` prefer the saved model when it matches the scope
 and use the relay's spelling for a case-insensitive catalog match. If the
 advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
-Explicit RPC selection uses the advertised ID's own settings. A scope that
+Restoring a session with conversation history also uses the relay's advertised
+spelling when the saved model still matches. Explicit RPC selection uses the
+advertised ID's own settings. A scope that
 excludes the saved model can select another model. RPC `new_session` uses
 the latest successful relay catalog discovered by `set_model` or
 `get_available_models` within the same workspace and route.
@@ -5889,7 +5891,10 @@ terminal model command. Other namespaces remain part of the model ID.
 An available catalog gives literal model tags priority over thinking suffixes.
 Direct startup without a catalog uses the existing suffix syntax and makes no
 discovery request. Resolved IDs are passed literally to the hidden worker, so
-a tag or namespace is interpreted only once.
+a tag or namespace is interpreted only once. When changing workspaces,
+a transient Ollama discovery failure can preserve the scoped IDs from the
+last successful list on the same endpoint and connection profile. A successful
+response replaces that list, even when the response contains no models.
 
 CLI and RPC loopback checks cover provider validation, qualified discovery,
 thinking suffixes, and literal tagged IDs through a worker. Workspace tests

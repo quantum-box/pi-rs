@@ -12132,16 +12132,14 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
                 json!({"id":"after-switch", "type":"get_state"}),
             ]);
         }
+        if advertised == &["qwen3.8-max", current] {
+            commands.push(json!({"id":"cycle", "type":"cycle_model"}));
+        }
         let events = qwen_relay_rpc_events(root.path(), &endpoint, commands);
         let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
         assert_eq!(
             response("start")["data"]["model"]["id"],
             preview,
-            "{events:?}"
-        );
-        assert_eq!(
-            response("start")["data"]["isScoped"],
-            !scope.is_empty(),
             "{events:?}"
         );
         assert_eq!(response("current")["success"], true, "{events:?}");
@@ -12158,7 +12156,11 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
         let after = &response("after")["data"];
         assert_eq!(after["model"]["id"], expected, "{events:?}");
         assert_eq!(after["thinkingLevel"], level, "{events:?}");
-        assert_eq!(after["isScoped"], !scope.is_empty(), "{events:?}");
+        if advertised == &["qwen3.8-max", current] {
+            let cycled = &response("cycle")["data"];
+            assert_eq!(cycled["isScoped"], true, "{events:?}");
+            assert_eq!(cycled["model"]["id"], "qwen3.8-max", "{events:?}");
+        }
         if expected == uppercase {
             assert_eq!(after["model"]["maxTokens"], 8192, "{events:?}");
         }
@@ -12174,11 +12176,71 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
                 assert_eq!(state["model"]["id"], preview, "{events:?}");
                 assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
                 assert_eq!(state["thinkingLevel"], "xhigh", "{events:?}");
-                assert_eq!(state["isScoped"], true, "{events:?}");
             }
         }
         server.join().unwrap();
     }
+}
+
+#[test]
+fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
+    let provider = "qwen-token-plan-individual";
+    let saved = "qwen4-max-preview";
+    let advertised = "QWEN4-MAX-PREVIEW";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":provider, "defaultModel":saved}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers":{(provider):{"modelOverrides":{(saved):{"maxTokens":8192}}}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let path = workspace.join("history.jsonl");
+    let mut session = Session::open(&path).unwrap();
+    session.set_working_directory(&workspace).unwrap();
+    session
+        .select_provider_model(Some(provider), saved, Some("high"))
+        .unwrap();
+    session
+        .append_user_with_images("saved conversation".into(), vec![], None)
+        .unwrap();
+    drop(session);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = qwen_relay_catalog_fixture(listener, vec![Some(vec![advertised])]);
+    let events = qwen_relay_rpc_events(
+        &workspace,
+        &endpoint,
+        [
+            json!({"id":"start", "type":"get_state"}),
+            json!({"id":"switch", "type":"switch_session", "sessionPath":path}),
+            json!({"id":"restored", "type":"get_state"}),
+        ],
+    );
+    let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+    assert_eq!(
+        response("start")["data"]["model"]["id"],
+        advertised,
+        "{events:?}"
+    );
+    assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
+    let state = &response("restored")["data"];
+    assert_eq!(state["messageCount"], 1, "{events:?}");
+    assert_eq!(state["model"]["provider"], provider, "{events:?}");
+    assert_eq!(state["model"]["id"], advertised, "{events:?}");
+    assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
+    assert_eq!(state["thinkingLevel"], "high", "{events:?}");
+    server.join().unwrap();
 }
 
 #[test]

@@ -841,21 +841,30 @@ impl Ollama {
         let request = self
             .authenticate(self.client.get(endpoint))
             .timeout(Duration::from_secs(10));
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| Error::Model("model discovery request failed".into()))?;
-        if !response.status().is_success() {
-            return Err(Error::Model(format!(
-                "model discovery returned HTTP {}",
-                response.status()
-            )));
+        let mut response = request.send().await.map_err(|error| {
+            let message = "model discovery request failed".into();
+            if error.is_timeout() || error.is_connect() {
+                Error::RetryableModel(message)
+            } else {
+                Error::Model(message)
+            }
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = format!("model discovery returned HTTP {status}");
+            return Err(
+                if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+                    Error::RetryableModel(message)
+                } else {
+                    Error::Model(message)
+                },
+            );
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| Error::Model("model discovery response interrupted".into()))?
+            .map_err(|_| Error::RetryableModel("model discovery response interrupted".into()))?
         {
             if bytes.len().saturating_add(chunk.len()) > 4 * 1024 * 1024 {
                 return Err(Error::Model("model list exceeds size limit".into()));

@@ -4113,6 +4113,7 @@ mod tests {
         let provider = super::super::Provider::Ollama;
         args.remember_advertised_models(super::super::CompleteCatalog {
             endpoint: args.endpoint_for(&provider).to_owned(),
+            ollama_scope: None,
             provider,
             models: Vec::new(),
             generation: 0,

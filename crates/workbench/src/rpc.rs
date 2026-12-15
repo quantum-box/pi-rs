@@ -2815,7 +2815,7 @@ struct ModelCacheKey {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ModelCacheScope {
+pub(super) struct ModelCacheScope {
     provider: String,
     endpoint: String,
     discovery_endpoint: String,
@@ -2871,8 +2871,19 @@ pub(super) fn next_model_generation(args: &Cli) -> u64 {
 }
 
 fn model_cache_key(args: &Cli, provider: &super::Provider, model: &str) -> Option<ModelCacheKey> {
+    Some(ModelCacheKey {
+        scope: model_cache_scope(args, provider, Some(model))?,
+        model: model.to_owned(),
+    })
+}
+
+pub(super) fn model_cache_scope(
+    args: &Cli,
+    provider: &super::Provider,
+    model: Option<&str>,
+) -> Option<ModelCacheScope> {
     use sha2::{Digest, Sha256};
-    let endpoint = args.model_endpoint_for(provider, Some(model));
+    let endpoint = args.model_endpoint_for(provider, model);
     let discovery_endpoint = args.model_endpoint_for(provider, None);
     let credential = args.model_credential_for(provider, endpoint);
     let discovery_credential = args.model_credential_for(provider, discovery_endpoint);
@@ -2887,7 +2898,7 @@ fn model_cache_key(args: &Cli, provider: &super::Provider, model: &str) -> Optio
             .is_some_and(super::model_auth::Credential::requires_resolution)
         || args
             .model_profiles
-            .header_settings(provider, endpoint, Some(model))
+            .header_settings(provider, endpoint, model)
             .has_dynamic_values()
         || args
             .model_profiles
@@ -2903,22 +2914,19 @@ fn model_cache_key(args: &Cli, provider: &super::Provider, model: &str) -> Optio
     };
     let credential_hash = credential.and_then(digest);
     let discovery_credential_hash = discovery_credential.and_then(digest);
-    Some(ModelCacheKey {
-        model: model.to_owned(),
-        scope: ModelCacheScope {
-            provider: provider.id().to_owned(),
-            endpoint: endpoint.to_owned(),
-            discovery_endpoint: discovery_endpoint.to_owned(),
-            adapter: args
-                .model_profiles
-                .model_adapter(provider, model)
-                .api()
-                .to_owned(),
-            profiles_revision: args.model_profiles.revision().to_owned(),
-            auth_revision: args.model_keys.revision().to_owned(),
-            credential_hash,
-            discovery_credential_hash,
-        },
+    let adapter = model.map_or_else(
+        || provider.adapter(),
+        |model| args.model_profiles.model_adapter(provider, model),
+    );
+    Some(ModelCacheScope {
+        provider: provider.id().to_owned(),
+        endpoint: endpoint.to_owned(),
+        discovery_endpoint: discovery_endpoint.to_owned(),
+        adapter: adapter.api().to_owned(),
+        profiles_revision: args.model_profiles.revision().to_owned(),
+        auth_revision: args.model_keys.revision().to_owned(),
+        credential_hash,
+        discovery_credential_hash,
     })
 }
 
@@ -5621,6 +5629,111 @@ mod tests {
         );
         command(&json!({"type":"new_session"}), &mut args, &mut None).unwrap();
         assert_eq!(args.model, "dynamic");
+    }
+
+    #[test]
+    fn workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route() {
+        use std::io::BufReader;
+        use std::net::TcpListener;
+
+        let alpha = "relay-fixture-alpha";
+        let beta = "relay-fixture-beta";
+        for (status, same_endpoint, same_profile, keep_scope) in [
+            ("503 Service Unavailable", true, true, true),
+            ("503 Service Unavailable", false, true, false),
+            ("503 Service Unavailable", true, false, false),
+            ("401 Unauthorized", true, true, false),
+            ("200 OK", true, true, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            let target_session = root.path().join("target.jsonl");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            let other_endpoint = format!("http://{}/other/v1", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let initial = json!({"data":[{"id":alpha},{"id":beta}]}).to_string();
+                let path = if same_endpoint {
+                    "/v1/models"
+                } else {
+                    "/other/v1/models"
+                };
+                for (path, status, body) in [
+                    ("/v1/models", "200 OK", initial.as_str()),
+                    (path, status, r#"{"data":[]}"#),
+                ] {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut reader = BufReader::new(&socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(line.starts_with(&format!("GET {path} ")), "{line}");
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+
+            let mut args = Cli::try_parse_from([
+                "pi",
+                "--offline",
+                "--no-trust",
+                "--models",
+                "ollama/relay-fixture-alpha,ollama/relay-fixture-beta",
+            ])
+            .unwrap();
+            let profiles = |key| {
+                super::super::model_profiles::Profiles::parse(
+                    &json!({"providers":{"ollama":{"baseUrl":endpoint, "apiKey":key}}}),
+                )
+                .unwrap()
+            };
+            args.workspace = root.path().to_owned();
+            args.endpoint = format!("{endpoint}/chat/completions");
+            args.model_profiles = profiles("first-fixture");
+            args.model = alpha.into();
+            args.remember_initial_selection();
+            args.selection_discovery_pending = true;
+            args.refresh_workspace_selection().unwrap();
+            assert_eq!(args.model_scope.len(), 2);
+            if !same_endpoint {
+                args.endpoint = format!("{other_endpoint}/chat/completions");
+                args.endpoint_explicit = true;
+                args.initial_connection = Some((Provider::Ollama, args.endpoint.clone()));
+            }
+            if !same_profile {
+                args.apply_model_profiles(profiles("second-fixture")).unwrap();
+            }
+
+            args.workspace = target;
+            args.session = target_session;
+            args.refresh_workspace_selection().unwrap();
+            assert_eq!(
+                args.model_scope.len(),
+                if keep_scope { 2 } else { 0 },
+                "{status}, same endpoint: {same_endpoint}, same profile: {same_profile}"
+            );
+            if keep_scope {
+                for id in [beta, alpha] {
+                    let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(result["isScoped"], true, "{result}");
+                    assert_eq!(result["model"]["id"], id, "{result}");
+                }
+            }
+            server.join().unwrap();
+        }
     }
 
     #[test]

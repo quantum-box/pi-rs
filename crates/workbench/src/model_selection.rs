@@ -399,6 +399,7 @@ pub(super) async fn anonymous_local_models(provider: &Provider, endpoint: &str) 
 enum CatalogLookup {
     Selection(LlamaCachePolicy),
     Listing(LlamaCachePolicy),
+    WorkspaceOllama,
 }
 
 pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
@@ -494,6 +495,10 @@ async fn connected_catalog_with_lookup(
     catalog_with_client(args, provider, probe, models, client, lookup).await
 }
 
+pub(super) async fn workspace_ollama_catalog(args: &Cli) -> Result<Catalog> {
+    connected_catalog_with_lookup(args, Provider::Ollama, true, CatalogLookup::WorkspaceOllama).await
+}
+
 pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
     let models = args.model_profiles.model_ids(&provider);
     let client = args.connect_workspace_relay_catalog(&provider)?;
@@ -519,6 +524,7 @@ async fn catalog_with_client(
     let (listing, llama_cache) = match lookup {
         CatalogLookup::Selection(cache) => (false, cache),
         CatalogLookup::Listing(cache) => (true, cache),
+        CatalogLookup::WorkspaceOllama => (false, LlamaCachePolicy::ReadWrite),
     };
     let endpoint = args.endpoint_for(&provider);
     let credential = args.model_credential_for(&provider, endpoint);
@@ -618,7 +624,9 @@ async fn catalog_with_client(
                 advertised_models = Some(discovered);
                 probe_details = args.model_profiles.warning().is_none();
             }
-            Err(error) if models.is_empty() => return Err(error),
+            Err(error) if models.is_empty() || matches!(lookup, CatalogLookup::WorkspaceOllama) => {
+                return Err(error);
+            }
             Err(_) => {}
         }
     }
@@ -2051,6 +2059,7 @@ mod tests {
             args.remember_advertised_models(super::super::CompleteCatalog {
                 provider: args.provider.clone(),
                 endpoint: args.endpoint.clone(),
+                ollama_scope: None,
                 models: advertised.clone(),
                 generation: 0,
             });
@@ -2126,6 +2135,7 @@ mod tests {
                 args.complete_catalogs.push(super::super::CompleteCatalog {
                     provider: args.provider.clone(),
                     endpoint: endpoint.into(),
+                    ollama_scope: None,
                     models: if listed {
                         vec![retired.into()]
                     } else {
