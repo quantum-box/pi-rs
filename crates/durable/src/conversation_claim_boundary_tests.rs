@@ -241,8 +241,17 @@ impl Model for ModelStub {
 }
 #[tokio::test]
 async fn namespaced_generic_child_result_survives_conversation_reopen() {
+    exercise_generic_child_result_after_reopen(false).await;
+}
+
+#[tokio::test]
+async fn code_mode_replays_generic_child_result_before_resuming_pending_call() {
+    exercise_generic_child_result_after_reopen(true).await;
+}
+
+async fn exercise_generic_child_result_after_reopen(round_dispatch: bool) {
     use crate::{
-        async_task_tool::{NamespacedChild, NamespacedChildRequest},
+        async_task_tool::{NamespacedChild, NamespacedChildRequest, checkpointable_tool},
         task::{Checkpoint, Task, TaskOwner, WaitFor},
         task_scheduler::{Handler, Step},
         task_store::{Signal, TaskStore},
@@ -263,6 +272,68 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
 
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             unreachable!("the parent uses the Durable entry point")
+        }
+
+        async fn invoke_with_host(
+            &self,
+            _: Value,
+            _: ToolContext,
+            _: Option<&pi_rs_core::ExtensionState>,
+            host: Arc<dyn pi_rs_core::ToolHost>,
+        ) -> Outcome {
+            use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart};
+            host.code_mode_start(CodeModeStart {
+                fingerprint: "generic-child-result".into(),
+                started_at_millis: crate::runtime::wall_time_millis(),
+                random_seed: 1,
+                timeout_millis: None,
+                max_output_tokens: 100,
+                tools: host.tools(),
+                output_schemas: Default::default(),
+                store: json!({}),
+            })
+            .await
+            .unwrap();
+            for (delivered, park) in [(0, false), (1, true)] {
+                let mut calls = vec![CodeModeCall {
+                    name: "files__lookup".into(),
+                    arguments: json!({"park":park}),
+                }];
+                loop {
+                    match host
+                        .advance_code_mode(CodeModeRound {
+                            delivered,
+                            calls: std::mem::take(&mut calls),
+                            finished: false,
+                        })
+                        .await
+                    {
+                        Ok(CodeModeNext::Deliver { id, outcome, .. }) => {
+                            assert_eq!(id as usize, delivered + 1);
+                            assert_eq!(outcome, Outcome::Succeeded(r#"{"matches":2}"#.into()));
+                            break;
+                        }
+                        Ok(CodeModeNext::Parked) => return Outcome::Skipped("parked".into()),
+                        Ok(CodeModeNext::Running) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await
+                        }
+                        Ok(CodeModeNext::Finished) => {
+                            panic!("finished without both generic results")
+                        }
+                        Err(error) => return Outcome::Failed(error),
+                    }
+                }
+            }
+            assert!(matches!(
+                host.advance_code_mode(CodeModeRound {
+                    delivered: 2,
+                    calls: vec![],
+                    finished: true
+                })
+                .await,
+                Ok(CodeModeNext::Finished)
+            ));
+            Outcome::Succeeded(r#"{"matches":2}"#.into())
         }
     }
 
@@ -289,7 +360,7 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
                     namespace: "files".into(),
                     name: "files__lookup".into(),
                     key: "lookup".into(),
-                    input: json!({}),
+                    input: json!({"park":true}),
                     until_millis: None,
                 })
                 .await?
@@ -306,18 +377,20 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
     let handler: Arc<dyn Handler> = Arc::new(|task: &Task| {
-        Ok(if task.checkpoint().phase == "initial" {
-            Step::Wait {
-                checkpoint: Checkpoint {
-                    phase: "lookup".into(),
-                    data: Value::Null,
-                },
-                condition: WaitFor::Signal("finish".into()),
-                children: vec![],
-            }
-        } else {
-            Step::Succeed(json!({"matches":2}))
-        })
+        Ok(
+            if task.checkpoint().phase == "initial" && task.input()["park"] == true {
+                Step::Wait {
+                    checkpoint: Checkpoint {
+                        phase: "lookup".into(),
+                        data: Value::Null,
+                    },
+                    condition: WaitFor::Signal("finish".into()),
+                    children: vec![],
+                }
+            } else {
+                Step::Succeed(json!({"matches":2}))
+            },
+        )
     });
     let mut registry = Registry::default();
     assert!(registry.register_shared("files-lookup", true, handler.clone()));
@@ -332,18 +405,30 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
         1,
         handler,
     ));
+    let parent: Arc<dyn DurableAsyncTool> = if round_dispatch {
+        checkpointable_tool(Arc::new(Parent), Duration::from_secs(60))
+    } else {
+        Arc::new(Parent)
+    };
+    let children = if round_dispatch {
+        vec![leaf.clone()]
+    } else {
+        vec![]
+    };
     let root = register_conversation_replay_safe_durable_tool(
         &mut registry,
-        Arc::new(Parent),
-        "namespace-root",
+        parent,
+        "generic-root",
         1,
-        vec![],
+        children,
         ReplaySafeAuthorization::host_attests_replay_safe(),
     )
     .unwrap();
-    registry
-        .set_child_namespace(&root, "files", false, vec![leaf])
-        .unwrap();
+    if !round_dispatch {
+        registry
+            .set_child_namespace(&root, "files", false, vec![leaf])
+            .unwrap();
+    }
     let options = Options {
         model: Arc::new(ModelStub {
             arguments: "{}".into(),
@@ -369,7 +454,10 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
         loop {
             let rows = tasks.list().unwrap();
             if let Some((parent, child)) = rows.iter().find_map(|row| {
-                let TaskState::Waiting(WaitFor::TasksAny(ids)) = row.task.state() else {
+                let TaskState::Waiting(
+                    WaitFor::TasksAny(ids) | WaitFor::TasksAnyUntil { children: ids, .. },
+                ) = row.task.state()
+                else {
                     return None;
                 };
                 let [child] = ids.as_slice() else {
@@ -392,9 +480,11 @@ async fn namespaced_generic_child_result_survives_conversation_reopen() {
     assert!(driver.shutdown_with_pending().unwrap().failure().is_none());
     scheduler.shutdown().await.unwrap();
 
-    registry
-        .set_child_namespace(&root, "files", false, vec![])
-        .unwrap();
+    if !round_dispatch {
+        registry
+            .set_child_namespace(&root, "files", false, vec![])
+            .unwrap();
+    }
     let scheduler = Scheduler::open(&path, options).unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
     driver

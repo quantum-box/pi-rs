@@ -10100,8 +10100,10 @@ impl DetachedInvocation {
                 }
                 InvocationResult::Handler(Err(_), _) => true,
                 InvocationResult::Handler(Ok(Step::Fail(_)), _) => true,
-                InvocationResult::Handler(Ok(Step::Succeed(_) | Step::Continue(_)), _)
-                    if running.task.is_task_tool() && running.task.child_wait_timed_out() =>
+                InvocationResult::Handler(Ok(Step::Succeed(_) | Step::Continue(_)), documents)
+                    if running.task.is_task_tool()
+                        && (running.task.child_wait_timed_out()
+                            || documents.cancel_children_on_completion) =>
                 {
                     true
                 }
@@ -18461,7 +18463,7 @@ impl Scheduler {
         }
         let mut next = running.clone();
         if running.task.is_task_tool()
-            && running.task.child_wait_timed_out()
+            && (running.task.child_wait_timed_out() || documents.cancel_children_on_completion)
             && matches!(&step, Step::Continue(_) | Step::Succeed(_))
         {
             next.task.cancel_task_children_on_completion();

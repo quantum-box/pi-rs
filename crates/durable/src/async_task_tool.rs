@@ -554,6 +554,10 @@ pub enum AsyncTaskResult {
     Cancelled,
 }
 impl AsyncTaskCall {
+    pub(crate) fn with_admission_key(self, key: String) -> Self {
+        Self(self.0.with_admission_key(key))
+    }
+
     pub(crate) fn belongs_to(&self, parent: uuid::Uuid) -> bool {
         self.0.belongs_to(parent)
     }
@@ -1125,6 +1129,29 @@ pub trait DurableTaskHost: Send + Sync {
         Err("ordered durable child results are unavailable".into())
     }
 
+    #[doc(hidden)]
+    fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
+        Err("durable Code Mode child settlement is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn admitted_code_mode_child(&self, _key: &str) -> Result<Option<AsyncTaskCall>, String> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    async fn code_mode_child_wait_snapshot(
+        &self,
+        _calls: &[AsyncTaskCall],
+    ) -> Result<(Vec<uuid::Uuid>, bool), String> {
+        Err("durable Code Mode child wait is unavailable".into())
+    }
+
     /// Wait for an immediately admitted child while keeping this attempt
     /// active. A timeout returns `None`; use a park to release the worker
     /// while waiting for capacity or a long-running child.
@@ -1281,6 +1308,10 @@ struct CheckpointableTool {
 }
 
 enum ToolHostRequest {
+    CodeModeRound(
+        pi_rs_core::CodeModeRound,
+        tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeNext>>,
+    ),
     CodeModeStart(
         Box<pi_rs_core::CodeModeStart>,
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart>>,
@@ -1305,6 +1336,7 @@ struct CheckpointableToolHost {
     tools: Vec<ToolSpec>,
     has_foreground_subagent: bool,
     code_mode_start: bool,
+    code_mode_rounds: bool,
     next_call: std::sync::atomic::AtomicUsize,
 }
 
@@ -1355,6 +1387,22 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.requests
             .send(ToolHostRequest::CodeModeStart(Box::new(candidate), reply))
+            .await
+            .map_err(|_| "durable tool invocation ended")?;
+        result.await.map_err(|_| "durable tool invocation ended")?
+    }
+
+    fn supports_code_mode_rounds(&self) -> bool {
+        self.code_mode_rounds
+    }
+
+    async fn advance_code_mode(
+        &self,
+        round: pi_rs_core::CodeModeRound,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeNext> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.requests
+            .send(ToolHostRequest::CodeModeRound(round, reply))
             .await
             .map_err(|_| "durable tool invocation ended")?;
         result.await.map_err(|_| "durable tool invocation ended")?
@@ -1488,10 +1536,26 @@ impl DurableAsyncTool for CheckpointableTool {
         _resume: DurableToolResume,
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
-        let reply = self
+        let result = self
             .run_ordinary(arguments, context, host, OrdinaryInvocation::Plain)
             .await?;
-        Ok(DurableToolStep::Complete(reply.outcome))
+        Ok(if let Some(calls) = result.park {
+            code_mode_park(calls)
+        } else {
+            DurableToolStep::Complete(result.reply.outcome)
+        })
+    }
+}
+
+struct OrdinaryResult {
+    reply: pi_rs_core::ToolReply,
+    park: Option<Vec<AsyncTaskCall>>,
+}
+
+fn code_mode_park(calls: Vec<AsyncTaskCall>) -> DurableToolStep {
+    DurableToolStep::Park {
+        checkpoint: serde_json::json!({"codeMode": 1}),
+        wait: DurableWait::CodeMode(calls),
     }
 }
 
@@ -1507,7 +1571,8 @@ impl CheckpointableTool {
         context: pi_rs_core::ToolContext,
         host: &dyn DurableTaskHost,
         invocation: OrdinaryInvocation<'_>,
-    ) -> Result<pi_rs_core::ToolReply, String> {
+    ) -> Result<OrdinaryResult, String> {
+        use crate::code_mode_dispatch::{CodeModeDispatch, DispatchNext};
         use futures_util::{StreamExt, stream::FuturesUnordered};
 
         let (requests, mut incoming) = tokio::sync::mpsc::channel(1);
@@ -1521,11 +1586,20 @@ impl CheckpointableTool {
             }
             tools.push(ForegroundSubagent::spec());
         }
+        let code_mode_start = host.supports_code_mode_start();
+        let code_mode_rounds =
+            code_mode_start && self.child_timeout.is_some() && !has_foreground_subagent;
+        let mut script_start = None;
+        let mut dispatch = None;
+        let mut park = None;
+        let mut dispatch_failure = None;
+        let mut ordinary_call_started = false;
         let ordinary_host = Arc::new(CheckpointableToolHost {
             requests,
             tools,
             has_foreground_subagent,
-            code_mode_start: host.supports_code_mode_start(),
+            code_mode_start,
+            code_mode_rounds,
             next_call: std::sync::atomic::AtomicUsize::new(0),
         });
         let invocation = async {
@@ -1553,13 +1627,49 @@ impl CheckpointableTool {
                 request = incoming.recv(), if requests_open && calls.len() < 16 => match request {
                     Some(ToolHostRequest::CodeModeStart(candidate, reply)) => {
                         if !reply.is_closed() {
-                            let _ = reply.send(host.code_mode_start(*candidate).await);
+                            let restored = host.code_mode_start(*candidate).await;
+                            if let Ok(start) = &restored {
+                                script_start = Some(start.clone());
+                            }
+                            let _ = reply.send(restored);
                         }
+                    }
+                    Some(ToolHostRequest::CodeModeRound(round, reply)) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let result: pi_rs_core::ExtensionResult<_> = async {
+                            if !code_mode_rounds || ordinary_call_started || park.is_some() || dispatch_failure.is_some() {
+                                return Err("durable Code Mode child dispatch is unavailable".into());
+                            }
+                            if dispatch.is_none() {
+                                let start = script_start.as_ref().ok_or("missing Code Mode startup")?;
+                                host.cancel_code_mode_children_on_completion()?;
+                                let child_timeout = self.child_timeout.ok_or("missing Code Mode child timeout")?;
+                                dispatch = Some(CodeModeDispatch::load(host, start, child_timeout).await?);
+                            }
+                            match dispatch.as_mut().expect("initialized dispatch").advance(host, round).await? {
+                                DispatchNext::Vm(next) => Ok(next),
+                                DispatchNext::Park(wait) => {
+                                    park = Some(wait);
+                                    Ok(pi_rs_core::CodeModeNext::Parked)
+                                }
+                            }
+                        }.await;
+                        if let Err(error) = &result {
+                            dispatch_failure.get_or_insert_with(|| error.clone());
+                        }
+                        let _ = reply.send(result);
                     }
                     Some(ToolHostRequest::Progress(partial, reply)) => {
                         let _ = reply.send(host.report_progress(partial).await);
                     }
                     Some(ToolHostRequest::Call { key, name, arguments, cancellation, dispatch_claim, reply }) => {
+                        if dispatch.is_some() {
+                            let _ = reply.send(Outcome::Skipped("Code Mode child calls require a journalled round".into()));
+                            continue;
+                        }
+                        ordinary_call_started = true;
                         let Some(timeout) = self.child_timeout else {
                             let _ = reply.send(Outcome::Skipped("nested tool calls are unavailable".into()));
                             continue;
@@ -1594,7 +1704,16 @@ impl CheckpointableTool {
                 },
             }
         };
-        Ok(outcome)
+        Ok(match dispatch_failure {
+            Some(reason) => OrdinaryResult {
+                reply: Outcome::Failed(reason).into(),
+                park: None,
+            },
+            None => OrdinaryResult {
+                reply: outcome,
+                park,
+            },
+        })
     }
 }
 
@@ -1621,7 +1740,7 @@ impl OrdinaryChild {
     }
 }
 
-fn ordinary_child_outcome(result: Result<Option<AsyncTaskResult>, String>) -> Outcome {
+pub(crate) fn ordinary_child_outcome(result: Result<Option<AsyncTaskResult>, String>) -> Outcome {
     match result {
         Ok(Some(AsyncTaskResult::Outcome(outcome))) => outcome,
         Ok(Some(AsyncTaskResult::Failed(reason))) => Outcome::Failed(reason),
@@ -3130,6 +3249,7 @@ mod tests {
             }],
             has_foreground_subagent: false,
             code_mode_start: false,
+            code_mode_rounds: false,
             next_call: AtomicUsize::new(0),
         };
         let (progress_reply, _ack) = tokio::sync::oneshot::channel();

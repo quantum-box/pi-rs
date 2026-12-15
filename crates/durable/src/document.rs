@@ -2350,6 +2350,7 @@ pub struct TaskDocuments<'a> {
     task_input: Option<TaskInputIntent>,
     pub(crate) task_input_conflict: Option<Vec<u8>>,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
+    pub(crate) cancel_children_on_completion: bool,
     signals: StagedSignals,
     child_reads: HashMap<uuid::Uuid, Option<crate::task_store::StoredTask>>,
     child_identity_leases: Vec<std::sync::Arc<crate::nested_identity::IdentityLease>>,
@@ -2383,6 +2384,7 @@ pub struct DetachedTaskDocuments {
     task_input: Option<TaskInputIntent>,
     pub(crate) task_input_conflict: Option<Vec<u8>>,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
+    pub(crate) cancel_children_on_completion: bool,
     signals: StagedSignals,
     child_reads: HashMap<uuid::Uuid, Option<crate::task_store::StoredTask>>,
     child_identity_leases: Vec<std::sync::Arc<crate::nested_identity::IdentityLease>>,
@@ -2538,6 +2540,7 @@ impl DetachedTaskDocuments {
             task_input,
             task_input_conflict,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -2562,6 +2565,7 @@ impl DetachedTaskDocuments {
             task_input: None,
             task_input_conflict,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -2923,6 +2927,7 @@ impl<'a> TaskDocuments<'a> {
             task_input: None,
             task_input_conflict: None,
             task_input_storage: None,
+            cancel_children_on_completion: false,
             signals: StagedSignals::new(),
             child_reads: HashMap::new(),
             child_identity_leases: Vec::new(),
@@ -2965,6 +2970,7 @@ impl<'a> TaskDocuments<'a> {
             task_input,
             task_input_conflict,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -2988,6 +2994,7 @@ impl<'a> TaskDocuments<'a> {
             task_input,
             task_input_conflict,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -3015,6 +3022,7 @@ impl<'a> TaskDocuments<'a> {
             task_input: None,
             task_input_conflict: None,
             task_input_storage: None,
+            cancel_children_on_completion: false,
             signals: StagedSignals::new(),
             child_reads: HashMap::new(),
             child_identity_leases: Vec::new(),
@@ -3772,6 +3780,20 @@ impl<'a> TaskDocuments<'a> {
         Ok(child.task.clone())
     }
 
+    pub(crate) fn settled_children_in_commit_order(
+        &self,
+        children: &[uuid::Uuid],
+    ) -> Result<Vec<uuid::Uuid>, String> {
+        crate::task_store::TaskStore::new(self.store)
+            .settled_children_in_commit_order(&self.task, children)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn admitted_tool_child(&self, key: &str) -> Result<Option<uuid::Uuid>, String> {
+        crate::keyed_child::admitted_tool_child(self.store, self.task.id(), key)
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn code_mode_child_identity(
         &self,
         key: &str,
@@ -3781,12 +3803,12 @@ impl<'a> TaskDocuments<'a> {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn settled_children_in_commit_order(
+    pub(crate) fn child_wait_snapshot(
         &self,
         children: &[uuid::Uuid],
-    ) -> Result<Vec<uuid::Uuid>, String> {
+    ) -> Result<(Vec<uuid::Uuid>, bool), String> {
         crate::task_store::TaskStore::new(self.store)
-            .settled_children_in_commit_order(&self.task, children)
+            .child_wait_snapshot(&self.task, children)
             .map_err(|error| error.to_string())
     }
 
@@ -5831,6 +5853,7 @@ mod detached_task_documents_tests {
             task_input: docs.task_input.clone(),
             task_input_conflict: docs.task_input_conflict.clone(),
             task_input_storage: docs.task_input_storage.clone(),
+            cancel_children_on_completion: docs.cancel_children_on_completion,
             signals: StagedSignals {
                 batch: OwnedBatch {
                     checks: docs.signals.batch.checks.clone(),

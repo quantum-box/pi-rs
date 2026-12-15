@@ -710,6 +710,37 @@ impl CodeModeStart {
     }
 }
 
+/// A nested call issued by the Code Mode VM in the current drain.
+#[doc(hidden)]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CodeModeCall {
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Advance a VM that has drained all jobs after the given number of deliveries.
+/// New calls are in issuance order. A poll after `Running` submits no calls.
+#[doc(hidden)]
+pub struct CodeModeRound {
+    pub delivered: usize,
+    pub calls: Vec<CodeModeCall>,
+    pub finished: bool,
+}
+
+/// The host has either committed one delivery or supplied the invocation's
+/// next state. No other result may be handed to the VM between rounds.
+#[doc(hidden)]
+pub enum CodeModeNext {
+    Deliver {
+        id: u32,
+        at_millis: i64,
+        outcome: Outcome,
+    },
+    Running,
+    Parked,
+    Finished,
+}
+
 /// Mediates nested tool calls through the same journal and policies as model calls.
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync {
@@ -735,6 +766,17 @@ pub trait ToolHost: Send + Sync {
 
     async fn code_mode_start(&self, _candidate: CodeModeStart) -> ExtensionResult<CodeModeStart> {
         Err("durable Code Mode startup is unavailable".into())
+    }
+
+    /// Whether this host accepts the journalled Code Mode VM protocol.
+    #[doc(hidden)]
+    fn supports_code_mode_rounds(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    async fn advance_code_mode(&self, _round: CodeModeRound) -> ExtensionResult<CodeModeNext> {
+        Err("durable Code Mode child dispatch is unavailable".into())
     }
 
     /// Whether this callback can publish tools for its owning extension.

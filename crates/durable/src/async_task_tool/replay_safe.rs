@@ -1263,7 +1263,7 @@ impl DurableTaskHost for Host<'_, '_> {
                     )
                     .map_err(|error| error.to_string())?;
                 let call = self.record_immediate_child(id)?;
-                let call = AsyncTaskCall(call.0.with_admission_key(request.key));
+                let call = call.with_admission_key(request.key);
                 Ok(NamespacedChild::Started { name, call })
             }
             NamespacedToolResolution::Pending {
@@ -1358,7 +1358,9 @@ impl DurableTaskHost for Host<'_, '_> {
             .admission
             .admit_checkpointable_child(child, key, input)
             .map_err(|error| error.to_string())?;
-        self.record_immediate_child(id)
+        Ok(self
+            .record_immediate_child(id)?
+            .with_admission_key(key.into()))
     }
 
     fn supports_code_mode_start(&self) -> bool {
@@ -1399,6 +1401,46 @@ impl DurableTaskHost for Host<'_, '_> {
             .lock()
             .map_err(|error| error.to_string())?
             .settled_children_in_commit_order(&ids)
+    }
+
+    fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
+        self.docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .cancel_children_on_completion = true;
+        Ok(())
+    }
+
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        self.task
+            .child_wait_deadline()
+            .filter(|_| self.task.child_wait_timed_out())
+    }
+
+    fn admitted_code_mode_child(&self, key: &str) -> Result<Option<AsyncTaskCall>, String> {
+        let docs = self.docs.lock().map_err(|error| error.to_string())?;
+        docs.admitted_tool_child(key)?
+            .map(|id| {
+                self.record_immediate_child(id)
+                    .map(|call| call.with_admission_key(key.into()))
+            })
+            .transpose()
+    }
+
+    async fn code_mode_child_wait_snapshot(
+        &self,
+        calls: &[AsyncTaskCall],
+    ) -> Result<(Vec<uuid::Uuid>, bool), String> {
+        if self.cancellation.is_cancelled()
+            || calls.iter().any(|call| !call.0.belongs_to(self.task.id()))
+        {
+            return Err("Code Mode wait requires a live parent and its direct children".into());
+        }
+        let ids: Vec<_> = calls.iter().map(AsyncTaskCall::task_id).collect();
+        self.docs
+            .lock()
+            .map_err(|error| error.to_string())?
+            .child_wait_snapshot(&ids)
     }
 
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String> {
@@ -1624,7 +1666,13 @@ impl Host<'_, '_> {
 
     fn code_mode_wait(&self, calls: &[AsyncTaskCall]) -> Result<WaitFor, String> {
         let start = self.admission.code_mode_start(self.cancellation, None)?;
-        if let Some(until_millis) = start.deadline_millis()? {
+        let journal = self.admission.code_mode_journal(self.cancellation, None)?;
+        let until_millis = start
+            .deadline_millis()?
+            .into_iter()
+            .chain(journal.pending_child_deadline())
+            .min();
+        if let Some(until_millis) = until_millis {
             let children = if calls.is_empty() {
                 Vec::new()
             } else {
@@ -3855,12 +3903,18 @@ impl Handler for Executor {
             if cancellation.is_cancelled() { return Err("tool execution cancelled".into()); }
             if task.child_wait_timed_out() {
                 let start = admission.code_mode_start(cancellation, None)?;
-                if start.deadline_millis()? != task.child_wait_deadline() {
-                    return Err("Code Mode wake does not match its original deadline".into());
+                let cutoff = task.child_wait_deadline().ok_or("missing Code Mode wake deadline")?;
+                if start.deadline_millis()?.is_some_and(|at| at <= cutoff) {
+                    let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
+                    let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
+                    return Ok((DurableToolStep::Complete(result), args, false));
                 }
-                let timeout = start.timeout_millis.ok_or("missing Code Mode timeout")?;
-                let result = Outcome::Failed(format!("Script timed out: Execution timed out after {timeout} ms"));
-                return Ok((DurableToolStep::Complete(result), args, false));
+                let journal = admission.code_mode_journal(cancellation, None)?;
+                // The invocation may already have committed its timeout delivery
+                // before a crash, so validate against both pending and delivered calls.
+                if !journal.has_child_deadline(cutoff) {
+                    return Err("Code Mode wake does not match a recorded deadline".into());
+                }
             }
             if !args.is_object()
                 || serde_json::to_vec(&args).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024
@@ -3878,7 +3932,7 @@ impl Handler for Executor {
             };
             let result = if let Some(ordinary) = &self.stateful {
                 let (address, state) = host.load_tool_state()?;
-                let reply = ordinary
+                let result = ordinary
                     .run_ordinary(
                         args.clone(),
                         context,
@@ -3886,13 +3940,17 @@ impl Handler for Executor {
                         super::OrdinaryInvocation::Transaction(state.as_ref()),
                     )
                     .await?;
-                if let Some(replacement) = reply.state {
-                    let serde_json::Value::Object(value) = encode_tool_state(&replacement)? else {
-                        return Err("invalid tool state".into());
-                    };
-                    pending_state = Some((address, value));
+                if let Some(calls) = result.park {
+                    super::code_mode_park(calls)
+                } else {
+                    if let Some(replacement) = result.reply.state {
+                        let serde_json::Value::Object(value) = encode_tool_state(&replacement)? else {
+                            return Err("invalid tool state".into());
+                        };
+                        pending_state = Some((address, value));
+                    }
+                    DurableToolStep::Complete(result.reply.outcome)
                 }
-                DurableToolStep::Complete(reply.outcome)
             } else {
                 self.tool.execute_durable(args.clone(), context, resume, &host).await?
             };

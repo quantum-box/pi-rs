@@ -33,6 +33,21 @@ fn child_completion_key(id: Uuid) -> Vec<u8> {
     key
 }
 
+fn child_completion_sequence(
+    snapshot: &durable_store::ReadSnapshot<'_>,
+    id: Uuid,
+    legacy_sequence: Option<u64>,
+) -> Result<u64, Error> {
+    let completed_at = match snapshot.get_with_commit(&child_completion_key(id))? {
+        Some((record, record_commit)) => match serde_json::from_slice(&record.value)? {
+            ChildCompletion::ThisCommit => record_commit,
+            ChildCompletion::Legacy(commit) => commit,
+        },
+        None => legacy_sequence,
+    };
+    completed_at.ok_or(Error::MissingChildCompletionCommit)
+}
+
 fn is_submission_settled(token: &SignalToken) -> bool {
     token.name() == SUBMISSION_SETTLED_NAME && token.version() == SUBMISSION_SETTLED_VERSION
 }
@@ -433,6 +448,18 @@ impl<'a> TaskStore<'a> {
         parent: &Task,
         children: &[Uuid],
     ) -> Result<Vec<Uuid>, Error> {
+        self.child_wait_snapshot(parent, children)
+            .map(|(ended, _)| ended)
+    }
+
+    /// Capture completion order and whether the parent may release its worker
+    /// in the same snapshot. A child that changes after the snapshot is still
+    /// covered by the scheduler's persistent wait.
+    pub(crate) fn child_wait_snapshot(
+        &self,
+        parent: &Task,
+        children: &[Uuid],
+    ) -> Result<(Vec<Uuid>, bool), Error> {
         if children.len() > 256 {
             return Err(Error::InvalidChild);
         }
@@ -452,6 +479,7 @@ impl<'a> TaskStore<'a> {
 
             let mut seen = std::collections::HashSet::with_capacity(children.len());
             let mut ended = Vec::new();
+            let mut may_park = !children.is_empty();
             for &id in children {
                 if !seen.insert(id) {
                     return Err(Error::InvalidChild);
@@ -465,20 +493,21 @@ impl<'a> TaskStore<'a> {
                     return Err(Error::InvalidChild);
                 }
                 if child.task.is_terminal() {
-                    let completed_at = match snapshot.get_with_commit(&child_completion_key(id))? {
-                        Some((marker, marker_commit)) => {
-                            match serde_json::from_slice(&marker.value)? {
-                                ChildCompletion::ThisCommit => marker_commit,
-                                ChildCompletion::Legacy(commit) => commit,
-                            }
-                        }
-                        None => sequence,
-                    };
-                    ended.push((completed_at.ok_or(Error::MissingChildCompletionCommit)?, id));
+                    ended.push((child_completion_sequence(snapshot, id, sequence)?, id));
+                } else {
+                    // A ready child may depend on this parent releasing its
+                    // worker. All ordinary slots can be held by other parents.
+                    may_park &= matches!(
+                        child.task.state(),
+                        crate::task::TaskState::Ready
+                            | crate::task::TaskState::Waiting(_)
+                            | crate::task::TaskState::Completing(_)
+                            | crate::task::TaskState::CompletingFailed(_)
+                    );
                 }
             }
             ended.sort_by_key(|&(sequence, _)| sequence);
-            Ok(ended.into_iter().map(|(_, id)| id).collect())
+            Ok((ended.into_iter().map(|(_, id)| id).collect(), may_park))
         })
     }
 
