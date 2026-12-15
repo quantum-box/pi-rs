@@ -1857,7 +1857,7 @@ fn decode_withdrawal_draft(view: &View, data: &Value) -> Option<pi_rs::QueuedMes
         }
         parts.push((input["followUp"].as_bool()?, text, images));
     }
-    parts.sort_by_key(|(follow_up, _)| *follow_up);
+    parts.sort_by_key(|(follow_up, ..)| *follow_up);
     let mut draft = view.draft_message("");
     draft.images.clear();
     let mut texts = Vec::new();
