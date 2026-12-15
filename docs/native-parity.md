@@ -6630,7 +6630,12 @@ the existing private store, and the tool catalog is available to the current
 turn after authorization. Declining continues without the server. If the
 first prompt is interrupted while the HTTP initialized notification awaits
 a response, the pending request is cancelled. An interrupted, failed, or
-timed-out handshake gets a bounded close attempt for any session it created.
+timed-out HTTP handshake gets a bounded close attempt for a session ID
+reported by the transport. If cancellation interrupts the JSON
+`initialize` body, pi-rs can also close the session using the valid ID from
+the HTTP 200 response headers. This early DELETE uses the configured
+endpoint and authentication. The negotiated protocol version is unavailable
+until the response body has been decoded.
 `/mcp` Reconnect waits for cleanup after interruption or failure in the
 handshake, tool discovery, or configuration validation.
 Print mode and `pi mcp list` keep their noninteractive behavior.

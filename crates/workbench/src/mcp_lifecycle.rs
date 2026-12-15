@@ -293,6 +293,24 @@ struct HttpStartup {
     stop: CancellationToken,
     handed_off: AtomicBool,
     session: tokio::sync::Mutex<Option<Arc<str>>>,
+    early_session: Mutex<Option<Arc<str>>>,
+}
+
+tokio::task_local! {
+    static HTTP_INITIALIZE: Arc<HttpStartup>;
+}
+
+/// Called synchronously by reqwest while the initialize POST is being polled.
+pub(super) fn observe_initialize_session(id: &str) -> bool {
+    HTTP_INITIALIZE
+        .try_with(|startup| {
+            startup
+                .early_session
+                .lock()
+                .expect("MCP initialize session")
+                .get_or_insert_with(|| Arc::from(id));
+        })
+        .is_ok()
 }
 
 /// Keeps a legacy HTTP session closable until rmcp completes its handshake.
@@ -320,13 +338,21 @@ impl<C: StreamableHttpClient + Sync> HttpStartupClient<C> {
             startup.stop.cancel();
             let _ = tokio::time::timeout(TRANSPORT_CLOSE_LIMIT, async {
                 let mut session = startup.session.lock().await;
-                if let Some(id) = session.take() {
-                    let mut headers = config.custom_headers;
-                    let version = observation
+                let early = startup
+                    .early_session
+                    .lock()
+                    .expect("MCP initialize session")
+                    .take();
+                let established = session.take();
+                let version = established.as_ref().and_then(|_| {
+                    observation
                         .lock()
                         .expect("MCP initialize response")
                         .version
-                        .clone();
+                        .clone()
+                });
+                if let Some(id) = established.or(early) {
+                    let mut headers = config.custom_headers;
                     if let Some(version) = version
                         && let Ok(value) = HeaderValue::from_str(version.as_str())
                     {
@@ -344,6 +370,11 @@ impl<C: StreamableHttpClient + Sync> HttpStartupClient<C> {
     }
 
     pub(super) fn hand_off(&self) {
+        self.startup
+            .early_session
+            .lock()
+            .expect("MCP initialize session")
+            .take();
         self.startup.handed_off.store(true, Ordering::Relaxed);
     }
 }
@@ -375,6 +406,7 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for HttpStartupClient<
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<C::Error>> {
         let initialize = matches!(&message, ClientJsonRpcMessage::Request(request)
             if matches!(&request.request, ClientRequest::InitializeRequest(_)));
+        let observe = initialize && session_id.is_none() && !headers.contains_key("mcp-session-id");
         let post = self.inner.post_message_with_max_sse_event_size(
             uri,
             message,
@@ -389,6 +421,20 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for HttpStartupClient<
         }
         // Serialize cancellation and cleanup with receipt of the session ID.
         let mut session = startup.session.lock().await;
+        let post = async {
+            if observe {
+                let response = HTTP_INITIALIZE.scope(startup.clone(), post).await;
+                // Once rmcp returns, only its decoded response supplies the ID.
+                startup
+                    .early_session
+                    .lock()
+                    .expect("MCP initialize session")
+                    .take();
+                response
+            } else {
+                post.await
+            }
+        };
         let response = tokio::select! {
             biased;
             _ = startup.stop.cancelled() => return Err(StreamableHttpError::TransportChannelClosed),

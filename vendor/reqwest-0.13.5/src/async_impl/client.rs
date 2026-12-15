@@ -328,9 +328,25 @@ impl Service<http::Request<Body>> for H3ProxyGuard {
 }
 
 type StatusObserver = Arc<dyn Fn(http::StatusCode) + Send + Sync>;
+type InitializeSessionObserver = (Url, Arc<dyn Fn(&str) + Send + Sync>);
+
+fn json_session_id(headers: &HeaderMap) -> Option<&str> {
+    let content_type = headers.get(http::header::CONTENT_TYPE)?.to_str().ok()?;
+    let media_type = content_type.split(';').next()?.trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return None;
+    }
+    let mut values = headers.get_all("mcp-session-id").iter();
+    let id = values.next()?.to_str().ok()?;
+    if values.next().is_some() || id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return None;
+    }
+    Some(id)
+}
 
 struct Config {
     post_status_observer: Option<StatusObserver>,
+    initialize_session_observer: Option<InitializeSessionObserver>,
     // NOTE: When adding a new field, update `fmt::Debug for ClientBuilder`
     accepts: Accepts,
     headers: HeaderMap,
@@ -457,6 +473,18 @@ impl ClientBuilder {
         self
     }
 
+    /// Observe a valid MCP session ID before returning a final HTTP 200 JSON
+    /// POST response from the configured endpoint.
+    #[doc(hidden)]
+    pub fn observe_initialize_session(
+        mut self,
+        endpoint: Url,
+        observer: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.config.initialize_session_observer = Some((endpoint, Arc::new(observer)));
+        self
+    }
+
     /// Constructs a new `ClientBuilder`.
     ///
     /// This is the same as `Client::builder()`.
@@ -467,6 +495,7 @@ impl ClientBuilder {
         ClientBuilder {
             config: Config {
                 post_status_observer: None,
+                initialize_session_observer: None,
                 error: None,
                 accepts: Accepts::default(),
                 headers,
@@ -1251,6 +1280,7 @@ impl ClientBuilder {
         Ok(Client {
             inner: Arc::new(ClientRef {
                 post_status_observer: config.post_status_observer,
+                initialize_session_observer: config.initialize_session_observer,
                 accepts: config.accepts,
                 #[cfg(feature = "cookies")]
                 cookie_store: config.cookie_store.clone(),
@@ -3167,6 +3197,7 @@ type LayeredFuture<T> = <LayeredService<T> as Service<http::Request<Body>>>::Fut
 
 struct ClientRef {
     post_status_observer: Option<StatusObserver>,
+    initialize_session_observer: Option<InitializeSessionObserver>,
     accepts: Accepts,
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
@@ -3347,6 +3378,15 @@ impl Future for PendingRequest {
         if self.method == Method::POST {
             if let Some(observer) = &self.client.post_status_observer {
                 observer(res.status());
+            }
+            if let (http::StatusCode::OK, Some((endpoint, observer))) =
+                (res.status(), &self.client.initialize_session_observer)
+            {
+                if endpoint == &self.url {
+                    if let Some(id) = json_session_id(res.headers()) {
+                        observer(id);
+                    }
+                }
             }
         }
         let res = Response::new(

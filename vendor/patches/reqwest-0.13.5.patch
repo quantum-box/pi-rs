@@ -474,3 +474,52 @@
 +                observer(res.status());
 +            }
 +        }
+--- a/src/async_impl/client.rs
++++ b/src/async_impl/client.rs
+@@ -330,0 +331,15 @@
++type InitializeSessionObserver = (Url, Arc<dyn Fn(&str) + Send + Sync>);
++
++fn json_session_id(headers: &HeaderMap) -> Option<&str> {
++    let content_type = headers.get(http::header::CONTENT_TYPE)?.to_str().ok()?;
++    let media_type = content_type.split(';').next()?.trim();
++    if !media_type.eq_ignore_ascii_case("application/json") {
++        return None;
++    }
++    let mut values = headers.get_all("mcp-session-id").iter();
++    let id = values.next()?.to_str().ok()?;
++    if values.next().is_some() || id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_graphic()) {
++        return None;
++    }
++    Some(id)
++}
+@@ -333,0 +349 @@
++    initialize_session_observer: Option<InitializeSessionObserver>,
+@@ -459,0 +476,12 @@
++    /// Observe a valid MCP session ID before returning a final HTTP 200 JSON
++    /// POST response from the configured endpoint.
++    #[doc(hidden)]
++    pub fn observe_initialize_session(
++        mut self,
++        endpoint: Url,
++        observer: impl Fn(&str) + Send + Sync + 'static,
++    ) -> Self {
++        self.config.initialize_session_observer = Some((endpoint, Arc::new(observer)));
++        self
++    }
++
+@@ -469,0 +498 @@
++                initialize_session_observer: None,
+@@ -1253,0 +1283 @@
++                initialize_session_observer: config.initialize_session_observer,
+@@ -3169,0 +3200 @@
++    initialize_session_observer: Option<InitializeSessionObserver>,
+@@ -3350,0 +3382,9 @@
++            if let (http::StatusCode::OK, Some((endpoint, observer))) =
++                (res.status(), &self.client.initialize_session_observer)
++            {
++                if endpoint == &self.url {
++                    if let Some(id) = json_session_id(res.headers()) {
++                        observer(id);
++                    }
++                }
++            }
