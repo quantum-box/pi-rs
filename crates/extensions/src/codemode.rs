@@ -5050,6 +5050,8 @@ mod tests {
             ("mcp___lab__info", "mcp___lab"),
             ("mcp__notes__v2__lookup", "mcp__notes"),
             ("mcp__notes__v2__status", "mcp__notes__v2"),
+            ("mcp__docs__constructor", "mcp__docs"),
+            ("mcp__docs__constructor__status", "mcp__docs__constructor"),
         ];
 
         struct Catalog(Mutex<Vec<String>>);
@@ -5101,6 +5103,7 @@ mod tests {
                     [() => tools.mcp.guides_v2__Lookup(), "does not exist"],
                     [() => tools.mcp.DOCSV2__Lookup(), "Ambiguous namespace"],
                     [() => tools.mcp.Lab__Info(), "Ambiguous namespace"],
+                    [() => tools.mcp.docs.constructor(), "Ambiguous namespace"],
                 ]) {
                     let error;
                     try { await call(); } catch (caught) { error = caught; }
@@ -5114,7 +5117,8 @@ mod tests {
                 if (await tools.mcp__docs__v2__lookup() !== "mcp__docs__v2__lookup" ||
                     await tools.mcp.Docs_V2__Failed() !== "mcp__Docs_V2__failed" ||
                     await tools.mcp.docsv2__Inspect() !== "mcp__docsv2__inspect" ||
-                    await tools.mcp.docs_v2__Nested.Read() !== "mcp__docs_v2__nested__read") {
+                    await tools.mcp.docs_v2__Nested.Read() !== "mcp__docs_v2__nested__read" ||
+                    await tools.mcp__docs__constructor() !== "mcp__docs__constructor") {
                     throw Error("wrong MCP route");
                 }
 
@@ -5163,6 +5167,7 @@ mod tests {
                 "mcp__Docs_V2__failed",
                 "mcp__docsv2__inspect",
                 "mcp__docs_v2__nested__read",
+                "mcp__docs__constructor",
             ]
         );
     }
