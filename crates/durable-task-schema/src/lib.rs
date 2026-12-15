@@ -152,6 +152,9 @@ macro_rules! declare_task_schema {
             /// task records may have none. This is not by itself an executor lease.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             attempt_id: Option<Uuid>,
+            /// Presentation metadata retained atomically with a nested tool result.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            nested_tool_subject: Option<Result<serde_json::Map<String, Value>, String>>,
             /// Last scheduler attempt whose handler returned and whose transition committed.
             /// This is storage evidence only, not proof that detached work has stopped.
             #[serde(default, skip_serializing_if = "Option::is_none")]

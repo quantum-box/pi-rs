@@ -539,6 +539,19 @@ The Rust journal is bounded to 1 MiB. The checkpointable host records the
 issued count and a fingerprint of each new call before admission. It verifies
 the replayed prefix before reattaching outstanding children by call ID.
 
+For settled, owned child tools, a registration may derive a JSON object from
+the validated execution arguments. The native write and edit tools provide their
+path. The object is retained with the child outcome and restored in the
+Code Mode call's `details.calls[].subject` when the journal is replayed.
+A successful script retains that metadata separately from its model-facing
+output, within the result byte budget. Compact
+JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/commit/0c67f9118fade7db71508ac7b15ff258e734a5f2).
+An oversized subject or callback error produces a `subject_dropped` warning
+in the call details. When subject metadata is present, call rows that exceed
+the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
+have no subject by default. Reporting through the separate extension report
+stream and subjects on terminal abort or interruption are follow-ups.
+
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.
 It restores the initial store, tool declarations and result schemas, output

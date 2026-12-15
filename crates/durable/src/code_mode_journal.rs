@@ -596,6 +596,34 @@ mod tests {
             }
         }
 
+        async fn prepare_arguments(
+            &self,
+            mut arguments: Value,
+        ) -> pi_rs_core::ExtensionResult<Value> {
+            if arguments["value"].is_number() {
+                arguments["intent"] = json!(format!("prepared-{}", arguments["value"]));
+            }
+            Ok(arguments)
+        }
+
+        fn nested_call_subject(
+            &self,
+            arguments: &Value,
+        ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+            let Some(intent) = arguments["intent"].as_str() else {
+                return Ok(None);
+            };
+            let path = if arguments["value"] == 2 {
+                "🧪".repeat(512)
+            } else {
+                intent.to_owned()
+            };
+            Ok(Some(serde_json::Map::from_iter([(
+                "path".into(),
+                json!(path),
+            )])))
+        }
+
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             unreachable!("the deadline fixture uses the checkpointable host")
         }
@@ -863,11 +891,21 @@ mod tests {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                     }
-                    Ok(CodeModeNext::Deliver { id, outcome, .. }) => {
+                    Ok(CodeModeNext::Deliver { id, reply, .. }) => {
+                        let pi_rs_core::NestedToolReply { outcome, subject } = *reply;
                         let Outcome::Failed(reason) = outcome else {
                             panic!("expected child deadline: {outcome:?}");
                         };
                         assert!(reason.contains(if id == 2 { "100 ms" } else { "200 ms" }));
+                        match (id, subject) {
+                            (1, Some(Ok(subject))) => {
+                                assert_eq!(json!(subject), json!({"path":"prepared-1"}))
+                            }
+                            (2, Some(Err(reason))) => assert!(reason.contains("UTF-16")),
+                            (id, subject) => {
+                                panic!("unexpected settled subject for {id}: {subject:?}")
+                            }
+                        }
                         order.push(id);
                     }
                     Ok(CodeModeNext::Parked) => return Outcome::Skipped("VM has stopped".into()),
@@ -1293,7 +1331,9 @@ mod tests {
                     Ok(CodeModeNext::Running) => {
                         tokio::time::sleep(std::time::Duration::from_millis(1)).await
                     }
-                    Ok(CodeModeNext::Deliver { id, outcome, .. }) => received.push((id, outcome)),
+                    Ok(CodeModeNext::Deliver { id, reply, .. }) => {
+                        received.push((id, reply.outcome))
+                    }
                     Ok(CodeModeNext::Parked) => return Outcome::Skipped("VM has stopped".into()),
                     Ok(CodeModeNext::Finished) => {
                         return Outcome::Structured {
@@ -1627,9 +1667,9 @@ mod tests {
                         })
                         .await
                     {
-                        Ok(CodeModeNext::Deliver { id, outcome, .. }) => {
+                        Ok(CodeModeNext::Deliver { id, reply, .. }) => {
                             assert_eq!(id as usize, delivered + 1);
-                            match (id, outcome) {
+                            match (id, reply.outcome) {
                                 (1, Outcome::Failed(reason))
                                     if reason.contains("schema, or input") => {}
                                 (2, Outcome::Unknown(reason))
