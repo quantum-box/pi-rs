@@ -204,7 +204,7 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         "headers": {"X-Fixture-Route": "configured"},
         "exposure": "direct",
     }
-    if sys.argv[2:] == ["interrupt-initialized-timeout"]:
+    if sys.argv[2:] == ["interrupt-initialized-short-timeout"]:
         fixture["timeout"] = 2
     config.write_text(json.dumps({"mcpServers": {"fixture": fixture}}))
     saved = config.read_bytes()
@@ -274,8 +274,10 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         return {tool for tool in Chat.offered[-1] if tool.startswith("mcp__")}
     def interrupt_first_prompt(stage):
         OAuth.fail_next_listing = stage == "interrupt-first-prompt"
-        initialized_timeout = stage == "interrupt-initialized-timeout"
-        OAuth.hold_initialized = stage == "interrupt-initialized" or initialized_timeout
+        OAuth.hold_initialized = stage in (
+            "interrupt-initialized",
+            "interrupt-initialized-short-timeout",
+        )
         OAuth.hold_listing = stage == "interrupt-rejected-connection"
         send(b"First prompt\r")
         expect("Sign in to MCP fixture", "Open the browser to connect")
@@ -295,19 +297,20 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         send(b"\x1b[27u")
         expect("execution cancelled", timeout=2)
         assert not Chat.offered, Chat.offered
+        hold_delete_until = 0.0
+        if OAuth.hold_initialized:
+            assert OAuth.deleting.wait(3), "interruption did not promptly start session cleanup"
+            # Keep 202 blocked through reconnect and hold DELETE past the short startup deadline.
+            hold_delete_until = time.monotonic() + 2.25
         if OAuth.hold_listing:
             config.write_bytes(saved)
         manager("Reconnect")
         send(b"r")
         expect("Status · connecting", timeout=2)
-        if initialized_timeout:
-            # Leave the 202 response blocked through cleanup and reconnect.
-            assert OAuth.deleting.wait(5), "timed-out notification did not start cleanup"
-        elif OAuth.hold_initialized:
-            assert not OAuth.initialize_before_delete.wait(.3), "initialize raced the notification"
-            OAuth.release_initialized.set()
-            assert OAuth.deleting.wait(2), "initialized session did not start cleanup"
-        assert not OAuth.initialize_before_delete.wait(.3), "initialize raced the pending DELETE"
+        pending_delete_wait = max(.3, hold_delete_until - time.monotonic())
+        assert not OAuth.initialize_before_delete.wait(pending_delete_wait), (
+            "initialize raced the pending DELETE"
+        )
         assert not OAuth.deleted.is_set()
 
         OAuth.release_delete.set()

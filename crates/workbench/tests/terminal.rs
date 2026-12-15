@@ -13080,8 +13080,8 @@ fn mcp_reconnect_waits_for_interrupted_initialized_notification() {
     run_mcp_manager_oauth_fixture(&["interrupt-initialized"]);
 }
 
-fn mcp_reconnect_waits_for_timed_out_initialized_notification_cleanup() {
-    run_mcp_manager_oauth_fixture(&["interrupt-initialized-timeout"]);
+fn mcp_reconnect_waits_for_initialized_cleanup_with_short_timeout() {
+    run_mcp_manager_oauth_fixture(&["interrupt-initialized-short-timeout"]);
 }
 
 fn mcp_reconnect_waits_for_interrupted_rejected_connection_cleanup() {
@@ -14319,7 +14319,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
         mcp_reconnect_waits_for_interrupted_first_prompt_sign_in_cleanup,
         mcp_reconnect_waits_for_interrupted_initialized_notification,
-        mcp_reconnect_waits_for_timed_out_initialized_notification_cleanup,
+        mcp_reconnect_waits_for_initialized_cleanup_with_short_timeout,
         mcp_reconnect_waits_for_interrupted_rejected_connection_cleanup,
     }
 }
