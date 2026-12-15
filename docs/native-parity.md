@@ -3258,10 +3258,12 @@ image policy. Saved resource reads and tools with embedded image resources
 retain their images after a server is removed or a public name changes owner.
 This also applies to shortened names. For a reused name, a saved resource
 request with a URI and a matching resource response shape take precedence
-over the current tool kind. For results containing resource links the native
-client reserves `piRsLinkSource` on the result envelope for the original
-server and member. It replaces any value supplied by the server and leaves
-`content` and `structuredContent` unchanged. The model sees a read command
+over the current tool kind. If the saved result predates the structured flag,
+a legacy resource-read name and matching response shape restore its contents.
+For results containing resource links the native client reserves
+`piRsLinkSource` on the result envelope for the original server and member.
+It replaces any value supplied by the server and leaves `content` and
+`structuredContent` unchanged. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting

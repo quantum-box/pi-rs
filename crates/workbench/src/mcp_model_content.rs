@@ -184,14 +184,17 @@ pub(super) fn project_tool_results<'a>(
                 else {
                     continue;
                 };
-                // The current catalog can reuse a former resources/read name
-                // for a tools/call member. Require both the saved request and
-                // the native result shape before overriding a current owner.
+                // A current tools/call member can reuse a former resources/read
+                // name. Use the response shape with either the legacy name
+                // pattern or the URI from the saved structured call.
                 if !owner.resource_read
-                    && *is_structured == Some(true)
                     && recorded_resource_read(response)
-                    && serde_json::from_str::<Value>(&call.arguments)
-                        .is_ok_and(|args| args["uri"].is_string())
+                    && match is_structured {
+                        None => is_legacy_resource_read(name),
+                        Some(true) => serde_json::from_str::<Value>(&call.arguments)
+                            .is_ok_and(|args| args["uri"].is_string()),
+                        Some(false) => false,
+                    }
                 {
                     owner.resource_read = true;
                 }
@@ -239,13 +242,12 @@ fn historical_tool_origin<'a>(
     is_structured: Option<bool>,
     response: &Value,
 ) -> Option<ToolOrigin<'a>> {
+    let legacy_read = is_structured.is_none() && is_legacy_resource_read(name);
     let name = name.strip_prefix("mcp__")?;
     let qualified = name.rsplit_once("__");
     // Native journals retain the resources/read response as data.contents.
     // A tools/call response uses data.content and may have structuredContent.
     let recorded_read = is_structured == Some(true) && recorded_resource_read(response);
-    let legacy_read = is_structured.is_none()
-        && qualified.is_some_and(|(_, member)| is_legacy_resource_read(member));
     if recorded_read || legacy_read {
         let (server, member) = qualified.unwrap_or((name, "read_resource"));
         return Some(ToolOrigin {
@@ -267,7 +269,11 @@ fn historical_tool_origin<'a>(
 }
 
 fn is_legacy_resource_read(name: &str) -> bool {
-    let Some(mut suffix) = name.strip_prefix("read_resource") else {
+    let Some(mut suffix) = name
+        .strip_prefix("mcp__")
+        .and_then(|name| name.rsplit_once("__"))
+        .and_then(|(_, member)| member.strip_prefix("read_resource"))
+    else {
         return false;
     };
     while let Some(rest) = suffix.strip_prefix("_resource") {
@@ -959,13 +965,14 @@ mod tests {
         use pi_rs::{Event, Invocation, Outcome, Record, Session};
 
         let short = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
-        for (name, embedded, reused) in [
-            ("mcp__docs__read_resource", false, false),
-            ("mcp__docs__read_resource", false, true),
-            (short, false, false),
-            (short, false, true),
-            (short, true, false),
-            (short, true, true),
+        for (name, embedded, reused, legacy) in [
+            ("mcp__docs__read_resource", false, false, false),
+            ("mcp__docs__read_resource", false, true, false),
+            ("mcp__docs__read_resource", false, true, true),
+            (short, false, false, false),
+            (short, false, true, false),
+            (short, true, false, false),
+            (short, true, true, false),
         ] {
             let image = json!({"uri":"mock://image","mimeType":"image/png","blob":"YQ=="});
             let data = if embedded {
@@ -985,7 +992,7 @@ mod tests {
                         call: ToolCall {
                             id: "read".into(),
                             name: name.into(),
-                            arguments: if embedded {
+                            arguments: if embedded || legacy {
                                 "{}".into()
                             } else {
                                 r#"{"uri":"mock://image"}"#.into()
@@ -1026,13 +1033,13 @@ mod tests {
                 tools: vec![],
                 messages: session.current_messages(),
             };
-            assert!(matches!(
-                request.messages.last(),
-                Some(Message::Tool {
-                    is_structured: Some(true),
-                    ..
-                })
-            ));
+            let Some(Message::Tool { is_structured, .. }) = request.messages.last_mut() else {
+                panic!("expected a replayed tool result for {name}");
+            };
+            assert_eq!(*is_structured, Some(true));
+            if legacy {
+                *is_structured = None;
+            }
 
             // A newly registered tool may own an old public name. Its kind
             // does not describe the result already saved in the journal.
