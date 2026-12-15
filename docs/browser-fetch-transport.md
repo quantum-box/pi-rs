@@ -33,6 +33,12 @@ wasm-bindgen --target web --out-dir /tmp/pi-fetch-web crates/browser-fetch/targe
 node crates/browser-fetch/tests/browser-fetch.cjs /tmp/pi-fetch-web /path/to/chrome
 ```
 
+To run the same browser checks in another engine, replace the Chrome path
+with `--manual` and open the printed loopback URL within two minutes. The
+process checks the browser result and server observations before exiting.
+The cancellation fixture sends one byte with an explicit media type and holds
+the stream open, so the pending read cannot race a delayed end of stream.
+
 The Node fixture exercises real local HTTP streaming, concurrent reads, aborts,
 limits, a browser-delivered chunk larger than 1 MiB, and redirects. The Chrome
 fixture also exercises an actual cross-origin CORS preflight, CORS rejection,
