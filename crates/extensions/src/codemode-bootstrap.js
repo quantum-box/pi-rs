@@ -80,22 +80,30 @@
     };
     const flatMember = (name, member) => exposedTools[name + "__" + member];
     const flatPrefix = (name, call) => memberPath((args = {}) => call(args), key => flatMember(name, key));
-    const publishedTool = name => {
+    const publishedOwner = (name, flat) => {
         const owner = publishedOwners.get(name);
-        if (owner === undefined) return undefined;
-        // The catalog selected an owner. Only detached names still need the
-        // host's flat-name validation for provider-shortened keys.
-        const detached = !name.startsWith(owner + "__");
-        return flatPrefix(name, args => invoke(name, args, owner, detached));
+        return owner !== undefined && (flat || name.startsWith(owner + "__")) ? owner : undefined;
     };
-    const pendingTool = (owner, member, flat = false) => {
+    const routedTool = (name, owner, flat) => memberPath((args = {}) => {
+        // A function may have been read before discovery exposed its owner.
+        const published = publishedOwner(name, flat);
+        if (published === undefined) return invoke(name, args, owner, flat);
+        // Detached names still need the host's provider-shortened name check.
+        return invoke(name, args, published, !name.startsWith(published + "__"));
+    }, key => {
+        if (flat) return flatMember(name, key);
+        if (namespaces.has(name)) return namespace(name)[key];
+        return pendingTool(name + "__" + key, owner);
+    });
+    const publishedTool = (name, flat) => {
+        const owner = publishedOwner(name, flat);
+        return owner === undefined ? undefined : routedTool(name, owner, flat);
+    };
+    const pendingTool = (name, owner, flat = false) => {
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
-        const name = owner + "__" + member;
-        checkMemberPath(owner + "__", member, "tools." + name, flat ? owner : undefined);
-        const call = (args = {}) => invoke(name, args, owner, flat);
-        // Later segments may complete a longer exact server name or a ready tool.
-        return memberPath(call, key => flat ? flatMember(name, key) : pendingTool(owner, member + "__" + key));
+        checkMemberPath("", name, "tools." + name, flat ? owner : undefined);
+        return routedTool(name, owner, flat);
     };
     for (const tool of __catalog) {
         // Published attempts are listed at startup and still use their captured
@@ -144,21 +152,19 @@
                     key === "then" || key === "toJSON") {
                     return Reflect.get(object, key, receiver);
                 }
-                if (Object.hasOwn(object, key)) {
-                    // Only the full flat key identifies the tool across a server boundary.
-                    if (prefix) checkMemberPath(prefix, key, label + "." + key);
-                    return Reflect.get(object, key, receiver);
-                }
-                if (prefix === "" && pending.size) {
-                    const published = publishedTool(key);
+                // A hierarchy must respect server boundaries even for an exact name.
+                if (prefix) checkMemberPath(prefix, key, label + "." + key);
+                if (Object.hasOwn(object, key)) return Reflect.get(object, key, receiver);
+                if (prefix !== undefined) {
+                    const name = prefix + key;
+                    const published = publishedTool(name, prefix === "");
                     if (published) return published;
-                    const owner = pendingOwner(key);
-                    if (owner) {
-                        return pendingTool(owner, key.slice(owner.length + 2), true);
+                    if (prefix === "" && pending.size) {
+                        const owner = pendingOwner(name);
+                        if (owner) return pendingTool(name, owner, true);
                     }
                 }
-                // Check the supplied boundary before resolving the parent or normalizing a member.
-                checkMemberPath(prefix, key, label + "." + key);
+                if (prefix === "") checkMemberPath(prefix, key, label + "." + key);
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const matches = candidates.filter(item => item.key === wanted);
@@ -203,7 +209,7 @@
                     if (group) return group;
                 }
                 if (prefix && pending.has(prefix.slice(0, -2))) {
-                    return pendingTool(prefix.slice(0, -2), key);
+                    return pendingTool(prefix + key, prefix.slice(0, -2));
                 }
                 if (key in object) return Reflect.get(object, key, receiver);
                 const suggestions = matches.length ? matches : candidates.filter(item =>
@@ -228,11 +234,13 @@
     const requiresExactName = (prefix, key) => exactOnly.has(prefix + key) ||
         (embeddedAliases.size > 0 && embeddedAliases.has(comparablePath(prefix) + key));
     const identifiers = [];
+    const paths = [];
     const namespaces = new Set();
-    for (const name of aliases.keys()) {
+    for (const name of new Set([...aliases.keys(), ...publishedOwners.keys()])) {
         // A server name is one registered identifier. Do not turn a
         // separator inside it into a child of an unrelated server.
-        const owner = registered.get(name);
+        const owner = publishedOwner(name, false) ?? registered.get(name);
+        if (owner === undefined && !aliases.has(name)) continue;
         if (owner?.startsWith("mcp__")) {
             const server = owner.slice(5);
             if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
@@ -253,7 +261,8 @@
         }
         const boundary = name.indexOf("___");
         if (boundary === -1) {
-            identifiers.push(name);
+            if (aliases.has(name)) identifiers.push(name);
+            paths.push(name.split("__"));
             for (let i = name.indexOf("__"); i !== -1; i = name.indexOf("__", i + 2)) {
                 namespaces.add(name.slice(0, i));
             }
@@ -274,7 +283,6 @@
             parent += part + "__";
         }
     }
-    const paths = identifiers.map(name => name.split("__"));
     for (const name of pending) {
         const server = name.startsWith("mcp__") ? name.slice(5) : name;
         if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
@@ -336,8 +344,8 @@
             // A script may keep the namespace while discovery publishes an exact
             // tool over a generated alias. Look up its owner at member access.
             const member = pending.size && generatedAliases.has(name)
-                ? { get: () => publishedTool(name) ?? tools[name] }
-                : { value: tools[name] };
+                ? { get: () => publishedTool(name, false) ?? tools[name] }
+                : { value: publishedTool(name, false) ?? tools[name] };
             Object.defineProperty(group, key, { ...member, enumerable: true });
         }
         const view = members(group, keys, label, prefix + "__");
@@ -362,12 +370,12 @@
         if ((publishedOwners.size || generatedAliases.size) && flatTools === tools) {
             flatTools = Object.assign(Object.create(null), tools);
         }
-        for (const key of publishedOwners.keys()) flatTools[key] = publishedTool(key);
+        for (const key of publishedOwners.keys()) flatTools[key] = publishedTool(key, true);
         // Discovery can supersede a generated alias without adding keys.
         for (const key of generatedAliases) {
             if (publishedOwners.has(key)) continue;
             const fallback = flatTools[key];
-            Object.defineProperty(flatTools, key, { get: () => publishedTool(key) ?? fallback });
+            Object.defineProperty(flatTools, key, { get: () => publishedTool(key, true) ?? fallback });
         }
     }
     const exposedTools = members(flatTools, identifiers, "tools", "");

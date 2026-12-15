@@ -326,7 +326,9 @@ if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__slow__"))) throw Error("li
 if (!(key in tools) || !Object.keys(tools).includes(key)) throw Error("missing exported tool");
 const connecting = "mcp__slow__hello";
 if (connecting in tools || Object.keys(tools).includes(connecting)) throw Error("exported connecting tool");
-return (await tools.mcp__docs__hello({})).content[0].text;
+const docs = tools.mcp.docs;
+if (!("hello" in docs) || !Object.keys(docs).includes("hello")) throw Error("missing namespace member");
+return (await docs.hello({})).content[0].text;
 '''}))
                 expected.append("late MCP greeting")
 

@@ -1596,6 +1596,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_published_exact_member_beats_a_static_case_alias_in_a_cached_namespace() {
+        let host =
+            Late::with_ready_tool(&["slow_docs"], Some(("mcp__slow_docs__LOOKUP", "builtin")));
+        host.run(
+            r#"
+            const docs = tools.mcp.slow_docs;
+            const key = "mcp__slow_docs__lookup";
+            if (await docs.lookup() !== "static") throw Error("missing case alias");
+            if (!(await api("slow_docs")).includes("tools." + key)) throw Error("missing publication");
+            if (await tools[key]() !== "arrived") throw Error("wrong flat tool");
+            if (await docs.lookup() !== "arrived") throw Error("wrong exact member");
+            if (await docs.LOOKUP() !== "static") throw Error("lost exact static member");
+            if ("lookup" in docs || Object.keys(docs).includes("lookup") || key in tools ||
+                ALL_TOOLS.some(tool => tool.name === key)) throw Error("changed startup snapshot");
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            vec![("mcp__slow_docs".into(), "lookup".into(), json!({})); 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_flat_calls_use_the_published_owner_without_waiting_for_a_competitor() {
+        let host = Late::with_servers(&["stalled", "stalled__v2"]);
+        host.run(
+            r#"
+            const key = "mcp__stalled__v2__lookup";
+            const call = tools[key];
+            const mixed = tools.mcp__stalled__v2.lookup;
+            if (!(await api("stalled__v2")).includes("tools." + key)) throw Error("missing publication");
+            if (await call({path: "flat"}) !== "arrived") throw Error("wrong cached flat call");
+            if (await mixed({path: "mixed"}) !== "arrived") throw Error("wrong cached mixed call");
+            let error;
+            try { await tools.mcp.stalled.v2.lookup(); } catch (caught) { error = caught; }
+            if (!(error instanceof TypeError) || !error.message.includes("Ambiguous namespace")) {
+                throw Error("accepted an ambiguous hierarchy: " + error);
+            }
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.waits.lock().unwrap(),
+            ["mcp__stalled__v2", "mcp__stalled__v2", "mcp__stalled__v2"]
+        );
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                (
+                    "mcp__stalled__v2".into(),
+                    "lookup".into(),
+                    json!({"path": "flat"})
+                ),
+                (
+                    "mcp__stalled__v2".into(),
+                    "lookup".into(),
+                    json!({"path": "mixed"})
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_published_by_an_earlier_script_is_an_exported_namespace_member() {
+        let host = Late::with_servers(&["slow_docs", "stalled"]);
+        host.run(r#"await api("slow_docs");"#).await;
+        host.run(
+            r#"
+            const docs = tools.mcp.slow_docs;
+            const key = "mcp__slow_docs__lookup";
+            if (!(key in tools) || !ALL_TOOLS.some(tool => tool.name === key))
+                throw Error("missing startup listing");
+            if (!("lookup" in docs) || Object.keys(docs).join(",") !== "lookup")
+                throw Error("missing exported namespace member");
+            if ("lookup" in tools.mcp.stalled || Object.keys(tools.mcp.stalled).length)
+                throw Error("exported a connecting tool");
+            if (await docs.lookup() !== "arrived") throw Error("wrong namespace route");
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.waits.lock().unwrap(),
+            ["mcp__slow_docs", "mcp__slow_docs"]
+        );
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [("mcp__slow_docs".into(), "lookup".into(), json!({}))]
+        );
+    }
+
+    #[tokio::test]
     async fn an_exact_tool_from_a_previous_script_skips_other_possible_owners() {
         let host = Late::with_servers(&["failed", "failed__v2"]);
         host.run(
