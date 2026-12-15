@@ -10189,6 +10189,8 @@ elif request["type"] == "input":
         result = {"action":"transform","text":"Ordinary input after hook"}
     else:
         result = {"action":"continue"}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
 else:
     result = None
 print(json.dumps({"version":1,"response":{"Ok":result}}))
