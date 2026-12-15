@@ -5472,10 +5472,10 @@ impl AgentSession {
     /// Check out a branch after validating that its selected model is registered.
     pub fn checkout(&mut self, record: u64) -> Result<()> {
         self.ensure_open()?;
-        let resolution = {
+        let (record, resolution) = {
             let journal = self.journal()?;
-            journal.validate_checkout(record)?;
-            self.resolve_branch_model(&journal, record)?
+            let target = journal.validated_checkout_target(record)?;
+            (target, self.resolve_branch_model(&journal, target)?)
         };
         let (revoked, selection, record, hooks) = {
             let mut journal = self
@@ -6671,6 +6671,8 @@ impl AgentSession {
             } else {
                 None
             };
+            let resumable_run =
+                resumable_run.or_else(|| crate::agent::resumable_retry_run(&journal));
             (recovery, resumable_run, handoff_recovery)
         };
         let (_, startup_error, _) = self
@@ -6705,16 +6707,18 @@ impl AgentSession {
             && !self.registry.extensions.is_empty()
         {
             let journal = self.journal_async().await;
-            // A checked-out child still needs the handoff's settle-and-skip path.
-            if !crate::agent::is_cancelled_handoff_compaction_recovery(&journal, *run_id) {
+            let agent = Agent {
+                model: self.model.as_ref(),
+                model_name: &self.model_name,
+                registry: &self.registry,
+                system_prompt: &self.system_prompt,
+                limits: self.limits.clone(),
+            };
+            // A checked-out cancelled child still needs the handoff's settle-and-skip path.
+            if !crate::agent::is_cancelled_handoff_compaction_recovery(&journal, *run_id)
+                && !agent.can_recover_overflow_summary(&journal, *run_id)
+            {
                 let activity = self.control.register_activity(&journal);
-                let agent = Agent {
-                    model: self.model.as_ref(),
-                    model_name: &self.model_name,
-                    registry: &self.registry,
-                    system_prompt: &self.system_prompt,
-                    limits: self.limits.clone(),
-                };
                 activity
                     .scope(agent.settle_recovery_before_hooks(&journal, *run_id))
                     .await?;

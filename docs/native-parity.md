@@ -419,13 +419,15 @@ its recorded provider. A temporary trigger branch is resumed through its
 recorded handoff before queued triggers on the selected branch run.
 Queued steering and other deferred context are held until interrupted
 compaction is resolved; an unresolved request leaves them queued.
-SDK recovery defers session-start callbacks until recovery succeeds. With
-extensions registered, it settles known and unconfirmed usage using the
-recorded route or restored model, then requires reconciliation before invoking
-callbacks. For an in-flight silent-overflow summary on a temporary trigger
-branch, it can settle usage and record the skip before callbacks run. An
-interrupted hard-overflow summary request is settled as unconfirmed before that
-reconciliation; it is never automatically resent.
+SDK recovery defers session-start callbacks until recovery succeeds. It
+settles known and unconfirmed usage on the recorded physical route or the
+restored model before requiring reconciliation for an interrupted extension
+callback or an incompatible extension configuration. A compatible saved
+summary can be reused before post-summary hooks start. For an in-flight
+silent-overflow summary on a temporary trigger branch, recovery can settle
+usage and record the skip before callbacks run. An interrupted hard-overflow
+summary request is settled as unconfirmed before reconciliation and is
+never automatically resent.
 Public startup and prompt paths also reject an unresolved recovery before
 callbacks or queued triggers run. For an ambiguous silent-overflow summary,
 resume retains the answer, settles any started summary request as unconfirmed
@@ -2539,18 +2541,45 @@ provider-qualified selection and thinking level with
 `AgentSession::select_virtual_model`. The selected identity remains visible
 through tool continuations, retries, compaction, checkout, forks, and native
 reopen. Each agent request routes to a physical identity. The completion records
-that physical model and context checks use its capacity.
+that physical model and context checks use its capacity. Length-stop recovery
+uses the routed model's output ceiling.
 
 The router receives the request reason, model-visible messages, the selected
 thinking level, the previous physical reply, retry information, and its JSON
-state on the current branch. A successful routing decision can update that
-state before dispatch. The SDK stores changes as `pi.virtual-model-state`
+state on the current branch. When SDK resume finds a pending provider retry, the
+router receives the recorded failed target and failure classification.
+On resume, the SDK counts validated scheduled failures toward the model-request
+limit. For those failures, unconfirmed usage leaves the same output budget as
+an uninterrupted retry. After a recorded optional threshold compaction skip,
+SDK resume preserves the pending response retry number for both physical and
+virtual models, including when steering queued during backoff was delivered
+in the same run before the resend. Resume polls steering at the retry request
+boundary, preserving one-at-a-time delivery. Summary requests still count
+toward the run's request and output limits. An older physical-model skip
+without request IDs or a callback can recover a single tool-free summary
+between a validated response retry marker and the skip. This covers a
+cancelled completion or a retryable completion with partial text and no
+turn-partial marker. With an empty retryable completion, additional
+dispatches, or a new run start in that interval, resume leaves the retry
+unrestored. For a retry marker without an attempt number, the saved
+before-agent-start plan bounds the search for earlier retries and excludes
+pre-start summary attempts. A retryable completion with no text within the
+response turn can make the count ambiguous unless the journal identifies it
+as a summary or records a validated retry marker.
+A successful routing decision can update that state before dispatch. The SDK stores changes as `pi.virtual-model-state`
 custom entries, so checkout restores older state and forks inherit only their
 ancestor state. Compaction and branch summaries route as direct requests and
 skip router state. A summary supplied by an extension requires no routing.
-When reopening interrupted compaction with extensions, the SDK settles
-recorded usage on the physical client before reporting that the existing
-extension reconciliation policy applies.
+SDK resume can reuse a stored overflow summary under its original virtual
+model selection and settle that request on the recorded physical client. With
+router extensions registered, reuse requires the recorded router extension
+configuration and a journal that was interrupted before post-summary
+compaction hooks started. Forks that could still resume the saved summary
+must retain its hook-start marker on the selected path. A fork after a new user
+turn carries the marker for a retained summary even if the hooks started on
+another branch. The marker still guards recovery if a later checkout or fork
+selects the summary again. Other registered extension configurations remain
+subject to reconciliation.
 
 A virtual declaration contains display metadata and a Rust router. The route
 names an exact physical model from the host's `ModelCatalog`; a host can
@@ -5531,9 +5560,10 @@ Selected-branch forks resolve labels across the source journal, including
 updates and clears made on other branches, and retain the latest label timestamp.
 Imported Pi label entries are removed from the copied path and retained labels
 are recreated; compaction boundaries and retained record metadata are remapped.
-New Pi imports record conversion provenance. Forking rejects ambiguous legacy
-ownership or inconsistent provenance when it cannot safely reconstruct the
-selected history.
+New Pi imports record conversion provenance. A native journal ID for an
+imported Pi model change selects the verified converted position in checkout,
+tree navigation, and at-entry forks. Forking rejects ambiguous legacy ownership
+or inconsistent provenance when it cannot safely reconstruct the selected history.
 Provenance replay also rejects a source that branches before its parent source's
 conversion completes, or declares a conflicting existing Pi parent. Genuine
 orphans and parents removed when forking labels remain supported.

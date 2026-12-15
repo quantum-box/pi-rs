@@ -21,6 +21,8 @@ pub use assistant_transcript::{
     superseded_turn_partial_with_completion,
 };
 
+pub(crate) const OVERFLOW_COMPACTION_HOOKS_STARTED: &str =
+    "pi-rs:overflow-compaction-hooks-started-v1";
 pub(crate) const TURN_END_JOURNAL_VERSION: u32 = 3;
 const BRANCH_FALLBACK_JOURNAL_VERSION: u32 = 4;
 pub(crate) const TOOL_DECISION_JOURNAL_VERSION: u32 = 5;
@@ -485,6 +487,42 @@ pub struct ForkMessage {
 }
 
 impl Record {
+    pub(crate) fn supersedes_overflow_summary(&self) -> bool {
+        matches!(
+            self.event,
+            Event::User { .. }
+                | Event::UserWithImages { .. }
+                | Event::UserImages { .. }
+                | Event::CustomMessage { .. }
+                | Event::CustomMessageDelivered { .. }
+                | Event::Assistant { .. }
+                | Event::ToolFinished { .. }
+                | Event::ToolReconciled { .. }
+                | Event::BashExecution { .. }
+                | Event::BranchSummary { .. }
+                | Event::CompactionSummaryMessage { .. }
+                | Event::ContextEdited { .. }
+                | Event::Compacted { .. }
+                | Event::SystemCheckpoint { .. }
+                | Event::ModelSelected { .. }
+                | Event::BranchModelSelected { .. }
+                | Event::Checkout { .. }
+                | Event::ModelRequested { .. }
+        )
+    }
+
+    pub(crate) fn overflow_compaction_hooks_request(&self) -> Option<(Uuid, Uuid)> {
+        match &self.event {
+            Event::SourceEntry { format, entry } if format == OVERFLOW_COMPACTION_HOOKS_STARTED => {
+                Some((
+                    self.run_id?,
+                    Uuid::parse_str(entry["requestId"].as_str()?).ok()?,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this record and its metadata encode an SDK thinking-only change.
     pub fn is_sdk_thinking_selection(&self, metadata: &serde_json::Value) -> bool {
         matches!(self.event, Event::ModelSelected { .. })
@@ -2395,7 +2433,7 @@ impl Session {
         provider: &str,
         model: &str,
     ) -> Result<()> {
-        self.validate_checkout(target)?;
+        let target = self.validated_checkout_target(target)?;
         if provider.trim().is_empty() || model.trim().is_empty() {
             return Err(Error::Config(
                 "fallback provider or model name is empty".into(),
@@ -4122,6 +4160,7 @@ impl Session {
                 },
             });
         }
+        self.preserve_fork_compaction_hooks(&mut records)?;
         validated_head(&records)?;
         Ok(records)
     }
@@ -4132,6 +4171,69 @@ impl Session {
         let records = self.fork_records(target)?;
         let metadata = self.fork_metadata(target, &records);
         Self::from_records_with_metadata(records, metadata)
+    }
+
+    fn preserve_fork_compaction_hooks(&self, branch: &mut Vec<Record>) -> Result<()> {
+        let mut omitted: BTreeMap<_, _> = self
+            .records
+            .iter()
+            .filter_map(|record| {
+                record
+                    .overflow_compaction_hooks_request()
+                    .map(|request| (request, record))
+            })
+            .collect();
+        for request in branch
+            .iter()
+            .filter_map(Record::overflow_compaction_hooks_request)
+        {
+            omitted.remove(&request);
+        }
+        if omitted.is_empty() {
+            return Ok(());
+        }
+
+        // Use the exported path, where checkout records have already been removed.
+        let mut superseded = false;
+        let mut retained = Vec::new();
+        for record in branch.iter().rev() {
+            superseded |= record.supersedes_overflow_summary();
+            let (
+                Event::ModelFinished {
+                    request_id,
+                    failure: None,
+                    reply: None,
+                    ..
+                },
+                Some(run_id),
+            ) = (&record.event, record.run_id)
+            else {
+                continue;
+            };
+            let Some(marker) = omitted.remove(&(run_id, *request_id)) else {
+                continue;
+            };
+            if !superseded {
+                return Err(Error::Session(
+                    "fork target omits the overflow compaction hooks marker for a retained summary"
+                        .into(),
+                ));
+            }
+            retained.push(marker);
+        }
+
+        // A later checkout or fork can expose a superseded summary again.
+        // Carry its marker without copying the branch that ran the hooks.
+        for marker in retained.into_iter().rev() {
+            let tip = branch.last().expect("fork contains a creation record");
+            branch.push(Record {
+                id: tip.id + 1,
+                parent: Some(tip.id),
+                version: tip.version.max(marker.version),
+                ..marker.clone()
+            });
+        }
+        Ok(())
     }
 
     fn validated_fork_target(&self, target: u64) -> Result<u64> {
@@ -4276,14 +4378,15 @@ impl Session {
         Self::open(destination)
     }
 
-    /// Fork from an existing record. The abandoned branch stays available by ID.
+    /// Check out an existing record. The abandoned branch stays available by ID.
+    /// An imported Pi model change resolves to the end of its verified conversion.
     pub fn checkout(&mut self, target: u64) -> Result<()> {
-        self.validate_checkout(target)?;
+        let target = self.validated_checkout_target(target)?;
         self.append(Event::Checkout { target })?;
         Ok(())
     }
 
-    pub(crate) fn validate_checkout(&self, target: u64) -> Result<()> {
+    pub(crate) fn validated_checkout_target(&self, mut target: u64) -> Result<u64> {
         if target == 0
             || (target == 1 && self.host_binding().is_some())
             || target > self.records.len() as u64
@@ -4295,28 +4398,37 @@ impl Session {
             return Err(Error::Session("invalid checkout target".into()));
         }
         crate::extension_boundary::validate_navigation(self, target)?;
+        if let Event::SourceEntry { format, entry } = &self.records[target as usize - 1].event
+            && format == "pi"
+            && entry["type"] == "model_change"
+        {
+            // The source record precedes the model selection it represents.
+            // Replay provenance so a native child cannot be mistaken for a conversion.
+            let relevant = std::collections::HashSet::from([target]);
+            let conversions = crate::pi_import::validate_conversions(self, &relevant)?;
+            target += conversions.get(&target).copied().unwrap_or_default();
+        }
         for path in [self.branch(), self.path(target)] {
             ensure_settled(operations(&path))?;
         }
-        Ok(())
+        Ok(target)
     }
 
     /// Resolve the actual destination of a tree selection without changing the journal.
     pub(crate) fn tree_navigation_target(&self, selected: u64) -> Result<Option<u64>> {
-        self.validate_checkout(selected)?;
-        if selected == self.head() {
+        let target = self.validated_checkout_target(selected)?;
+        if target == self.head() {
             return Ok(None);
         }
-        let record = &self.records[selected as usize - 1];
-        let target = if matches!(
+        let record = &self.records[target as usize - 1];
+        if matches!(
             record.event,
             Event::User { .. } | Event::UserWithImages { .. }
         ) {
-            record.parent.unwrap_or(1)
-        } else {
-            selected
-        };
-        self.validate_checkout(target)?;
+            return self
+                .validated_checkout_target(record.parent.unwrap_or(1))
+                .map(Some);
+        }
         Ok(Some(target))
     }
 
