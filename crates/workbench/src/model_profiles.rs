@@ -4265,21 +4265,50 @@ mod tests {
     }
 
     #[test]
+    fn astra_63_uses_the_direct_responses_capabilities_and_price_tier() {
+        let profiles = Profiles::default();
+        let id = "gpt-6.3-astra";
+        for (provider, minimal) in [("openai", None), ("openai-codex", Some("low"))] {
+            let provider = Provider::named(provider).unwrap();
+            let model = profiles.model(&provider, id).unwrap();
+            assert_eq!(model.name.as_deref(), Some("GPT-6.3 Astra"));
+            assert_eq!(model.context_window, Some(272_000));
+            assert_eq!(model.max_tokens, Some(128_000));
+            assert_eq!(model.supports_images(), Some(true));
+            assert_eq!(model.mapped_effort("off"), Some(None));
+            assert_eq!(model.mapped_effort("minimal"), Some(minimal));
+            assert_eq!(model.mapped_effort("max"), Some(Some("max")));
+            let (_, tools) = profiles.responses_tool_transcript_policy(&provider, id, None);
+            assert_eq!(tools.get(id), Some(&(true, true)));
+            let (_, system) = profiles.responses_mid_conversation_system_policy(&provider, id, None);
+            assert_eq!(system.get(id), Some(&true));
+            let cost = model.cost.as_ref().unwrap().value();
+            assert_eq!(cost["input"], 8.0);
+            assert_eq!(cost["output"], 40.0);
+            assert_eq!(cost["tiers"][0]["inputTokensAbove"], 272_000);
+            assert_eq!(cost["tiers"][0]["input"], 16.0);
+            assert_eq!(cost["tiers"][0]["output"], 60.0);
+        }
+    }
+
+    #[test]
     fn responses_effort_capabilities_follow_the_api_and_route() {
         let profiles = Profiles::default();
         let openai = Provider::named("openai").unwrap();
         let native = profiles.responses_effort_models(&openai, "gpt-6-luna", None);
-        assert_eq!(native.len(), 7);
+        assert_eq!(native.len(), 8);
+        assert!(native.contains("gpt-6.3-astra"));
         assert!(native.contains("gpt-6-luna"));
         assert!(native.contains("gpt-6.2-sol"));
         assert!(!native.contains("gpt-5.4"));
         let codex = Provider::named("openai-codex").unwrap();
         let native = profiles.responses_effort_models(&codex, "gpt-6-luna", None);
-        assert_eq!(native.len(), 7);
+        assert_eq!(native.len(), 8);
+        assert!(native.contains("gpt-6.3-astra"));
         assert!(native.contains("gpt-6.2-astra"));
         assert!(!native.contains("gpt-5.6-sol"));
-        assert_eq!(profiles.model_ids(&codex).len(), 10);
-        assert_eq!(profiles.model_ids(&openai).len(), 47);
+        assert_eq!(profiles.model_ids(&codex).len(), 11);
+        assert_eq!(profiles.model_ids(&openai).len(), 48);
 
         let profiles = Profiles::parse(&json!({"providers":{"fixture":{
             "api":"openai-responses","baseUrl":"http://localhost:1/v1",
@@ -4383,13 +4412,13 @@ mod tests {
                 "qwen-token-plan",
                 "token-plan.maas.qwencloudapi.com",
                 "QWEN_TOKEN_PLAN_TEAM_API_KEY",
-                20,
+                19,
             ),
             (
                 "qwen-token-plan-cn",
                 "token-plan.maas.qianwenaiapi.com",
                 "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
-                20,
+                19,
             ),
             (
                 "qwen-token-plan-individual",
@@ -4417,9 +4446,23 @@ mod tests {
             assert_eq!(model.supports_images(), Some(true));
             assert_eq!(
                 model.levels(Adapter::ChatCompletions).unwrap(),
-                ["low", "medium", "xhigh"]
+                ["off", "low", "medium", "xhigh"]
             );
-            assert!(profiles.model(&provider, "qwen4-max-preview").is_some());
+            let flash = profiles.model(&provider, "qwen3.8-flash").unwrap();
+            assert_eq!(flash.levels(Adapter::ChatCompletions), model.levels(Adapter::ChatCompletions));
+            let glm = profiles.model(&provider, "glm-5.2").unwrap();
+            assert_eq!(glm.mapped_effort("off"), Some(None));
+            let latest = profiles.model(&provider, "qwen4-max").unwrap();
+            assert_eq!(latest.max_tokens, Some(262_144));
+            assert_eq!(latest.levels(Adapter::ChatCompletions).unwrap(), ["off", "low", "high", "xhigh"]);
+            assert!(profiles.model(&provider, "qwen4-max-preview").is_none());
+            let team = !name.contains("individual");
+            for id in ["glm-5.4", "kimi-k3.1-pro", "qwen3.6-plus"] {
+                assert_eq!(profiles.model(&provider, id).is_some(), team, "{name}/{id}");
+            }
+            for id in ["glm-5", "kimi-k2.5", "MiniMax-M2.5"] {
+                assert!(profiles.model(&provider, id).is_none(), "{name}/{id}");
+            }
             assert!(profiles.model(&provider, "qwen3.8-max-preview").is_none());
             assert!(profiles.model(&provider, "deepseek-v3.2").is_none());
             assert!(profiles.model(&provider, "deepseek-v4-flash").is_none());
@@ -4625,7 +4668,10 @@ mod tests {
         })
         .unwrap();
         let azure = profiles.provider("azure").unwrap();
-        assert_eq!(profiles.model_ids(&azure).len(), 48);
+        assert_eq!(profiles.model_ids(&azure).len(), 49);
+        let astra = profiles.model(&azure, "gpt-6.3-astra").unwrap();
+        assert_eq!(astra.context_window, Some(272_000));
+        assert_eq!(astra.max_tokens, Some(128_000));
         assert_eq!(profiles.model_ids(&azure)[0], "chat-latest");
         assert_eq!(profiles.azure_api_version(), "preview");
         let model = profiles.model(&azure, "gpt-6.2-sol").unwrap();

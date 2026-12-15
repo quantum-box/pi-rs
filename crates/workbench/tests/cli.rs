@@ -3395,7 +3395,26 @@ fn ant_ling_print_sends_binary_thinking_for_the_default_model() {
 fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
     for (provider, model, level, effort) in [
         ("qwen-token-plan", "qwen3.7-plus", "high", None),
+        ("qwen-token-plan", "qwen3.8-flash", "off", None),
+        ("qwen-token-plan-cn", "qwen3.8-max", "off", None),
+        (
+            "qwen-token-plan-individual",
+            "qwen3.6-flash",
+            "medium",
+            None,
+        ),
+        (
+            "qwen-token-plan-individual-cn",
+            "qwen3.7-max",
+            "medium",
+            None,
+        ),
+        ("qwen-token-plan-individual-cn", "qwen3.7-max", "off", None),
         ("qwen-token-plan-cn", "glm-5.2", "high", Some("high")),
+        ("qwen-token-plan-cn", "qwen3.6-plus", "medium", None),
+        ("qwen-token-plan", "qwen3.6-plus", "off", None),
+        ("qwen-token-plan", "qwen4-max", "off", None),
+        ("qwen-token-plan-individual", "deepseek-v4-pro", "off", None),
         (
             "qwen-token-plan-individual",
             "qwen3.8-max",
@@ -3404,7 +3423,7 @@ fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
         ),
         (
             "qwen-token-plan-individual-cn",
-            "qwen4-max-preview",
+            "qwen4-max",
             "xhigh",
             Some("xhigh"),
         ),
@@ -3445,8 +3464,14 @@ fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
             reader.read_exact(&mut bytes).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["model"], model);
-            assert_eq!(body["enable_thinking"], true);
+            assert_eq!(body["enable_thinking"], level != "off");
             assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), effort);
+            let budget = match (model, level) {
+                ("qwen3.7-plus", "high") => Some(16_384),
+                ("qwen3.6-flash" | "qwen3.6-plus" | "qwen3.7-max", "medium") => Some(8_192),
+                _ => None,
+            };
+            assert_eq!(body.get("thinking_budget").and_then(Value::as_u64), budget);
             assert!(body.get("store").is_none());
             assert_eq!(body["messages"][0]["role"], "system");
             let function = &body["tools"][0]["function"];
@@ -3479,6 +3504,10 @@ fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
                 "--offline",
                 "--tools",
                 "read",
+                "--max-output-tokens",
+                "20000",
+                "--output-budget",
+                "20000",
                 "--provider",
                 provider,
                 "--model",

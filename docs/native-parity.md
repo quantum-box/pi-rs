@@ -547,8 +547,9 @@ or inference acceptance with an xAI subscription.
 
 ### Qwen Token Plan checkpoint
 
-The four Qwen Token Plan providers use the Pi v1.6.0 chat catalogs,
-including the 13-model `qwen-token-plan-individual-cn` catalog. The
+The four Qwen Token Plan catalogs follow [Pi's selection rules](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/ai/catalog/providers/qwen-token-plan.ts)
+with the December 15, 2026 models.dev v2 snapshot. Each Team region lists
+19 chat models and each Individual region lists 13, including `qwen4-max`. The
 international providers default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
 when explicitly configured. An API key saved with an endpoint stays scoped to
@@ -561,7 +562,11 @@ The Team providers prefer `QWEN_TOKEN_PLAN_TEAM_API_KEY` and
 `QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY`. Each also accepts its region's
 original variable as a fallback. Chat requests keep the system role and use
 Qwen's `enable_thinking` switch, with `reasoning_effort` where the selected
-model supports it.
+model supports it. Models with a separate toggle can turn thinking off
+even when the effort list omits `none`. Qwen 3.6 and 3.7 use
+`thinking_budget` when thinking is enabled, leaving room for the answer.
+Effort models omit the budget field. Kimi models without a bounded budget
+range also omit the field.
 For models declaring strict-mode support, unconstrained and preferred fallback
 tools use `strict: false`, while successfully prepared strict tools use
 `strict: true` with the transformed schema.
@@ -8087,7 +8092,11 @@ Google Cloud credential was available for acceptance testing.
 
 ### OpenAI Codex
 
-The direct OpenAI and Codex catalogs include the Pi v1.6.0 entries.
+The direct OpenAI and Codex catalogs include [Pi's GPT-6.3 Astra entry](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/ai/catalog/providers/openai-codex.ts).
+Its 272,000-token context and 128,000-token output limits also apply to
+the Azure entry. The Azure model still requires a configured deployment.
+Both direct routes support tool search and additional tools. Codex maps
+`minimal` to `low`. Neither direct route offers `off` for this model.
 Codex models advertising mid-conversation effort use configuration updates
 before earlier replies and for the current reply. This includes switching
 thinking off when the model maps that setting to `none`. The request keeps
@@ -8095,7 +8104,7 @@ its top-level reasoning effort stable for prompt-cache reuse. System text is
 sent at the beginning of the ordered input, using the model's instruction
 role. This keeps the system prefix stable as turns are appended on GPT-6.2.
 
-`openai-codex` exposes ten pinned models through the ChatGPT Codex
+`openai-codex` exposes eleven pinned models through the ChatGPT Codex
 Responses route. It supports native HTTP streaming, model-specific reasoning
 levels, image inputs, tool calls, and endpoint-bound response replay.
 Codex's provider-side output limit starts at 16 tokens. With that limit enabled,
