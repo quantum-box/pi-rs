@@ -1012,6 +1012,14 @@ pub struct DeferredWithdrawalDraft {
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
+impl DeferredWithdrawalDraft {
+    /// Content blocks held inline in this draft.
+    pub fn input_blocks(&self) -> impl Iterator<Item = &[serde_json::Value]> {
+        self.inputs.iter().map(|input| input.content.as_slice())
+    }
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeferredWithdrawalInput {
@@ -18724,7 +18732,7 @@ impl Harness {
         operation: Uuid,
         submissions: &HashSet<Uuid>,
         withdrawal_id: Option<Uuid>,
-        ordinary: &[WithdrawnInput],
+        prepare_draft: impl FnOnce(Option<&mut DeferredWithdrawalDraft>) -> Result<(), Error>,
     ) -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error> {
         if !self.owns_compaction_authority(authority)
             || state.id != authority.conversation
@@ -18734,11 +18742,13 @@ impl Harness {
             return Err(Error::Invalid("foreground authority has expired".into()));
         }
         if submissions.is_empty() || !state.accepts_deferred_compaction_inputs(operation) {
+            prepare_draft(None)?;
             return Ok((Vec::new(), None));
         }
         self.owner.store().with_read_snapshot(|snapshot| {
             let index_key = deferred_index_key(state.id, operation);
             let Some(entry) = snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)? else {
+                prepare_draft(None)?;
                 return Ok((Vec::new(), None));
             };
             let mut index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
@@ -18820,17 +18830,17 @@ impl Harness {
                 });
             }
             if withdrawn.is_empty() {
+                prepare_draft(None)?;
                 return Ok((withdrawn, None));
             }
-            if let Some(mut draft) = draft {
+            prepare_draft(draft.as_mut())?;
+            if let Some(draft) = draft {
                 let key = deferred_withdrawal_draft_key(state.id);
                 if snapshot.key_version(&key)?.is_some() {
                     return Err(Error::Invalid(
                         "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more deferred inputs.".into(),
                     ));
                 }
-                draft.ordinary_submission_ids
-                    .extend(ordinary.iter().map(|input| input.submission.id));
                 let value = serde_json::to_vec(&draft)?;
                 if value.len() > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
                     return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
@@ -19403,6 +19413,7 @@ impl Harness {
     fn read_deferred_withdrawal_draft(
         &self,
         authority: &DeferredCompactionAuthority,
+        expand_ordinary: bool,
     ) -> Result<Option<(DeferredWithdrawalDraft, u64, u64)>, Error> {
         let (state, version) = self.validated_foreground_read_state(authority)?;
         if state.id != authority.conversation {
@@ -19427,12 +19438,12 @@ impl Harness {
                 || !state.manual_compactions.iter().any(|operation| {
                     operation.id == draft.operation_id && operation.status.has_deferred_fence()
                 })
-                || draft.inputs.is_empty()
+                || (draft.inputs.is_empty() && draft.ordinary_submission_ids.is_empty())
                 || draft.inputs.len() > MAX_DEFERRED_COMPACTION_INPUTS
             {
                 return Err(Error::Invalid("invalid deferred withdrawal draft".into()));
             }
-            if !draft.ordinary_submission_ids.is_empty() {
+            if expand_ordinary && !draft.ordinary_submission_ids.is_empty() {
                 let references = std::mem::take(&mut draft.ordinary_submission_ids);
                 let mut ids: HashSet<_> = references.iter().copied().collect();
                 if ids.len() != references.len()
@@ -30093,12 +30104,12 @@ impl Scheduler {
             operation,
             submissions,
             withdrawal_id,
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
     }
 
-    /// Validate the ordinary inputs from the same snapshot used for withdrawal.
-    /// Run the check again if a concurrent commit changes that snapshot.
+    /// Validate the ordinary inputs and optional recovery draft within the read snapshot.
+    /// The check must not access the store. It runs again on a commit conflict.
     #[cfg(feature = "experimental-compaction-deferred")]
     pub fn clear_input_queue_with_pending_compaction_recovery_checked(
         &mut self,
@@ -30106,7 +30117,7 @@ impl Scheduler {
         operation: Uuid,
         submissions: &HashSet<Uuid>,
         withdrawal_id: Option<Uuid>,
-        check_ordinary: impl Fn(&[WithdrawnInput]) -> Result<(), Error>,
+        check: impl Fn(&[WithdrawnInput], Option<&DeferredWithdrawalDraft>) -> Result<(), Error>,
     ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
         if withdrawal_id.is_some_and(|id| id.is_nil()) {
             return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
@@ -30115,14 +30126,21 @@ impl Scheduler {
             authority.conversation,
             false,
             |harness, state, ordinary| {
-                check_ordinary(ordinary)?;
                 harness.prepare_deferred_compaction_withdrawal(
                     state,
                     authority,
                     operation,
                     submissions,
                     withdrawal_id,
-                    ordinary,
+                    |draft| {
+                        check(ordinary, draft.as_deref())?;
+                        if let Some(draft) = draft {
+                            draft
+                                .ordinary_submission_ids
+                                .extend(ordinary.iter().map(|input| input.submission.id));
+                        }
+                        Ok(())
+                    },
                 )
             },
         )
@@ -30148,7 +30166,7 @@ impl Scheduler {
     ) -> Result<Option<DeferredWithdrawalDraft>, Error> {
         Ok(self
             .harness
-            .read_deferred_withdrawal_draft(authority)?
+            .read_deferred_withdrawal_draft(authority, true)?
             .map(|(draft, _, _)| draft))
     }
 
@@ -30160,16 +30178,49 @@ impl Scheduler {
         operation: Uuid,
         withdrawal: Uuid,
     ) -> Result<(), Error> {
+        self.acknowledge_deferred_withdrawal(authority, operation, withdrawal, None)
+    }
+
+    /// Acknowledge one restored input, or the whole draft when no input is specified.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn acknowledge_deferred_withdrawal(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        withdrawal: Uuid,
+        submission: Option<Uuid>,
+    ) -> Result<(), Error> {
         let key = deferred_withdrawal_draft_key(authority.conversation);
         loop {
-            let Some((draft, version, conversation_version)) =
-                self.harness.read_deferred_withdrawal_draft(authority)?
+            let Some((mut draft, version, conversation_version)) = self
+                .harness
+                .read_deferred_withdrawal_draft(authority, submission.is_none())?
             else {
                 return Ok(());
             };
             if draft.operation_id != operation || draft.withdrawal_id != withdrawal {
                 return Ok(());
             }
+            if let Some(submission) = submission {
+                let count = draft.inputs.len() + draft.ordinary_submission_ids.len();
+                draft
+                    .inputs
+                    .retain(|input| input.submission_id != submission);
+                draft.ordinary_submission_ids.retain(|id| *id != submission);
+                if draft.inputs.len() + draft.ordinary_submission_ids.len() == count {
+                    return Ok(());
+                }
+            }
+            let mutation = if submission.is_some()
+                && (!draft.inputs.is_empty() || !draft.ordinary_submission_ids.is_empty())
+            {
+                Mutation::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&draft)?,
+                }
+            } else {
+                Mutation::Delete { key: key.clone() }
+            };
             let checks = [
                 Check {
                     key: Harness::key(authority.conversation),
@@ -30180,12 +30231,7 @@ impl Scheduler {
                     expected: Expected::Version(version),
                 },
             ];
-            match self
-                .harness
-                .owner
-                .store()
-                .commit(&checks, &[Mutation::Delete { key: key.clone() }])
-            {
+            match self.harness.owner.store().commit(&checks, &[mutation]) {
                 Ok(()) => return Ok(()),
                 Err(durable_store::Error::Conflict { .. }) => continue,
                 Err(error) => return Err(error.into()),

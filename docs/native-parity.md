@@ -4506,18 +4506,21 @@ protection for activated deferred inputs. After a reconnect, companions that
 preview deferred inputs show those pending inputs as read-only. The current
 companion preserves activated deferred inputs when clearing the queue. The
 TUI and companion reject a mixed withdrawal if its combined draft would exceed
-the 4 MiB RPC request limit, preserving the queue and editor draft.
+the 4 MiB RPC request limit, preserving the queue and editor draft. When an
+older client omits the draft size, the companion checks the inputs it would save.
 `/recover-deferred` is a TUI command when launched with
 `--resume-deferred-compaction-inputs`.
 When both sides support withdrawal recovery, the opted-in TUI requests that the
 companion save one unconfirmed withdrawal per conversation, up to 16 MiB, in
 the same database transaction as the withdrawal. If the reply is interrupted,
 `/recover-withdrawn` restores the withdrawn ordinary queue entries and the
-original deferred text and images to the editor in that conversation. A
-successful fork from the durable TUI session tree clears the restored draft.
-A failed fork keeps it in the source editor. The companion deletes the saved
-draft after the TUI confirms receipt. A pending draft blocks further
-recoverable withdrawals until confirmed.
+original deferred text and images to the editor in that conversation. If a
+previously saved draft exceeds the RPC limit, `/recover-withdrawn next` restores
+one input that fits. After sending or clearing it, run the command again for
+the remaining inputs. A successful fork from the durable TUI session tree clears
+the restored draft. A failed fork keeps it in the source editor. The companion
+removes each restored input or the whole draft after the TUI confirms receipt.
+A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
 cancelling that summary, and completing a later compaction without restoring the
