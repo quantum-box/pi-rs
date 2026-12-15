@@ -284,7 +284,12 @@ fn cache_warming_model(args: &Cli) -> pi_rs::Result<WorkbenchModel> {
 }
 
 impl<'a> Capture<'a> {
-    pub fn new(args: &'a Cli, prompt: bool, controller: Controller) -> Self {
+    pub fn new(
+        args: &'a Cli,
+        prompt: bool,
+        controller: Controller,
+        mcp_catalog: Option<Arc<runtime::LiveMcpCatalog>>,
+    ) -> Self {
         let policy = if prompt {
             Policy::load(args).map(Arc::new)
         } else {
@@ -294,7 +299,10 @@ impl<'a> Capture<'a> {
             .as_ref()
             .ok()
             .and_then(|_| cache_warming_model(args).ok())
-            .map(Arc::new);
+            .map(|mut model| {
+                model.mcp_catalog = mcp_catalog;
+                Arc::new(model)
+            });
         Self {
             args,
             controller,

@@ -1240,6 +1240,7 @@ impl McpExtension {
             exposure,
         }
     }
+
     /// Original server tool names from this discovery snapshot, including hidden tools.
     pub fn remote_tool_names(&self) -> &[String] {
         &self.server_tool_names
@@ -1257,6 +1258,18 @@ impl McpExtension {
     /// The saved OAuth login generation bound to this connection.
     pub fn oauth_generation(&self) -> Option<Uuid> {
         self.connection.identity().oauth_generation
+    }
+
+    /// Registered tool names and their original members for model result projection.
+    #[doc(hidden)]
+    pub fn model_content_tools(&self) -> impl Iterator<Item = (&str, &str, bool)> + '_ {
+        self.tools.iter().map(|tool| {
+            (
+                tool.spec.name.as_str(),
+                tool.remote_name.as_str(),
+                tool.resource && tool.remote_name == "read_resource",
+            )
+        })
     }
 
     /// Whether the server advertised the resources capability at discovery.
@@ -2531,6 +2544,31 @@ fn normalize(name: &str) -> String {
 
 const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
+
+impl McpToolNameOwners {
+    /// Reserve literal names before assigning aliases in the unpublished startup catalog.
+    /// The first server wins when two owners have the same literal name.
+    #[doc(hidden)]
+    pub fn reserve_startup_short_names<'a>(
+        &mut self,
+        servers: impl IntoIterator<Item = &'a McpExtension>,
+        occupied: impl Fn(&str) -> bool,
+    ) {
+        for server in servers {
+            let prefix = server.connection.tool_namespace();
+            for tool in &server.tools {
+                let literal = format!("{prefix}__{}", normalize(&tool.remote_name));
+                if tool.spec.name == literal
+                    && !occupied(&literal)
+                    && self.reserved.insert(literal.clone())
+                {
+                    let owner = McpToolOwner::new(&server.server_name, tool);
+                    self.names.insert(owner, literal);
+                }
+            }
+        }
+    }
+}
 
 fn mcp_tool_names<'a>(
     server: &str,
