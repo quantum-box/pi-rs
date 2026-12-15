@@ -12105,45 +12105,18 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
             listener.local_addr().unwrap()
         );
         let listed = advertised.contains(&requested);
-        let advertised = advertised.to_vec();
-        let server = std::thread::spawn(move || {
-            let mut catalogs = [None, Some(advertised), None, None]
-                .into_iter()
-                .take(if switch_workspace { 4 } else { 2 });
-            handle_proxy_requests(listener, |mut socket, mut reader, first| {
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.is_empty() || line == "\r\n" {
-                        break;
-                    }
-                }
-                if first.starts_with("GET /api/ps ") {
-                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                    return None;
-                }
-                assert!(first.starts_with("GET /v1/models "), "{first}");
-                if let Some(ids) = catalogs.next().unwrap() {
-                    let body =
-                        json!({"data":ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()})
-                            .to_string();
-                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                } else {
-                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                }
-                (catalogs.len() == 0).then_some(())
-            })
-        });
-        let mut commands = Vec::new();
-        for command in [
+        let mut catalogs = vec![None, Some(advertised.to_vec())];
+        if switch_workspace {
+            catalogs.extend([None, None]);
+        }
+        let server = qwen_relay_catalog_fixture(listener, catalogs);
+        let mut commands = vec![
             json!({"id":"start", "type":"get_state"}),
             json!({"id":"current", "type":"set_model", "provider":provider, "modelId":current}),
             json!({"id":"requested", "type":"set_model", "provider":provider, "modelId":requested}),
             json!({"id":"new", "type":"new_session"}),
             json!({"id":"after", "type":"get_state"}),
-        ] {
-            writeln!(commands, "{command}").unwrap();
-        }
+        ];
         if switch_workspace {
             let target = root.path().join("target");
             std::fs::create_dir(&target).unwrap();
@@ -12152,30 +12125,14 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
                 .unwrap()
                 .set_working_directory(&target)
                 .unwrap();
-            for command in [
+            commands.extend([
                 json!({"id":"switch", "type":"switch_session", "sessionPath":target_session}),
                 json!({"id":"switched", "type":"get_state"}),
                 json!({"id":"new-in-target", "type":"new_session"}),
                 json!({"id":"after-switch", "type":"get_state"}),
-            ] {
-                writeln!(commands, "{command}").unwrap();
-            }
+            ]);
         }
-        let output = relay_fixture_rpc(
-            root.path(),
-            &["--endpoint", &endpoint, "--api-key", "fixture"],
-            &[],
-            &commands,
-        );
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let events = qwen_relay_rpc_events(root.path(), &endpoint, commands);
         let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
         assert_eq!(
             response("start")["data"]["model"]["id"],
@@ -12222,6 +12179,195 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
         }
         server.join().unwrap();
     }
+}
+
+#[test]
+fn qwen_token_plan_rpc_explicit_reselection_uses_the_relay_id_settings() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let uppercase = "QWEN4-MAX-PREVIEW";
+    let current = "qwen4-max";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({
+            "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"low",
+            "modelThinkingLevels":{(format!("{provider}/{preview}")):"xhigh"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{(provider):{"modelOverrides":{(preview):{"maxTokens":8192}}}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = qwen_relay_catalog_fixture(
+        listener,
+        vec![None, Some(vec![uppercase]), Some(vec![uppercase])],
+    );
+    let events = qwen_relay_rpc_events(
+        root.path(),
+        &endpoint,
+        [
+            json!({"id":"first-select", "type":"set_model", "provider":provider, "modelId":uppercase}),
+            json!({"id":"new", "type":"new_session"}),
+            json!({"id":"inherited", "type":"get_state"}),
+            json!({"id":"different", "type":"set_model", "provider":provider, "modelId":current}),
+            json!({"id":"reselect", "type":"set_model", "provider":provider, "modelId":uppercase}),
+            json!({"id":"explicit", "type":"get_state"}),
+            json!({"id":"reset", "type":"new_session"}),
+            json!({"id":"restored", "type":"get_state"}),
+        ],
+    );
+    let data = |id| &events.iter().find(|event| event["id"] == id).unwrap()["data"];
+    assert_eq!(data("first-select")["maxTokens"], 393_216, "{events:?}");
+    assert_eq!(data("new")["cancelled"], false, "{events:?}");
+    assert_eq!(data("different")["id"], current, "{events:?}");
+    assert_eq!(data("reselect")["id"], uppercase, "{events:?}");
+    assert_eq!(data("reselect")["maxTokens"], 393_216, "{events:?}");
+    assert_eq!(data("reset")["cancelled"], false, "{events:?}");
+    for (id, max_tokens, level) in [
+        ("inherited", 8192, "xhigh"),
+        ("explicit", 393_216, "low"),
+        ("restored", 8192, "xhigh"),
+    ] {
+        let state = data(id);
+        assert_eq!(state["model"]["id"], uppercase, "{events:?}");
+        assert_eq!(state["model"]["maxTokens"], max_tokens, "{events:?}");
+        assert_eq!(state["thinkingLevel"], level, "{events:?}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn qwen_token_plan_rpc_new_session_uses_listed_relay_catalog() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let current = "qwen4-max";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":provider, "defaultModel":preview}).to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = qwen_relay_catalog_fixture(listener, vec![None, Some(vec![current])]);
+    let events = qwen_relay_rpc_events(
+        root.path(),
+        &endpoint,
+        [
+            json!({"id":"before", "type":"get_state"}),
+            json!({"id":"listed", "type":"get_available_models"}),
+            json!({"id":"new", "type":"new_session"}),
+            json!({"id":"after", "type":"get_state"}),
+        ],
+    );
+    let position = |id| events.iter().position(|event| event["id"] == id).unwrap();
+    assert_eq!(
+        events[position("before")]["data"]["model"]["id"],
+        preview,
+        "{events:?}"
+    );
+    let listed = &events[position("listed")];
+    assert!(
+        listed["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["provider"] == provider && model["id"] == current),
+        "{listed}"
+    );
+    assert!(position("listed") < position("new"), "{events:?}");
+    assert_eq!(
+        events[position("new")]["data"]["cancelled"],
+        false,
+        "{events:?}"
+    );
+    assert_eq!(
+        events[position("after")]["data"]["model"]["id"],
+        current,
+        "{events:?}"
+    );
+    server.join().unwrap();
+}
+
+fn qwen_relay_rpc_events(
+    root: &std::path::Path,
+    endpoint: &str,
+    requests: impl IntoIterator<Item = Value>,
+) -> Vec<Value> {
+    let mut commands = Vec::new();
+    for command in requests {
+        writeln!(commands, "{command}").unwrap();
+    }
+    let output = relay_fixture_rpc(
+        root,
+        &["--endpoint", endpoint, "--api-key", "fixture"],
+        &[],
+        &commands,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn qwen_relay_catalog_fixture(
+    listener: TcpListener,
+    catalogs: Vec<Option<Vec<&'static str>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut catalogs = catalogs.into_iter();
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+            }
+            if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            assert!(first.starts_with("GET /v1/models "), "{first}");
+            if let Some(ids) = catalogs.next().unwrap() {
+                let body =
+                    json!({"data":ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()})
+                        .to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+            (catalogs.len() == 0).then_some(())
+        })
+    })
 }
 
 fn relay_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {

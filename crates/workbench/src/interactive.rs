@@ -4191,6 +4191,7 @@ impl View {
         args.endpoint = selected.endpoint;
         args.thinking = selected.thinking;
         args.thinking_profile = selected.thinking_profile;
+        args.model_profiles.relay_model_override = selected.model_profiles.relay_model_override;
         args.selection_events.append(&mut selected.selection_events);
         true
     }

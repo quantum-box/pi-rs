@@ -10,7 +10,7 @@ use pi_rs::JSON_DIAGNOSTIC_RETRY_LIMIT;
 use pi_rs::{Error, Result, Session, json_syntax_diagnostic};
 use serde_json::{Value, json};
 
-use super::{Cli, interactive, process::Worker, sessions};
+use super::{Cli, CompleteCatalog, Provider, interactive, process::Worker, sessions};
 
 struct PreparedTransition {
     next: Cli,
@@ -103,7 +103,7 @@ pub(super) fn run(
     let mut pending_shutdown = None;
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
-    let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
+    let mut model_queries: Vec<(Value, mpsc::Receiver<Result<AvailableModels>>)> = Vec::new();
     let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
@@ -211,7 +211,10 @@ pub(super) fn run(
             match model_queries[index].1.try_recv() {
                 Ok(result) => {
                     let (request, _) = model_queries.swap_remove(index);
-                    response(&request, result.map(Some))?;
+                    response(
+                        &request,
+                        result.map(|models| Some(models.list_response(&mut args))),
+                    )?;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let (request, _) = model_queries.swap_remove(index);
@@ -444,6 +447,10 @@ pub(super) fn run(
             && pending_start.is_none()
             && pending_thinking.is_none()
             && !pending_modes.iter().any(|pending| !pending.applied)
+            && (model_queries.is_empty()
+                || !deferred
+                    .front()
+                    .is_some_and(|request| waits_for_model_catalog(&args, request)))
             && (pending_modes.is_empty()
                 || !deferred
                     .front()
@@ -513,10 +520,13 @@ pub(super) fn run(
         if pending_start.is_some() {
             cancel_startup_operations(&request, &mut deferred, response)?;
         }
+        let waiting_for_model_catalog =
+            !model_queries.is_empty() && waits_for_model_catalog(&args, &request);
         if transition.is_none()
-            && (pending_start
-                .as_ref()
-                .is_some_and(|start| start.blocks(&request))
+            && (waiting_for_model_catalog
+                || pending_start
+                    .as_ref()
+                    .is_some_and(|start| start.blocks(&request))
                 || pending_thinking.is_some()
                 || pending_modes.iter().any(|pending| !pending.applied)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
@@ -524,7 +534,9 @@ pub(super) fn run(
             && !bypasses_deferred(&request)
         {
             let shutdown = request["type"] == "shutdown";
-            let limit_error = if pending_start.is_some() {
+            let limit_error = if waiting_for_model_catalog {
+                "too many commands waiting for model discovery"
+            } else if pending_start.is_some() {
                 "too many commands waiting for session startup"
             } else {
                 "too many commands waiting for mode application"
@@ -565,8 +577,7 @@ pub(super) fn run(
                 let args = args.clone();
                 let (sender, receiver) = mpsc::channel();
                 std::thread::spawn(move || {
-                    let result = available_models_at(&args, true, generation)
-                        .map(|(_, models)| json!({"models":models}));
+                    let result = available_models_at(args, true, generation);
                     let _ = sender.send(result);
                 });
                 model_queries.push((request, receiver));
@@ -1047,6 +1058,14 @@ impl PendingStart {
 struct StartupDrain {
     boundary: usize,
     failed: bool,
+}
+
+// Session defaults can depend on an in-flight Qwen relay listing.
+fn waits_for_model_catalog(args: &Cli, request: &Value) -> bool {
+    matches!(
+        request["type"].as_str(),
+        Some("new_session" | "switch_session")
+    ) && args.model_profiles.providers().any(|provider| keeps_relay_catalog(args, &provider))
 }
 
 fn bypasses_deferred(request: &Value) -> bool {
@@ -2179,12 +2198,13 @@ fn command_cancellable(
         }
 
         "get_available_models" => {
-            let (_, models) = available_models(args, true)?;
-            Ok(Some(json!({"models":models})))
+            let models = available_models(args, true)?;
+            Ok(Some(models.list_response(args)))
         }
         "cycle_model" => {
-            let (available, _) = available_models(args, false)?;
-            let Some(next) = super::model_selection::next_model(args, &available, false) else {
+            let available = available_models(args, false)?;
+            let Some(next) = super::model_selection::next_model(args, &available.choices, false)
+            else {
                 return Ok((Some(Value::Null), None));
             };
             args.change_model(
@@ -2366,25 +2386,25 @@ fn command_cancellable(
             {
                 (model_value(args, &provider, model), None)
             } else {
-                // A saved relay model can be selectable locally when discovery
-                // is unavailable. Keep this fallback out of model listings.
-                let retained = args.model_profiles.warning().is_none()
-                    && args.is_retired_qwen_relay_model(&provider, model)
-                    && args.advertised_models(&provider).is_none_or(|ids| {
-                        ids.iter().any(|id| id == model)
-                    })
-                    && (args.model_scope.iter().any(|choice| {
-                        choice.provider == provider && choice.model == model
-                    }) || args.initial_selection.as_ref().is_some_and(|initial| {
-                        initial.provider == provider
-                            && initial.model == model
-                            && initial.endpoint == args.endpoint_for(&provider)
-                    }));
-                let remember_relay = args.model_profiles.warning().is_none()
-                    && super::model_selection::is_qwen_token_plan(&provider)
-                    && args.retirement_requires_relay_catalog(&provider);
+                // Keep exact IDs from the last successful relay discovery.
+                // Before the first success, allow a saved retired ID retained in the scope.
+                let retained = keeps_relay_catalog(args, &provider)
+                    && args.advertised_models(&provider).map_or_else(
+                        || {
+                            args.is_retired_qwen_relay_model(&provider, model)
+                                && (args.model_scope.iter().any(|choice| {
+                                    choice.provider == provider && choice.model == model
+                                }) || args.initial_selection.as_ref().is_some_and(|initial| {
+                                    initial.provider == provider
+                                        && initial.model == model
+                                        && initial.endpoint == args.endpoint_for(&provider)
+                                }))
+                        },
+                        |ids| ids.iter().any(|id| id == model),
+                    );
                 let generation = next_model_generation(args);
-                let current = args.clone();
+                let mut current = args.clone();
+                current.model_profiles.relay_model_override = None;
                 let selected = provider.clone();
                 let candidate = model.to_owned();
                 let discovered = super::model_selection::discover_models(move || async move {
@@ -2399,14 +2419,10 @@ fn command_cancellable(
                     if !probe && !generated_router {
                         return Ok((retained, None));
                     }
-                    let mut catalog =
+                    let catalog =
                         super::model_selection::catalog(&current, selected, probe).await?;
                     let retained = retained.filter(|_| catalog.advertised_models.is_none());
-                    let relay_catalog = if remember_relay {
-                        catalog.advertised_models.take()
-                    } else {
-                        None
-                    };
+                    let relay_catalog = rpc_relay_catalog(&current, &catalog, generation);
                     if !catalog.models.contains(&candidate) {
                         return Ok((retained, relay_catalog));
                     }
@@ -2443,9 +2459,8 @@ fn command_cancellable(
                     ))
                 });
                 let (selection, relay_catalog) = discovered?;
-                // Exact RPC selection and saved-default recovery both use this relay's list.
-                if let Some(models) = relay_catalog {
-                    args.remember_advertised_models(&provider, models);
+                if let Some(catalog) = relay_catalog {
+                    args.remember_advertised_models(catalog);
                 }
                 selection.ok_or_else(not_found)?
             };
@@ -2846,7 +2861,7 @@ impl ModelImageCache {
     }
 }
 
-fn next_model_generation(args: &Cli) -> u64 {
+pub(super) fn next_model_generation(args: &Cli) -> u64 {
     let mut cache = args.rpc_model_images.lock().unwrap();
     cache.generation = cache
         .generation
@@ -3001,23 +3016,55 @@ fn complete_model_catalog(
     cache.evict();
 }
 
-fn available_models(
+fn keeps_relay_catalog(args: &Cli, provider: &Provider) -> bool {
+    args.model_profiles.warning().is_none()
+        && super::model_selection::is_qwen_token_plan(provider)
+        && args.retirement_requires_relay_catalog(provider)
+}
+
+fn rpc_relay_catalog(
     args: &Cli,
-    include_details: bool,
-) -> Result<(Vec<super::model_selection::ScopedChoice>, Vec<Value>)> {
-    available_models_at(args, include_details, next_model_generation(args))
+    catalog: &super::model_selection::Catalog,
+    generation: u64,
+) -> Option<CompleteCatalog> {
+    keeps_relay_catalog(args, &catalog.provider)
+        .then(|| args.complete_catalog(catalog, generation))
+        .flatten()
+}
+
+#[derive(Default)]
+struct AvailableModels {
+    choices: Vec<super::model_selection::ScopedChoice>,
+    rows: Vec<Value>,
+    relay_catalogs: Vec<CompleteCatalog>,
+}
+
+impl AvailableModels {
+    fn list_response(self, args: &mut Cli) -> Value {
+        for catalog in self.relay_catalogs {
+            args.remember_advertised_models(catalog);
+        }
+        json!({"models":self.rows})
+    }
+}
+
+fn available_models(args: &Cli, include_details: bool) -> Result<AvailableModels> {
+    available_models_at(args.clone(), include_details, next_model_generation(args))
 }
 
 fn available_models_at(
-    args: &Cli,
+    mut args: Cli,
     include_details: bool,
     generation: u64,
-) -> Result<(Vec<super::model_selection::ScopedChoice>, Vec<Value>)> {
+) -> Result<AvailableModels> {
     use super::model_selection::ScopedChoice;
     if !include_details && !args.model_scope.is_empty() {
-        return Ok((args.model_scope.clone(), Vec::new()));
+        return Ok(AvailableModels {
+            choices: args.model_scope,
+            ..Default::default()
+        });
     }
-    let args = args.clone();
+    args.model_profiles.relay_model_override = None;
     super::model_selection::discover_models(move || async move {
         let cache = super::operation_models::LlamaCachePolicy::ReadOnly;
         let mut catalogs = if include_details {
@@ -3033,8 +3080,7 @@ fn available_models_at(
                     .unwrap_or(usize::MAX)
             });
         }
-        let mut choices = Vec::new();
-        let mut rows = Vec::new();
+        let mut available = AvailableModels::default();
         for catalog in catalogs {
             let details = if include_details {
                 catalog.details(&catalog.models, &args).await
@@ -3048,6 +3094,9 @@ fn available_models_at(
             };
             if include_details && catalog.advertised_models.is_some() {
                 complete_model_catalog(&args, &catalog.provider, &catalog.models, generation);
+                available
+                    .relay_catalogs
+                    .extend(rpc_relay_catalog(&args, &catalog, generation));
             }
             for model in catalog.models {
                 if include_details {
@@ -3062,16 +3111,18 @@ fn available_models_at(
                     );
                     let mut row = model_value_without_cache(&args, &catalog.provider, &model);
                     apply_radius_metadata(&args, &catalog.provider, &model, metadata, &mut row);
-                    rows.push(model_with_input_details(row, details.get(&model)));
+                    available
+                        .rows
+                        .push(model_with_input_details(row, details.get(&model)));
                 }
-                choices.push(ScopedChoice {
+                available.choices.push(ScopedChoice {
                     provider: catalog.provider.clone(),
                     model,
                     thinking: None,
                 });
             }
         }
-        Ok((choices, rows))
+        Ok(available)
     })
 }
 
@@ -4733,7 +4784,7 @@ mod tests {
             model_value(&args, &provider, "vision")["input"],
             json!(["text", "image"])
         );
-        let models = available_models(&args, true).unwrap().1;
+        let models = available_models(&args, true).unwrap().rows;
         assert!(
             models
                 .iter()

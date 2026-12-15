@@ -2048,8 +2048,12 @@ mod tests {
                 "relay-configured".into(),
             ],
         ] {
-            args.complete_catalogs =
-                vec![("together".into(), args.endpoint.clone(), advertised.clone())];
+            args.remember_advertised_models(super::super::CompleteCatalog {
+                provider: args.provider.clone(),
+                endpoint: args.endpoint.clone(),
+                models: advertised.clone(),
+                generation: 0,
+            });
             let models = args
                 .relay_fallback_models(&args.provider, true)
                 .unwrap();
@@ -2119,15 +2123,16 @@ mod tests {
             args.model = "moonshotai/Kimi-K3".into();
             args.remember_initial_selection();
             if let Some(endpoint) = catalog_endpoint {
-                args.complete_catalogs.push((
-                    "together".into(),
-                    endpoint.into(),
-                    if listed {
+                args.complete_catalogs.push(super::super::CompleteCatalog {
+                    provider: args.provider.clone(),
+                    endpoint: endpoint.into(),
+                    models: if listed {
                         vec![retired.into()]
                     } else {
                         Vec::new()
                     },
-                ));
+                    generation: 0,
+                });
             }
             if listed {
                 args.discovered_models

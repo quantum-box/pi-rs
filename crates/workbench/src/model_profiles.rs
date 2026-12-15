@@ -2850,6 +2850,7 @@ mod tests {
             provider,
             endpoint: args.endpoint.clone(),
             model: "fixture".into(),
+            relay_model_override: None,
         });
         let fallback = Profiles {
             warning: Some("fixture invalid file".into()),

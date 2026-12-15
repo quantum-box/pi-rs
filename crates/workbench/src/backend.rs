@@ -63,6 +63,8 @@ enum Request {
     },
     Configure {
         model: String,
+        #[serde(default)]
+        relay_model_override: Option<super::model_profiles::RelayModelOverride>,
         thinking: Option<String>,
         #[serde(default)]
         reported_thinking: bool,
@@ -1640,6 +1642,7 @@ async fn run_worker(
         }
         if let Request::Configure {
             model,
+            relay_model_override,
             thinking,
             reported_thinking,
             reported_reasoning,
@@ -1668,6 +1671,7 @@ async fn run_worker(
             }
             let model_changed = args.model != model;
             args.model = model;
+            args.model_profiles.relay_model_override = relay_model_override;
             if args.uses_llama_chat_router() {
                 let cache_policy = if model_changed && args.llama_chat_model().is_none() {
                     LlamaCachePolicy::ReadWrite
@@ -3707,6 +3711,9 @@ async fn select_live_model(
         {
             args.llama_chat_catalog
                 .clone_from(&accepted.llama_chat_catalog);
+        }
+        if live.rpc_adopted.is_none() {
+            args.model_profiles.relay_model_override = None;
         }
         args
     };

@@ -4110,12 +4110,13 @@ mod tests {
         args.restore_session_model(&session).unwrap();
         assert_eq!(args.model, "initial");
         assert_eq!(args.thinking.as_deref(), Some("low"));
-        args.complete_catalogs.push((
-            "ollama".into(),
-            args.endpoint_for(&super::super::Provider::Ollama)
-                .to_owned(),
-            Vec::new(),
-        ));
+        let provider = super::super::Provider::Ollama;
+        args.remember_advertised_models(super::super::CompleteCatalog {
+            endpoint: args.endpoint_for(&provider).to_owned(),
+            provider,
+            models: Vec::new(),
+            generation: 0,
+        });
         let unknown_dynamic = import_pi(vec![
             json!({"type":"session","version":3}),
             json!({"type":"message","id":"assistant","parentId":null,"message":{"role":"assistant","provider":"ollama","model":"missing-from-complete-catalog","content":[]}}),

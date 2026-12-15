@@ -559,8 +559,10 @@ Startup and RPC `new_session` prefer the saved model when it matches the scope
 and use the relay's spelling for a case-insensitive catalog match. If the
 advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
-A scope that excludes it can select another model. RPC `new_session` uses
-the catalog discovered by `set_model` within the same workspace and route.
+Explicit RPC selection uses the advertised ID's own settings. A scope that
+excludes the saved model can select another model. RPC `new_session` uses
+the latest successful relay catalog discovered by `set_model` or
+`get_available_models` within the same workspace and route.
 If the relay confirms retirement, the first available scoped model takes
 precedence over the provider fallback. When discovery remains
 unavailable, RPC `set_model` can return to a retired relay model retained at

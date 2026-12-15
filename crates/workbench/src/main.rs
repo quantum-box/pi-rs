@@ -121,7 +121,7 @@ struct Cli {
     #[arg(skip)]
     rpc_model_images: RpcModelImages,
     #[arg(skip)]
-    complete_catalogs: Vec<(String, String, Vec<String>)>,
+    complete_catalogs: Vec<CompleteCatalog>,
     #[arg(skip)]
     verified_local_catalog: Option<VerifiedLocalCatalog>,
     #[arg(skip)]
@@ -390,6 +390,15 @@ struct InitialSelection {
     provider: Provider,
     endpoint: String,
     model: String,
+    relay_model_override: Option<model_profiles::RelayModelOverride>,
+}
+
+#[derive(Clone)]
+struct CompleteCatalog {
+    provider: Provider,
+    endpoint: String,
+    models: Vec<String>,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -1221,7 +1230,15 @@ impl Cli {
     ) -> Result<Self> {
         let previous_model = rpc::model_value(self, &self.provider, &self.model);
         let previous_level = self.thinking.as_deref().unwrap_or("off").to_owned();
+        let explicit_selection = matches!(
+            source,
+            pi_rs::ModelSelectSource::Set | pi_rs::ModelSelectSource::Cycle
+        );
         let mut selected = self.clone();
+        if explicit_selection {
+            // The saved spelling supplies settings only when recovering the default.
+            selected.model_profiles.relay_model_override = None;
+        }
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
@@ -1234,10 +1251,7 @@ impl Cli {
         if thinking.is_some() {
             selected.thinking = thinking;
         } else {
-            if matches!(
-                source,
-                pi_rs::ModelSelectSource::Set | pi_rs::ModelSelectSource::Cycle
-            ) {
+            if explicit_selection {
                 selected.thinking = selected
                     .settings
                     .string("defaultThinkingLevel")
@@ -1386,14 +1400,22 @@ impl Cli {
         true
     }
 
+    fn activate_initial_selection(&mut self) {
+        let Some(selection) = self.cli_selection.as_ref().or(self.initial_selection.as_ref()) else {
+            return;
+        };
+        self.provider.clone_from(&selection.provider);
+        self.endpoint.clone_from(&selection.endpoint);
+        self.model.clone_from(&selection.model);
+        self.model_profiles
+            .relay_model_override
+            .clone_from(&selection.relay_model_override);
+        self.thinking_profile = None;
+    }
+
     fn restore_initial_selection(&mut self, thinking: Option<String>) {
-        if let Some(initial) = &self.initial_selection
-            && !self.model_explicit
-        {
-            self.provider = initial.provider.clone();
-            self.endpoint = initial.endpoint.clone();
-            self.model = initial.model.clone();
-            self.thinking_profile = None;
+        if !self.model_explicit {
+            self.activate_initial_selection();
         }
         if !self.thinking_explicit {
             self.thinking = Some(
@@ -1491,17 +1513,36 @@ impl Cli {
         let endpoint = self.endpoint_for(provider);
         self.complete_catalogs
             .iter()
-            .find_map(|(id, address, models)| {
-                (id == provider.id() && address == endpoint).then_some(models.as_slice())
-            })
+            .find(|catalog| &catalog.provider == provider && catalog.endpoint == endpoint)
+            .map(|catalog| catalog.models.as_slice())
     }
 
-    fn remember_advertised_models(&mut self, provider: &Provider, models: Vec<String>) {
-        let endpoint = self.endpoint_for(provider).to_owned();
-        self.complete_catalogs
-            .retain(|(id, address, _)| id != provider.id() || address != &endpoint);
-        self.complete_catalogs
-            .push((provider.id().to_owned(), endpoint, models));
+    fn complete_catalog(
+        &self,
+        catalog: &model_selection::Catalog,
+        generation: u64,
+    ) -> Option<CompleteCatalog> {
+        Some(CompleteCatalog {
+            provider: catalog.provider.clone(),
+            endpoint: self.endpoint_for(&catalog.provider).to_owned(),
+            models: catalog.advertised_models.clone()?,
+            generation,
+        })
+    }
+
+    fn remember_advertised_models(&mut self, catalog: CompleteCatalog) {
+        if catalog.endpoint != self.endpoint_for(&catalog.provider) {
+            return;
+        }
+        if let Some(previous) = self.complete_catalogs.iter_mut().find(|previous| {
+            previous.provider == catalog.provider && previous.endpoint == catalog.endpoint
+        }) {
+            if previous.generation <= catalog.generation {
+                *previous = catalog;
+            }
+        } else {
+            self.complete_catalogs.push(catalog);
+        }
     }
 
     fn retired_model_is_missing(&self, provider: &Provider, model: &str) -> bool {
@@ -1657,13 +1698,8 @@ impl Cli {
         // Pi treats a journal with no projected messages as a new session,
         // even if it already contains model or thinking bookkeeping.
         if !rpc_entries::Entries::new(session).has_session_context()? {
-            if !self.model_explicit
-                && let Some(initial) = &self.initial_selection
-            {
-                self.provider = initial.provider.clone();
-                self.endpoint = initial.endpoint.clone();
-                self.model = initial.model.clone();
-                self.thinking_profile = None;
+            if !self.model_explicit {
+                self.activate_initial_selection();
             }
             if !self.thinking_explicit {
                 self.thinking = Some(if self.model_explicit {
@@ -1740,6 +1776,7 @@ impl Cli {
             provider: self.provider.clone(),
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
+            relay_model_override: self.model_profiles.relay_model_override.clone(),
         });
         self.cli_selection = self
             .model_explicit
@@ -1791,6 +1828,7 @@ impl Cli {
                 provider: self.provider.clone(),
                 endpoint: self.endpoint.clone(),
                 model: self.model.clone(),
+                relay_model_override: None,
             });
         let configured = self.settings.string("defaultModel");
         let configured_provider = self.settings.string("defaultProvider");
@@ -1855,6 +1893,7 @@ impl Cli {
                 )
             });
         if !degraded && (self.selection_discovery_pending || workspace_changed) {
+            let generation = rpc::next_model_generation(self);
             let args = self.clone();
             let patterns = patterns.clone();
             let retired_relay_provider = retired_relay_default.then(|| provider.clone());
@@ -1924,8 +1963,8 @@ impl Cli {
                     .into_iter()
                     .filter_map(|result| result.ok().and_then(Result::ok))
                 {
-                    if let Some(advertised) = &catalog.advertised_models {
-                        self.remember_advertised_models(&catalog.provider, advertised.clone());
+                    if let Some(complete) = self.complete_catalog(&catalog, generation) {
+                        self.remember_advertised_models(complete);
                         catalogs.retain(|cached| cached.provider != catalog.provider);
                     } else if catalogs
                         .iter()
@@ -2130,23 +2169,19 @@ impl Cli {
             .explicit_endpoint_for(&provider)
             .unwrap_or_else(|| self.model_profiles.endpoint(&provider))
             .to_owned();
-        let initial = InitialSelection {
+        let relay_model_override = relay_model_override.filter(|alias| {
+            self.cli_selection.is_none()
+                && alias.provider == provider.id()
+                && alias.endpoint == endpoint
+                && alias.advertised == model
+        });
+        self.initial_selection = Some(InitialSelection {
             provider,
             model,
             endpoint,
-        };
-        self.model_profiles.relay_model_override = relay_model_override.filter(|alias| {
-            self.cli_selection.is_none()
-                && alias.provider == initial.provider.id()
-                && alias.endpoint == initial.endpoint
-                && alias.advertised == initial.model
+            relay_model_override,
         });
-        self.initial_selection = Some(initial.clone());
-        let effective = self.cli_selection.as_ref().unwrap_or(&initial);
-        self.provider = effective.provider.clone();
-        self.endpoint = effective.endpoint.clone();
-        self.model = effective.model.clone();
-        self.thinking_profile = None;
+        self.activate_initial_selection();
         if self.thinking_explicit {
             self.thinking = self.cli_thinking.clone();
         }
@@ -3088,13 +3123,7 @@ async fn execute(
         .collect();
     args.complete_catalogs = catalogs
         .iter()
-        .filter_map(|catalog| {
-            Some((
-                catalog.provider.id().to_owned(),
-                args.endpoint_for(&catalog.provider).to_owned(),
-                catalog.advertised_models.clone()?,
-            ))
-        })
+        .filter_map(|catalog| args.complete_catalog(catalog, 0))
         .collect();
     let missing_retired_default =
         retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
