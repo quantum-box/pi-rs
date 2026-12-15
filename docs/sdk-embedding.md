@@ -982,6 +982,59 @@ A callback that awaits a prompt on a second owned session can run it in the
 same task. The SDK keeps the run future on the heap to reduce stack use in
 nested prompts.
 
+## Run settlement events
+
+Call `AgentSession::subscribe_run_settlement()` before starting work to receive
+live `RunSettlement` notifications for this owned SDK session. This is the Rust
+SDK's `agent_settled` event. Each notification carries a `run_id` that matches
+`SessionEvent::RunStarted`. The `aborted` flag records a run-wide abort. For a
+recorded run, `abort()` during `before_agent_start` can settle it with
+`aborted: true` before model dispatch. Calling `abort_retry()` on its own stops
+the retry wait and the prompt still returns `Error::Cancelled`. Its settlement
+has `aborted: false`, as does an ordinary terminal failure.
+
+Publication follows the run's terminal journal record and settled extension
+callbacks. Automatic retries, compaction, and continuations inside a run share
+one settlement. A settled callback can schedule a separate run. The first
+settlement is published before that run starts, and the triggered run has its
+own ID and settlement. A waiter registered while busy can remain pending until
+both runs finish. During a temporary tree handoff, the SDK runs these triggers
+on the branch where the hook queued them, using that branch's model and
+restoring the selected branch after each run. The drain follows journal order.
+If a hook queues A and B and A's settled hook queues C, the runs start in the
+order A, B, C. If A was delivered and settles after an ordinary provider
+reply failure, B and C still run in order. Pre-delivery failures, usage
+settlement errors, and unresolved work stop the drain. A journal error
+entering or restoring a handoff is returned to the caller. If the drain is
+interrupted, reopening restores the selected branch and pending hook
+triggers remain reachable from their owning branch.
+
+After a run-wide abort, a trigger queued by a settled hook
+stays in the journal for a later SDK operation. The current waiter is released
+without starting that trigger. If a trigger itself is aborted before delivery,
+startup can resume its original ID. Its settlement is deferred while that ID
+stays pending, and the abort still releases idle waiters. Replaying a completed
+run's saved reply with `run(None, run_id, ...)` or `resume()` emits no new
+settlement, even when an extension queues a message for the next turn.
+Retrying an interrupted replay also skips publication for the saved reply.
+If its settled hook schedules a separate run, that run still drains on the
+owning branch and publishes its own settlement. Processing a queued follow-up,
+finishing an interrupted turn-end callback, or compacting a saved
+answer still publishes a settlement. Reconciling an interrupted summary
+also counts as work, even if the summary is skipped without a new model
+request. Recovery may use a fresh run ID.
+
+Use `SessionControl::wait_for_idle()`
+to wait for the SDK operation, including standalone compaction or tree navigation.
+
+A notification requires a run to reach its terminal boundary with its tool
+operations resolved. A preparation error, unresolved work, or a dropped prompt
+future can still release idle waiters. The existing `subscribe()` stream
+continues to provide run records and diagnostics, including `RunEnded` and
+`RunFailed`. The settlement stream retains up to 32 events, reports lag, and
+closes with the session. Hosts that read both streams can correlate future
+events by `run_id`.
+
 ## Compaction events
 
 Keep a clone of `SessionControl` to read `is_compacting()` while a prompt,

@@ -528,12 +528,32 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
     observer(event);
 }
 
+enum DriveReply {
+    Saved(String),
+    Advanced(String),
+}
+
 struct DriveStart {
     input: Option<(Uuid, String)>,
     force_request: bool,
     settled_previous_pass: bool,
     in_process_continuation: bool,
     check_turn_continuation: bool,
+}
+
+#[derive(Default)]
+struct RunCompletion {
+    settlement: Option<crate::RunSettlement>,
+    suppress_replay_publication: bool,
+    settled_triggers: Vec<Uuid>,
+    provider_reply_failed: bool,
+}
+
+impl RunCompletion {
+    fn settlement_to_publish(&self) -> Option<crate::RunSettlement> {
+        self.settlement
+            .filter(|_| !self.suppress_replay_publication)
+    }
 }
 
 fn run_state(result: &Result<String>) -> RunState {
@@ -546,17 +566,50 @@ fn run_state(result: &Result<String>) -> RunState {
     }
 }
 
-fn finish_tree_handoff(
+fn begin_tree_handoff<T: Into<AgentInput>>(
     session: &mut Session,
+    followups: &mut mpsc::Receiver<T>,
+    run_id: Uuid,
+    scoped_target: Option<u64>,
+    observer: &mut Observer<'_>,
+    run_events: Option<&crate::sdk::RunEventSinks>,
+) -> Result<Option<u64>> {
+    let mut paused = None;
+    let handoff = session.begin_tree_trigger_handoff(run_id, scoped_target, |session| {
+        paused = run_events.map(crate::sdk::RunEventSinks::pause_branch_input);
+        queue_inputs(session, followups, observer)
+    })?;
+    Ok(handoff.map(|(return_to, records)| {
+        for record in &records {
+            observer(Notification::Committed(record));
+        }
+        let states = session.extension_states();
+        observer(Notification::BranchState(&states));
+        return_to
+    }))
+}
+
+pub(crate) fn finish_tree_handoff<T: Into<AgentInput>>(
+    session: &mut Session,
+    followups: &mut mpsc::Receiver<T>,
     return_to: u64,
     observer: &mut Observer<'_>,
-) -> Result<()> {
+    run_events: Option<&crate::sdk::RunEventSinks>,
+) -> Result<u64> {
+    let _paused = run_events.map(crate::sdk::RunEventSinks::pause_branch_input);
+    // Dropping a run future can leave its ID set. The buffered inputs belong
+    // to this branch, and will be delivered by whichever run resumes it.
+    session.set_run_id(None);
+    if run_events.is_some() {
+        queue_inputs(session, followups, observer)?;
+    }
+    let temporary_head = session.head();
     observer(Notification::Committed(
         session.finish_tree_trigger_handoff(return_to)?,
     ));
     let states = session.extension_states();
     observer(Notification::BranchState(&states));
-    Ok(())
+    Ok(temporary_head)
 }
 
 /// Options for a model-generated branch summary when navigating the tree.
@@ -698,14 +751,84 @@ impl<'agent> Agent<'agent> {
         })
     }
 
-    pub(crate) async fn settle_recovery_before_hooks(
-        &self,
+    pub(crate) fn settle_recovery_before_hooks<'a>(
+        &'a self,
         session: &Session,
         run_id: Uuid,
-    ) -> Result<()> {
-        let _activity = session.compaction_status.begin();
-        self.settle_recorded_recovery(session, durable_recovery_usage(session, run_id))
-            .await
+    ) -> impl std::future::Future<Output = Result<()>> + Send + use<'a, 'agent> {
+        // Resolve the clients before awaiting so a non-Sync store can still
+        // be used by a Send SDK task.
+        let status = session.compaction_status.clone();
+        let settlement =
+            self.settle_recorded_recovery(session, durable_recovery_usage(session, run_id));
+        async move {
+            let _activity = status.begin();
+            settlement.await
+        }
+    }
+
+    async fn prepare_handoff_compaction_recovery<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+        followups: &mut mpsc::Receiver<T>,
+    ) -> Result<bool> {
+        let branch = session.branch();
+        let Some(pending) = compaction_recovery_on_branch(session, &branch) else {
+            return Ok(false);
+        };
+        if pending.run_id != run_id {
+            return Err(Error::Session(
+                "pending compaction recovery must be resumed before starting another run".into(),
+            ));
+        }
+        if let Some(model) = &pending.model {
+            model.require_match(self.model_name, session.model_provider())?;
+        }
+        if let Some(request_id) = pending.cancelled_silent_request() {
+            // The abort already settled the run. Retry only the outstanding
+            // accounting and close the compaction checkpoint.
+            self.settle_and_skip_interrupted_silent_summary(session, run_id, request_id, observer)
+                .await?;
+            return Err(Error::Cancelled);
+        }
+        if self.registry.extensions.is_empty() {
+            return Ok(false);
+        }
+
+        let epoch = overflow_recovery_epoch(&branch, run_id);
+        let interrupted_silent_summary = last_overflow_recovery_marker(epoch, run_id)
+            .is_some_and(|marker| {
+                matches!(&epoch[marker].event, Event::SourceEntry { format, entry }
+                    if format == "pi-rs:silent-overflow"
+                        && entry["requestId"].as_str().is_some_and(|id| Uuid::parse_str(id).is_ok()))
+                    && epoch[marker + 1..]
+                        .iter()
+                        .rev()
+                        .find(|record| {
+                            record.run_id == Some(run_id)
+                                && matches!(record.event,
+                                    Event::ModelRequested { .. } | Event::ModelFinished { .. })
+                        })
+                        .is_some_and(|record| {
+                            matches!(record.event, Event::ModelRequested { request_id: Some(_), .. })
+                        })
+            });
+        if interrupted_silent_summary {
+            // The reply is already saved. Account for the ambiguous request
+            // and record the skip before any extension sees the resumed run.
+            let states = session.extension_states();
+            self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups)
+                .await?;
+            return Ok(true);
+        }
+
+        self.settle_recovery_before_hooks(session, run_id).await?;
+        Err(Error::Session(
+            "pending compaction recovery requires reconciliation after extensions changed".into(),
+        ))
     }
 
     fn settle_recorded_recovery<'a>(
@@ -958,7 +1081,7 @@ impl<'agent> Agent<'agent> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run_correlated_with_tool_calls<T: Into<AgentInput> + Send>(
+    pub(crate) async fn run_correlated_for_sdk<T: Into<AgentInput> + Send>(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -966,7 +1089,7 @@ impl<'agent> Agent<'agent> {
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         observer: &mut AgentObserver<'_>,
-        sink: &crate::sdk::ModelToolCallSink,
+        events: &crate::sdk::RunEventSinks,
     ) -> Result<String> {
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
         self.run_correlated_inner(
@@ -977,7 +1100,7 @@ impl<'agent> Agent<'agent> {
             cancel,
             &mut |_| {},
             &mut adapter,
-            Some(sink),
+            Some(events),
         )
         .await
     }
@@ -1015,39 +1138,45 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
-        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        run_events: Option<&crate::sdk::RunEventSinks>,
     ) -> Result<String> {
         if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
             return Err(Error::Config("empty user input".into()));
         }
-        if session
-            .pending_extension_boundary_run()
-            .is_some_and(|pending| pending != run_id)
-        {
+        let pending_boundary = session.pending_extension_boundary_run();
+        if pending_boundary.is_some_and(|pending| pending != run_id) {
             return Err(Error::Session(
                 "pending extension boundary recovery must be resumed before starting another run"
                     .into(),
             ));
         }
-        if resumable_compaction_run(session)
-            .is_some_and(|(pending_run, _, _)| pending_run != run_id)
+        let pending_preflight = session.pending_before_agent_start_run();
+        let branch_recovery = resumable_compaction_run(session).map(|(id, _, _)| id);
+        let handoff_recovery = if run_events.is_some()
+            && ((branch_recovery.is_none()
+                && pending_boundary.is_none()
+                && pending_preflight.is_none())
+                || session.active_tree_trigger_run() == Some(run_id))
+        {
+            pending_handoff_compaction_run(session, Some(run_id))
+                .or_else(|| pending_handoff_compaction_run(session, None))
+        } else {
+            None
+        };
+        if branch_recovery.is_some_and(|pending| pending != run_id)
+            || handoff_recovery.is_some_and(|(pending, _)| pending != run_id || input.is_some())
         {
             return Err(Error::Session(
                 "pending compaction recovery must be resumed before starting another run".into(),
             ));
         }
-        if session
-            .pending_before_agent_start_run()
-            .is_some_and(|pending| pending != run_id)
-        {
+        if pending_preflight.is_some_and(|pending| pending != run_id) {
             return Err(Error::Session(
                 "pending run preflight must be resumed before starting another run".into(),
             ));
         }
-        if let Some(record) = session.recover_tree_trigger_handoff()? {
-            observer(Notification::Committed(record));
-            let states = session.extension_states();
-            observer(Notification::BranchState(&states));
+        if let Some((_, return_to)) = session.pending_tree_trigger_handoff() {
+            finish_tree_handoff(session, followups, return_to, observer, run_events)?;
         }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -1055,7 +1184,8 @@ impl<'agent> Agent<'agent> {
         let selected_provider = session.model_provider().map(str::to_owned);
         let selected_cycle = session.cycled_model_at(session.head())?;
         let handoff = if input.is_none() {
-            match session.begin_tree_trigger_handoff(run_id) {
+            let target = handoff_recovery.map(|(_, target)| target);
+            match begin_tree_handoff(session, followups, run_id, target, observer, run_events) {
                 Ok(handoff) => handoff,
                 Err(error) => {
                     observer(Notification::RunStarted { run_id });
@@ -1071,13 +1201,6 @@ impl<'agent> Agent<'agent> {
         } else {
             None
         };
-        if let Some((_, records)) = &handoff {
-            for record in records {
-                observer(Notification::Committed(record));
-            }
-            let states = session.extension_states();
-            observer(Notification::BranchState(&states));
-        }
         let recorded = session
             .records()
             .iter()
@@ -1085,6 +1208,7 @@ impl<'agent> Agent<'agent> {
         if recorded {
             let branch = session.branch();
             let invalid = input.is_some()
+                || session.delivered_on_handoff_descendant(run_id)
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
                 || (branch.iter().rev().find_map(|record| match record.event {
                     Event::Run { .. } => record.run_id,
@@ -1092,8 +1216,8 @@ impl<'agent> Agent<'agent> {
                 }) != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
-                if let Some((return_to, _)) = handoff {
-                    finish_tree_handoff(session, return_to, observer)?;
+                if let Some(return_to) = handoff {
+                    finish_tree_handoff(session, followups, return_to, observer, run_events)?;
                 }
                 return Err(Error::DuplicateRun(run_id));
             }
@@ -1111,8 +1235,8 @@ impl<'agent> Agent<'agent> {
         }) {
             Ok(model) => model,
             Err(error) => {
-                let error = if let Some((return_to, _)) = handoff {
-                    finish_tree_handoff(session, return_to, observer)
+                let error = if let Some(return_to) = handoff {
+                    finish_tree_handoff(session, followups, return_to, observer, run_events)
                         .err()
                         .unwrap_or(error)
                 } else {
@@ -1145,6 +1269,12 @@ impl<'agent> Agent<'agent> {
                 .unwrap_or_else(|| self.limits.clone()),
         };
         let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
+        let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
+        let checked_out_handoff_recovery = run_events.is_some()
+            && handoff.is_none()
+            && branch_recovery == Some(run_id)
+            && is_cancelled_handoff_compaction_recovery(session, run_id);
+        let mut completion = RunCompletion::default();
         let mut result = branch_agent
             .run_turns(
                 session,
@@ -1155,14 +1285,38 @@ impl<'agent> Agent<'agent> {
                 on_started,
                 observer,
                 tool_call_sink,
+                &mut completion,
+                run_events.is_some() && (handoff.is_some() || checked_out_handoff_recovery),
             )
             .await;
+        let handoff_recovery_pending =
+            handoff.is_some() && result.is_err() && resumable_compaction_run(session).is_some();
+        let cancelled_handoff_recovery = (handoff_recovery.is_some()
+            || checked_out_handoff_recovery)
+            && matches!(result, Err(Error::Cancelled));
         drop(activity);
         session.set_run_id(None);
-        if let Some((return_to, _)) = handoff
-            && let Err(error) = finish_tree_handoff(session, return_to, observer)
-        {
-            result = Err(error);
+        let publication = completion.settlement_to_publish();
+        let mut handoff_head = session.head();
+        let mut handoff_triggers = VecDeque::new();
+        let mut handoff_restored = true;
+        if let Some(return_to) = handoff {
+            if completion
+                .settlement
+                .is_some_and(|settled| !settled.aborted)
+            {
+                handoff_triggers.extend(completion.settled_triggers);
+            }
+            match finish_tree_handoff(session, followups, return_to, observer, run_events) {
+                Ok(head) => handoff_head = head,
+                Err(error) => {
+                    result = Err(error);
+                    handoff_restored = false;
+                }
+            }
+        }
+        if let (Some(events), Some(settlement)) = (run_events, publication) {
+            events.publish_settlement(settlement);
         }
         let error = result.as_ref().err().map(ToString::to_string);
         observer(Notification::RunEnded {
@@ -1170,25 +1324,36 @@ impl<'agent> Agent<'agent> {
             succeeded: result.is_ok(),
             error: error.as_deref(),
         });
-        while !cancel.is_cancelled()
+        // A run-wide abort leaves any callback-triggered work queued.
+        while handoff_restored
+            && !handoff_recovery_pending
+            && !cancelled_handoff_recovery
+            && !cancel.is_cancelled()
             && ensure_settled(session.operations()).is_ok()
-            && !(result.is_err() && resumable_compaction_run(session).is_some())
         {
-            let Some(trigger_id) = session.pending_custom_trigger() else {
+            // Recheck the journal before taking a trigger from either queue.
+            if (run_events.is_some() && pending_handoff_compaction_run(session, None).is_some())
+                || (result.is_err() && resumable_compaction_run(session).is_some())
+            {
+                break;
+            }
+            // In-process hook triggers use the last head of the temporary
+            // branch. Journaled retries resolve their own handoff target.
+            let scoped = handoff_triggers.pop_front();
+            let Some(trigger_id) = scoped.or_else(|| session.pending_custom_trigger()) else {
                 break;
             };
             let selected_provider = session.model_provider().map(str::to_owned);
             let selected_cycle = session.cycled_model_at(session.head())?;
-            let handoff = match session.begin_tree_trigger_handoff(trigger_id) {
-                Ok(Some((return_to, records))) => {
-                    for record in &records {
-                        observer(Notification::Committed(record));
-                    }
-                    let states = session.extension_states();
-                    observer(Notification::BranchState(&states));
-                    Some(return_to)
-                }
-                Ok(None) => None,
+            let handoff = match begin_tree_handoff(
+                session,
+                followups,
+                trigger_id,
+                scoped.map(|_| handoff_head),
+                observer,
+                run_events,
+            ) {
+                Ok(handoff) => handoff,
                 Err(error) => {
                     observer(Notification::RunStarted { run_id: trigger_id });
                     let message = error.to_string();
@@ -1197,7 +1362,7 @@ impl<'agent> Agent<'agent> {
                         succeeded: false,
                         error: Some(&message),
                     });
-                    break;
+                    return Err(error);
                 }
             };
             session.set_run_id(Some(trigger_id));
@@ -1217,19 +1382,17 @@ impl<'agent> Agent<'agent> {
                 Err(error) => {
                     drop(activity);
                     session.set_run_id(None);
-                    let error = if let Some(return_to) = handoff {
-                        finish_tree_handoff(session, return_to, observer)
-                            .err()
-                            .unwrap_or(error)
-                    } else {
-                        error
-                    };
-                    let message = error.to_string();
+                    let restoration = handoff.map_or(Ok(()), |return_to| {
+                        finish_tree_handoff(session, followups, return_to, observer, run_events)
+                            .map(|_| ())
+                    });
+                    let message = restoration.as_ref().err().unwrap_or(&error).to_string();
                     observer(Notification::RunEnded {
                         run_id: trigger_id,
                         succeeded: false,
                         error: Some(&message),
                     });
+                    restoration?;
                     break;
                 }
             };
@@ -1247,7 +1410,9 @@ impl<'agent> Agent<'agent> {
                     .unwrap_or_else(|| self.limits.clone()),
             };
             let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
-            let mut trigger_result = branch_agent
+            let mut completion = RunCompletion::default();
+            let trigger_start = session.records().len();
+            let trigger_result = branch_agent
                 .run_turns(
                     session,
                     trigger_id,
@@ -1257,26 +1422,63 @@ impl<'agent> Agent<'agent> {
                     on_started,
                     observer,
                     tool_call_sink,
+                    &mut completion,
+                    handoff.is_some() && run_events.is_some(),
                 )
                 .await;
+            let trigger_recovery_pending = handoff.is_some()
+                && trigger_result.is_err()
+                && resumable_compaction_run(session).is_some();
             drop(activity);
             session.set_run_id(None);
-            if let Some(return_to) = handoff
-                && let Err(error) = finish_tree_handoff(session, return_to, observer)
-            {
-                trigger_result = Err(error);
+            let publication = completion.settlement_to_publish();
+            let restoration = if let Some(return_to) = handoff {
+                if completion
+                    .settlement
+                    .is_some_and(|settled| !settled.aborted)
+                {
+                    handoff_triggers.extend(completion.settled_triggers);
+                }
+                finish_tree_handoff(session, followups, return_to, observer, run_events)
+                    .map(|head| handoff_head = head)
+            } else {
+                Ok(())
+            };
+            if let (Some(events), Some(settlement)) = (run_events, publication) {
+                events.publish_settlement(settlement);
             }
-            let trigger_error = trigger_result.as_ref().err().map(ToString::to_string);
+            let trigger_error = restoration
+                .as_ref()
+                .err()
+                .or(trigger_result.as_ref().err())
+                .map(ToString::to_string);
             observer(Notification::RunEnded {
                 run_id: trigger_id,
-                succeeded: trigger_result.is_ok(),
+                succeeded: trigger_error.is_none(),
                 error: trigger_error.as_deref(),
             });
+            restoration?;
+            if trigger_recovery_pending {
+                return trigger_result;
+            }
             if trigger_result.is_err() {
-                if matches!(&trigger_result, Err(Error::Cancelled)) {
-                    result = trigger_result;
+                // A settled provider failure consumes this trigger. Finish its
+                // handoff FIFO without retrying it or bypassing a fatal error.
+                let continue_handoff = scoped.is_some()
+                    && !handoff_triggers.is_empty()
+                    && completion.provider_reply_failed
+                    && matches!(&trigger_result, Err(Error::Model(_) | Error::RetryableModel(_)))
+                    && completion.settlement.is_some_and(|settled| !settled.aborted)
+                    && session.records()[trigger_start..].iter().any(|record| {
+                        record.run_id == Some(trigger_id)
+                            && matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == trigger_id)
+                    });
+                if !continue_handoff {
+                    if matches!(&trigger_result, Err(Error::Cancelled)) {
+                        result = trigger_result;
+                    }
+                    break;
                 }
-                break;
             }
         }
         result
@@ -1293,12 +1495,20 @@ impl<'agent> Agent<'agent> {
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        completion: &mut RunCompletion,
+        recover_handoff_compaction: bool,
     ) -> Result<String> {
         use crate::extension_boundary::{
             RecoveredBoundary, activity_marker, continuation_is_runnable,
             dispatch_agent_before_settle, has_activity_queue, recover_agent_before_settle,
         };
 
+        let recovered_handoff_compaction =
+            recover_handoff_compaction
+                && Box::pin(self.prepare_handoff_compaction_recovery(
+                    session, run_id, cancel, observer, followups,
+                ))
+                .await?;
         let recovered = if session.pending_extension_boundary_run() == Some(run_id) {
             recover_agent_before_settle(session, run_id, observer)?
         } else {
@@ -1306,8 +1516,19 @@ impl<'agent> Agent<'agent> {
         };
         let lifecycle = crate::lifecycle::enabled(self.registry);
         if let Some(RecoveredBoundary::Stop(result)) = recovered {
-            self.finish_run(session, run_id, &result, lifecycle, true, observer)
-                .await?;
+            completion.settlement = self
+                .finish_run(
+                    session,
+                    run_id,
+                    &result,
+                    lifecycle,
+                    true,
+                    None,
+                    observer,
+                    &mut completion.settled_triggers,
+                )
+                .await?
+                .filter(|_| session.ensure_settled().is_ok());
             return result;
         }
         let boundary = self
@@ -1335,6 +1556,26 @@ impl<'agent> Agent<'agent> {
             .clone()
             .or(pending_initial)
             .map(|content| (run_id, content));
+        // Use the boundary after the last answer, not the incoming ID.
+        // An interrupted replay adds a Running marker to an already finished
+        // turn. Conversely, resume() can finish a saved turn with a fresh ID.
+        let can_replay = effective_input.is_none()
+            && recovered.is_none()
+            && !recovered_handoff_compaction
+            && branch
+                .iter()
+                .rev()
+                .find_map(|record| match record.event {
+                    Event::Run {
+                        state: RunState::Completed | RunState::Failed | RunState::Cancelled,
+                        ..
+                    } => Some(true),
+                    // Imported history may have no native run to finish.
+                    Event::Assistant { .. } => Some(record.run_id.is_none()),
+                    _ => None,
+                })
+                .unwrap_or(false);
+        let run_start = session.records().len();
         commit(
             session,
             Event::Run {
@@ -1424,6 +1665,8 @@ impl<'agent> Agent<'agent> {
 
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
+            let mut replayed_reply = false;
+            let mut reply_failed = false;
             let mut result = match start {
                 Ok(()) => {
                     if !in_process_continuation {
@@ -1457,10 +1700,23 @@ impl<'agent> Agent<'agent> {
                             cancel,
                             &mut retry_observer,
                             tool_call_sink,
+                            &mut reply_failed,
                         ))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
-                    result
+                    result.map(|reply| match reply {
+                        // Start hooks may append entries for a future turn.
+                        // Only the driver knows whether it reused an answer.
+                        DriveReply::Saved(answer) => {
+                            replayed_reply = can_replay
+                                && !in_process_continuation
+                                && !session.records()[run_start..].iter().any(|record| {
+                                    matches!(record.event, Event::TurnEndBoundaryApplied { .. })
+                                });
+                            answer
+                        }
+                        DriveReply::Advanced(answer) => answer,
+                    })
                 }
                 Err(error) => Err(error),
             };
@@ -1557,18 +1813,30 @@ impl<'agent> Agent<'agent> {
                     &result,
                     lifecycle && !preflight_failed,
                     ended,
+                    Some(cancel),
                     observer,
+                    &mut completion.settled_triggers,
                 )
                 .await;
-            // A poisoned journal can also reject the final run marker. Keep
-            // the original preparation error that caused the failure.
-            if !preflight_failed {
-                finish?;
-            }
+            let finished = if preflight_failed {
+                // Preserve the preparation error if the final write fails. A
+                // recorded run can still settle after an abort before dispatch.
+                finish.unwrap_or_default().filter(|settlement| {
+                    settlement.aborted && matches!(&result, Err(Error::Cancelled))
+                })
+            } else {
+                finish?
+            };
+            completion.settlement = finished.filter(|_| settled);
+            // A saved reply stays silent on the SDK stream. Its terminal
+            // boundary still allows the settled hook's new work to drain.
+            completion.suppress_replay_publication = replayed_reply && result.is_ok();
+            completion.provider_reply_failed = reply_failed;
             return result;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_run(
         &self,
         session: &mut Session,
@@ -1576,9 +1844,16 @@ impl<'agent> Agent<'agent> {
         result: &Result<String>,
         lifecycle: bool,
         ended: bool,
+        run_cancellation: Option<&CancellationToken>,
         observer: &mut Observer<'_>,
-    ) -> Result<()> {
+        settled_triggers: &mut Vec<Uuid>,
+    ) -> Result<Option<crate::RunSettlement>> {
         let state = run_state(result);
+        let terminal = matches!(
+            state,
+            RunState::Completed | RunState::Cancelled | RunState::Failed
+        );
+        let cancelled = state == RunState::Cancelled;
         commit(
             session,
             Event::Run {
@@ -1591,27 +1866,37 @@ impl<'agent> Agent<'agent> {
             self.notify_agent_end(session, run_id, state, observer)
                 .await?;
         }
-        if matches!(
-            state,
-            RunState::WaitingForOperation | RunState::WaitingForReconciliation
-        ) {
-            return Ok(());
+        // Read the run token before entering the idle hook. Backoff uses its own
+        // token, while a recovered boundary carries the saved abort in its result.
+        let aborted = run_cancellation.map_or(cancelled, CancellationToken::is_cancelled);
+        if terminal {
+            session.run_status.settle();
+            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
         }
-        session.run_status.settle();
-        let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
-        if lifecycle {
+        if lifecycle && terminal {
+            let before_hooks = session.records().len();
             crate::lifecycle::notify_idle_with_host(
                 self.registry,
                 session,
-                crate::LifecycleEvent::AgentSettled {
-                    aborted: state == RunState::Cancelled,
-                },
+                crate::LifecycleEvent::AgentSettled { aborted: cancelled },
                 self.limits.model_timeout,
                 observer,
             )
             .await?;
+            settled_triggers.extend(session.records()[before_hooks..].iter().filter_map(
+                |record| match &record.event {
+                    Event::CustomMessageQueued { input }
+                        if input.delivery == crate::CustomMessageDelivery::TriggerTurn =>
+                    {
+                        Some(input.id)
+                    }
+                    _ => None,
+                },
+            ));
         }
-        Ok(())
+        // An undelivered trigger can resume under the same ID on startup.
+        let pending_trigger = cancelled && session.is_pending_custom_trigger(run_id);
+        Ok((terminal && !pending_trigger).then_some(crate::RunSettlement { run_id, aborted }))
     }
 
     fn agent_end_event(
@@ -2060,7 +2345,8 @@ impl<'agent> Agent<'agent> {
         cancel: &'run CancellationToken,
         observer: &'run mut Observer<'run>,
         tool_call_sink: Option<&'run crate::sdk::ModelToolCallSink>,
-    ) -> impl std::future::Future<Output = Result<String>> + use<'run, 'agent, T> {
+        provider_reply_failed: &'run mut bool,
+    ) -> impl std::future::Future<Output = Result<DriveReply>> + use<'run, 'agent, T> {
         Box::pin(self.drive_inner(
             session,
             run_id,
@@ -2069,6 +2355,7 @@ impl<'agent> Agent<'agent> {
             cancel,
             observer,
             tool_call_sink,
+            provider_reply_failed,
         ))
     }
 
@@ -2082,7 +2369,8 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
         tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
-    ) -> Result<String> {
+        provider_reply_failed: &mut bool,
+    ) -> Result<DriveReply> {
         let DriveStart {
             input,
             force_request,
@@ -2319,6 +2607,10 @@ impl<'agent> Agent<'agent> {
             .flatten()
             .filter(|_| !trigger_unanswered && !force_request)
         {
+            // A saved answer can still require a summary or reconciliation of
+            // an interrupted one. Observe writes here, excluding start hooks
+            // that only enqueue a message for a future turn.
+            let before_compaction = session.records().len();
             if recovering_compaction {
                 self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
             }
@@ -2326,7 +2618,11 @@ impl<'agent> Agent<'agent> {
                 if !recovering_compaction {
                     self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
                 }
-                return Ok(answer);
+                return Ok(if session.records().len() == before_compaction {
+                    DriveReply::Saved(answer)
+                } else {
+                    DriveReply::Advanced(answer)
+                });
             }
         } else if !recovering_compaction && !session.branch().iter().any(|record| {
             matches!(
@@ -3238,7 +3534,12 @@ impl<'agent> Agent<'agent> {
                     waited?;
                     continue;
                 }
-                let reply = result?;
+                let reply = result.inspect_err(|error| {
+                    // Reply bookkeeping and automatic retries have finished here.
+                    *provider_reply_failed = matches!(error,
+                        Error::Model(message) | Error::RetryableModel(message)
+                            if !crate::retry::context_overflow_error(message));
+                })?;
                 if retry_attempt > 0 {
                     observer(Notification::Retry(crate::RetryEvent::End {
                         success: true,
@@ -3459,7 +3760,7 @@ impl<'agent> Agent<'agent> {
                             session, run_id, &states, cancel, observer, followups,
                         )
                         .await?;
-                    return Ok(answer);
+                    return Ok(DriveReply::Advanced(answer));
                 }
             }
         }
@@ -3735,53 +4036,9 @@ impl<'agent> Agent<'agent> {
                 .await?;
                 return Ok(());
             }
-            let marker_index = branch.iter().rposition(|record| matches!(&record.event,
-                Event::SourceEntry { format, entry } if format == "pi-rs:silent-overflow" && entry["requestId"] == request_id.to_string())).expect("marker was found");
-            let following = &branch[marker_index + 1..];
-            if overflow_recovery_ended(branch[marker_index], following) {
-                return Ok(());
-            }
-            let summary_request = following
-                .iter()
-                .rev()
-                .find_map(|record| match &record.event {
-                    Event::ModelRequested { request_id, .. } if record.run_id == Some(run_id) => {
-                        Some(*request_id)
-                    }
-                    _ => None,
-                });
-            let summary_id = match summary_request {
-                Some(Some(id)) => Some(id),
-                Some(None) => {
-                    return Err(Error::Model(
-                        "interrupted silent summary requires reconciliation".into(),
-                    ));
-                }
-                None => None,
-            };
-            let _activity = summary_id.map(|_| session.compaction_status.begin());
-            if let Some(id) = summary_id {
-                let (usage, metadata) = following
-                    .iter()
-                    .find_map(|record| match &record.event {
-                        Event::ModelFinished {
-                            request_id,
-                            usage,
-                            metadata,
-                            ..
-                        } if *request_id == id => Some((usage.clone(), metadata.clone())),
-                        _ => None,
-                    })
-                    .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
-                session
-                    .wait_with_live_model(
-                        observer,
-                        self.recovered_settlement(session, id, &usage, &metadata),
-                    )
-                    .await?;
-            }
-            skip_silent_overflow(session, request_id, summary_id, observer)?;
-            return Ok(());
+            return self
+                .settle_and_skip_interrupted_silent_summary(session, run_id, request_id, observer)
+                .await;
         }
         if !session.auto_compaction_control().enabled() {
             return Ok(());
@@ -3975,6 +4232,70 @@ impl<'agent> Agent<'agent> {
             .await?;
         }
         Ok(())
+    }
+
+    async fn settle_and_skip_interrupted_silent_summary(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        request_id: Uuid,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let branch = session.branch();
+        let request_key = request_id.to_string();
+        let marker_index = branch
+            .iter()
+            .rposition(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(&record.event, Event::SourceEntry { format, entry }
+                        if format == "pi-rs:silent-overflow" && entry["requestId"] == request_key)
+            })
+            .expect("marker was found");
+        let following = &branch[marker_index + 1..];
+        if overflow_recovery_ended(branch[marker_index], following) {
+            return Ok(());
+        }
+        let summary_request = following
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                Event::ModelRequested { request_id, .. } if record.run_id == Some(run_id) => {
+                    Some(*request_id)
+                }
+                _ => None,
+            });
+        let summary_id = match summary_request {
+            Some(Some(id)) => Some(id),
+            Some(None) => {
+                return Err(Error::Model(
+                    "interrupted silent summary requires reconciliation".into(),
+                ));
+            }
+            None => None,
+        };
+        let _activity = summary_id.map(|_| session.compaction_status.begin());
+        if let Some(id) = summary_id {
+            let (usage, metadata) = following
+                .iter()
+                .find_map(|record| match &record.event {
+                    Event::ModelFinished {
+                        request_id,
+                        usage,
+                        metadata,
+                        ..
+                    } if *request_id == id => Some((usage.clone(), metadata.clone())),
+                    _ => None,
+                })
+                .unwrap_or((UsageReport::Unconfirmed, ModelMetadata::default()));
+            session
+                .wait_with_live_model(
+                    observer,
+                    self.recovered_settlement(session, id, &usage, &metadata),
+                )
+                .await?;
+        }
+        abandon_request_callback(session, RequestPurpose::Summary, observer)?;
+        skip_silent_overflow(session, request_id, summary_id, observer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7129,9 +7450,20 @@ impl<'agent> Agent<'agent> {
         }
         // Only optional summary failures may fall back to the prompt. A
         // checkpoint, settlement, or allowance failure must stop the run.
-        let mut targeted_abort = !matches!(progress.failure, SummaryFailure::Checkpoint)
-            && progress.cancellation.aborted_only(parent, &result);
-        if targeted_abort {
+        let checkpoint_failed = matches!(progress.failure, SummaryFailure::Checkpoint);
+        let mut targeted_abort =
+            !checkpoint_failed && progress.cancellation.aborted_only(parent, &result);
+        // A run-wide handoff abort closes the summary checkpoint after
+        // settlement, including when the settled reply exceeded its allowance.
+        let cancelled_handoff = !checkpoint_failed
+            && parent.is_cancelled()
+            && (matches!(result, Err(Error::Cancelled))
+                || matches!(progress.failure, SummaryFailure::SettledOutputOverrun))
+            && matches!(abort_checkpoint, Some(CompactionAbort::Silent(_)))
+            && session
+                .current_run_id()
+                .is_some_and(|run_id| session.active_tree_trigger_run() == Some(run_id));
+        if targeted_abort || cancelled_handoff {
             let resolution = abandon_request_callback(session, RequestPurpose::Summary, observer)
                 .and_then(|()| {
                     let Some(recovery) = abort_checkpoint else {
@@ -7165,7 +7497,9 @@ impl<'agent> Agent<'agent> {
                 .err()
                 .is_some_and(|error| match progress.failure {
                     SummaryFailure::Optional => true,
-                    SummaryFailure::Fatal | SummaryFailure::Checkpoint => false,
+                    SummaryFailure::Fatal
+                    | SummaryFailure::Checkpoint
+                    | SummaryFailure::SettledOutputOverrun => false,
                     SummaryFailure::ByError => matches!(
                         error,
                         Error::Model(_)
@@ -7611,6 +7945,7 @@ impl<'agent> Agent<'agent> {
             .usage
             .map_or(u64::from(allowance), |usage| usage.output_tokens);
         if output > u64::from(allowance) {
+            progress.failure = SummaryFailure::SettledOutputOverrun;
             return Err(Error::Budget);
         }
         // Settlement and the hard allowance check above are mandatory. A
@@ -8149,7 +8484,10 @@ fn last_overflow_recovery_marker(branch: &[&Record], run_id: Uuid) -> Option<usi
     })
 }
 
-fn overflow_recovery_epoch<'a>(branch: &'a [&'a Record], run_id: Uuid) -> &'a [&'a Record] {
+fn overflow_recovery_epoch<'a, 'record>(
+    branch: &'a [&'record Record],
+    run_id: Uuid,
+) -> &'a [&'record Record] {
     let start = branch
         .iter()
         .rposition(|record| {
@@ -8306,8 +8644,26 @@ pub(crate) struct CompactionRecoveryModel {
     pub(crate) provider: Option<String>,
 }
 
+impl CompactionRecoveryModel {
+    pub(crate) fn require_match(&self, name: &str, provider: Option<&str>) -> Result<()> {
+        if self.name != name
+            || self
+                .provider
+                .as_deref()
+                .is_some_and(|original| Some(original) != provider)
+        {
+            return Err(Error::Session(
+                "pending compaction recovery requires its original model".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn compaction_recovery_model(
+    session: &Session,
     branch: &[&Record],
+    request: u64,
     id: Option<Uuid>,
     model: &str,
 ) -> CompactionRecoveryModel {
@@ -8319,29 +8675,90 @@ fn compaction_recovery_model(
     } else {
         CompactionRecoveryModel {
             name: model.into(),
-            provider: None,
+            provider: session
+                .model_identity_at(request)
+                .and_then(|(provider, name, _)| if name == model { provider } else { None }),
         }
     }
 }
 
-// Recover only an unfinished marker on the current branch's latest run.
-// A started request may be ambiguous even when no completed summary exists.
 pub(crate) fn resumable_compaction_run(
     session: &Session,
 ) -> Option<(Uuid, Option<CompactionRecoveryModel>, bool)> {
-    let branch = session.branch();
-    let run_id = branch.iter().rev().find_map(|record| {
-        matches!(record.event, Event::Run { .. })
-            .then_some(record.run_id)
-            .flatten()
+    let pending = compaction_recovery_on_branch(session, &session.branch())?;
+    let completed = pending.summary_model.is_some_and(|physical| {
+        ["pi-rs:overflow-recovery", "pi-rs:silent-overflow"]
+            .iter()
+            .any(|marker| {
+                completed_overflow_summary(session, pending.run_id, marker, physical).is_some()
+            })
+    });
+    Some((pending.run_id, pending.model, completed))
+}
+
+pub(crate) fn pending_handoff_compaction_run(
+    session: &Session,
+    only_id: Option<Uuid>,
+) -> Option<(Uuid, u64)> {
+    session
+        .recorded_trigger_handoff_targets()
+        .find(|&(run_id, target)| {
+            only_id.is_none_or(|id| id == run_id)
+                && compaction_recovery_on_branch(session, &session.path(target)).is_some_and(
+                    |pending| {
+                        pending.run_id == run_id
+                            && match pending.state {
+                                RunState::Running
+                                | RunState::WaitingForOperation
+                                | RunState::WaitingForReconciliation => true,
+                                RunState::Cancelled => pending.silent_request.is_some(),
+                                _ => false,
+                            }
+                    },
+                )
+        })
+}
+
+pub(crate) fn is_cancelled_handoff_compaction_recovery(session: &Session, run_id: Uuid) -> bool {
+    compaction_recovery_on_branch(session, &session.branch()).is_some_and(|pending| {
+        pending.run_id == run_id && pending.cancelled_silent_request().is_some()
+    }) && session.records().iter().rev().any(|record| {
+        matches!(record.event, Event::TreeTriggerHandoff { run_id: id, .. } if id == run_id)
+    })
+}
+
+struct PendingCompactionRecovery<'a> {
+    run_id: Uuid,
+    state: RunState,
+    model: Option<CompactionRecoveryModel>,
+    summary_model: Option<&'a str>,
+    silent_request: Option<Uuid>,
+}
+
+impl PendingCompactionRecovery<'_> {
+    fn cancelled_silent_request(&self) -> Option<Uuid> {
+        self.silent_request
+            .filter(|_| self.state == RunState::Cancelled)
+    }
+}
+
+// Recover only an unfinished marker on the branch's latest run.
+// A started request may be ambiguous even when no completed summary exists.
+fn compaction_recovery_on_branch<'a>(
+    session: &Session,
+    branch: &[&'a Record],
+) -> Option<PendingCompactionRecovery<'a>> {
+    let (run_id, state) = branch.iter().rev().find_map(|record| match record.event {
+        Event::Run { state, .. } => Some((record.run_id?, state)),
+        _ => None,
     })?;
-    let epoch = overflow_recovery_epoch(&branch, run_id);
+    let epoch = overflow_recovery_epoch(branch, run_id);
     let Some(marker) = last_overflow_recovery_marker(epoch, run_id) else {
-        let request_id = overflow_recovery_state(session, run_id)
+        let request_id = overflow_recovery_state_on_branch(branch, run_id)
             .filter(|state| !state.compacted)
             .map(|state| state.request_id)
             .or_else(|| {
-                pending_reply(session, run_id).and_then(|(id, metadata, _, _)| {
+                pending_reply_on_branch(branch, run_id).and_then(|(id, metadata, _, _)| {
                     (metadata.finish_reason.as_deref() == Some("length")).then_some(id)
                 })
             })?;
@@ -8350,10 +8767,22 @@ pub(crate) fn resumable_compaction_run(
                 request_id: Some(id),
                 model,
                 ..
-            } if *id == request_id => Some(compaction_recovery_model(&branch, Some(*id), model)),
+            } if *id == request_id => Some(compaction_recovery_model(
+                session,
+                branch,
+                record.id,
+                Some(*id),
+                model,
+            )),
             _ => None,
         });
-        return Some((run_id, model, false));
+        return Some(PendingCompactionRecovery {
+            run_id,
+            state,
+            model,
+            summary_model: None,
+            silent_request: None,
+        });
     };
     let following = &epoch[marker + 1..];
     if overflow_recovery_ended(epoch[marker], following) {
@@ -8372,19 +8801,32 @@ pub(crate) fn resumable_compaction_run(
     }) {
         return None;
     }
-    let request = following.iter().find_map(|record| match &record.event {
-        Event::ModelRequested {
-            model, request_id, ..
-        } if record.run_id == Some(run_id) => Some((*request_id, model.as_str())),
+    let request = following
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event {
+            Event::ModelRequested {
+                model, request_id, ..
+            } if record.run_id == Some(run_id) => Some((record.id, *request_id, model.as_str())),
+            _ => None,
+        });
+    let silent_request = match &epoch[marker].event {
+        Event::SourceEntry { format, entry } if format == "pi-rs:silent-overflow" => {
+            entry["requestId"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        }
         _ => None,
-    });
-    let completed = request.is_some_and(|(_, physical)| {
-        ["pi-rs:overflow-recovery", "pi-rs:silent-overflow"]
-            .iter()
-            .any(|marker| completed_overflow_summary(session, run_id, marker, physical).is_some())
-    });
-    let model = request.map(|(id, physical)| compaction_recovery_model(&branch, id, physical));
-    Some((run_id, model, completed))
+    };
+    Some(PendingCompactionRecovery {
+        run_id,
+        state,
+        model: request.map(|(record, id, physical)| {
+            compaction_recovery_model(session, branch, record, id, physical)
+        }),
+        summary_model: request.map(|(_, _, physical)| physical),
+        silent_request,
+    })
 }
 
 fn completed_overflow_summary(
@@ -8561,8 +9003,14 @@ fn completed_overflow_summary(
 }
 
 fn overflow_recovery_state(session: &Session, run_id: Uuid) -> Option<OverflowRecoveryState> {
-    let full_branch = session.branch();
-    let branch = overflow_recovery_epoch(&full_branch, run_id);
+    overflow_recovery_state_on_branch(&session.branch(), run_id)
+}
+
+fn overflow_recovery_state_on_branch(
+    full_branch: &[&Record],
+    run_id: Uuid,
+) -> Option<OverflowRecoveryState> {
+    let branch = overflow_recovery_epoch(full_branch, run_id);
     if let Some((marker_index, marker)) = branch.iter().enumerate().rev().find(|(_, record)| {
         record.run_id == Some(run_id)
             && matches!(&record.event, Event::SourceEntry { format, .. } if format == "pi-rs:overflow-recovery")
@@ -8899,6 +9347,7 @@ enum SummaryFailure {
     Optional,
     Fatal,
     Checkpoint,
+    SettledOutputOverrun,
 }
 
 impl SummaryFailure {
@@ -10040,9 +10489,15 @@ fn pending_reply(
     session: &Session,
     run_id: Uuid,
 ) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
-    for record in session
-        .branch()
-        .into_iter()
+    pending_reply_on_branch(&session.branch(), run_id)
+}
+
+fn pending_reply_on_branch(
+    branch: &[&Record],
+    run_id: Uuid,
+) -> Option<(Uuid, ModelMetadata, UsageReport, RecordedReply)> {
+    for record in branch
+        .iter()
         .rev()
         .filter(|record| record.run_id == Some(run_id))
     {

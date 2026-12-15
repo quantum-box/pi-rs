@@ -414,13 +414,16 @@ SDK `resume()` also finds a recoverable summary on the latest branch run after
 reopening, and resumes that run instead of starting an unrelated one. It also
 recognizes interrupted compaction markers before a summary is complete, and
 recognizes a durable overflow or length stop before its marker is written. It
-restores the branch model before checking the interrupted request's identity;
-queued trigger turns do not overtake an unresolved compaction recovery.
+restores the branch model before checking the interrupted request's model and
+its recorded provider. A temporary trigger branch is resumed through its
+recorded handoff before queued triggers on the selected branch run.
 Queued steering and other deferred context are held until interrupted
 compaction is resolved; an unresolved request leaves them queued.
-SDK recovery defers session-start callbacks until recovery succeeds; when
-extensions are registered it settles known and unconfirmed recovery usage using
-the restored model, then requires reconciliation before invoking them. An
+SDK recovery defers session-start callbacks until recovery succeeds. With
+extensions registered, it settles known and unconfirmed usage using the
+recorded route or restored model, then requires reconciliation before invoking
+callbacks. For an in-flight silent-overflow summary on a temporary trigger
+branch, it can settle usage and record the skip before callbacks run. An
 interrupted hard-overflow summary request is settled as unconfirmed before that
 reconciliation; it is never automatically resent.
 Public startup and prompt paths also reject an unresolved recovery before
@@ -434,8 +437,14 @@ Ordinary silent-summary model or budget failures also record the skip before
 returning the answer. A saved summary's incurred usage is settled even when
 the restored run budget prevents further work.
 Saved summary usage is settled even when current request limits or the
-auto-compaction setting prevent replay. Cancellation during a silent summary
-returns cancellation and leaves the durable operation available for recovery.
+auto-compaction setting prevent replay. A run-wide SDK abort during a temporary
+trigger's silent summary settles the request and records the compaction skip
+even when the settled usage exceeds the output allowance. The saved answer
+stays on the trigger branch. If settlement fails, `resume()` retries it on
+that branch, including after an explicit checkout of the cancelled child,
+and returns cancellation after recording the skip. The trigger stays
+cancelled. Cancellation during a silent summary on the selected branch
+leaves its durable operation available for recovery.
 Explicit overflow recovery also settles durable failed, cancelled, truncated,
 empty, or oversized summary completions before deciding whether they can be
 reused; uncertain work still requires reconciliation rather than a resend.
@@ -1143,6 +1152,44 @@ when the operation is cancelled or its future is dropped.
 [Pi idle waiter and settlement](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L1147-L1188),
 [waitForIdle API](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L2686-L2705),
 [manual compaction boundary](https://github.com/earendil-works/pi/blob/c37506648/packages/coding-agent/src/core/agent-session.ts#L3121-L3154).
+
+### SDK run settlement events
+
+Rust `AgentSession::subscribe_run_settlement()` exposes Pi's public
+`agent_settled` boundary, including `aborted` and the native `run_id`. The
+notification follows settled extension callbacks and precedes any new run
+triggered by those callbacks. Retries and continuations within the same run
+share the terminal notification. The subscription is separate from the legacy
+`SessionEvent` stream. It covers SDK runs that reach a terminal boundary with
+resolved tool operations. The idle waiter also covers standalone operations
+and the release of abandoned futures. Hosts using the Browser or Tauri
+fixtures can expose settlement through their own adapter.
+
+A run-wide `abort()` during `before_agent_start` publishes an aborted
+settlement for a recorded SDK run. Rust preserves cancellation of the pending
+hook and stops before dispatching a model request. Cancelling only the backoff
+with `abort_retry()` produces `aborted: false` on the SDK settlement stream.
+The prompt still returns `Error::Cancelled`, and the existing extension and
+RPC notifications keep their native cancellation reporting.
+[Pi startup abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
+[Pi retry abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
+
+Pi processes actions deferred by settled handlers after publishing settlement,
+including after an abort. The owned Rust SDK keeps its current operation
+cancelled and retains triggers in the journal for a later operation. The
+aborted run publishes its settlement before the idle waiter is released, with
+its queued triggers still pending. If the aborted run is itself an undelivered
+trigger, its ID stays pending for startup. The SDK releases idle waiters and
+defers the trigger's settlement until it reaches a terminal boundary.
+[Pi settlement dispatch](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+
+The Rust SDK's durable run IDs also support replay. A call that only returns
+a completed run's saved reply skips settlement publication, even when an
+idle `resume()` uses a fresh ID or a hook queues a next-turn message.
+Processing a queued follow-up, finishing an interrupted turn, or running
+overflow compaction on a saved answer can publish a settlement. Returning
+the answer again without additional work emits no further notification.
+[Pi prompt and continuation boundary](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)
 
 ### SDK compaction events
 
@@ -7008,6 +7055,38 @@ checkout, reopening, and an exported fork, and are consumed once across branch
 switches. If a tree-triggered run was started on another branch, recovery uses
 a journaled temporary handoff to resume there, then restores the selected branch
 on success, failure, or cancellation. Reopening repairs an interrupted handoff.
+A trigger accepted by an `agent_settled` hook during a handoff starts a
+separate run on the same temporary branch after the hook finishes and any
+parent settlement is published. The SDK queues buffered steering and follow-up
+input on its original branch before each handoff checkout, including recovery
+after the caller drops a run future. Submissions still in an input hook, waiting
+for the idle session owner, or waiting for channel capacity receive a
+branch-change error if the handoff proceeds before admission. A resumed replay
+of a saved reply still drains the hook's triggers. The SDK publishes settlement
+for those new runs and suppresses the replay's duplicate.
+The native drain carries only the triggers queued by the settled hook and
+runs them in journal order. If a hook queues A and B and A's settled hook
+queues C, native runs A, B, C. Pi awaits each deferred action through its own
+settlement before advancing, so Pi runs A, C, B. If A was delivered and
+settles after an ordinary provider reply failure, the native drain still
+runs B and C without restarting A. Abort, pre-delivery errors, and unresolved
+work retain their usual stop behavior. Startup resumes an undelivered trigger
+on its temporary branch with the same ID after cancellation or an interruption
+between its entry checkout and first run record. Recovery includes inputs saved
+on that branch during the handoff. If a child saved its reply before an
+automatic silent-overflow summary was interrupted, SDK resume checks the
+temporary branch's model against the request's recorded identity, settles the
+unconfirmed summary using its recorded route, and returns the saved reply.
+The selected branch is restored after recovery. A later checkout to one of
+those inputs honors the trigger's recorded delivery on that branch.
+Pending ordinary triggers remain local to their journal branch. Journal failures
+entering or restoring a handoff reach the caller, and reopen repairs the
+interrupted handoff. If the entry checkout failed to persist, reopening restores
+the selection and leaves the trigger on its original branch for manual recovery.
+[Pi provider failure handling](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/agent/src/agent.ts#L533-L557)
+[Pi settled callback ordering](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1166-L1188)
+[Pi run completion](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L2029-L2048)
+
 The current branch's operations must be settled before the handoff. Branch
 extension state is refreshed at both boundaries. If the originating branch
 selected a different model, the host must register its model instance with
