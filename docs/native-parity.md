@@ -10013,9 +10013,9 @@ Unmatched explicit glob patterns remain errors as a native extension.
 Literal lookup resolves parent segments lexically. A parent segment can erase
 a component with glob metacharacters outside the working-directory prefix only
 if that component names an existing directory at its resolved location.
-Otherwise the original spelling goes to native glob matching. Metacharacters
-that survive normalization still fall back to glob matching if no literal path
-exists.
+An unresolved component keeps its parent segments in the native glob pattern.
+If no literal path exists, any remaining metacharacters are expanded using the
+normalized pattern.
 
 ### Google Generative AI constrained tools
 

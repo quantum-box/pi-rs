@@ -1217,7 +1217,12 @@ fn cli_package_source(source: &str, workspace: &Path) -> Option<String> {
     if remote(trimmed) || git_transport(trimmed) || trimmed.starts_with("npm:") {
         return normalize(source, workspace).ok();
     }
-    let (path, allow_glob) = super::resource_paths::cli_path(workspace, Path::new(source)).ok()?;
+    let (path, allow_glob) = super::resource_paths::cli_path(
+        workspace,
+        Path::new(source),
+        super::resource_paths::Kind::Extension,
+    )
+    .ok()?;
     if allow_glob || !path.is_dir() {
         return None;
     }
