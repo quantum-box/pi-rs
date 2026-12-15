@@ -59,6 +59,11 @@ macro_rules! declare_task_schema {
             Tasks(Vec<Uuid>),
             /// Wake when any named task ends. An empty set is immediately ready.
             TasksAny(Vec<Uuid>),
+            /// Wait until the scheduler publishes a registry, reopens, or reaches the deadline.
+            RegistryChange {
+                observed: Uuid,
+                until_millis: i64,
+            },
             /// Wait for all direct children; a failure cancels the other listed subtrees.
             TasksFailFast(Vec<Uuid>),
         }
@@ -69,6 +74,13 @@ macro_rules! declare_task_schema {
             Signal($signal_key),
             Expired,
             Time,
+        }
+
+        /// Why a parked task waiting on the registry was allowed to resume.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum RegistryWake {
+            Published,
+            Deadline,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +134,8 @@ macro_rules! declare_task_schema {
             delivered_signal: Option<Uuid>,
             #[serde(default)]
             typed_wake: Option<TypedWake>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            registry_wake: Option<RegistryWake>,
             /// Terminal direct children observed by the most recent child wait. Kept
             /// across reservation and replay until the next progress or settlement.
             #[serde(default, skip_serializing_if = "Option::is_none")]

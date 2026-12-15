@@ -126,6 +126,9 @@ fn statistics<'a>(
     selected_branch: bool,
     collect_billing: bool,
 ) -> Accounting<'a> {
+    let duplicates =
+        crate::pi_import::duplicate_imported_tool_usage(session.records(), records.clone());
+    let records = records.filter(|record| !duplicates.contains_key(&record.id));
     let measured: std::collections::BTreeMap<_, _> = records
         .clone()
         .filter_map(|record| match &record.event {
@@ -165,7 +168,14 @@ fn statistics<'a>(
         .collect();
     let legacy_sources = legacy_costs.values().map(|(source, _)| *source).collect();
     let verified = (!legacy_costs.is_empty())
-        .then(|| crate::pi_import::validate_conversions(session, &legacy_sources).ok())
+        .then(|| {
+            crate::pi_import::validate_conversions_for_cost_recovery(
+                session,
+                &legacy_sources,
+                &duplicates,
+            )
+            .ok()
+        })
         .flatten();
     for (id, (usage, metadata, record)) in &measured {
         let recovered_cost = legacy_costs.get(id).and_then(|(source, cost)| {
