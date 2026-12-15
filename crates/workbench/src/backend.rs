@@ -3469,7 +3469,7 @@ fn read_requests(
                             "reply":reply.as_ref().map(|(result, _)| &result.reply),
                             "native_fallback":reply.as_ref().is_none_or(|(result, _)| result.used_original_fallback),
                             "native_file_suggestions":reply.as_ref().and_then(|(result, provenance)| native_file_suggestions(&result.reply, &provenance.sources)),
-                            "slash_path_rows":reply.as_ref().map(|(_, provenance)| &provenance.slash_path_rows),
+                            "path_rows":reply.as_ref().map(|(_, provenance)| &provenance.path_rows),
                         }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });

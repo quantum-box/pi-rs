@@ -507,6 +507,14 @@ enum DefaultApplication {
     Combined,
 }
 
+#[derive(PartialEq, Eq)]
+enum SuggestionKind {
+    Command,
+    Attachment,
+    Path,
+    Other,
+}
+
 struct Pending {
     id: Uuid,
     call: AutocompleteCall,
@@ -1279,28 +1287,44 @@ impl View {
                 let slash_context =
                     !force && prefix.starts_with('/') && slash_name(&draft.text[..draft.cursor]);
                 let path_rows: BTreeSet<usize> =
-                    serde_json::from_value(event["slash_path_rows"].clone()).unwrap_or_default();
-                let command_rows: Vec<_> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        if native {
-                            slash.is_command(&item.value)
-                        } else {
-                            slash_context
-                                && !path_rows.contains(&index)
-                                && (!item.value.starts_with('/')
-                                    || self.known_slash_command(args, &item.value))
-                        }
-                    })
-                    .collect();
+                    serde_json::from_value(event["path_rows"].clone()).unwrap_or_default();
                 let range = native_range.clone().unwrap_or(draft.cursor..draft.cursor);
-                let native_rows = native_files
+                let attachment_rows = native_files
                     .filter(|(native_prefix, _)| *native_prefix == prefix)
                     .map_or_else(
                         || vec![false; items.len()],
                         |(_, native)| native_file_rows(&items, native),
                     );
+                let rows: Vec<_> = items
+                    .iter()
+                    .zip(attachment_rows)
+                    .enumerate()
+                    .map(|(index, (item, attachment))| {
+                        if attachment {
+                            return SuggestionKind::Attachment;
+                        }
+                        let path = path_rows.contains(&index)
+                            || native && fallback_files == Some(AutocompleteSuggestionFiles::Path);
+                        let starts_with_slash = item.value.starts_with('/');
+                        // A bare name in the slash menu explicitly selects a command.
+                        let command = if native {
+                            slash.is_command(&item.value)
+                        } else {
+                            slash_context
+                                && (!starts_with_slash
+                                    || !path && self.known_slash_command(args, &item.value))
+                        };
+                        let literal_slash = starts_with_slash
+                            && (slash_context || native && prefix.starts_with('/'));
+                        if command {
+                            SuggestionKind::Command
+                        } else if path || literal_slash {
+                            SuggestionKind::Path
+                        } else {
+                            SuggestionKind::Other
+                        }
+                    })
+                    .collect();
                 let focus_completion = !native || matches!(slash, SlashCompletion::None);
                 self.dynamic_autocomplete.menu = Some(Menu {
                     draft,
@@ -1311,21 +1335,30 @@ impl View {
                         DefaultApplication::Combined
                     },
                     slash,
-                    has_files: native_rows.contains(&true)
-                        || if native {
-                            fallback_files == Some(AutocompleteSuggestionFiles::Path)
-                        } else {
-                            !path_rows.is_empty()
-                        },
+                    has_files: rows
+                        .iter()
+                        .any(|row| matches!(row, SuggestionKind::Attachment | SuggestionKind::Path)),
                 });
                 if force && items.len() == 1 {
-                    self.apply_dynamic_completion(worker, &items[0], native_rows[0]);
+                    self.apply_dynamic_completion(
+                        worker,
+                        &items[0],
+                        rows[0] == SuggestionKind::Attachment,
+                    );
                 } else {
+                    let attachment_rows: Vec<_> = rows
+                        .iter()
+                        .map(|row| *row == SuggestionKind::Attachment)
+                        .collect();
+                    let command_rows: Vec<_> = rows
+                        .iter()
+                        .map(|row| *row == SuggestionKind::Command)
+                        .collect();
                     let mut picker = Picker::extension_completion_with_rows(
                         items,
                         range,
                         args.settings.autocomplete_max_visible(),
-                        &native_rows,
+                        &attachment_rows,
                         &command_rows,
                     );
                     if focus_completion {
@@ -1446,7 +1479,10 @@ mod tests {
         let call = AutocompleteCall::GetSuggestions { draft, force: true };
         assert_eq!(
             view.delegated_fallback(&args, &call),
-            Some((fallback.reply.clone(), false))
+            Some((
+                fallback.reply.clone(),
+                Some(AutocompleteSuggestionFiles::Path),
+            ))
         );
         let id = set_pending(&mut view, call);
         let pending = view.dynamic_autocomplete.pending.as_mut().unwrap();
@@ -1579,7 +1615,7 @@ mod tests {
                     text: value.into(),
                     cursor: paste.len() + value.len(),
                 },
-                false,
+                None,
             ))
         );
 
@@ -1641,7 +1677,7 @@ mod tests {
                             description: Some("src/report.txt".into()),
                         }],
                     },
-                    true,
+                    Some(AutocompleteSuggestionFiles::Attachment),
                 ))
             );
             for cursor in [1, paste.len(), moved + 1, draft.text.len() + 1] {
@@ -1906,7 +1942,7 @@ mod tests {
         };
         assert_eq!(
             view.delegated_fallback(&args, &forwarded),
-            Some((edit, false))
+            Some((edit, None))
         );
 
         let item = UiAutocompleteItem {
@@ -2075,7 +2111,7 @@ mod tests {
             &args,
             &AutocompleteCall::GetSuggestions { draft, force: false },
         );
-        let Some((AutocompleteReply::Suggestions { prefix, items }, false)) = plain else {
+        let Some((AutocompleteReply::Suggestions { prefix, items }, None)) = plain else {
             panic!("expected delegated commands on the current line");
         };
         assert_eq!(prefix, "/mo");
@@ -2119,7 +2155,10 @@ mod tests {
                 &args,
                 &AutocompleteCall::GetSuggestions { draft, force: true },
             ),
-            Some((fallback.reply, true))
+            Some((
+                fallback.reply,
+                Some(AutocompleteSuggestionFiles::Attachment),
+            ))
         );
         complete_natural_input(&args, &mut view);
         assert!(take_file_selection(&mut view));
@@ -2258,7 +2297,11 @@ mod tests {
                     force: false,
                 },
             );
-            let Some((AutocompleteReply::Suggestions { prefix, items }, true)) = reply else {
+            let Some((
+                AutocompleteReply::Suggestions { prefix, items },
+                Some(AutocompleteSuggestionFiles::Attachment),
+            )) = reply
+            else {
                 panic!("expected file suggestions after {separator:?}");
             };
             assert_eq!(prefix, "@rep");
@@ -2298,7 +2341,11 @@ mod tests {
                     force,
                 },
             );
-            let Some((AutocompleteReply::Suggestions { prefix, items }, true)) = reply else {
+            let Some((
+                AutocompleteReply::Suggestions { prefix, items },
+                Some(AutocompleteSuggestionFiles::Attachment),
+            )) = reply
+            else {
                 panic!("expected candidates inside the accepted directory");
             };
             assert_eq!(prefix, "@cfg=value/chi");

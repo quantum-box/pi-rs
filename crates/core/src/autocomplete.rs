@@ -282,16 +282,16 @@ pub struct AutocompleteSource<P> {
 #[doc(hidden)]
 pub struct AutocompleteProvenance<P> {
     pub sources: Vec<AutocompleteSource<P>>,
-    pub slash_path_rows: BTreeSet<usize>,
+    pub path_rows: BTreeSet<usize>,
 }
 
 struct SuggestionLookup {
     items: Vec<UiAutocompleteItem>,
-    slash_path_rows: BTreeSet<usize>,
+    path_rows: BTreeSet<usize>,
     slash_commands: bool,
 }
 
-fn slash_path_rows(
+fn path_rows(
     call: &AutocompleteCall,
     reply: &AutocompleteReply,
     lookups: &[SuggestionLookup],
@@ -300,18 +300,17 @@ fn slash_path_rows(
     let AutocompleteReply::Suggestions { items, .. } = reply else {
         return BTreeSet::new();
     };
-    let unmatched_are_paths =
-        path_suggestions || matches!(call, AutocompleteCall::GetSuggestions { force: true, .. });
+    let forced = matches!(call, AutocompleteCall::GetSuggestions { force: true, .. });
     let mut retained_paths = BTreeSet::new();
     let mut ordinary_rows = vec![false; items.len()];
     for lookup in lookups {
         let mut claimed = vec![false; items.len()];
         for (index, source) in lookup.items.iter().enumerate() {
-            if lookup.slash_path_rows.contains(&index) {
+            if lookup.path_rows.contains(&index) {
                 retained_paths.insert(source.value.as_str());
                 continue;
             }
-            if !unmatched_are_paths {
+            if !forced {
                 continue;
             }
             // A forced request can pass through rows from an ordinary lookup.
@@ -335,15 +334,16 @@ fn slash_path_rows(
     }
 
     // Callbacks can relabel and reorder rows, and the protocol has no row ID.
-    // A retained slash path makes every row with its value editable.
+    // A retained path makes every row with its value editable. In a forced
+    // callback result, only a leading slash can identify an unmatched path.
     items
         .iter()
         .zip(ordinary_rows)
         .enumerate()
         .filter_map(|(index, (item, ordinary))| {
-            (item.value.starts_with('/')
-                && (retained_paths.contains(item.value.as_str())
-                    || unmatched_are_paths && !ordinary))
+            (path_suggestions
+                || retained_paths.contains(item.value.as_str())
+                || forced && item.value.starts_with('/') && !ordinary)
                 .then_some(index)
         })
         .collect()
@@ -400,7 +400,7 @@ where
                 };
                 let mut provenance = AutocompleteProvenance {
                     sources: Vec::new(),
-                    slash_path_rows: BTreeSet::new(),
+                    path_rows: BTreeSet::new(),
                 };
                 let mut lookups = Vec::new();
                 loop {
@@ -414,8 +414,7 @@ where
                         }
                         AutocompleteReply::Delegate { call, state } => (*call, Some(state)),
                         reply => {
-                            provenance.slash_path_rows =
-                                slash_path_rows(call, &reply, &lookups, false);
+                            provenance.path_rows = path_rows(call, &reply, &lookups, false);
                             return Some((
                                 AutocompleteResolution {
                                     reply,
@@ -431,7 +430,7 @@ where
                             None,
                             AutocompleteProvenance {
                                 sources: Vec::new(),
-                                slash_path_rows: BTreeSet::new(),
+                                path_rows: BTreeSet::new(),
                             },
                         ),
                     };
@@ -463,7 +462,7 @@ where
                             {
                                 lookups.push(SuggestionLookup {
                                     items,
-                                    slash_path_rows: source.slash_path_rows,
+                                    path_rows: source.path_rows,
                                     slash_commands: prefix.starts_with('/')
                                         && matches!(
                                             forwarded,
@@ -519,8 +518,8 @@ where
                     .await
                     .filter(|fallback| final_reply(&fallback.reply, call))
                     .map(|fallback| {
-                        let slash_path_rows =
-                            slash_path_rows(call, &fallback.reply, &[], fallback.path_suggestions);
+                        let path_rows =
+                            path_rows(call, &fallback.reply, &[], fallback.path_suggestions);
                         (
                             AutocompleteResolution {
                                 reply: fallback.reply,
@@ -531,7 +530,7 @@ where
                                     metadata: fallback.metadata,
                                     from_original_draft: matches_original,
                                 }],
-                                slash_path_rows,
+                                path_rows,
                             },
                         )
                     })
@@ -687,6 +686,49 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_file_paths_keep_their_origin_through_callback_results() {
+        let call = AutocompleteCall::GetSuggestions {
+            draft: AutocompleteDraft {
+                text: "rep".into(),
+                cursor: 3,
+            },
+            force: true,
+        };
+        let file = UiAutocompleteItem {
+            value: "report.txt".into(),
+            label: None,
+            description: None,
+        };
+        let fallback = AutocompleteReply::Suggestions {
+            prefix: "rep".into(),
+            items: vec![file.clone()],
+        };
+        let lookup = SuggestionLookup {
+            path_rows: path_rows(&call, &fallback, &[], true),
+            items: vec![file.clone()],
+            slash_commands: false,
+        };
+        let returned = AutocompleteReply::Suggestions {
+            prefix: "rep".into(),
+            items: vec![
+                UiAutocompleteItem {
+                    value: "replace".into(),
+                    ..file.clone()
+                },
+                UiAutocompleteItem {
+                    label: Some("Report".into()),
+                    ..file
+                },
+            ],
+        };
+        assert!(path_rows(&call, &returned, &[], false).is_empty());
+        assert_eq!(
+            path_rows(&call, &returned, &[lookup], false),
+            BTreeSet::from([1])
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_autocomplete_yields_to_the_next_provider_at_the_deadline() {

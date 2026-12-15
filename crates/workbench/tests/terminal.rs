@@ -8207,22 +8207,27 @@ fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes
 }
 
 fn slash_path_refresh_blocks_quit_in_both_modes() {
-    for mode in ["regular", "fullscreen"] {
-        let root = tempfile::tempdir().unwrap();
-        let (mut master, _process, gate) =
-            start_gated_autocomplete_fixture(root.path(), mode, "slash-file-refresh", "success");
-        master.write_all(b"\x1b[200~/qu\x1b[201~i").unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "Quit path");
+    for (scenario, path) in [
+        ("slash-file-refresh", "/quit"),
+        ("slash-catalog-refresh", "/quit notes.txt"),
+    ] {
+        for mode in ["regular", "fullscreen"] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut master, _process, gate) =
+                start_gated_autocomplete_fixture(root.path(), mode, scenario, "success");
+            master.write_all(b"\x1b[200~/qu\x1b[201~i").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Quit path");
 
-        master.write_all(b"t").unwrap();
-        let _stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
-        // A second lookup can reach the gate only if Enter and Alt+Enter did not submit /quit.
-        master.write_all(b"\r\x1b\r\t").unwrap();
-        let mut latest = wait_for_autocomplete_callback(&gate, mode, &mut master);
-        latest.write_all(b"R").unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "Refreshed quit path");
-        master.write_all(b"\rX").unwrap();
-        wait_for_fixture_frame(&mut master, root.path(), mode, "/quitX");
+            master.write_all(b"t").unwrap();
+            let _stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            // The next lookup reaches the gate only if Enter and Alt+Enter leave /quit in the editor.
+            master.write_all(b"\r\x1b\r\t").unwrap();
+            let mut latest = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            latest.write_all(b"R").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Refreshed quit path");
+            master.write_all(b"\rX").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, &format!("{path}X"));
+        }
     }
 }
 

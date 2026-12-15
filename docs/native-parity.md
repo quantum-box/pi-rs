@@ -8550,7 +8550,8 @@ every row with the same slash-prefixed value editable, regardless of lookup
 order, row order, or label. Return the bare command name to make that row executable.
 `Next` discards the origins from that callback's earlier lookups. A fresh
 command lookup can restore its slash and run normally. Tab inserts the
-selected completion, and Escape keeps the original draft.
+selected completion, and Escape keeps the original draft. A pending refresh
+of a menu with file candidates consumes Enter and the follow-up key.
 
 Command submission accepts Pi's leading whitespace, including a BOM.
 Ordinary prompts keep their draft whitespace. Explicitly submitting a
