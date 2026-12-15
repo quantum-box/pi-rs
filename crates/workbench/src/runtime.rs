@@ -5,6 +5,7 @@ use pi_rs::{
     Session, UiRequest, UiResponse,
 };
 use pi_rs_workbench::coding::{CodingTools, ReadImageModel, ShellConfig, ShellContext};
+use pi_rs_workbench::mcp::{McpExtension, McpToolNames};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
 use std::sync::Arc;
@@ -555,19 +556,23 @@ impl Runtime {
             .position(|server| server.server_name == request.name)
         {
             let updated = Arc::new(servers[index].with_exposure(exposure.into()));
+            let mut names = catalog.snapshot().names;
+            let updated = assign_mcp_tool_names(&self.registry, &mut names, &updated);
             let mut registry = self.registry.clone();
             registry.replace(updated.clone())?;
             servers[index] = updated;
             let system_prompt = catalog.select_mcp_tools(&mut registry, &servers)?;
-            Some((registry, system_prompt))
+            Some((registry, system_prompt, names))
         } else {
             None
         };
         let updated = mcp_config::edit_manager_config(args, request, cancel).await?;
-        if let Some((registry, system_prompt)) = staged {
+        if let Some((registry, system_prompt, names)) = staged {
             self.registry = registry;
             self.system_prompt = system_prompt;
-            catalog.state.lock().expect("MCP catalog").servers = servers;
+            let mut state = catalog.state.lock().expect("MCP catalog");
+            state.servers = servers;
+            state.names = names;
         }
         self.update_mcp_inspection(updated);
         Ok(())
@@ -669,6 +674,8 @@ impl Runtime {
                 return Err(error);
             }
         };
+        let mut names = catalog.snapshot().names;
+        let replacement = assign_mcp_tool_names(&self.registry, &mut names, &replacement);
         servers.insert(index.unwrap_or(servers.len()), replacement.clone());
         let apply = (|| {
             check_config()?;
@@ -684,6 +691,7 @@ impl Runtime {
             }
             state.installed_ids.insert(replacement.id().to_owned());
             state.servers = servers;
+            state.names = names;
             Ok(())
         })();
         if apply.is_err() {
@@ -1220,6 +1228,7 @@ struct McpDisconnect {
 struct McpCatalogState {
     servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
     declarations: std::collections::BTreeMap<String, serde_json::Value>,
+    names: McpToolNames,
     // A later turn can start with a registry captured before the previous refresh.
     // Keep ownership of removed IDs so stale snapshots cannot restore their tools.
     installed_ids: std::collections::BTreeSet<String>,
@@ -1228,6 +1237,7 @@ struct McpCatalogState {
 struct PreparedMcpRefresh {
     servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
     installed_ids: std::collections::BTreeSet<String>,
+    names: McpToolNames,
     update: pi_rs::RegistryUpdate,
 }
 
@@ -1352,9 +1362,21 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         refreshed.retain(|server| !server.is_retired());
         // Refresh only the transports installed in the request snapshot.
         // A same-name replacement becomes callable on the next model request.
-        let prepared = self.prepare_refresh(current, &previous, refreshed, &[])?;
+        let prepared = self.prepare_refresh(current, &previous, refreshed, &mut [])?;
+        // Keep the installed instances, including any renamed during registration.
+        for server in &mut catalog {
+            if let Some(installed) = prepared
+                .servers
+                .iter()
+                .find(|item| item.id() == server.id())
+            {
+                *server = installed.clone();
+            }
+        }
         report_mcp_demotions(&previous.servers, &catalog);
-        self.state.lock().expect("MCP catalog").servers = catalog;
+        let mut state = self.state.lock().expect("MCP catalog");
+        state.servers = catalog;
+        state.names = prepared.names;
         Ok(Some(prepared.update))
     }
 }
@@ -1441,7 +1463,8 @@ impl LiveMcpCatalog {
                 catalog: self,
                 servers: added,
             };
-            let prepared = self.prepare_refresh(current, &previous, servers, &pending.servers)?;
+            let prepared =
+                self.prepare_refresh(current, &previous, servers, &mut pending.servers)?;
             if self.declared_configs(current) != declarations {
                 drop(pending);
                 tokio::task::yield_now().await;
@@ -1458,6 +1481,7 @@ impl LiveMcpCatalog {
                 declarations,
                 servers: prepared.servers,
                 installed_ids: prepared.installed_ids,
+                names: prepared.names,
             };
             return Ok(Some(prepared.update));
         }
@@ -1470,9 +1494,10 @@ impl LiveMcpCatalog {
         current: &Registry,
         previous: &McpCatalogState,
         mut servers: Vec<Arc<pi_rs_workbench::mcp::McpExtension>>,
-        added: &[Arc<pi_rs_workbench::mcp::McpExtension>],
+        added: &mut [Arc<McpExtension>],
     ) -> Result<PreparedMcpRefresh> {
         let mut registry = current.clone();
+        let mut names = previous.names.clone();
         let retained_ids: std::collections::BTreeSet<_> =
             servers.iter().map(|server| server.id()).collect();
         for removed in previous
@@ -1482,14 +1507,22 @@ impl LiveMcpCatalog {
         {
             registry.try_unregister(removed)?;
         }
-        for server in &servers {
+        for server in &mut servers {
+            *server = assign_mcp_tool_names(&registry, &mut names, server);
             if !registry.replace(server.clone())? {
                 registry.register(server.clone())?;
             }
         }
         for server in added {
-            match registry.register(server.clone()) {
-                Ok(()) => servers.push(server.clone()),
+            let mut candidate_names = names.clone();
+            let candidate = assign_mcp_tool_names(&registry, &mut candidate_names, server);
+            match registry.register(candidate.clone()) {
+                Ok(()) => {
+                    names = candidate_names;
+                    // The pending connection guard tracks adoption by Arc identity.
+                    *server = candidate;
+                    servers.push(server.clone());
+                }
                 Err(error) => {
                     eprintln!("MCP {}: {error}", server.server_name);
                 }
@@ -1501,12 +1534,25 @@ impl LiveMcpCatalog {
         Ok(PreparedMcpRefresh {
             servers,
             installed_ids,
+            names,
             update: pi_rs::RegistryUpdate {
                 registry,
                 system_prompt: Some(system_prompt),
             },
         })
     }
+}
+
+fn assign_mcp_tool_names(
+    registry: &Registry,
+    names: &mut McpToolNames,
+    server: &Arc<McpExtension>,
+) -> Arc<McpExtension> {
+    server.with_registered_tool_names(names, |name| {
+        registry
+            .registered_tool(name)
+            .is_some_and(|tool| tool.extension_id != server.id())
+    })
 }
 
 pub(super) fn shell_config(args: &Cli) -> ShellConfig {
@@ -1677,6 +1723,7 @@ async fn configure_after(
         if let Some(endpoint) = args.fixtures.as_deref() {
             extensions.push(Arc::new(pi_rs_fixture_tools::Fixtures::new(endpoint)?));
         }
+        let configured_start = extensions.len();
         for connection in &mcp_connections {
             extensions.push(connection.clone());
         }
@@ -1700,7 +1747,7 @@ async fn configure_after(
                 }
             }
         }
-        let disabled = args
+        let disabled: std::collections::BTreeSet<_> = args
             .disable_extension
             .iter()
             .filter(|id| {
@@ -1711,6 +1758,27 @@ async fn configure_after(
             })
             .cloned()
             .collect();
+        let mut names = McpToolNames::default();
+        if !mcp_connections.is_empty() {
+            // Reserve extension tool names before composing so MCP extensions
+            // participate in dependency ordering with their final names.
+            let occupied: std::collections::BTreeSet<_> = extensions[..configured_start]
+                .iter()
+                .filter(|extension| !disabled.contains(extension.id()))
+                .flat_map(|extension| extension.tools())
+                .map(|tool| tool.spec().name)
+                .collect();
+            for (extension, connection) in extensions[configured_start..]
+                .iter_mut()
+                .zip(&mut mcp_connections)
+            {
+                if !disabled.contains(connection.id()) {
+                    *connection = connection
+                        .with_registered_tool_names(&mut names, |name| occupied.contains(name));
+                    *extension = connection.clone();
+                }
+            }
+        }
         let mut registry =
             Registry::compose_with_mcp_declarations(extensions, &disabled, mcp_enabled)?;
         if let Some(operations) = &operation_models {
@@ -1772,7 +1840,8 @@ async fn configure_after(
         mcp_connections.extend(extra.connected);
         discovered.sign_in.extend(extra.sign_in);
 
-        for connection in &mcp_connections[configured_count..] {
+        for connection in &mut mcp_connections[configured_count..] {
+            *connection = assign_mcp_tool_names(&registry, &mut names, connection);
             registry.register(connection.clone())?;
         }
         let (selection, documents, hidden) = tool_discovery(args, &registry, &mcp_connections)?;
@@ -1805,6 +1874,7 @@ async fn configure_after(
                     .iter()
                     .map(|server| server.id().to_owned())
                     .collect(),
+                names,
             }),
             refresh: tokio::sync::Mutex::new(()),
             closing: Default::default(),

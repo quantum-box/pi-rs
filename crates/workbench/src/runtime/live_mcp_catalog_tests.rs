@@ -56,6 +56,13 @@ async fn reply_to_mcp(
                 json!({"type":"object"})
             };
             let mut tools = vec![json!({"name":"shared","inputSchema":schema})];
+            if let Some(name) = match path.as_str() {
+                "/docs" => Some("v2😀search"),
+                "/docs-v2" => Some("search"),
+                _ => None,
+            } {
+                tools.push(json!({"name":name,"inputSchema":{"type":"object"}}));
+            }
             if path == "/schemas" {
                 tools.extend([
                     json!({"name":"late","inputSchema":schema}),
@@ -136,6 +143,7 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
             servers: Vec::new(),
             declarations: Default::default(),
             installed_ids: Default::default(),
+            names: Default::default(),
         }),
         refresh: tokio::sync::Mutex::new(()),
         closing: Default::default(),
@@ -210,6 +218,147 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         let stale = catalog.refresh(&updated).await.unwrap().unwrap();
         assert!(!stale.registry.has_tool("mcp__sample__new"));
         assert_eq!(*initialized.lock().unwrap(), ["/old", "/new"]);
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_keeps_tool_names_with_their_owners_across_servers() {
+    use pi_rs::RegistryRefresher as _;
+
+    const PLAIN: &str = "mcp__docs__v2__search";
+    const ALIAS: &str = "mcp__docs__v2__search_2c9336d2";
+    const EXTENSION_TOOL: &str = "mcp__docs__v2__shared";
+    const SHARED_ALIAS: &str = "mcp__docs__v2__shared_0b62d739";
+    const SIBLING: &str = "mcp__docs__v2__docs_v2";
+
+    struct Owner;
+    #[async_trait::async_trait]
+    impl pi_rs::Tool for Owner {
+        fn spec(&self) -> pi_rs::ToolSpec {
+            pi_rs::ToolSpec {
+                name: EXTENSION_TOOL.into(),
+                description: "Existing extension tool".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: pi_rs::ToolContext) -> pi_rs::Outcome {
+            pi_rs::Outcome::Succeeded("extension tool".into())
+        }
+    }
+    impl Extension for Owner {
+        fn id(&self) -> &str {
+            "fixture-owner"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn pi_rs::Tool>> {
+            vec![Arc::new(Owner)]
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+            names: Default::default(),
+        }),
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let docs = || pi_rs::McpServerDeclaration {
+        name: "docs".into(),
+        config: json!({"url":format!("{url}/docs"),"oauth":false,"exposure":"direct"}),
+    };
+    let docs_v2 = || pi_rs::McpServerDeclaration {
+        name: "docs__v2".into(),
+        config: json!({
+            "url":format!("{url}/docs-v2"),"oauth":false,"exposure":"direct",
+            "toolExposure":{"search":"deferred"}
+        }),
+    };
+
+    let scenario = async {
+        let mut registry = Registry::default();
+        registry.register(Arc::new(Owner)).unwrap();
+        registry
+            .register_mcp_server("fixture-owner", docs())
+            .unwrap();
+        registry
+            .register_mcp_server("fixture-owner", docs_v2())
+            .unwrap();
+        let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert_eq!(
+            registry.registered_tool(PLAIN).unwrap().extension_id,
+            "mcp-docs"
+        );
+        assert_eq!(
+            registry
+                .registered_tool(EXTENSION_TOOL)
+                .unwrap()
+                .extension_id,
+            "fixture-owner"
+        );
+        for name in [ALIAS, SHARED_ALIAS, SIBLING] {
+            assert_eq!(
+                registry.registered_tool(name).unwrap().extension_id,
+                "mcp-docs__v2"
+            );
+        }
+        let mut registry = catalog
+            .refresh_for_dispatch(&registry)
+            .await
+            .unwrap()
+            .unwrap()
+            .registry;
+        assert!(registry.has_tool(ALIAS));
+        let server = catalog
+            .servers()
+            .into_iter()
+            .find(|server| server.server_name == "docs__v2")
+            .unwrap();
+        let deferred = server.deferred_tools();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].name, ALIAS);
+
+        assert!(registry.unregister_mcp_server("fixture-owner", "docs"));
+        assert!(registry.unregister_mcp_server("fixture-owner", "docs__v2"));
+        let mut registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert!(!registry.has_tool(PLAIN));
+        assert!(!registry.has_tool(ALIAS));
+
+        registry
+            .register_mcp_server("fixture-owner", docs_v2())
+            .unwrap();
+        let mut registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert!(registry.has_tool(ALIAS));
+        assert!(!registry.has_tool(PLAIN));
+        registry
+            .register_mcp_server("fixture-owner", docs())
+            .unwrap();
+        let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert_eq!(
+            registry.registered_tool(PLAIN).unwrap().extension_id,
+            "mcp-docs"
+        );
+        assert_eq!(
+            registry.registered_tool(ALIAS).unwrap().extension_id,
+            "mcp-docs__v2"
+        );
         catalog.close().await;
     };
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
@@ -334,6 +483,7 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
                 installed_ids: [server.id().to_owned()].into(),
                 servers: vec![server],
                 declarations: Default::default(),
+                names: Default::default(),
             }),
             refresh: tokio::sync::Mutex::new(()),
             closing: Default::default(),

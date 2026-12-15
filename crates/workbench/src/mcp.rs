@@ -593,9 +593,10 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
     });
 }
 
+#[derive(Clone)]
 pub struct McpExtension {
     id: String,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<McpTool>>,
     server_tool_names: Vec<String>,
     deferred: BTreeSet<String>,
     has_codemode: bool,
@@ -1042,7 +1043,7 @@ impl McpExtension {
             .collect();
         let prefix = format!("{}__", connection.tool_namespace());
         let names = mcp_tool_names(&name, &prefix, &catalog.definitions);
-        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut tools = Vec::new();
         let mut deferred = BTreeSet::new();
         let mut has_codemode = false;
         let mut demoted_direct_tools = BTreeSet::new();
@@ -1202,6 +1203,69 @@ impl McpExtension {
             exposure,
         }
     }
+    /// Assign names before installing this catalog. Keep the original snapshot
+    /// when its names already match so callers can compare extension instances.
+    #[doc(hidden)]
+    pub fn with_registered_tool_names(
+        self: &Arc<Self>,
+        names: &mut McpToolNames,
+        is_registered: impl Fn(&str) -> bool,
+    ) -> Arc<Self> {
+        let preferred: BTreeSet<_> = self
+            .tools
+            .iter()
+            .map(|tool| tool.spec.name.as_str())
+            .collect();
+        let mut order: Vec<_> = (0..self.tools.len()).collect();
+        order.sort_by_key(|&index| {
+            let tool = &self.tools[index];
+            (tool.resource, tool.remote_name.as_str())
+        });
+        let mut updated = Arc::clone(self);
+        for index in order {
+            let tool = &self.tools[index];
+            let owner = (
+                self.server_name.clone(),
+                tool.remote_name.clone(),
+                tool.resource,
+            );
+            let name = if let Some(name) = names
+                .assigned
+                .get(&owner)
+                .filter(|name| !is_registered(name))
+            {
+                name.clone()
+            } else {
+                let taken = |name: &str| names.reserved.contains(name) || is_registered(name);
+                let name = if taken(&tool.spec.name) {
+                    shortened_mcp_tool_name(&self.server_name, &tool.remote_name, |candidate| {
+                        taken(candidate) || preferred.contains(candidate)
+                    })
+                } else {
+                    tool.spec.name.clone()
+                };
+                names.reserved.insert(name.clone());
+                names.assigned.insert(owner, name.clone());
+                name
+            };
+            if name != tool.spec.name {
+                let updated = Arc::make_mut(&mut updated);
+                Arc::make_mut(&mut updated.tools[index]).spec.name = name;
+            }
+        }
+        if !Arc::ptr_eq(self, &updated) {
+            let updated = Arc::make_mut(&mut updated);
+            updated.deferred = self
+                .tools
+                .iter()
+                .zip(&updated.tools)
+                .filter(|(original, _)| self.deferred.contains(&original.spec.name))
+                .map(|(_, tool)| tool.spec.name.clone())
+                .collect();
+        }
+        updated
+    }
+
     /// Original server tool names from this discovery snapshot, including hidden tools.
     pub fn remote_tool_names(&self) -> &[String] {
         &self.server_tool_names
@@ -1273,7 +1337,10 @@ impl Extension for McpExtension {
         &self.id
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tools.clone()
+        self.tools
+            .iter()
+            .map(|tool| -> Arc<dyn Tool> { tool.clone() })
+            .collect()
     }
     async fn shutdown(&self) -> pi_rs::ExtensionResult<()> {
         self.close().await;
@@ -1295,6 +1362,7 @@ impl Extension for McpExtension {
         Ok(pi_rs::ContextChange::Unchanged)
     }
 }
+#[derive(Clone)]
 struct McpTool {
     connection: Arc<Connection>,
     remote_name: String,
@@ -2469,6 +2537,16 @@ fn normalize(name: &str) -> String {
 const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
 
+/// Registered names remain reserved across catalog refreshes and reconnects.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct McpToolNames {
+    // Identity includes the original server and member and distinguishes
+    // synthesized resource/prompt operations from tools offered by a server.
+    assigned: BTreeMap<(String, String, bool), String>,
+    reserved: BTreeSet<String>,
+}
+
 fn mcp_tool_names<'a>(
     server: &str,
     prefix: &str,
@@ -2527,9 +2605,9 @@ fn mcp_auxiliary_tool_name(
     prefix: &str,
     tool: &str,
     suffix: &str,
-    tools: &[Arc<dyn Tool>],
+    tools: &[Arc<McpTool>],
 ) -> String {
-    let is_taken = |name: &str| tools.iter().any(|tool| tool.spec().name == name);
+    let is_taken = |name: &str| tools.iter().any(|tool| tool.spec.name == name);
     let mut member = tool.to_owned();
     loop {
         let name = format!("{prefix}{member}");
