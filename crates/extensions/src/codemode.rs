@@ -1375,21 +1375,35 @@ fn api_name(name: &str) -> String {
     )
 }
 
-fn dotted_mcp_tool_path(name: &str) -> Option<(&str, &str)> {
-    let (head, rest) = name.trim().split_once(['.', '/'])?;
-    if head.eq_ignore_ascii_case("mcp") {
-        let dotted = rest.split_once(['.', '/']);
-        let joined = rest.split_once("__");
-        return dotted
-            .into_iter()
-            .chain(joined)
-            .min_by_key(|(server, _)| server.len());
+enum McpToolPath<'a> {
+    Mixed(&'a str),
+    Scoped { server: &'a str, member: &'a str },
+}
+
+fn strip_mcp_prefix(name: &str) -> Option<&str> {
+    let (prefix, rest) = name.split_at_checked("mcp__".len())?;
+    prefix.eq_ignore_ascii_case("mcp__").then_some(rest)
+}
+
+fn mcp_tool_path<'a>(documents: &[SearchDocument], name: &'a str) -> Option<McpToolPath<'a>> {
+    let name = name.trim();
+    if let Some((head, rest)) = name.split_once(['.', '/']) {
+        if head.eq_ignore_ascii_case("mcp") {
+            return (rest.contains(['.', '/']) || rest.contains("__"))
+                .then_some(McpToolPath::Mixed(rest));
+        }
+        return Some(McpToolPath::Scoped {
+            server: strip_mcp_prefix(head).unwrap_or(head),
+            member: rest,
+        });
     }
-    let server = match head.split_at_checked("mcp__".len()) {
-        Some((prefix, server)) if prefix.eq_ignore_ascii_case("mcp__") => server,
-        _ => head,
-    };
-    Some((server, rest))
+    let rest = strip_mcp_prefix(name).unwrap_or(name);
+    if !rest.contains("__") {
+        return None;
+    }
+    // A selector without the MCP prefix can still identify a server.
+    (rest != name || mcp_api_servers(documents).any(|owner| has_mcp_server_prefix(rest, owner)))
+        .then_some(McpToolPath::Mixed(rest))
 }
 
 fn comparable_member(name: &str) -> String {
@@ -1399,15 +1413,47 @@ fn comparable_member(name: &str) -> String {
         .collect()
 }
 
+fn mcp_api_servers(documents: &[SearchDocument]) -> impl Iterator<Item = &str> + Clone {
+    documents
+        .iter()
+        .filter_map(|document| document.namespace.strip_prefix("mcp__"))
+}
+
+fn has_mcp_server_prefix(path: &str, owner: &str) -> bool {
+    path.match_indices("__")
+        .map(|(end, _)| end)
+        .chain(std::iter::once(path.len()))
+        .any(|end| {
+            path[..end]
+                .split("__")
+                .map(comparable_member)
+                .eq(owner.split("__").map(comparable_member))
+        })
+}
+
 fn scoped_mcp_api_tool<'a>(
     documents: &'a [SearchDocument],
-    server: &str,
-    member: &str,
+    path: McpToolPath<'_>,
 ) -> Option<&'a SearchDocument> {
-    let owners = documents
-        .iter()
-        .map(|document| document.namespace.as_str())
-        .filter_map(|owner| owner.strip_prefix("mcp__"));
+    let owners = mcp_api_servers(documents);
+    let joined;
+    let (server, member) = match path {
+        McpToolPath::Scoped { server, member } => (server, member),
+        McpToolPath::Mixed(path) => {
+            joined = path.replace(['.', '/'], "__");
+            // A joined path can also spell a registered server with an
+            // embedded separator. Require an exact flat key at that boundary.
+            if joined.contains("___")
+                || owners
+                    .clone()
+                    .filter(|owner| owner.contains("__"))
+                    .any(|owner| has_mcp_server_prefix(&joined, owner))
+            {
+                return None;
+            }
+            joined.split_once("__")?
+        }
+    };
     let owner = if let Some(exact) = owners.clone().find(|&owner| owner == server) {
         exact
     } else {
@@ -1470,16 +1516,21 @@ fn render_api(
             .is_none()
             .then(|| documents.iter().find(|document| document.tool.name == name))
             .flatten();
-        let scoped_tool = namespace
-            .is_none()
-            .then(|| dotted_mcp_tool_path(name))
-            .flatten();
+        let scoped_tool = if namespace.is_none() && exact.is_none() {
+            mcp_tool_path(documents, name).filter(|_| {
+                name.contains(['.', '/'])
+                    || !documents
+                        .iter()
+                        .any(|document| matches_name(&document.namespace))
+            })
+        } else {
+            None
+        };
+        let is_scoped_tool = scoped_tool.is_some();
         let (mut matches, is_namespace) = if let Some(document) = exact {
             (vec![document], false)
-        } else if let Some((server, member)) = scoped_tool {
-            let matches = scoped_mcp_api_tool(documents, server, member)
-                .into_iter()
-                .collect();
+        } else if let Some(path) = scoped_tool {
+            let matches = scoped_mcp_api_tool(documents, path).into_iter().collect();
             (matches, false)
         } else {
             let mut matches: Vec<_> = documents
@@ -1499,11 +1550,11 @@ fn render_api(
             matches = documents
                 .iter()
                 .filter(|document| {
-                    scoped_tool.is_none() || (!mcp_qualified && document.namespace == "builtin")
+                    !is_scoped_tool || (!mcp_qualified && document.namespace == "builtin")
                 })
                 .filter(|document| matches_name(&document.tool.name))
                 .collect();
-            if matches.is_empty() && !mcp_qualified && scoped_tool.is_none() {
+            if matches.is_empty() && !mcp_qualified && !is_scoped_tool {
                 let suffix = format!("__{wanted}");
                 matches = documents
                     .iter()
@@ -5129,6 +5180,163 @@ mod tests {
                 "mcp__docs_v2__nested__read",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn shortened_mcp_tools_reserve_their_registered_server() {
+        const REGISTERED: &[(&str, &str)] = &[
+            (
+                "mcp__s_ssssssssssssssssssssssssssssssssssssssssssssssss_4c71fa80",
+                "mcp__s_ssssssssssssssssssssssssssssssssssssssssssssssss",
+            ),
+            (
+                "mcp__sssssssssssssssssssssssssssssssssssssssssssssssss__delete_x",
+                "mcp__sssssssssssssssssssssssssssssssssssssssssssssssss",
+            ),
+            (
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu__cece3be9",
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu_",
+            ),
+            (
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu__delete_x",
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu",
+            ),
+            ("mcp__notes__v2__lookup", "mcp__notes"),
+            (
+                "mcp__notes__v2__very_long_member_very_long_member_very__a04928df",
+                "mcp__notes__v2",
+            ),
+            ("mcp__notes__v2", "mcp__notes"),
+        ];
+
+        struct Catalog(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalog {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, _)| ToolSpec {
+                        name: name.into(),
+                        description: String::new(),
+                        parameters: json!({"type": "object"}),
+                    })
+                    .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, owner)| (name.into(), owner.into()))
+                    .collect()
+            }
+
+            async fn call(&self, name: &str, _: Value) -> Outcome {
+                self.0.lock().unwrap().push(name.into());
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        let host = Arc::new(Catalog(Mutex::new(Vec::new())));
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                const a = "s_" + "s".repeat(48);
+                const b = "s".repeat(49);
+                const u = "u".repeat(49);
+                const flatA = "mcp__" + a + "_4c71fa80";
+                const flatB = "mcp__" + b + "__delete_x";
+                const hashedU = "mcp__" + u + "__cece3be9";
+                const flatU = "mcp__" + u + "__delete_x";
+                const flatNotes = "mcp__notes__v2__lookup";
+                const flatNotesV2 = "mcp__notes__v2";
+                const hashedNotes = "mcp__notes__v2__very_long_member_very_long_member_very__a04928df";
+
+                for (const call of [
+                    () => tools.mcp[a + "__Delete_X"](),
+                    () => tools.mcp[a].Delete_X(),
+                    () => tools["MCP__" + a + "__Delete_X"](),
+                    () => tools["mcp__" + a].Delete_X(),
+                    () => tools.mcp[b.toUpperCase() + "__Delete_X"](),
+                    () => tools.mcp[u + "___Delete_X"](),
+                    () => tools.mcp[u + "_"].Delete_X(),
+                    () => tools.mcp[u].Cece3be9(),
+                    () => tools.mcp[u + "__cece3be9"](),
+                    () => tools.mcp.notes.V2(),
+                    () => tools.mcp.notes__V2(),
+                    () => tools.MCP__notes__V2(),
+                    () => tools.mcp.notes.V2.Lookup(),
+                    () => tools.mcp.notes__V2__Lookup(),
+                ]) {
+                    let error;
+                    try { await call(); } catch (caught) { error = caught; }
+                    if (!(error instanceof TypeError)) throw Error("unexpected route: " + call);
+                }
+                for (const [call, expected] of [
+                    [() => tools[flatA](), flatA],
+                    [() => tools.mcp[b + "__Delete_X"](), flatB],
+                    [() => tools[hashedU](), hashedU],
+                    [() => tools.mcp[u].Delete_X(), flatU],
+                    [() => tools[flatNotes](), flatNotes],
+                    [() => tools[hashedNotes](), hashedNotes],
+                    [() => tools[flatNotesV2](), flatNotesV2],
+                ]) {
+                    if (await call() !== expected) throw Error("wrong tool for " + call);
+                }
+
+                for (const selector of [
+                    "mcp." + a + "__Delete_X",
+                    "mcp__" + a + ".Delete_X",
+                    "MCP__" + a + "__Delete_X",
+                    "mcp." + b.toUpperCase() + ".Delete_X",
+                    "mcp." + u + "___Delete_X",
+                    "mcp__" + u + "_.Delete_X",
+                    "mcp." + u + ".Cece3be9",
+                    "mcp.notes.V2",
+                    "MCP__notes__V_2",
+                    "mcp.notes.V2.Lookup",
+                    "mcp.notes__V2.Lookup",
+                    "MCP__notes__V2__Lookup",
+                    "notes__V2__Lookup",
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.startsWith("// no namespace or tool named")) throw Error(answer);
+                }
+                for (const [selector, expected] of [
+                    [{namespace: "mcp__" + a}, flatA],
+                    [{namespace: "mcp__" + u + "_"}, hashedU],
+                    [{namespace: "mcp__notes__v2"}, hashedNotes],
+                    ["mcp." + b + "__Delete_X", flatB],
+                    ["MCP__" + b + "__Delete_X", flatB],
+                    [hashedU, hashedU],
+                    [flatNotes, flatNotes],
+                    [flatNotesV2, flatNotesV2],
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.includes("tools." + expected + "(") ||
+                        answer.split("tools.").length !== 2) throw Error(answer);
+                }
+                return "shortened owners preserved";
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            host.clone(),
+        )
+        .await;
+        let output = reply.outcome.tool_content();
+        assert!(!reply.outcome.is_error(), "{output}");
+        assert!(output.contains("shortened owners preserved"), "{output}");
+        let expected: Vec<_> = REGISTERED.iter().map(|&(name, _)| name).collect();
+        assert_eq!(host.0.lock().unwrap().as_slice(), expected.as_slice());
     }
 
     #[tokio::test]
