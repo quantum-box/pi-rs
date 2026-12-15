@@ -6,7 +6,7 @@ use pi_rs_core::{
     ExtensionCommandEffects, ExtensionResult, ExtensionState, ExtensionUserMessage, ImageContent,
     InputAction, InputEvent, InputKind, InputSource, Message, Model, ModelEvent, ModelRequest,
     ModelStream, Outcome, Registry, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost,
-    ToolSpec, UserMessageDelivery,
+    ToolSpec, UsageRecord, UserMessageDelivery,
 };
 use serde_json::{Value, json};
 
@@ -42,7 +42,7 @@ impl Model for FixtureModel {
 }
 
 #[derive(Default)]
-struct InputExtension(Mutex<Vec<InputEvent>>);
+struct InputExtension(Mutex<Vec<InputEvent>>, Mutex<Option<Arc<dyn ToolHost>>>);
 
 fn image() -> ImageContent {
     ImageContent {
@@ -56,6 +56,15 @@ fn text(content: &str, deliver_as: Option<UserMessageDelivery>) -> ExtensionUser
         content: ContextContent::Text(content.into()),
         deliver_as,
     }
+}
+
+fn fixture_usage(note: &str) -> UsageRecord {
+    serde_json::from_value(json!({
+        "kind":"classifier", "provider":"fixture", "model":"input-check", "note":note,
+        "usage":{"input":2,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":2,
+                 "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+    }))
+    .unwrap()
 }
 
 #[async_trait::async_trait]
@@ -103,12 +112,21 @@ impl Extension for InputExtension {
                 deliver_as: Some(UserMessageDelivery::Steer),
             }
         };
+        let mut actions = Vec::new();
+        if name == "ask" {
+            let mut record = fixture_usage("command input");
+            if args == "oversize" {
+                record.note = Some("\0".repeat(3 * 1024 * 1024));
+            }
+            actions.push(ExtensionCommandAction::Usage { record });
+        }
+        actions.push(ExtensionCommandAction::SendUserMessage { message });
         Ok(ExtensionCommandEffects {
             state: (name == "ask").then(|| ExtensionState {
                 version: 1,
                 data: json!(args),
             }),
-            actions: vec![ExtensionCommandAction::SendUserMessage { message }],
+            actions,
         })
     }
 
@@ -133,6 +151,26 @@ impl Extension for InputExtension {
                 images: None,
             },
         })
+    }
+
+    async fn input_with_host(
+        &self,
+        event: &InputEvent,
+        state: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> ExtensionResult<InputAction> {
+        if event.source == InputSource::Extension
+            && matches!(
+                event.text.as_str(),
+                "steering" | "/ask literal\nsecond line"
+            )
+        {
+            assert!(!host.supports_user_messages());
+            host.append_usage(fixture_usage("prepared extension input"))
+                .await?;
+            *self.1.lock().unwrap() = Some(host);
+        }
+        self.input(event, state).await
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -165,6 +203,10 @@ impl Tool for InputTool {
     ) -> Outcome {
         use UserMessageDelivery::{FollowUp, Steer};
         assert!(host.supports_user_messages());
+        assert!(host.supports_usage_records());
+        host.append_usage(fixture_usage("active input"))
+            .await
+            .unwrap();
         assert!(
             host.send_user_message(text("missing delivery", None))
                 .await
@@ -188,6 +230,19 @@ impl Tool for InputTool {
         );
         Outcome::Succeeded("sent".into())
     }
+}
+
+fn assert_fixture_usage(session: &pi_rs_core::Session, notes: &[&str]) {
+    let usage = session
+        .records()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::UsageRecorded { record } => Some(record),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let expected: Vec<_> = notes.iter().map(|note| fixture_usage(note)).collect();
+    assert_eq!(usage, expected.iter().collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -215,14 +270,24 @@ async fn idle_extension_user_input_is_literal_and_persists_as_user_with_images()
             .to_string()
             .contains("empty")
     );
-    assert_eq!(
+    assert!(
         session
-            .journal()
-            .unwrap()
-            .extension_states()
-            .get("user-input"),
-        None
+            .invoke_registered_command("ask", "oversize")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("journal record exceeds size limit")
     );
+    {
+        let journal = session.journal().unwrap();
+        assert_eq!(journal.extension_states().get("user-input"), None);
+        assert!(
+            !journal
+                .records()
+                .iter()
+                .any(|entry| matches!(entry.event, Event::UsageRecorded { .. }))
+        );
+    }
     assert!(model.0.lock().unwrap().is_empty());
     assert_eq!(
         session
@@ -231,6 +296,10 @@ async fn idle_extension_user_input_is_literal_and_persists_as_user_with_images()
             .unwrap()
             .as_deref(),
         Some("answer")
+    );
+    assert_fixture_usage(
+        &session.journal().unwrap(),
+        &["command input", "prepared extension input"],
     );
     let requests = model.0.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -257,21 +326,31 @@ async fn active_extension_user_input_reuses_user_queues_and_input_hooks() {
         .await
         .unwrap()
         .unwrap();
-    let requests = model.0.lock().unwrap();
-    let user_texts = |i: usize| {
-        requests[i]
-            .iter()
-            .filter_map(|message| match message {
-                Message::User { content } => Some(content.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(requests.len(), 3);
-    assert_eq!(user_texts(0), ["start!"]);
-    assert_eq!(user_texts(1), ["start!", "steering!"]);
-    assert_eq!(user_texts(2), ["start!", "steering!", "follow-up!"]);
+    {
+        let requests = model.0.lock().unwrap();
+        let user_texts = |i: usize| {
+            requests[i]
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(requests.len(), 3);
+        assert_eq!(user_texts(0), ["start!"]);
+        assert_eq!(user_texts(1), ["start!", "steering!"]);
+        assert_eq!(user_texts(2), ["start!", "steering!", "follow-up!"]);
+    }
+    let expired = hook.1.lock().unwrap().take().expect("prepared input host");
+    assert!(
+        expired
+            .append_usage(fixture_usage("too late"))
+            .await
+            .is_err()
+    );
     let journal = session.journal().unwrap();
+    assert_fixture_usage(&journal, &["active input", "prepared extension input"]);
     let queued = journal
         .records()
         .iter()
@@ -295,6 +374,43 @@ async fn active_extension_user_input_reuses_user_queues_and_input_hooks() {
             .all(|event| event.source == InputSource::Extension
                 && event.streaming_behavior.is_some())
     );
+}
+
+#[tokio::test]
+async fn agent_activity_ends_between_runs_without_lifecycle_hooks() {
+    let mut session = pi_rs_core::Session::with_store(pi_rs_core::MemoryStore::default()).unwrap();
+    let model = FixtureModel::default();
+    let registry = Registry::default();
+    let agent = pi_rs_core::Agent {
+        model: &model,
+        model_name: "fixture",
+        registry: &registry,
+        system_prompt: "",
+        limits: pi_rs_core::Limits::default(),
+    };
+    let (_inputs, mut queued) = tokio::sync::mpsc::channel(1);
+    let cancel = pi_rs_core::CancellationToken::new();
+    let activity = Arc::new(Mutex::new(Vec::new()));
+    let observed = activity.clone();
+    pi_rs_core::with_agent_activity_callback(
+        move |active| observed.lock().unwrap().push(active),
+        async {
+            for input in ["first", "second"] {
+                agent
+                    .run(
+                        &mut session,
+                        Some(input.into()),
+                        &mut queued,
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .await
+                    .unwrap();
+            }
+        },
+    )
+    .await;
+    assert_eq!(*activity.lock().unwrap(), [true, false, true, false]);
 }
 
 #[test]

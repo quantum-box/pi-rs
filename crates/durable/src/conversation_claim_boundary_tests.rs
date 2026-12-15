@@ -239,6 +239,193 @@ impl Model for ModelStub {
         .boxed())
     }
 }
+#[tokio::test]
+async fn namespaced_generic_child_result_survives_conversation_reopen() {
+    use crate::{
+        async_task_tool::{NamespacedChild, NamespacedChildRequest},
+        task::{Checkpoint, Task, TaskOwner, WaitFor},
+        task_scheduler::{Handler, Step},
+        task_store::{Signal, TaskStore},
+        task_tool::TaskTool,
+    };
+
+    struct Parent;
+
+    #[async_trait]
+    impl Tool for Parent {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "root".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("the parent uses the Durable entry point")
+        }
+    }
+
+    #[async_trait]
+    impl DurableAsyncTool for Parent {
+        async fn execute_durable(
+            &self,
+            _: Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            if let Some(checkpoint) = resume.checkpoint {
+                let call: AsyncTaskCall =
+                    serde_json::from_value(checkpoint).map_err(|error| error.to_string())?;
+                let Some(AsyncTaskResult::Outcome(outcome)) = host.child_result(&call).await?
+                else {
+                    return Err("expected the settled generic child outcome".into());
+                };
+                return Ok(DurableToolStep::Complete(outcome));
+            }
+            let NamespacedChild::Started { call, .. } = host
+                .start_namespaced_child_now(NamespacedChildRequest {
+                    namespace: "files".into(),
+                    name: "files__lookup".into(),
+                    key: "lookup".into(),
+                    input: json!({}),
+                    until_millis: None,
+                })
+                .await?
+            else {
+                return Err("expected an admitted namespace child".into());
+            };
+            Ok(DurableToolStep::Park {
+                checkpoint: serde_json::to_value(&call).unwrap(),
+                wait: DurableWait::Any(vec![call]),
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let handler: Arc<dyn Handler> = Arc::new(|task: &Task| {
+        Ok(if task.checkpoint().phase == "initial" {
+            Step::Wait {
+                checkpoint: Checkpoint {
+                    phase: "lookup".into(),
+                    data: Value::Null,
+                },
+                condition: WaitFor::Signal("finish".into()),
+                children: vec![],
+            }
+        } else {
+            Step::Succeed(json!({"matches":2}))
+        })
+    });
+    let mut registry = Registry::default();
+    assert!(registry.register_shared("files-lookup", true, handler.clone()));
+    let leaf = Arc::new(TaskTool::new(
+        ToolSpec {
+            name: "files__lookup".into(),
+            description: String::new(),
+            parameters: json!({"type":"object"}),
+        },
+        "files-lookup",
+        true,
+        1,
+        handler,
+    ));
+    let root = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(Parent),
+        "namespace-root",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    registry
+        .set_child_namespace(&root, "files", false, vec![leaf])
+        .unwrap();
+    let options = Options {
+        model: Arc::new(ModelStub {
+            arguments: "{}".into(),
+        }),
+        tools: vec![root.register()],
+        restart_limit: 4,
+        max_turns: 4,
+        uncertain_policy: UncertainPolicy::RequireReconciliation,
+    };
+    let mut scheduler = Scheduler::open(&path, options.clone()).unwrap();
+    let driver = scheduler.start_tasks(registry.clone()).unwrap();
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler.submit(conversation, None, "work".into()).unwrap();
+    let store = durable_store::Store::open(&path).unwrap();
+    let tasks = TaskStore::new(&store);
+    let (parent, child) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = tasks.list().unwrap();
+            if let Some((parent, child)) = rows.iter().find_map(|row| {
+                let TaskState::Waiting(WaitFor::TasksAny(ids)) = row.task.state() else {
+                    return None;
+                };
+                let [child] = ids.as_slice() else {
+                    return None;
+                };
+                (row.task.owner() == &TaskOwner::Conversation(conversation)
+                    && rows.iter().any(|row| {
+                        row.task.id() == *child
+                            && matches!(row.task.state(), TaskState::Waiting(WaitFor::Signal(_)))
+                    }))
+                .then_some((row.task.id(), *child))
+            }) {
+                break (parent, child);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent and child must both park");
+    assert!(driver.shutdown_with_pending().unwrap().failure().is_none());
+    scheduler.shutdown().await.unwrap();
+
+    registry
+        .set_child_namespace(&root, "files", false, vec![])
+        .unwrap();
+    let scheduler = Scheduler::open(&path, options).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    driver
+        .signal(&Signal::new(
+            uuid::Uuid::new_v4(),
+            child,
+            "finish".into(),
+            Value::Null,
+        ))
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let task = driver.get(parent).unwrap().unwrap();
+            if task.is_terminal() {
+                break task.state().clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent must resume from the saved handle");
+    assert_eq!(
+        result,
+        TaskState::Succeeded(
+            serde_json::to_value(Outcome::Succeeded(r#"{"matches":2}"#.into())).unwrap()
+        )
+    );
+    assert!(driver.shutdown_with_pending().unwrap().failure().is_none());
+    scheduler.shutdown().await.unwrap();
+}
+
 struct AsyncTool {
     name: &'static str,
     child: Option<&'static str>,
@@ -10657,7 +10844,7 @@ impl DurableAsyncTool for NestedWokenFixture {
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
         match (self.name, resume.checkpoint) {
-            ("child", Some(_)) => {
+            ("child" | "files__child", Some(_)) => {
                 std::fs::write(self.directory.join("nested-woken.tmp"), b"ready")
                     .map_err(|e| e.to_string())?;
                 std::fs::rename(
@@ -10668,9 +10855,27 @@ impl DurableAsyncTool for NestedWokenFixture {
                 std::future::pending::<()>().await;
                 unreachable!()
             }
-            ("root", None) | ("child", None) => {
-                let name = if self.name == "root" { "child" } else { "leaf" };
-                let child = host.start_child("key", name, json!({})).await?;
+            ("root" | "child" | "files__child", None) => {
+                let child = if self.name == "root" && self.directory.join("namespace-only").exists()
+                {
+                    use crate::async_task_tool::{NamespacedChild, NamespacedChildRequest};
+                    let NamespacedChild::Started { call, .. } = host
+                        .start_namespaced_child_now(NamespacedChildRequest {
+                            namespace: "files".into(),
+                            name: "files__child".into(),
+                            key: "key".into(),
+                            input: json!({}),
+                            until_millis: None,
+                        })
+                        .await?
+                    else {
+                        return Err("expected an admitted namespace child".into());
+                    };
+                    call
+                } else {
+                    let name = if self.name == "root" { "child" } else { "leaf" };
+                    host.start_child("key", name, json!({})).await?
+                };
                 Ok(DurableToolStep::Park {
                     checkpoint: serde_json::to_value(&child).map_err(|e| e.to_string())?,
                     wait: DurableWait::All(vec![child]),
@@ -10756,7 +10961,7 @@ async fn nested_woken_evidence_worker() {
             _: &Value,
             _: &crate::extension::Context<'_>,
         ) -> Result<Option<Value>, String> {
-            if call.name == "child" {
+            if matches!(call.name.as_str(), "child" | "files__child") {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new()
                     .create(true)
@@ -10811,8 +11016,13 @@ async fn nested_woken_evidence_worker() {
         }
     };
     let leaf = register_safe(&mut registry, "leaf", vec![]);
+    let namespace_only = dir.join("namespace-only").exists();
     let child_tool = Arc::new(NestedWokenFixture {
-        name: "child",
+        name: if namespace_only {
+            "files__child"
+        } else {
+            "child"
+        },
         directory: dir.clone(),
     });
     let identity_tool: Arc<dyn Tool> = child_tool.clone();
@@ -10827,7 +11037,27 @@ async fn nested_woken_evidence_worker() {
     } else {
         crate::async_task_tool::register_conversation_unsafe_durable_tool_with_at_most_once_woken_cancel(&mut registry, child_tool, "nested-child", 1, vec![leaf.clone()], "nested-cancel", Arc::new(Cancel(dir.clone())), UnsafeDurableAuthorization::interruption_requires_reconciliation()).unwrap()
     };
-    let root = register_safe(&mut registry, "root", vec![child.clone()]);
+    let root = register_safe(
+        &mut registry,
+        "root",
+        if namespace_only {
+            vec![]
+        } else {
+            vec![child.clone()]
+        },
+    );
+    if namespace_only {
+        // Preserve the child's registration while withdrawing its name from
+        // the parent's catalog on recovery. The saved call still owns it.
+        let catalog = if std::env::var_os("PI_TEST_NESTED_WOKEN_RESUME").is_some() {
+            vec![]
+        } else {
+            vec![child.clone()]
+        };
+        registry
+            .set_child_namespace(&root, "files", false, catalog)
+            .unwrap();
+    }
     if std::env::var_os("PI_TEST_NESTED_WOKEN_BUSY").is_some() {
         let handle = identity.clone();
         let busy_dir = dir.clone();
@@ -12246,7 +12476,21 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_woken_selected_hook_records_receipt_once() {
+    exercise_nested_woken_selected_hook(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn namespaced_child_retains_supplemental_after_output_after_reopen() {
+    exercise_nested_woken_selected_hook(true).await;
+}
+
+#[cfg(unix)]
+async fn exercise_nested_woken_selected_hook(namespace_only: bool) {
     let dir = tempfile::tempdir().unwrap();
+    if namespace_only {
+        std::fs::write(dir.path().join("namespace-only"), b"yes").unwrap();
+    }
     std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
     std::fs::write(dir.path().join("observe-child"), b"yes").unwrap();
     std::fs::write(dir.path().join("read-child-twice"), b"yes").unwrap();
