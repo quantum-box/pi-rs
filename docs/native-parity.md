@@ -6729,13 +6729,37 @@ live OAuth endpoints.
 ### Radius OAuth
 
 `pi login radius` signs in through a local browser callback with PKCE
-and state validation. Use `--device-code` to sign in from another
-device. The terminal's `/login radius` offers both methods and Escape
-cancels the flow. `pi logout radius` and `/logout radius` clear the
-gateway's saved credentials.
+and state validation. Browser sign-in is the default in the CLI and
+in the terminal's `/login radius` picker. It listens on
+`127.0.0.1:1456` and asks the OS for a free port on that same address
+when port 1456 is already in use. The browser request and token exchange
+use the chosen redirect URI. If the browser cannot reach the listener,
+paste the full redirect URL into the masked terminal prompt. pi-rs
+requires the URL to match the callback origin, path, and state, with a
+single code or error parameter. Use `--device-code` to sign in from
+another device. The dialog uses the message-copy shortcut (Ctrl+X by
+default) to copy the complete authorization URL even when it does not fit
+on screen. Native copy runs in the background with a five-second deadline.
+For remote terminals (including Windows), or when native copy fails, the
+TUI sends OSC 52 in its normal frame output while the dialog is active.
+The dialog reports `OSC 52 sent` when that is the only available route.
+Submitting the redirect or dismissing the dialog drops any copy work or
+terminal request still pending and prevents delayed terminal output.
+Escape cancels the TUI flow before credential saving begins.
+Once saving starts, the TUI waits for the actual result. `pi logout radius`
+and `/logout radius` clear the gateway's saved credentials.
+
+Upstream Pi offers Radius an optional app callback catcher through
+`AuthInteraction.catchRedirect`. In the pi-rs Tauri and browser SDKs,
+the embedding application owns authentication and supplies the authorized
+route or gateway credentials. The built-in Radius browser flow belongs
+to the native CLI and TUI.
+[Pinned Pi Radius OAuth](https://github.com/earendil-works/pi/blob/fc3d954ebf0c8de7442e6286dbaadc43d0604263/packages/ai/src/auth/oauth/radius.ts)
 
 Credentials are private and bound to the configured `PI_RADIUS_GATEWAY`
-origin. Radius sharing refreshes expiring credentials, serializes
+origin. New sign-ins and refreshes record the origin without a trailing
+slash, as upstream does. Native also accepts its legacy spelling with one
+trailing slash. Radius sharing refreshes expiring credentials, serializes
 concurrent refreshes and saves rotated refresh tokens. A local OAuth
 fixture exercised both login methods, a rejected callback, cancellation,
 concurrent refresh, endpoint isolation, authenticated share and logout.

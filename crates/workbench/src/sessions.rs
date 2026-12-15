@@ -697,11 +697,15 @@ pub fn copy_text(text: &str) -> Result<()> {
 // Async variant for cancellable device-code actions. Dropping the future
 // terminates an in-progress clipboard process rather than leaving a late write.
 pub(super) async fn copy_text_async(text: &str) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
     #[cfg(target_os = "linux")]
     if crate::platform::is_wsl() {
         return super::clipboard_wsl::copy_text(text).await;
     }
+    copy_text_native_async(text).await
+}
+
+pub(super) async fn copy_text_native_async(text: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     for (program, arguments) in clipboard_write_commands() {
         let mut command = tokio::process::Command::new(program);
         command
