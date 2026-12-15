@@ -3163,7 +3163,13 @@ When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
 image policy. Saved resource reads and tools with embedded image resources
 retain their images after a server is removed or a public name changes owner.
-This also applies to shortened names. For a reused name, a saved resource
+This also applies to collision aliases. For a 64-byte name the client records
+`piRsResourceReader` on a successful read because shortening may remove the
+entire member name. A server cannot choose this field. An older result whose
+name no longer identifies a reader and whose assignment is unavailable stays
+in its original structured form. Unrecognized results with extra fields, such
+as an extension's pagination cursor, retain those fields.
+For a reused name, a saved resource
 request with a URI and a matching resource response shape take precedence
 over the current tool kind. If the saved result predates the structured flag,
 a legacy resource-read name and matching response shape restore its contents.
