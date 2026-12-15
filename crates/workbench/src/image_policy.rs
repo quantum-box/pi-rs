@@ -19,6 +19,7 @@ const NON_VISION_TOOL_IMAGE: &str = "(tool image omitted: model does not support
 
 #[derive(Clone)]
 pub(super) struct WorkbenchModel {
+    pub mcp_catalog: Option<std::sync::Arc<super::runtime::LiveMcpCatalog>>,
     pub strict_policy: Option<std::sync::Arc<FinalStrictPolicy>>,
     pub prompt_models: Option<std::sync::Arc<PromptModels>>,
     pub client: Client,
@@ -352,6 +353,7 @@ impl Model for WorkbenchModel {
         Ok(Some(std::sync::Arc::new(PreparedWorkbenchModel {
             bound_model: self.strict_policy.as_ref().map(|_| request.model.clone()),
             inner: WorkbenchModel {
+                mcp_catalog: self.mcp_catalog.clone(),
                 prompt_models: self.prompt_models.clone(),
                 strict_policy: self.strict_policy.as_ref().map(|policy| {
                     let mut policy = (**policy).clone();
@@ -891,7 +893,11 @@ impl WorkbenchModel {
     }
 
     fn filtered(&self, mut request: ModelRequest) -> ModelRequest {
-        super::mcp_model_content::project_tool_results(&mut request);
+        if let Some(catalog) = &self.mcp_catalog {
+            catalog.project_model_results(&mut request);
+        } else {
+            super::mcp_model_content::project_tool_results(&mut request, []);
+        }
         if self.block_images {
             remove_images(&mut request.messages, BLOCKED_IMAGE, BLOCKED_IMAGE);
         } else if self.supports_images == Some(false) {
@@ -975,6 +981,7 @@ mod tests {
     async fn enriched_usage_estimation_preserves_reasoning_events() {
         use futures_util::StreamExt;
         let model = super::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client: super::Client::Google(
@@ -1112,6 +1119,7 @@ mod tests {
                     body
                 });
                 let model = WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client: Client::OpenAi(
@@ -1205,6 +1213,7 @@ mod tests {
                 headers.insert("session-id", "explicit".parse().unwrap());
             }
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: Client::OpenAi(
@@ -1335,6 +1344,7 @@ mod tests {
                 bytes
             });
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: Client::Ollama(
@@ -1395,6 +1405,7 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: Client::Ollama(
@@ -1541,6 +1552,7 @@ mod tests {
                 )
             };
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -1605,6 +1617,7 @@ mod tests {
     #[test]
     fn effective_context_identity_includes_image_policy_and_adapter() {
         let make = |endpoint: &str, block_images, supports_images| WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client: Client::Google(pi_rs::google::Google::new(endpoint, "fixture-key").unwrap()),
@@ -1948,6 +1961,7 @@ mod final_stream_policy_tests {
                         .with_model_options(&args, false)
                         .unwrap();
                         let model = WorkbenchModel {
+                            mcp_catalog: None,
                             prompt_models: None,
                             strict_policy: Some(Arc::new(FinalStrictPolicy {
                                 profiles: args.model_profiles.clone(),
@@ -2137,6 +2151,7 @@ mod measured_anchor_policy_tests {
             bound_support: None,
         });
         let model = WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: Some(policy),
             client,
@@ -2266,6 +2281,7 @@ mod route_binding_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let model = WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: Some(Arc::new(FinalStrictPolicy {
                         profiles: args.model_profiles.clone(),

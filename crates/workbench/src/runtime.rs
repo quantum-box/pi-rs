@@ -357,11 +357,12 @@ impl Runtime {
                 continue;
             }
             branch_args.model = model.clone();
-            if let Ok(client) = model_client(
+            if let Ok(mut client) = model_client(
                 &branch_args,
                 super::thinking::reported(&branch_args).is_some(),
                 true,
             ) {
+                client.mcp_catalog = Some(self.catalog.clone());
                 let _ = self.registry.register_session_provider_model_with_limits(
                     session_id,
                     provider,
@@ -1030,7 +1031,8 @@ impl Runtime {
     }
 
     pub fn update_http_idle_timeout(&mut self, args: &Cli, reported: bool) -> Result<()> {
-        let provider = model_client(args, reported, true)?;
+        let mut provider = model_client(args, reported, true)?;
+        provider.mcp_catalog = Some(self.catalog.clone());
         if let Some(operations) = &self.operation_models {
             operations.update_http_client(args)?;
         }
@@ -1040,6 +1042,7 @@ impl Runtime {
 
     pub fn configure_model_options(&mut self, args: &Cli, reported: bool) -> Result<()> {
         self.provider = model_client(args, reported, true)?;
+        self.provider.mcp_catalog = Some(self.catalog.clone());
         self.refresh_read_image_policy(args);
         Ok(())
     }
@@ -1372,7 +1375,7 @@ fn resolve_discovered_path(
     })
 }
 
-struct LiveMcpCatalog {
+pub(super) struct LiveMcpCatalog {
     args: Cli,
     builtin_tool_search: bool,
     resources: std::sync::Mutex<resources::Resources>,
@@ -1796,6 +1799,18 @@ impl LiveMcpCatalog {
 
     fn servers(&self) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
         self.state.lock().expect("MCP catalog").servers.clone()
+    }
+
+    pub(super) fn project_model_results(&self, request: &mut pi_rs::ModelRequest) {
+        let servers = self.servers();
+        let tools = servers.iter().flat_map(|server| {
+            server
+                .model_content_tools()
+                .map(move |(name, member, resource_read)| {
+                    (name, server.server_name.as_str(), member, resource_read)
+                })
+        });
+        super::mcp_model_content::project_tool_results(request, tools);
     }
 
     // Cleanup keeps ownership after a model deadline or refresh cancellation.
@@ -2222,6 +2237,49 @@ fn assign_mcp_tool_names(
     })
 }
 
+fn compose_startup_extensions(
+    mut extensions: Vec<Arc<dyn Extension>>,
+    disabled: &std::collections::BTreeSet<String>,
+    mcp_enabled: bool,
+    configured: &mut [Arc<McpExtension>],
+    declared: &mut [Arc<McpExtension>],
+) -> Result<(Registry, McpToolNameOwners)> {
+    let mut names = McpToolNameOwners::default();
+    if !configured.is_empty() || !declared.is_empty() {
+        let occupied: std::collections::BTreeSet<_> = extensions
+            .iter()
+            .filter(|extension| !disabled.contains(extension.id()))
+            .flat_map(|extension| extension.tools())
+            .map(|tool| tool.spec().name)
+            .collect();
+        let enabled = |server: &McpExtension| !disabled.contains(server.id());
+        let is_registered = |name: &str| occupied.contains(name);
+        names.reserve_startup_short_names(
+            configured
+                .iter()
+                .chain(declared.iter())
+                .map(Arc::as_ref)
+                .filter(|server| enabled(server)),
+            is_registered,
+        );
+        for connection in configured.iter_mut().chain(declared.iter_mut()) {
+            if enabled(connection) {
+                *connection = names.resolve_with_occupied(connection.clone(), is_registered);
+                names.remember(connection);
+            }
+        }
+    }
+    // Configured servers participate in dependency ordering. Servers declared
+    // by extensions are installed after composition, once their owners exist.
+    extensions.extend(
+        configured
+            .iter()
+            .map(|server| -> Arc<dyn Extension> { server.clone() }),
+    );
+    let registry = Registry::compose_with_mcp_declarations(extensions, disabled, mcp_enabled)?;
+    Ok((registry, names))
+}
+
 pub(super) fn shell_config(args: &Cli) -> ShellConfig {
     ShellConfig::new(
         args.settings.string("shellPath"),
@@ -2336,7 +2394,6 @@ async fn configure_after(
         .await?
     };
     let mut mcp_connections = std::mem::take(&mut discovered.connected);
-    let mut tool_name_owners = McpToolNameOwners::default();
     let result = async {
         let only_code = match args.settings.value()["codemode"]["mode"]
             .as_str()
@@ -2406,11 +2463,6 @@ async fn configure_after(
         if let Some(endpoint) = args.fixtures.as_deref() {
             extensions.push(Arc::new(pi_rs_fixture_tools::Fixtures::new(endpoint)?));
         }
-        let configured_start = extensions.len();
-        for connection in &mcp_connections {
-            extensions.push(connection.clone());
-        }
-
         let extension_sources: std::collections::BTreeMap<_, _> = extensions
             .iter()
             .filter_map(|extension| {
@@ -2438,34 +2490,49 @@ async fn configure_after(
                     || extensions
                         .iter()
                         .any(|extension| extension.id() == id.as_str())
+                    || mcp_connections
+                        .iter()
+                        .any(|connection| connection.id() == id.as_str())
             })
             .cloned()
             .collect();
-        if !mcp_connections.is_empty() {
-            // Reserve extension tool names before composing so MCP extensions
-            // participate in dependency ordering with their final names.
-            let occupied: std::collections::BTreeSet<_> = extensions[..configured_start]
-                .iter()
-                .filter(|extension| !disabled.contains(extension.id()))
-                .flat_map(|extension| extension.tools())
-                .map(|tool| tool.spec().name)
-                .collect();
-            for (extension, connection) in extensions[configured_start..]
-                .iter_mut()
-                .zip(&mut mcp_connections)
-            {
-                if !disabled.contains(connection.id()) {
-                    *connection = tool_name_owners.resolve_with_occupied(
-                        connection.clone(),
-                        |name| occupied.contains(name),
-                    );
-                    tool_name_owners.remember(connection);
-                    *extension = connection.clone();
-                }
-            }
+        let mut configured = mcp_connections.clone();
+        let (mut registry, mut tool_name_owners) = compose_startup_extensions(
+            extensions.clone(),
+            &disabled,
+            mcp_enabled,
+            &mut configured,
+            &mut [],
+        )?;
+        let extra = mcp_config::discover_registered(
+            args,
+            &registry.registered_mcp_servers(),
+            &discovered.configured_namespaces,
+            interactive_mcp,
+            share_services,
+            share_services.is_none(),
+        )
+        .await?;
+        discovered.sign_in.extend(extra.sign_in);
+        discovered.background.extend(extra.background);
+
+        let configured_count = mcp_connections.len();
+        if extra.connected.is_empty() {
+            mcp_connections = configured;
+        } else {
+            // The first composition validates and collects extension declarations.
+            // None of its MCP names have been published. Assign names again using
+            // the original snapshots and every synchronously discovered server.
+            mcp_connections.extend(extra.connected);
+            let (configured, declared) = mcp_connections.split_at_mut(configured_count);
+            (registry, tool_name_owners) = compose_startup_extensions(
+                extensions,
+                &disabled,
+                mcp_enabled,
+                configured,
+                declared,
+            )?;
         }
-        let mut registry =
-            Registry::compose_with_mcp_declarations(extensions, &disabled, mcp_enabled)?;
         if let Some(operations) = &operation_models {
             registry.set_classifier(Arc::new(operations.clone()));
         }
@@ -2513,19 +2580,9 @@ async fn configure_after(
                 .with_image_resize(args.settings.resize_model_images())
                 .with_read_image_model(read_image_model.clone()),
         ))?;
-        let extra = mcp_config::discover_registered(
-            args,
-            &registry.registered_mcp_servers(),
-            &discovered.configured_namespaces,
-            interactive_mcp,
-            share_services,
-            share_services.is_none(),
-        )
-        .await?;
-        let configured_count = mcp_connections.len();
-        mcp_connections.extend(extra.connected);
-        discovered.sign_in.extend(extra.sign_in);
-        discovered.background.extend(extra.background);
+        for connection in &mcp_connections[configured_count..] {
+            registry.register(connection.clone())?;
+        }
         let mut startups = McpStartups {
             pending: std::mem::take(&mut discovered.background),
             failed: discovered
@@ -2545,11 +2602,13 @@ async fn configure_after(
                 .collect(),
             ..McpStartups::default()
         };
+        let ready_start = mcp_connections.len();
         mcp_connections.extend(startups.take_ready(|_, _, result| result));
         let startup = startups.rows();
 
-        for connection in &mut mcp_connections[configured_count..] {
-            *connection = assign_mcp_tool_names(&registry, &tool_name_owners, connection.clone());
+        for connection in &mut mcp_connections[ready_start..] {
+            *connection =
+                assign_mcp_tool_names(&registry, &tool_name_owners, connection.clone());
             registry.register(connection.clone())?;
             tool_name_owners.remember(connection);
         }
@@ -2593,7 +2652,8 @@ async fn configure_after(
             closing: Default::default(),
         });
         registry.set_refresher(catalog.clone());
-        let provider = model_client(args, super::thinking::reported(args).is_some(), true)?;
+        let mut provider = model_client(args, super::thinking::reported(args).is_some(), true)?;
+        provider.mcp_catalog = Some(catalog.clone());
         set_read_image_policy(
             &read_image_model,
             &args.model_profiles,
@@ -2712,6 +2772,7 @@ pub(super) fn model_client(
         })
     });
     Ok(super::image_policy::WorkbenchModel {
+        mcp_catalog: None,
         strict_policy,
         prompt_models: Some(Arc::new(super::image_policy::PromptModels {
             profiles: args.model_profiles.clone(),

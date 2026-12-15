@@ -1831,12 +1831,15 @@ MCP tool names that exceed 64 characters after sanitization use Pi's
 eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
 the allowed ASCII characters with one underscore. For short names that
 normalize to the same spelling, pi-rs retains its original tool-only hash to
-keep existing scripts working. Literal short names take priority if a generated
-alias collides with one. The alias then uses the server and tool hash, retrying
-with a counter if necessary. Once published, a name stays bound to the same
-server and remote tool for the life of the runtime, including across catalog
-updates, withdrawal and reconnection. A resource or prompt helper and a
-server tool with the same spelling have separate reservations.
+keep existing scripts working. Across servers discovered synchronously during
+startup, literal short names take priority over generated aliases. If two
+servers produce the same literal name, the first in startup registration order
+keeps it. Conflicting tools use the server and tool hash, retrying with a counter
+if necessary. Once published, each name stays bound to its server and remote
+tool for the life of the runtime, including across catalog updates, withdrawal
+and reconnection. A background connection uses an alias when its preferred
+name is already reserved or belongs to an existing extension. A resource or
+prompt helper and a server tool with the same spelling have separate reservations.
 The registered script namespace keeps the full normalized server name.
 Codemode uses that owner for `api`, `describeNamespace`, and scoped
 `searchTools` calls. A server named `docs__v2` stays separate from a
