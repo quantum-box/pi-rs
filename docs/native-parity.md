@@ -5900,9 +5900,11 @@ list for the same endpoint, connection profile, and proxy setting. A new
 session in the same workspace rebuilds its scope from the latest successful
 list, including lists fetched through RPC. A proxy change during a session
 switch triggers fresh discovery for scoped Ollama models even in the same
-directory. An authentication failure during workspace discovery discards
-the prior list. A successful response replaces
-it, including an empty model list. Older results cannot restore discarded IDs.
+directory. If discovery triggered by this proxy change alone fails, the next
+switch in the same directory retries only Ollama. An authentication failure
+during workspace discovery discards the prior list. A successful response
+replaces it, including an empty model list. Older results cannot restore
+discarded IDs.
 
 CLI and RPC loopback checks cover provider validation, qualified discovery,
 thinking suffixes, and literal tagged IDs through a worker. Workspace tests

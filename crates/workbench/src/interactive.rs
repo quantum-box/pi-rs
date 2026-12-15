@@ -17876,7 +17876,7 @@ exit {exit}
             .into();
         args.model = "alpha".into();
         args.remember_initial_selection();
-        args.selection_discovery_pending = true;
+        args.selection_discovery_retry = super::super::SelectionDiscovery::Workspace;
         let mut view = super::View {
             async_transitions: true,
             ..Default::default()

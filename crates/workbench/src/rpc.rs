@@ -10,7 +10,9 @@ use pi_rs::JSON_DIAGNOSTIC_RETRY_LIMIT;
 use pi_rs::{Error, Result, Session, json_syntax_diagnostic};
 use serde_json::{Value, json};
 
-use super::{Cli, CompleteCatalog, Provider, interactive, process::Worker, sessions};
+use super::{
+    Cli, CompleteCatalog, Provider, SelectionDiscovery, interactive, process::Worker, sessions,
+};
 
 struct PreparedTransition {
     next: Cli,
@@ -2318,10 +2320,9 @@ fn command_cancellable(
                 &args.workspace,
             )?;
             drop(session);
-            let retry_discovery = args.selection_discovery_pending;
-            args.selection_discovery_pending = false;
+            let retry_discovery = std::mem::take(&mut args.selection_discovery_retry);
             let switched = switch_session_with_id(args, &destination, Some(session_id));
-            args.selection_discovery_pending = retry_discovery;
+            args.selection_discovery_retry = retry_discovery;
             switched?;
             let mut data = json!({"cancelled":false});
             if let Some(text) = text {
@@ -5722,6 +5723,29 @@ mod tests {
         use std::io::BufReader;
         use std::net::TcpListener;
 
+        const FIXTURE: &str = "PI_RS_TEST_WORKSPACE_OLLAMA_PROXY";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rpc::tests::workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+            return;
+        }
+
         #[derive(Clone, Copy, Debug)]
         enum Reply {
             ConnectionRefused,
@@ -5787,33 +5811,57 @@ mod tests {
                 } else {
                     "/other/v1/models"
                 };
+                let mut listed_relay = false;
                 for (path, reply, body) in [
                     ("/v1/models", Http("200 OK"), initial.as_str()),
                     ("/v1/models", Http("200 OK"), updated.as_str()),
-                    (path, reply, switched.as_str()),
-                ] {
+                ]
+                .into_iter()
+                .chain(proxy_switch.then_some((path, Http("503 Service Unavailable"), "{}")))
+                .chain([(path, reply, switched.as_str())])
+                {
                     if matches!(reply, ConnectionRefused) {
                         drop(listener);
                         listener_closed.send(()).unwrap();
-                        return;
+                        return None;
                     }
                     let mut socket = loop {
                         let (mut socket, _) = listener.accept().unwrap();
                         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                         let mut line = read_request(&socket);
-                        if !same_proxy && line.starts_with("CONNECT ") {
+                        let tunneled = line.starts_with("CONNECT ");
+                        if !same_proxy && tunneled {
                             socket
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                                 .unwrap();
                             line = read_request(&socket);
                         }
-                        let native_probe = line.starts_with("GET /api/ps ");
+                        if line.starts_with("GET /relay/v1/models ") {
+                            assert!(
+                                proxy_switch && !listed_relay,
+                                "unexpected relay request: {line}"
+                            );
+                            listed_relay = true;
+                            let body = r#"{"data":[{"id":"relay-advertised"}]}"#;
+                            write!(
+                                socket,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .unwrap();
+                            continue;
+                        }
+                        let native_probe = line.starts_with("GET /api/ps ")
+                            || (proxy_switch && line.starts_with("GET /relay/api/ps "));
                         assert!(native_probe || line.starts_with(&format!("GET {path} ")), "{line}");
                         if native_probe {
                             socket
                                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .unwrap();
                         } else {
+                            if proxy_switch && matches!(reply, Http("503 Service Unavailable")) {
+                                assert!(tunneled, "initial switch must use the new proxy");
+                            }
                             break socket;
                         }
                     };
@@ -5829,6 +5877,9 @@ mod tests {
                     )
                     .unwrap();
                 }
+                // Keep the listener open until both switches finish so a
+                // relay attempt after the final Ollama response can be detected.
+                proxy_switch.then_some(listener)
             });
 
             let mut args = Cli::try_parse_from([
@@ -5840,10 +5891,17 @@ mod tests {
             ])
             .unwrap();
             let profiles = |key| {
-                super::super::model_profiles::Profiles::parse(
-                    &json!({"providers":{"ollama":{"baseUrl":endpoint, "apiKey":key}}}),
-                )
-                .unwrap()
+                let mut providers = json!({"ollama":{"baseUrl":endpoint, "apiKey":key}});
+                if proxy_switch {
+                    providers["relay"] = json!({
+                        "baseUrl": format!("http://{address}/relay/v1"),
+                        "api": "openai-completions",
+                        "apiKey": "relay-fixture-key",
+                        "models": [{"id":"relay-scoped"}],
+                    });
+                }
+                super::super::model_profiles::Profiles::parse(&json!({"providers":providers}))
+                    .unwrap()
             };
             args.workspace = root.path().to_owned();
             args.session = root.path().join("current.jsonl");
@@ -5852,8 +5910,10 @@ mod tests {
             args.endpoint = format!("{endpoint}/chat/completions");
             args.model_profiles = profiles("first-fixture");
             args.model = alpha.into();
+            args.connection_explicit = proxy_switch;
+            args.provider_argument = proxy_switch.then(|| "ollama".into());
             args.remember_initial_selection();
-            args.selection_discovery_pending = true;
+            args.selection_discovery_retry = SelectionDiscovery::Workspace;
             args.refresh_workspace_selection().unwrap();
             let scope = |args: &Cli| {
                 args.model_scope
@@ -5901,7 +5961,7 @@ mod tests {
             if !same_profile {
                 args.apply_model_profiles(profiles("second-fixture")).unwrap();
             }
-            if !same_proxy {
+            if !same_proxy && !proxy_switch {
                 let settings = target.join("settings.json");
                 std::fs::write(
                     &settings,
@@ -5913,22 +5973,67 @@ mod tests {
                         .unwrap();
             }
 
-            if !proxy_switch {
+            if proxy_switch {
+                assert!(listing["models"].as_array().unwrap().iter().any(|row| {
+                    row["provider"] == "relay" && row["id"] == "relay-advertised"
+                }));
+                args.models = Some("ollama/relay-fixture-*,relay/*".into());
+                args.no_trust = false;
+                args.trust = true;
+                let project = args.workspace.join(".pi");
+                std::fs::create_dir(&project).unwrap();
+                std::fs::write(
+                    project.join("settings.json"),
+                    json!({"httpProxy": format!("http://{address}")}).to_string(),
+                )
+                .unwrap();
+                let retry_session = root.path().join("retry.jsonl");
+                for path in [&target_session, &retry_session] {
+                    Session::open(path)
+                        .unwrap()
+                        .set_working_directory(root.path())
+                        .unwrap();
+                }
+                command(
+                    &json!({"type":"switch_session","sessionPath":target_session}),
+                    &mut args,
+                    &mut None,
+                )
+                .unwrap();
+                assert_eq!(scope(&args), ["relay-scoped"]);
+                assert!(args.advertised_models(&Provider::Ollama).is_none());
+                command(
+                    &json!({"type":"switch_session","sessionPath":retry_session}),
+                    &mut args,
+                    &mut None,
+                )
+                .unwrap();
+            } else {
                 args.workspace = target;
+                args.session = target_session;
+                args.refresh_workspace_selection().unwrap();
             }
-            args.session = target_session;
-            args.refresh_workspace_selection().unwrap();
+            let expected_len = match (proxy_switch, keep_scope) {
+                (true, _) => 3,
+                (false, true) => 2,
+                (false, false) => 0,
+            };
             assert_eq!(
                 args.model_scope.len(),
-                if keep_scope { 2 } else { 0 },
+                expected_len,
                 "{reply:?}, same endpoint: {same_endpoint}, same profile: {same_profile}, same proxy: {same_proxy}"
             );
             old.list_response(&mut args);
             let advertised = args.advertised_models(&Provider::Ollama);
             if keep_scope {
                 assert_eq!(advertised.unwrap(), [alpha, next]);
-                assert_eq!(scope(&args), [alpha, next], "{reply:?}");
-                for id in [next, alpha] {
+                let expected = if proxy_switch {
+                    vec![alpha, next, "relay-scoped"]
+                } else {
+                    vec![alpha, next]
+                };
+                assert_eq!(scope(&args), expected, "{reply:?}");
+                for &id in expected[1..].iter().chain(&expected[..1]) {
                     let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
                         .unwrap()
                         .unwrap();
@@ -5940,7 +6045,11 @@ mod tests {
             } else {
                 assert!(advertised.is_none(), "{reply:?}");
             }
-            server.join().unwrap();
+            if let Some(listener) = server.join().unwrap() {
+                listener.set_nonblocking(true).unwrap();
+                let error = listener.accept().expect_err("unexpected relay connection");
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            }
         }
     }
 
@@ -6007,17 +6116,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["fast"]
         );
-        assert!(args.selection_discovery_pending);
+        assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Workspace);
         std::thread::sleep(Duration::from_millis(200));
         args.refresh_workspace_selection_with_timeout(Duration::from_secs(2), None)
             .unwrap();
         assert!(
             args.model_scope.iter().any(|choice| choice.model == "late"),
-            "catalog={:?} pending={}",
+            "catalog={:?} retry={:?}",
             args.discovered_models,
-            args.selection_discovery_pending
+            args.selection_discovery_retry
         );
-        assert!(!args.selection_discovery_pending);
+        assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
         fast_thread.join().unwrap();
         slow_thread.join().unwrap();
     }
