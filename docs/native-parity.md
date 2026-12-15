@@ -991,7 +991,9 @@ RPC `export_html` defaults to `pi-session-<session-basename>.html` in the
 invocation directory. An explicit output path selects the destination
 independently of its extension and can replace a previous export. The
 destination is written atomically, and the active session file is protected
-from being replaced by its own export. The export uses the native renderer.
+from being replaced by its own export. RPC waits for worker startup before
+taking the session snapshot, including when a later command starts a worker.
+The native renderer includes usage recorded by startup hooks.
 
 Native SDK HTML export requires a host-selected destination and atomically
 creates a new file. Both the owned SDK session and shared journal exporters
@@ -3221,9 +3223,11 @@ attachment notices in the terminal.
 ### Model scope checkpoint
 
 `--list-models [search]` lists models from available providers, with fuzzy
-filtering and JSON output support. `--models` selects an ordered, deduplicated
-scope using exact IDs, case-insensitive globs or fuzzy matches. The terminal
-picker and cycling use that scope. Known thinking suffixes such as `:high` are
+filtering and JSON output support. Account-backed listings use configured and
+cached catalog data without refreshing or saving sign-in credentials.
+`--models` selects an ordered, deduplicated scope using exact IDs,
+case-insensitive globs or fuzzy matches. The terminal picker and cycling use
+that scope. Known thinking suffixes such as `:high` are
 separated from the model ID, while Ollama tags such as `:4b` remain intact.
 An explicit `--thinking` overrides the startup suffix. Cross-provider lookup
 and capability-aware thinking still await the provider catalog.
@@ -3462,6 +3466,10 @@ A complete flag occupies two cells even when Markdown styling splits it over
 multiple spans. Mermaid and display math use the same cell widths for their
 internal layout and the terminal fit check.
 
+Upstream Pi #13078 enlarges its non-ASCII width cache. Native drawing gets the
+cell count directly from styled rows of printable ASCII and common Japanese
+characters that fit the terminal width. Other rows use grapheme-based clipping.
+
 ### Regular-mode redraw checkpoint
 
 Regular mode replays committed entries when visibility settings, theme colors
@@ -3572,8 +3580,10 @@ RPC clients can discover and cycle endpoint models, set or cycle thinking,
 inspect native entries and the session tree, retrieve forkable user messages,
 and clone, fork or switch sessions. Selection restores with the chosen branch.
 Forking returns the selected user text and starts its copy before that message.
-Source journals remain intact. `get_entries` accepts a native record ID in
-`since`; entries and tree nodes retain the native journal schema.
+Source journals remain intact. When replacement preparation or startup fails,
+RPC rejects queued session reads and writes before processing later commands
+for the source session. `get_entries` accepts a native record ID in `since`.
+Entries and tree nodes retain the native journal schema.
 
 The native `AgentSession::fork_messages` SDK method and RPC
 `get_fork_messages` use the same journal projection, matching Pi's all-branch
@@ -4067,7 +4077,9 @@ line endings, unchanged lines and failure atomicity through real tool calls.
 Explicit skill, prompt, theme and executable-extension paths accept glob and
 brace patterns. Matching directories contribute their supported resources.
 Configured positive patterns expand from their settings directory and coexist
-with exact paths and exclusion overrides. CLI selections still load when their
+with exact paths and exclusion overrides. Configured theme paths resolve dot
+components before following symlinks. Overrides match the resulting alias path,
+and theme precedence uses the real path. CLI selections still load when their
 automatic discovery is disabled.
 
 A CLI fixture combines a relative workspace, `--project`, explicit skill and
@@ -5990,6 +6002,60 @@ journal bookkeeping. A PTY fixture exercised all three interrupt settings,
 filter shortcuts and settings persistence, and the existing branch navigation
 fixture verified folding, label editing, checkout and terminal restoration.
 
+### Standalone package resource picker
+
+`pi config` opens the terminal picker for configured package resources in the
+active agent profile. It groups resources by package and kind, including
+disabled resources. Typing filters the list by name, package, kind, or path.
+When packages share a resource file, including through symbolic links, the picker
+shows the declaration that wins at startup. Theme edits apply to every path in
+that package that resolves to the selected theme. A disabled top-level theme
+still takes precedence over lower-priority aliases. The picker uses the configured
+theme in startup resource order and the configured selection keys. Space or
+Enter writes an individual package filter immediately. Escape or Ctrl+C closes
+the picker. Upstream uses a fixed minimum list height. The native compact view
+puts the package on each resource row. The selected row carries its package
+context at every height. The picker asks for a resize or a narrower search
+when clipped labels would make an edit ambiguous.
+
+With project trust, Tab switches scope and `pi config --local` starts in
+project scope. Project overrides cycle through inherited, load, and unload.
+The cycle uses the first remaining declaration in startup order after removing
+the individual override. This includes other project packages and directly
+registered global extensions. The selected resource keeps focus by kind and
+resolved path when its winning package changes and it still matches the search. A project
+delta uses the last matching pattern, including a glob after an exact selector.
+The picker shows the resulting load state and identifies when a project filter
+applies to the package as a whole. Upstream also loads resources using the last
+match in a delta, while its picker derives the override marker from exact
+entries. Autoloading declarations use
+the include, exclude, force-include, and force-exclude stages in both hosts.
+Returning to inherited removes the individual override. An empty override-only
+project entry is removed unless it shadows an earlier declaration of the same
+source. An empty allowlist remains the inherited baseline
+for individual resources in that declaration, keeping siblings and future
+resources disabled when the last exact override is removed. Upstream can remove
+the filter property in that case, enabling the other resources. `--approve` and
+`--no-approve` apply to this invocation and leave the saved trust decision alone.
+
+The native picker inspects local directories and installed package caches.
+Package installation and updates remain explicit operations. The picker opens
+before session or model setup and requires terminal stdin and stdout.
+Standalone resource paths are managed through settings. The picker follows
+native package manifest and executable rules, including theme-only discovery
+from explicit Pi `package.json` resource lists. Single-file native extensions
+bypass package filters, as direct local files do upstream. An earlier package
+declaration can still claim that path. Global mode writes the active profile's
+`packages` array. Project mode writes the approved workspace's
+`.pi/settings.json` package filters. The picker refuses to save through a symbolic link at
+`settings.json` or its lock path and displays an error. Upstream writes
+through a linked settings file. Filters for Cargo-built extensions use the
+native exact selectors `+cargo-bin:<filename>` and `-cargo-bin:<filename>`,
+which remain valid across installation generations, including when a local
+package contains the active profile's cache.
+[Pi config entry point](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/package-manager-cli.ts#L971-L1053)
+· [Pi resource selector](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/components/config-selector.ts)
+
 ### Offline startup and native package update checkpoint
 
 Native bare `pi update` and `pi update --extensions` reconcile configured
@@ -6233,8 +6299,16 @@ has no explicit provider, model, or endpoint override.
 including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
 RPC `get_available_models` returns the available catalogs independently of
-the cycling scope. Loopback tests exercised all three providers in one session
-and a PTY verified provider toggling, reordering, and persistence.
+the cycling scope. Account-backed routes use configured and cached catalog
+data and retain models discovered at startup. GitHub Copilot listings reread
+the saved subscription or API key. Concurrent listings serialize reads and
+snapshot updates, with a single 100 ms wait budget per caller.
+Read-only stores use the checked configuration snapshot. On read failure they
+reuse the last readable snapshot, initially the startup state. Radius checks
+the current account before reusing its catalog, so a busy sign-in store can
+temporarily omit the OAuth catalog. Local and API key routes retain live discovery.
+Loopback tests exercised all three providers in one session and a PTY verified
+provider toggling, reordering, and persistence.
 
 User-level `models.json` supports `providers.ollama`, `providers.anthropic`, and `providers.google`
 connection profiles with `baseUrl`, `api`, and `apiKey`. Profile keys can be
@@ -6719,13 +6793,37 @@ live OAuth endpoints.
 ### Radius OAuth
 
 `pi login radius` signs in through a local browser callback with PKCE
-and state validation. Use `--device-code` to sign in from another
-device. The terminal's `/login radius` offers both methods and Escape
-cancels the flow. `pi logout radius` and `/logout radius` clear the
-gateway's saved credentials.
+and state validation. Browser sign-in is the default in the CLI and
+in the terminal's `/login radius` picker. It listens on
+`127.0.0.1:1456` and asks the OS for a free port on that same address
+when port 1456 is already in use. The browser request and token exchange
+use the chosen redirect URI. If the browser cannot reach the listener,
+paste the full redirect URL into the masked terminal prompt. pi-rs
+requires the URL to match the callback origin, path, and state, with a
+single code or error parameter. Use `--device-code` to sign in from
+another device. The dialog uses the message-copy shortcut (Ctrl+X by
+default) to copy the complete authorization URL even when it does not fit
+on screen. Native copy runs in the background with a five-second deadline.
+For remote terminals (including Windows), or when native copy fails, the
+TUI sends OSC 52 in its normal frame output while the dialog is active.
+The dialog reports `OSC 52 sent` when that is the only available route.
+Submitting the redirect or dismissing the dialog drops any copy work or
+terminal request still pending and prevents delayed terminal output.
+Escape cancels the TUI flow before credential saving begins.
+Once saving starts, the TUI waits for the actual result. `pi logout radius`
+and `/logout radius` clear the gateway's saved credentials.
+
+Upstream Pi offers Radius an optional app callback catcher through
+`AuthInteraction.catchRedirect`. In the pi-rs Tauri and browser SDKs,
+the embedding application owns authentication and supplies the authorized
+route or gateway credentials. The built-in Radius browser flow belongs
+to the native CLI and TUI.
+[Pinned Pi Radius OAuth](https://github.com/earendil-works/pi/blob/fc3d954ebf0c8de7442e6286dbaadc43d0604263/packages/ai/src/auth/oauth/radius.ts)
 
 Credentials are private and bound to the configured `PI_RADIUS_GATEWAY`
-origin. Radius sharing refreshes expiring credentials, serializes
+origin. New sign-ins and refreshes record the origin without a trailing
+slash, as upstream does. Native also accepts its legacy spelling with one
+trailing slash. Radius sharing refreshes expiring credentials, serializes
 concurrent refreshes and saves rotated refresh tokens. A local OAuth
 fixture exercised both login methods, a rejected callback, cancellation,
 concurrent refresh, endpoint isolation, authenticated share and logout.
@@ -7243,7 +7341,32 @@ Idle session start, shutdown, and name-change notifications delivered through
 the session-owned lifecycle API also support custom entries. Single-command
 workbench startup and shutdown use this path. The owned SDK also exposes entry
 access to scoped startup and idle input callbacks through their session owner.
-Persistent workers and other callback types do not yet expose it.
+Terminal and RPC workers also expose both operations to `session_start`
+callbacks. When RPC has configured extensions, it starts their worker before
+the first session read. Each request uses the current branch, and a write
+holds the journal lock only while the worker commits it. When RPC replaces a
+worker for `new_session`, `switch_session`, `fork` or `clone`, it publishes the
+destination's startup `entry_appended` events in order after resource
+discovery releases its journal writer and the worker verifies the journal ID
+captured during preparation. The events precede the command response and the
+next session read.
+If a replacement command returns an error or the destination worker fails
+to start, RPC keeps or restores the previous selection, suppresses destination
+events and rejects destination requests accepted through the failure boundary.
+Cancellation requests still reach running shell or model operations on a
+surviving source worker.
+As in Pi, shutdown of the source precedes activation of the destination.
+If the source worker has already shut down, the next request that needs
+a worker starts a fresh one on the restored session. Its startup hooks
+run once for that worker. A new usage report from a hook counts as new
+work. Reading the restored journal alone does not replay hooks or writes.
+Aborting during startup cancels accepted prompts and compactions waiting for
+dispatch, including those still in the stdin queue at readiness.
+`abort_bash` also cancels earlier `bash` requests buffered during startup or
+replacement preparation, including when a replacement completes without
+starting a worker.
+Existing terminal UI actions remain available. Managed journals stay with their host. Persistent workers do not
+offer this entry access on shutdown or name changes.
 These callbacks can read active-branch custom entries, optionally filtered
 by type, including entries appended earlier in the callback. Responses over
 8 MiB are rejected. An executable
@@ -7705,7 +7828,9 @@ controls independent of the selected chat model.
 and opens the selected repository in the same editable input. A separate
 confirmation starts the router download with `POST /models` and the exact
 model ID. The picker follows selected-model SSE events and polls catalog status.
-Catalog polls update the displayed progress when the router provides it.
+Catalog polls read the selected model's `status.progress`, including after an
+SSE disconnect. Workbench also accepts the older model-level `progress` when
+the status has no progress object. A poll reports a single set of file totals.
 Workbench records the catalog before starting the download and reloads it on
 completion. If a bare repository ID disappears, a single newly completed
 cache row for that repository can confirm completion. This includes a
@@ -8787,7 +8912,8 @@ Native exchanges at the official Anthropic endpoint
 and shares the access token in memory. It rereads the identity file on
 exchange, starts a background exchange within 120 seconds of expiry,
 waits for a fresh token within 30 seconds, and invalidates a token rejected
-with HTTP 401 by Messages, model listing, or model lookup for the next request.
+with HTTP 401 by Messages, live catalog discovery, or model lookup for the
+next request.
 `pi auth check --no-refresh` checks the identity
 file locally or reports a configured authentication header without running
 its command. A regular check exchanges the assertion when needed, and
@@ -9979,17 +10105,27 @@ breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
 new entry through `entry_appended`. RPC dispatches startup hooks when its first
 worker-backed request starts the worker. Workbench input hooks can record usage
-for queued inputs and inputs submitted by extensions. Executable extensions that
-do not advertise support for usage entries receive a source-entry placeholder
-in tree and compaction hooks, with the journal IDs and parent links preserved.
+for queued inputs and inputs submitted by extensions. A queued input hook can
+record usage as its branch advances. The Workbench rejects a pending usage write
+when a checkout or another branch transition changes the selected branch, even
+if another process made the change. CLI prompt replays with an already
+recorded `--run-id` are rejected before their input hooks run. The same check
+runs before dispatching `pi extension` commands and covers image inputs saved
+before their run record was written.
+Executable extensions that do not advertise support for usage entries receive
+a source-entry placeholder in tree and compaction hooks, with the journal IDs
+and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
 selection or session shutdown. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
-Native HTML exports show usage for the selected branch. Consecutive `cache_warm` entries
-with the same note share a cache warming notice, including native and imported
-entries. Regular terminal mode starts a new notice once an earlier one is part
-of terminal scrollback. Reopening the journal groups the consecutive records. Native extensions use an acknowledged asynchronous host call. A
+Native HTML exports show usage for the selected branch. Consecutive native and
+imported `cache_warm` entries with the same note share a dim, inset notice with a
+blank row above it when their costs are all known or all unknown. Known costs
+are summed. Regular terminal mode starts a new notice once an earlier one is
+part of terminal scrollback. Reopening the journal groups the consecutive records.
+Native extensions use an acknowledged asynchronous host call. A
 file-backed native journal writes the entry immediately, including before the
 first user or assistant message. Pi defers creating the session file until
 one of those messages exists. The terminal retains its native footer and
-session information layout.
+session information layout. In regular terminal mode, the footer shows the
+cost when the full model label fits alongside it.
