@@ -1925,6 +1925,10 @@ impl<'a> TaskStore<'a> {
         task: &mut Task,
         now_millis: i64,
     ) -> Result<Vec<Check>, Error> {
+        // Recovery reuses the wake frozen by the first reservation.
+        let Some(ids) = task.wake_children().map(<[Uuid]>::to_vec) else {
+            return Ok(Vec::new());
+        };
         if task.child_wait_timed_out()
             || task
                 .child_wait_deadline()
@@ -1937,9 +1941,6 @@ impl<'a> TaskStore<'a> {
         if registry_deadline.is_some_and(|until| now_millis >= until) {
             task.set_registry_wake(crate::task::RegistryWake::Deadline);
         }
-        let Some(ids) = task.wake_children().map(<[Uuid]>::to_vec) else {
-            return Ok(Vec::new());
-        };
         let mut seen = std::collections::HashSet::new();
         let mut checks = Vec::with_capacity(ids.len());
         let mut ended = Vec::new();
