@@ -4142,7 +4142,8 @@ impl Handler for Executor {
             output_limits,
         };
         let mut pending_state = None;
-        let (result, args, no_dispatch) = runtime.block_on(async {
+        let mut failed_arguments = None;
+        let execution = runtime.block_on(async {
             let args = match saved_args {
                 Some(args) => args,
                 None => tokio::select! {
@@ -4207,10 +4208,33 @@ impl Handler for Executor {
                     DurableToolStep::Complete(result.reply.outcome)
                 }
             } else {
-                self.tool.execute_durable(args.clone(), context, resume, &host).await?
+                match self.tool.execute_durable(args.clone(), context, resume, &host).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if self.replay_safe
+                            && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+                            && !cancellation.is_cancelled()
+                            && self.identity.matches(self.tool.as_ref(), &self.implementation, self.version)
+                        {
+                            failed_arguments = Some(args);
+                        }
+                        return Err(error);
+                    }
+                }
             };
             Ok::<_, String>((result, args, false))
-        })?;
+        });
+        let (result, args, no_dispatch) = match execution {
+            Ok(execution) => execution,
+            Err(reason) => {
+                if let Some(arguments) = failed_arguments {
+                    let docs = host.docs.into_inner().map_err(|error| error.to_string())?;
+                    self.stage_nested_subject(task, docs, &arguments, admission, cancellation);
+                    return Ok(Step::Fail(reason));
+                }
+                return Err(reason);
+            }
+        };
         if !self.replay_safe && !no_dispatch {
             admission.capture_unsafe_durable_outcome(&intent, &result, &args)?;
             #[cfg(test)]

@@ -97,7 +97,9 @@ impl Task {
     }
 
     pub(crate) fn nested_tool_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
-        if self.abort_requested || !matches!(self.state, TaskState::Succeeded(_)) {
+        if self.abort_requested
+            || !matches!(self.state, TaskState::Succeeded(_) | TaskState::Failed(_))
+        {
             return None;
         }
         self.nested_tool_subject.as_ref()
@@ -736,6 +738,7 @@ impl Task {
         if !matches!(self.state, TaskState::Completing(_)) {
             return Err(TransitionError::InvalidState);
         }
+        self.nested_tool_subject = None;
         self.state = TaskState::Failed(format!(
             "unsafe descendant {child} requires reconciliation; held success was not published"
         ));
@@ -744,6 +747,7 @@ impl Task {
 
     pub fn fail(&mut self, reason: String) -> Result<(), TransitionError> {
         self.require_running()?;
+        self.nested_tool_subject = None;
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
         self.typed_wake = None;
