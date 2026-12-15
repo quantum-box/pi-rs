@@ -5636,14 +5636,26 @@ mod tests {
         use std::io::BufReader;
         use std::net::TcpListener;
 
+        #[derive(Clone, Copy, Debug)]
+        enum Reply {
+            ConnectionRefused,
+            CloseBeforeHeaders,
+            CloseDuringBody,
+            Http(&'static str),
+        }
+        use Reply::{CloseBeforeHeaders, CloseDuringBody, ConnectionRefused, Http};
+
         let alpha = "relay-fixture-alpha";
         let beta = "relay-fixture-beta";
-        for (status, same_endpoint, same_profile, keep_scope) in [
-            ("503 Service Unavailable", true, true, true),
-            ("503 Service Unavailable", false, true, false),
-            ("503 Service Unavailable", true, false, false),
-            ("401 Unauthorized", true, true, false),
-            ("200 OK", true, true, false),
+        for (reply, same_endpoint, same_profile, keep_scope) in [
+            (ConnectionRefused, true, true, true),
+            (CloseBeforeHeaders, true, true, true),
+            (CloseDuringBody, true, true, true),
+            (Http("503 Service Unavailable"), true, true, true),
+            (Http("503 Service Unavailable"), false, true, false),
+            (Http("503 Service Unavailable"), true, false, false),
+            (Http("401 Unauthorized"), true, true, false),
+            (Http("200 OK"), true, true, false),
         ] {
             let root = tempfile::tempdir().unwrap();
             let target = root.path().join("target");
@@ -5652,6 +5664,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
             let other_endpoint = format!("http://{}/other/v1", listener.local_addr().unwrap());
+            let (listener_closed, wait_for_close) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
                 let initial = json!({"data":[{"id":alpha},{"id":beta}]}).to_string();
                 let path = if same_endpoint {
@@ -5659,10 +5672,15 @@ mod tests {
                 } else {
                     "/other/v1/models"
                 };
-                for (path, status, body) in [
-                    ("/v1/models", "200 OK", initial.as_str()),
-                    (path, status, r#"{"data":[]}"#),
+                for (path, reply, body) in [
+                    ("/v1/models", Http("200 OK"), initial.as_str()),
+                    (path, reply, r#"{"data":[]}"#),
                 ] {
+                    if matches!(reply, ConnectionRefused) {
+                        drop(listener);
+                        listener_closed.send(()).unwrap();
+                        return;
+                    }
                     let (mut socket, _) = listener.accept().unwrap();
                     socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                     let mut reader = BufReader::new(&socket);
@@ -5675,10 +5693,15 @@ mod tests {
                             break;
                         }
                     }
+                    let (status, content_length) = match reply {
+                        CloseBeforeHeaders => continue,
+                        CloseDuringBody => ("200 OK", body.len() + 1),
+                        Http(status) => (status, body.len()),
+                        ConnectionRefused => unreachable!(),
+                    };
                     write!(
                         socket,
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
                     )
                     .unwrap();
                 }
@@ -5706,6 +5729,9 @@ mod tests {
             args.selection_discovery_pending = true;
             args.refresh_workspace_selection().unwrap();
             assert_eq!(args.model_scope.len(), 2);
+            if matches!(reply, ConnectionRefused) {
+                wait_for_close.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
             if !same_endpoint {
                 args.endpoint = format!("{other_endpoint}/chat/completions");
                 args.endpoint_explicit = true;
@@ -5721,9 +5747,11 @@ mod tests {
             assert_eq!(
                 args.model_scope.len(),
                 if keep_scope { 2 } else { 0 },
-                "{status}, same endpoint: {same_endpoint}, same profile: {same_profile}"
+                "{reply:?}, same endpoint: {same_endpoint}, same profile: {same_profile}"
             );
+            let advertised = args.advertised_models(&Provider::Ollama);
             if keep_scope {
+                assert!(advertised.is_some(), "{reply:?}");
                 for id in [beta, alpha] {
                     let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
                         .unwrap()
@@ -5731,6 +5759,10 @@ mod tests {
                     assert_eq!(result["isScoped"], true, "{result}");
                     assert_eq!(result["model"]["id"], id, "{result}");
                 }
+            } else if matches!(reply, Http("200 OK")) {
+                assert!(advertised.is_some_and(|models| models.is_empty()));
+            } else {
+                assert!(advertised.is_none(), "{reply:?}");
             }
             server.join().unwrap();
         }
@@ -5789,7 +5821,7 @@ mod tests {
         args.remember_initial_selection();
         args.workspace = target.clone();
         args.settings = super::super::config::Settings::load(&target, true).unwrap();
-        args.refresh_workspace_selection_with_timeout(Duration::from_millis(100))
+        args.refresh_workspace_selection_with_timeout(Duration::from_millis(100), None)
             .unwrap();
         assert_eq!(args.model, "fast");
         assert_eq!(
@@ -5801,7 +5833,7 @@ mod tests {
         );
         assert!(args.selection_discovery_pending);
         std::thread::sleep(Duration::from_millis(200));
-        args.refresh_workspace_selection_with_timeout(Duration::from_secs(2))
+        args.refresh_workspace_selection_with_timeout(Duration::from_secs(2), None)
             .unwrap();
         assert!(
             args.model_scope.iter().any(|choice| choice.model == "late"),

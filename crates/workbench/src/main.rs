@@ -1716,9 +1716,43 @@ impl Cli {
     }
 
     fn restore_session_model(&mut self, session: &Session) -> Result<()> {
+        self.restore_session_model_with_refresh(session, false)
+    }
+
+    fn restore_workspace_session_model(&mut self, session: &Session) -> Result<()> {
+        self.restore_session_model_with_refresh(session, true)
+    }
+
+    fn restore_session_model_with_refresh(
+        &mut self,
+        session: &Session,
+        refresh_workspace: bool,
+    ) -> Result<()> {
+        use session_import::BranchSelection;
+
         // Pi treats a journal with no projected messages as a new session,
         // even if it already contains model or thinking bookkeeping.
-        if !rpc_entries::Entries::new(session).has_session_context()? {
+        // Extension-registered Pi virtual models are absent from this catalog.
+        let selection = rpc_entries::Entries::new(session)
+            .has_session_context()?
+            .then(|| session_import::branch_selection(session, |_, _| None));
+        let native_model = matches!(&selection, Some(BranchSelection::Native))
+            .then(|| session.model_selection())
+            .flatten();
+        if refresh_workspace {
+            let saved_model = match &selection {
+                Some(BranchSelection::Native) => native_model.as_ref().map(|(model, _)| {
+                    (session.model_provider().unwrap_or("ollama"), model.as_str())
+                }),
+                Some(BranchSelection::Selected {
+                    provider, model, ..
+                }) => Some((provider.as_str(), model.as_str())),
+                _ => None,
+            };
+            self.refresh_workspace_selection_with_timeout(Duration::from_secs(15), saved_model)?;
+        }
+
+        let Some(selection) = selection else {
             if !self.model_explicit {
                 self.activate_initial_selection();
             }
@@ -1731,20 +1765,15 @@ impl Cli {
                 });
             }
             return Ok(());
-        }
-        // Extension-registered Pi virtual models are absent from this catalog.
-        // Pi treats absent catalog entries as nonvirtual.
-        let selection = session_import::branch_selection(session, |_, _| None);
+        };
         if self.model_profiles.warning().is_some()
             && !self.connection_explicit
             && !self.model_explicit
         {
             let provider = match &selection {
-                session_import::BranchSelection::Native => session.model_provider(),
-                session_import::BranchSelection::Selected { provider, .. } => {
-                    Some(provider.as_str())
-                }
-                session_import::BranchSelection::Unresolved { .. } => None,
+                BranchSelection::Native => session.model_provider(),
+                BranchSelection::Selected { provider, .. } => Some(provider.as_str()),
+                BranchSelection::Unresolved { .. } => None,
             };
             if let Some(provider) = provider
                 && self.model_profiles.provider(provider).is_none()
@@ -1755,28 +1784,28 @@ impl Cli {
             }
         }
         let branch_thinking = match &selection {
-            session_import::BranchSelection::Native => {
-                session.model_selection().and_then(|(_, thinking)| thinking)
-            }
-            session_import::BranchSelection::Selected { thinking, .. }
-            | session_import::BranchSelection::Unresolved { thinking } => thinking.clone(),
+            BranchSelection::Native => native_model
+                .as_ref()
+                .and_then(|(_, thinking)| thinking.clone()),
+            BranchSelection::Selected { thinking, .. }
+            | BranchSelection::Unresolved { thinking } => thinking.clone(),
         };
         match selection {
-            session_import::BranchSelection::Native => {
-                if let Some((model, thinking)) = session.model_selection() {
+            BranchSelection::Native => {
+                if let Some((model, thinking)) = native_model {
                     self.restore_branch_selection(model, thinking, session.model_provider());
                 } else if !self.thinking_explicit {
                     self.thinking = Some(self.default_branch_thinking());
                 }
             }
-            session_import::BranchSelection::Selected {
+            BranchSelection::Selected {
                 provider,
                 model,
                 thinking,
             } => {
                 self.restore_branch_selection(model, thinking, Some(&provider));
             }
-            session_import::BranchSelection::Unresolved { thinking } => {
+            BranchSelection::Unresolved { thinking } => {
                 self.restore_initial_selection(thinking);
             }
         }
@@ -1812,10 +1841,14 @@ impl Cli {
     /// Recreate the new-session defaults from the current workspace while
     /// retaining the original command-line overrides across session changes.
     fn refresh_workspace_selection(&mut self) -> Result<()> {
-        self.refresh_workspace_selection_with_timeout(Duration::from_secs(15))
+        self.refresh_workspace_selection_with_timeout(Duration::from_secs(15), None)
     }
 
-    fn refresh_workspace_selection_with_timeout(&mut self, timeout: Duration) -> Result<()> {
+    fn refresh_workspace_selection_with_timeout(
+        &mut self,
+        timeout: Duration,
+        saved_model: Option<(&str, &str)>,
+    ) -> Result<()> {
         let patterns: Vec<String> = self
             .models
             .as_deref()
@@ -1928,7 +1961,23 @@ impl Cli {
                     model,
                 )
             });
-        if !degraded && (self.selection_discovery_pending || workspace_changed) {
+        // History can require a relay catalog even when the current default and
+        // scope resolve locally. Reuse a complete catalog for the same route.
+        let saved_relay_provider = saved_model
+            .filter(|_| !degraded && !self.model_explicit)
+            .and_then(|(id, model)| {
+                let saved_provider = self.model_profiles.provider(id)?;
+                let endpoint = self.endpoint_for(&saved_provider);
+                ((!self.connection_explicit || saved_provider == provider)
+                    && self.retirement_requires_relay_catalog(&saved_provider)
+                    && self.is_retired_qwen_relay_model(&saved_provider, model)
+                    && self.model_endpoint_for(&saved_provider, Some(model)) == endpoint
+                    && self.allow_endpoint_probes(endpoint)
+                    && self.advertised_models(&saved_provider).is_none())
+                .then_some(saved_provider)
+            });
+        let refresh_workspace_catalogs = self.selection_discovery_pending || workspace_changed;
+        if !degraded && (refresh_workspace_catalogs || saved_relay_provider.is_some()) {
             let generation = rpc::next_model_generation(self);
             let args = self.clone();
             let patterns = patterns.clone();
@@ -1958,19 +2007,24 @@ impl Cli {
                                 .settings
                                 .string("defaultProvider")
                                 .is_some_and(|id| id.eq_ignore_ascii_case(provider.id()));
-                        if (in_scope
-                            || needs_default
-                            || retired_relay_provider.as_ref() == Some(&provider))
-                            && !selected.contains(&provider)
+                        let retired_default = retired_relay_provider.as_ref() == Some(&provider);
+                        let saved_relay = saved_relay_provider.as_ref() == Some(&provider);
+                        let workspace_probe = refresh_workspace_catalogs
+                            && (in_scope || needs_default || retired_default);
+                        if (workspace_probe || saved_relay)
+                            && !selected.iter().any(|(selected, _, _)| selected == &provider)
                             && args.allow_endpoint_probes(args.endpoint_for(&provider))
                         {
-                            selected.push(provider);
+                            selected.push((provider, workspace_probe, retired_default || saved_relay));
                         }
                     }
                     Ok::<_, Error>(
-                        futures_util::future::join_all(selected.into_iter().map(|provider| {
+                        futures_util::future::join_all(selected.into_iter().map(|(
+                            provider,
+                            workspace_probe,
+                            refresh_relay,
+                        )| {
                             let args = &args;
-                            let refresh_relay = retired_relay_provider.as_ref() == Some(&provider);
                             async move {
                                 let result = tokio::time::timeout(timeout, async {
                                     if refresh_relay {
@@ -1986,7 +2040,7 @@ impl Cli {
                                     }
                                 })
                                 .await;
-                                (provider, result)
+                                (provider, workspace_probe, result)
                             }
                         }))
                         .await,
@@ -1995,13 +2049,16 @@ impl Cli {
             })
             .join()
             .unwrap_or_else(|_| Err(Error::Config("model discovery worker stopped".into())));
-            self.selection_discovery_pending = discovered.as_ref().map_or(true, |results| {
-                results
-                    .iter()
-                    .any(|(_, result)| !matches!(result, Ok(Ok(catalog)) if catalog.advertised_models.is_some()))
-            });
+            if refresh_workspace_catalogs {
+                self.selection_discovery_pending = discovered.as_ref().map_or(true, |results| {
+                    results.iter().any(|(_, workspace_probe, result)| {
+                        *workspace_probe
+                            && !matches!(result, Ok(Ok(catalog)) if catalog.advertised_models.is_some())
+                    })
+                });
+            }
             if let Ok(results) = discovered {
-                for (provider, result) in results {
+                for (provider, _, result) in results {
                     if provider == Provider::Ollama {
                         catalogs.retain(|cached| cached.provider != provider);
                     }

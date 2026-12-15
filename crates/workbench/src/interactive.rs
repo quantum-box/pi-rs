@@ -13072,8 +13072,7 @@ pub(super) fn restore_workspace_from_session(args: &mut Cli, session: Session) -
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
     args.settings = args.settings.reload_latest(&args.workspace, args.trusted)?;
-    args.refresh_workspace_selection()?;
-    args.restore_session_model(&session)?;
+    args.restore_workspace_session_model(&session)?;
     drop(session);
     super::thinking::adjust(args);
     Ok(())

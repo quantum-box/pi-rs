@@ -843,7 +843,9 @@ impl Ollama {
             .timeout(Duration::from_secs(10));
         let mut response = request.send().await.map_err(|error| {
             let message = "model discovery request failed".into();
-            if error.is_timeout() || error.is_connect() {
+            // A connection can close after the request has been sent but
+            // before any response headers arrive.
+            if error.is_timeout() || error.is_connect() || error.is_request() {
                 Error::RetryableModel(message)
             } else {
                 Error::Model(message)

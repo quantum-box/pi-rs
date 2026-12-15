@@ -12187,60 +12187,98 @@ fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
     let provider = "qwen-token-plan-individual";
     let saved = "qwen4-max-preview";
     let advertised = "QWEN4-MAX-PREVIEW";
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().canonicalize().unwrap();
-    std::fs::write(
-        workspace.join("settings.json"),
-        json!({"defaultProvider":provider, "defaultModel":saved}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.join("models.json"),
-        json!({"providers":{(provider):{"modelOverrides":{(saved):{"maxTokens":8192}}}}})
-            .to_string(),
-    )
-    .unwrap();
-
-    let path = workspace.join("history.jsonl");
-    let mut session = Session::open(&path).unwrap();
-    session.set_working_directory(&workspace).unwrap();
-    session
-        .select_provider_model(Some(provider), saved, Some("high"))
+    let current = "qwen4-max";
+    for (default_model, different_workspace) in [(saved, false), (current, false), (current, true)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().canonicalize().unwrap();
+        let workspace = if different_workspace {
+            let target = launch.join("target");
+            std::fs::create_dir(&target).unwrap();
+            target
+        } else {
+            launch.clone()
+        };
+        std::fs::write(
+            launch.join("settings.json"),
+            json!({"defaultProvider":provider, "defaultModel":default_model}).to_string(),
+        )
         .unwrap();
-    session
-        .append_user_with_images("saved conversation".into(), vec![], None)
+        std::fs::write(
+            launch.join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{(saved):{"maxTokens":8192}}}}})
+                .to_string(),
+        )
         .unwrap();
-    drop(session);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
-    let server = qwen_relay_catalog_fixture(listener, vec![Some(vec![advertised])]);
-    let events = qwen_relay_rpc_events(
-        &workspace,
-        &endpoint,
-        [
-            json!({"id":"start", "type":"get_state"}),
+        let create_history = |workspace: &std::path::Path, name: &str, model: &str| {
+            let path = workspace.join(name);
+            let mut session = Session::open(&path).unwrap();
+            session.set_working_directory(workspace).unwrap();
+            session
+                .select_provider_model(Some(provider), model, Some("high"))
+                .unwrap();
+            session
+                .append_user_with_images("saved conversation".into(), vec![], None)
+                .unwrap();
+            path
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = qwen_relay_catalog_fixture(listener, vec![Some(vec![advertised])]);
+        let ordinary_model = "fixture-uncatalogued-model";
+        let mut requests = vec![json!({"id":"start", "type":"get_state"})];
+        if default_model == current {
+            // An ordinary saved ID can still be used with no complete relay list.
+            // An eager lookup would exclude this ID before the old model is restored.
+            let ordinary = create_history(&launch, "ordinary.jsonl", ordinary_model);
+            requests.extend([
+                json!({"id":"ordinary", "type":"switch_session", "sessionPath":ordinary}),
+                json!({"id":"ordinary-state", "type":"get_state"}),
+            ]);
+        }
+        let path = create_history(&workspace, "history.jsonl", saved);
+        requests.extend([
             json!({"id":"switch", "type":"switch_session", "sessionPath":path}),
             json!({"id":"restored", "type":"get_state"}),
-        ],
-    );
-    let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
-    assert_eq!(
-        response("start")["data"]["model"]["id"],
-        advertised,
-        "{events:?}"
-    );
-    assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
-    let state = &response("restored")["data"];
-    assert_eq!(state["messageCount"], 1, "{events:?}");
-    assert_eq!(state["model"]["provider"], provider, "{events:?}");
-    assert_eq!(state["model"]["id"], advertised, "{events:?}");
-    assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
-    assert_eq!(state["thinkingLevel"], "high", "{events:?}");
-    server.join().unwrap();
+        ]);
+        let events = qwen_relay_rpc_events(&launch, &endpoint, requests);
+        let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+        let expected_start = if default_model == saved {
+            advertised
+        } else {
+            current
+        };
+        assert_eq!(
+            response("start")["data"]["model"]["id"],
+            expected_start,
+            "{events:?}"
+        );
+        if default_model == current {
+            assert_eq!(
+                response("ordinary")["data"]["cancelled"],
+                false,
+                "{events:?}"
+            );
+            assert_eq!(
+                response("ordinary-state")["data"]["model"]["id"],
+                ordinary_model,
+                "{events:?}"
+            );
+        }
+        assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
+        let state = &response("restored")["data"];
+        assert_eq!(state["messageCount"], 1, "{events:?}");
+        assert_eq!(state["model"]["provider"], provider, "{events:?}");
+        assert_eq!(state["model"]["id"], advertised, "{events:?}");
+        assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
+        assert_eq!(state["thinkingLevel"], "high", "{events:?}");
+        server.join().unwrap();
+    }
 }
 
 #[test]
