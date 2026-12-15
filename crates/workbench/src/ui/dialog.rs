@@ -6,10 +6,12 @@ use super::{
     render::{Line, Span, wrap},
     theme::Theme,
 };
+use crate::clipboard::{BrowserUrlCopy, osc52_sequence};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_rs::{Error, Result, UiRequest, UiResponse};
 use std::borrow::Cow;
 use std::cell::Cell;
+use tokio::sync::oneshot::{Receiver, error::TryRecvError};
 use uuid::Uuid;
 
 pub struct Dialog {
@@ -24,7 +26,17 @@ pub struct Dialog {
     external_error: Option<String>,
     masked: bool,
     details: Option<String>,
+    browser_sign_in: Option<BrowserSignIn>,
 }
+
+struct BrowserSignIn {
+    authorization_url: reqwest::Url,
+    pending: bool,
+    copy_job: Option<Receiver<bool>>,
+    copy_osc52: Option<String>,
+    copy_result: Option<BrowserUrlCopy>,
+}
+
 impl Dialog {
     pub fn validate_keys(request: &UiRequest) -> Result<()> {
         if let UiRequest::Custom { actions, .. } = request {
@@ -70,6 +82,7 @@ impl Dialog {
             external_error: None,
             masked: false,
             details: None,
+            browser_sign_in: None,
         }
     }
     pub(crate) fn refresh_custom_lines(&mut self, replacement: Vec<Vec<pi_rs::UiComponentSpan>>) {
@@ -98,6 +111,83 @@ impl Dialog {
         dialog.masked = true;
         dialog.details = details;
         dialog
+    }
+
+    pub fn browser_sign_in(
+        title: String,
+        placeholder: &str,
+        authorization_url: reqwest::Url,
+    ) -> Self {
+        let mut dialog = Self::masked_input(title, placeholder, None);
+        dialog.browser_sign_in = Some(BrowserSignIn {
+            authorization_url,
+            pending: false,
+            copy_job: None,
+            copy_osc52: None,
+            copy_result: None,
+        });
+        dialog
+    }
+
+    fn authorization_url(&self) -> Option<&str> {
+        self.browser_sign_in
+            .as_ref()
+            .map(|sign_in| sign_in.authorization_url.as_str())
+    }
+
+    pub fn start_authorization_url_copy(&mut self, start: impl FnOnce(String) -> Receiver<bool>) {
+        if let Some(sign_in) = &mut self.browser_sign_in
+            && !sign_in.pending
+            && sign_in.copy_job.is_none()
+            && sign_in.copy_osc52.is_none()
+        {
+            sign_in.copy_job = Some(start(sign_in.authorization_url.as_str().to_owned()));
+        }
+    }
+
+    pub fn poll_authorization_url_copy(&mut self, terminal: bool, remote: bool) -> bool {
+        let Some(sign_in) = &mut self.browser_sign_in else {
+            return false;
+        };
+        let Some(job) = &mut sign_in.copy_job else {
+            return false;
+        };
+        let copied = match job.try_recv() {
+            Ok(copied) => copied,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Closed) => false,
+        };
+        sign_in.copy_job = None;
+        if terminal && (remote || !copied) {
+            sign_in.copy_osc52 = osc52_sequence(sign_in.authorization_url.as_str());
+        }
+        sign_in.copy_result = Some(if copied {
+            BrowserUrlCopy::Copied
+        } else if sign_in.copy_osc52.is_some() {
+            BrowserUrlCopy::TerminalRequested
+        } else {
+            BrowserUrlCopy::Failed
+        });
+        true
+    }
+
+    pub fn take_authorization_url_osc52(&mut self) -> Option<String> {
+        self.browser_sign_in.as_mut()?.copy_osc52.take()
+    }
+
+    pub fn wait_for_browser_sign_in(&mut self) {
+        if let Some(sign_in) = &mut self.browser_sign_in {
+            sign_in.pending = true;
+            sign_in.copy_job = None;
+            sign_in.copy_osc52 = None;
+            self.editor = Editor::default();
+        }
+    }
+
+    fn browser_sign_in_pending(&self) -> bool {
+        self.browser_sign_in
+            .as_ref()
+            .is_some_and(|sign_in| sign_in.pending)
     }
 
     fn visible<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -147,6 +237,9 @@ impl Dialog {
         }
     }
     pub fn paste(&mut self, text: &str) {
+        if self.browser_sign_in_pending() {
+            return;
+        }
         let text = match self.request {
             UiRequest::Input { .. } => Cow::Owned(text.replace(['\r', '\n'], "")),
             UiRequest::Editor { .. } if text.contains('\r') => {
@@ -171,6 +264,9 @@ impl Dialog {
         };
         if cancel {
             return Some(UiResponse::Cancelled);
+        }
+        if self.browser_sign_in_pending() {
+            return None;
         }
         let up = keys.matches("tui.select.up", key);
         let down = keys.matches("tui.select.down", key);
@@ -306,21 +402,30 @@ impl Dialog {
         )
     }
     fn details(&self, width: usize, height: usize, color: crossterm::style::Color) -> Vec<Line> {
-        self.details.as_ref().map_or_else(Vec::new, |details| {
-            let maximum = height.saturating_sub(
-                self.heading_height(width, height) + 2 + usize::from(self.external_error.is_some()),
-            );
-            wrap(&[Span::new(details, color)], width)
-                .into_iter()
-                .take(maximum)
-                .collect()
-        })
+        self.authorization_url()
+            .or(self.details.as_deref())
+            .map_or_else(Vec::new, |details| {
+                let maximum = height.saturating_sub(
+                    self.heading_height(width, height)
+                        + 2
+                        + usize::from(self.external_error.is_some()),
+                );
+                if maximum == 0 {
+                    return Vec::new();
+                }
+                wrap(&[Span::new(details, color)], width)
+                    .into_iter()
+                    .take(maximum)
+                    .collect()
+            })
     }
     pub fn cursor(&self, width: usize, height: usize) -> Option<(usize, usize)> {
-        if !matches!(
-            self.request,
-            UiRequest::Input { .. } | UiRequest::Editor { .. }
-        ) {
+        if self.browser_sign_in_pending()
+            || !matches!(
+                self.request,
+                UiRequest::Input { .. } | UiRequest::Editor { .. }
+            )
+        {
             return None;
         }
         let prefix = wrap(
@@ -370,7 +475,12 @@ impl Dialog {
             .skip(start)
             .take(heading_height)
             .collect();
-        lines.extend(self.details(width, height, theme.color("text")));
+        let details_role = if self.browser_sign_in.is_some() {
+            "accent"
+        } else {
+            "text"
+        };
+        lines.extend(self.details(width, height, theme.color(details_role)));
         let available = height
             .saturating_sub(lines.len() + 1 + usize::from(self.external_error.is_some()))
             .max(1);
@@ -418,6 +528,9 @@ impl Dialog {
                         .skip(self.selected.min(max))
                         .take(available),
                 );
+            }
+            UiRequest::Input { .. } if self.browser_sign_in_pending() => {
+                lines.push(Line::themed("Signing in…", theme, "dim"));
             }
             UiRequest::Input { placeholder, .. } if self.editor.text.is_empty() => {
                 lines.push(Line::themed(
@@ -485,6 +598,77 @@ impl Dialog {
                     .take(1),
             );
         }
+        let hint = if let Some(sign_in) = &self.browser_sign_in {
+            if !sign_in.pending
+                && let Some(copy) = keys.first_binding("app.message.copy")
+                && let Some(heading) = lines.first_mut()
+            {
+                let binding = keys::binding_hint(Some(copy));
+                let copy = format!("{binding} copy URL");
+                let copying = sign_in.copy_job.is_some();
+                let (feedback, role) = match (copying, sign_in.copy_result) {
+                    (true, _) => (" · Copying…", "dim"),
+                    (_, Some(BrowserUrlCopy::Copied)) => (" · Copied", "success"),
+                    (_, Some(BrowserUrlCopy::TerminalRequested)) => (" · OSC 52 sent", "dim"),
+                    (_, Some(BrowserUrlCopy::Failed)) => (" · Copy failed", "error"),
+                    _ => ("", "dim"),
+                };
+                if text_width(self.heading()) + 3 + text_width(&copy) + text_width(feedback)
+                    <= width
+                {
+                    heading.spans.push(Span::themed(" · ", theme, "dim"));
+                } else {
+                    heading.spans.clear();
+                }
+                if text_width(&copy) + text_width(feedback) <= width {
+                    heading.spans.push(Span::themed(&copy, theme, "dim"));
+                } else if text_width(&binding) + text_width(feedback) <= width {
+                    heading.spans.push(Span::themed(&binding, theme, "dim"));
+                }
+                if !feedback.is_empty() {
+                    if heading.spans.is_empty() {
+                        let mut feedback = Cow::Borrowed(feedback.trim_start_matches(" · "));
+                        if !copying && sign_in.copy_result == Some(BrowserUrlCopy::Failed) {
+                            let mut retry = format!("✗ {binding}");
+                            let needed = text_width(&retry);
+                            if needed <= width {
+                                if needed + text_width(" retry") <= width {
+                                    retry.push_str(" retry");
+                                }
+                                feedback = Cow::Owned(retry);
+                            }
+                        }
+                        heading.spans.push(Span::themed(feedback.as_ref(), theme, role));
+                    } else {
+                        heading.spans.push(Span::themed(feedback, theme, role));
+                    }
+                }
+            }
+            let cancel = keys.hint("tui.select.cancel");
+            if sign_in.pending {
+                Cow::Owned(format!("{cancel} cancel"))
+            } else {
+                let confirm = keys.hint("tui.select.confirm");
+                let full = format!("{confirm} send · {cancel} cancel");
+                if text_width(&full) > width && confirm == "Enter" {
+                    let compact = format!("↵ send · {cancel} cancel");
+                    if text_width(&compact) <= width {
+                        Cow::Owned(compact)
+                    } else {
+                        let short = format!("↵ send  {cancel} cancel");
+                        if text_width(&short) <= width {
+                            Cow::Owned(short)
+                        } else {
+                            Cow::Owned(format!("↵ · {cancel} cancel"))
+                        }
+                    }
+                } else {
+                    Cow::Owned(full)
+                }
+            }
+        } else {
+            hint
+        };
         lines.push(Line::themed(&hint, theme, "dim"));
         lines.truncate(height);
         lines
