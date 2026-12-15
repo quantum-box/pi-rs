@@ -1244,13 +1244,14 @@ impl Conversation {
             submission,
         });
         self.withdrawal_ack_pending = true;
-        view.append(if edit_only {
-            "Restored one withdrawn input for editing. Shorten it or remove an image before sending (4 MiB RPC limit)."
+        if edit_only {
+            view.append("Restored one withdrawn input for editing (4 MiB RPC limit).");
+            show_oversized_draft_edit_hint(view);
         } else if submission.is_some() {
-            "Restored one withdrawn input to the draft."
+            view.append("Restored one withdrawn input to the draft.");
         } else {
-            "Restored withdrawn inputs to the draft."
-        });
+            view.append("Restored withdrawn inputs to the draft.");
+        }
     }
 
     fn acknowledge_withdrawal_draft(
@@ -1858,7 +1859,8 @@ impl Conversation {
         let id = Uuid::new_v4();
         let encoded = self.encode_draft_request(text, view.draft_images.iter(), id, follow_up)?;
         if encoded.len() >= MAX_RPC_REQUEST_BYTES {
-            view.append("Durable request exceeds 4 MiB. Shorten the draft or remove an image.");
+            view.append("Durable request exceeds 4 MiB.");
+            show_oversized_draft_edit_hint(view);
             return Ok(());
         }
         if deferred.is_some()
@@ -2419,6 +2421,17 @@ fn queue_draft(data: &Value, deferred: Vec<DeferredDraft>) -> pi_rs::QueuedMessa
     draft
 }
 
+fn show_oversized_draft_edit_hint(view: &mut View) {
+    if !view.editor.text.is_empty() {
+        view.append("Shorten the draft text before sending.");
+    }
+    if !view.draft_images.is_empty() {
+        view.append(
+            "With the text field empty, Backspace (or the configured backward-delete key) removes the last image.",
+        );
+    }
+}
+
 fn restore_draft(view: &mut View, mut input: pi_rs::QueuedMessage) {
     if !input.input.content.is_empty() {
         let existing = view.editor.take();
@@ -2710,8 +2723,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             view.editor.text.is_empty() && view.draft_images.is_empty(),
                         )
                         .unwrap_or("");
-                    if view.editor.jump_key(action, key)
-                        || view.editor.action(action)
+                    if view.draft_editor_action(action, key)
                         || view.editor_vertical_action(action)
                     {
                         continue;
@@ -4332,6 +4344,89 @@ for line in sys.stdin:
         })
         .unwrap();
         assert!(view.editor.text.is_empty());
+    }
+
+    #[test]
+    fn oversized_legacy_image_only_withdrawal_can_be_edited_and_sent() {
+        let conversation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let withdrawal = Uuid::new_v4();
+        let submission = Uuid::new_v4();
+        let mut view = View {
+            session_name: Some(conversation.to_string()),
+            ..Default::default()
+        };
+        let mut c = Conversation {
+            withdrawal_recovery_capability: true,
+            ..Default::default()
+        };
+
+        // Fill a legacy line with distinct base64 payloads. This layer validates
+        // the image type and base64, and preserves the bytes without decoding pixels.
+        let mut legacy = json!({"type":"follow_up","message":"","images":[
+            {"type":"image","mimeType":"image/png","data":""},
+            {"type":"image","mimeType":"image/png","data":""}
+        ]});
+        let envelope_bytes = serde_json::to_vec(&legacy).unwrap().len() + 1;
+        let groups = (MAX_RPC_REQUEST_BYTES - envelope_bytes) / 4;
+        legacy["images"][0]["data"] = json!("AAEC".repeat(groups / 2));
+        legacy["images"][1]["data"] = json!("AwQF".repeat(groups.div_ceil(2)));
+        assert_eq!(serde_json::to_vec(&legacy).unwrap().len() + 1, 4_194_301);
+
+        view.editor.replace("/recover-withdrawn next".into());
+        let mut request = Value::Null;
+        assert!(
+            c.start_withdrawal_recovery(&mut view, |value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap()
+        );
+        c.receive_withdrawal_recovery(
+            &mut view,
+            &json!({
+                "id":request["id"], "success":true,
+                "data":{
+                    "conversationId":conversation,"operationId":operation,"withdrawalId":withdrawal,
+                    "inputs":[{"submissionId":submission,"followUp":true,"content":legacy["images"]}],
+                    "partialAcknowledgement":true
+                }
+            }),
+        );
+        assert!(view.editor.text.is_empty());
+        assert_eq!(view.draft_images.len(), 2);
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text))
+            if text.contains("Backspace") && text.contains("last image")));
+
+        let mut acknowledgement = Value::Null;
+        c.acknowledge_withdrawal_draft(|value| {
+            acknowledgement = value;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(acknowledgement, json!({"type":"durable_ack_withdrawn_compaction_input",
+            "operationId":operation,"withdrawalId":withdrawal,"submissionId":submission}));
+
+        c.submit(&mut view, false, |_| panic!("the restored pair is too large"))
+            .unwrap();
+        assert_eq!(view.draft_images.len(), 2);
+        assert!(matches!(view.lines.last(), Some(Entry::Notice(text)) if text.contains("Backspace")));
+
+        let keys = Keys::default();
+        let key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(view.draft_editor_action(keys.action(key, false).unwrap(), key));
+        assert_eq!(view.draft_images.len(), 1);
+        let mut sent = Value::Null;
+        c.submit(&mut view, false, |bytes| {
+            assert!(bytes.len() < MAX_RPC_REQUEST_BYTES);
+            sent = serde_json::from_slice(bytes).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent["type"], "prompt");
+        assert_eq!(sent["message"], "");
+        assert_eq!(sent["images"], json!([legacy["images"][0]]));
+        assert!(view.draft_images.is_empty());
     }
 
     #[test]
