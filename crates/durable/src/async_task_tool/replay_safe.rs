@@ -1361,6 +1361,18 @@ impl DurableTaskHost for Host<'_, '_> {
         self.record_immediate_child(id)
     }
 
+    fn supports_code_mode_start(&self) -> bool {
+        self.task.replay_safe()
+    }
+
+    async fn code_mode_start(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.admission
+            .code_mode_start(self.cancellation, &candidate)
+    }
+
     async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
         self.admission.code_mode_journal(self.cancellation, None)
     }
