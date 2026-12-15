@@ -717,41 +717,46 @@ fn expand_glob(
 ) -> Result<Vec<PathBuf>> {
     let lexical_parents = explicit && kind == Kind::Prompt;
     let (root, suffix) = split_glob_path(base, path, lexical_parents);
-    let mut found = collect_glob(&root, suffix, path, kind, lexical_parents, warnings)?;
-    // Start with the longest literal prefix. On a miss, expand one more
-    // patterned directory at a time without unquoting the workspace.
-    if explicit && kind == Kind::Skill && found.is_empty() {
-        for directory in root.ancestors().take_while(|dir| !base.starts_with(dir)) {
-            if directory
-                .file_name()
-                .is_some_and(|name| has_pattern(&name.to_string_lossy()))
-                && let Some(parent) = directory.parent()
-                && let Ok(suffix) = path.strip_prefix(parent)
-            {
-                found = collect_glob(parent, suffix, path, kind, false, warnings)?;
-                if !found.is_empty() {
-                    break;
-                }
+    // Try the longest literal prefix first. A directory name may contain
+    // the opening part of a brace glob that continues in another component.
+    // Only the complete pattern can give a definitive syntax error.
+    let alternatives = root
+        .ancestors()
+        .take_while(|dir| explicit && kind == Kind::Skill && !base.starts_with(dir))
+        .filter_map(|dir| {
+            let name = dir.file_name()?;
+            let parent = dir.parent()?;
+            if !has_pattern(&name.to_string_lossy()) {
+                return None;
             }
+            Some((parent, path.strip_prefix(parent).ok()?))
+        });
+    let mut candidates = std::iter::once((root.as_path(), suffix))
+        .chain(alternatives)
+        .peekable();
+    while let Some((prefix, suffix)) = candidates.next() {
+        let matcher = match resource_matcher(prefix, suffix, path, lexical_parents) {
+            Ok(matcher) => matcher,
+            Err(_) if candidates.peek().is_some() => continue,
+            Err(error) => return Err(error),
+        };
+        let found = collect_matching(prefix, kind, false, warnings, Some(&matcher))?;
+        if !explicit || !found.is_empty() {
+            return Ok(found);
         }
     }
-    if explicit && found.is_empty() {
-        return Err(Error::Config(format!(
-            "Resource pattern {:?} matched no files",
-            path.to_string_lossy()
-        )));
-    }
-    Ok(found)
+    Err(Error::Config(format!(
+        "Resource pattern {:?} matched no files",
+        path.to_string_lossy()
+    )))
 }
 
-fn collect_glob(
+fn resource_matcher(
     root: &Path,
     suffix: &Path,
     path: &Path,
-    kind: Kind,
     lexical_parents: bool,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<globset::GlobMatcher> {
     let spelling = path.to_string_lossy();
     let suffix = suffix.to_string_lossy();
     // Components can trim trailing separators and dots from the suffix.
@@ -771,13 +776,12 @@ fn collect_glob(
             pattern.push(ch);
         }
     }
-    let matcher = globset::GlobBuilder::new(&pattern)
+    globset::GlobBuilder::new(&pattern)
         .literal_separator(true)
         .backslash_escape(false)
         .build()
-        .map_err(|error| Error::Config(format!("invalid resource pattern {spelling:?}: {error}")))?
-        .compile_matcher();
-    collect_matching(root, kind, false, warnings, Some(&matcher))
+        .map(|glob| glob.compile_matcher())
+        .map_err(|error| Error::Config(format!("invalid resource pattern {spelling:?}: {error}")))
 }
 
 fn split_glob_path<'a>(
@@ -1434,6 +1438,27 @@ mod glob_tests {
         let paths = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap();
         assert_eq!(paths, [expanded]);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn explicit_skill_globs_keep_brace_groups_across_directory_boundaries() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        let skill = workspace.join("a/SKILL.md");
+        std::fs::create_dir_all(workspace.join("{a,b/c[12]}")).unwrap();
+        std::fs::create_dir(workspace.join("a")).unwrap();
+        std::fs::write(&skill, "---\nname: demo\ndescription: Fixture\n---\n").unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--no-skills"]).unwrap();
+        args.workspace = workspace;
+        let input = [ExplicitPath::Cli("{a,b/c[12]}/SKILL.md".into())];
+        let paths = resolve(&args, Kind::Skill, &[], &input, &mut Vec::new()).unwrap();
+        assert_eq!(paths, [skill]);
+
+        let invalid = [ExplicitPath::Cli("{broken/demo*/SKILL.md".into())];
+        let error = resolve(&args, Kind::Skill, &[], &invalid, &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("invalid resource pattern"), "{error}");
     }
 
     #[test]
