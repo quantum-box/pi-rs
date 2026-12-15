@@ -594,7 +594,7 @@ impl Runtime {
             let updated = mcp_config::edit_manager_config(args, request, cancel).await?;
             request.config = updated.config.clone().expect("validated MCP configuration");
             self.update_mcp_inspection(updated);
-            self.reconnect_mcp(args, &request.name, &request.config, cancel)
+            self.start_mcp_reconnect(args, &request.name, &request.config, cancel)
                 .await?;
             Ok("Enabled")
         } else {
