@@ -3179,8 +3179,20 @@ fn ready_llama_request(
     listener: &std::net::TcpListener,
     pending: &mut Vec<std::net::TcpStream>,
 ) -> std::net::TcpStream {
+    llama_request_until(listener, pending, || false).expect("fixture request")
+}
+
+#[cfg(debug_assertions)]
+fn llama_request_until(
+    listener: &std::net::TcpListener,
+    pending: &mut Vec<std::net::TcpStream>,
+    finished: impl Fn() -> bool,
+) -> Option<std::net::TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
+        if finished() {
+            return None;
+        }
         let accepted = match listener.accept() {
             Ok((socket, _)) => {
                 socket.set_nonblocking(true).unwrap();
@@ -3199,7 +3211,7 @@ fn ready_llama_request(
                 Ok(_) => {
                     let socket = pending.remove(index);
                     prepare_gate(&socket);
-                    return socket;
+                    return Some(socket);
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => index += 1,
                 Err(error) if error.kind() == ErrorKind::ConnectionReset => {
@@ -3238,6 +3250,17 @@ fn llama_fixture_keeps_idle_connections_without_blocking_requests() {
     assert_eq!(read(), "second\r\n");
     first.write_all(b"first\r\n").unwrap();
     assert_eq!(read(), "first\r\n");
+
+    let (done, observed) = std::sync::mpsc::channel();
+    let finished = || observed.try_recv().is_ok();
+    let mut extra = TcpStream::connect(address).unwrap();
+    extra.write_all(b"final catalog\r\n").unwrap();
+    let socket = llama_request_until(&listener, &mut pending, finished).unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    assert_eq!(line, "final catalog\r\n");
+    done.send(()).unwrap();
+    assert!(llama_request_until(&listener, &mut pending, finished).is_none());
 }
 
 #[cfg(debug_assertions)]
@@ -3249,7 +3272,10 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
         listener: &TcpListener,
         pending: &mut Vec<TcpStream>,
     ) -> (TcpStream, String, Option<Value>) {
-        let socket = ready_llama_request(listener, pending);
+        request(ready_llama_request(listener, pending))
+    }
+
+    fn request(socket: TcpStream) -> (TcpStream, String, Option<Value>) {
         let mut socket = BufReader::new(socket);
         let mut line = String::new();
         socket.read_line(&mut line).unwrap();
@@ -3311,6 +3337,7 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     .unwrap();
 
     let (finish, ready) = std::sync::mpsc::channel();
+    let (rendered, complete_frame) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let mut pending = Vec::new();
         let get = "GET /router/models HTTP/1.1";
@@ -3408,6 +3435,21 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
                             let (socket, route, body) = next(&listener, &mut pending);
                             assert_eq!((route.as_str(), body), (get, None));
                             catalog(socket, Some((model, status)));
+                        }
+                        // A poll can observe "incomplete" before the stopped SSE
+                        // event is delivered. In that order the UI still needs a
+                        // final catalog read after the two mandatory requests.
+                        while let Some(socket) =
+                            llama_request_until(&listener, &mut pending, || {
+                                !matches!(
+                                    complete_frame.try_recv(),
+                                    Err(std::sync::mpsc::TryRecvError::Empty)
+                                )
+                            })
+                        {
+                            let (socket, route, body) = request(socket);
+                            assert_eq!((route.as_str(), body), (get, None));
+                            catalog(socket, Some((model, "incomplete")));
                         }
                         break;
                     }
@@ -3512,6 +3554,7 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
             && frame.contains("incomplete")
             && frame.contains("other-live")
     });
+    rendered.send(()).unwrap();
     server.join().unwrap();
 }
 
