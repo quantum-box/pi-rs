@@ -175,6 +175,8 @@ enum CheckpointableFence<'a> {
     Undispatched,
     Hook,
     Progress(&'a crate::async_task_tool::DurableToolProgress),
+    SubjectReport { tool: &'a str, reason: &'a str },
+    ScriptJournal(&'a [durable_store::TaskDocumentAcquisition]),
 }
 
 impl From<String> for HookFenceError {
@@ -509,6 +511,8 @@ pub(crate) struct WokenConversationCancelReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_subject: Option<pi_rs_core::NestedToolSubject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_version: Option<u64>,
 }
 
@@ -807,16 +811,22 @@ pub(crate) fn woken_conversation_receipt_key(task: Uuid) -> Vec<u8> {
     format!("durable/replay-safe-async/{task}/conversation-woken-cancel-receipt-v1").into_bytes()
 }
 
+struct WokenAfterCandidate {
+    subject: Option<pi_rs_core::NestedToolSubject>,
+    receipt_version: u64,
+    checks: Vec<durable_store::Check>,
+}
+
 /// Fetch a v2 after result while the original cleanup attempt remains running.
 /// The caller must additionally fence the selected registration, identity,
 /// conversation binding, descendants and terminal commit.
 #[allow(dead_code)]
-pub(crate) fn woken_after_candidate_checks(
+fn woken_after_candidate_checks(
     store: &durable_store::Store,
     task: &Task,
     claim: &WokenConversationCancelClaim,
     boundary: u64,
-) -> Result<(Value, u64, Vec<durable_store::Check>), String> {
+) -> Result<WokenAfterCandidate, String> {
     woken_after_candidate_checks_inner(store, task, claim, boundary, false)
 }
 
@@ -826,7 +836,7 @@ fn woken_after_candidate_checks_inner(
     claim: &WokenConversationCancelClaim,
     boundary: u64,
     nested: bool,
-) -> Result<(Value, u64, Vec<durable_store::Check>), String> {
+) -> Result<WokenAfterCandidate, String> {
     let mut checks = woken_conversation_claim_checks_inner(
         store,
         task,
@@ -842,7 +852,11 @@ fn woken_after_candidate_checks_inner(
         .ok_or("woken after receipt missing")?;
     let receipt: WokenConversationCancelReceipt =
         serde_json::from_slice(&entry.value).map_err(|_| "invalid woken after receipt")?;
-    if receipt.version != 2 || receipt.claim != *claim || receipt.result != "callback returned" {
+    if receipt.version != 2
+        || receipt.claim != *claim
+        || receipt.result != "callback returned"
+        || !valid_cancel_subject(receipt.nested_subject.as_ref(), nested)
+    {
         return Err("woken after receipt identity mismatch".into());
     }
     let result = receipt.after_result.ok_or("woken after result missing")?;
@@ -874,7 +888,11 @@ fn woken_after_candidate_checks_inner(
         entry.version,
         boundary,
     )?);
-    Ok((result, entry.version, checks))
+    Ok(WokenAfterCandidate {
+        subject: receipt.nested_subject,
+        receipt_version: entry.version,
+        checks,
+    })
 }
 
 /// Read an after result only when the terminal marker and failed task were
@@ -944,6 +962,7 @@ pub(crate) fn woken_terminal_after_checks(
         || receipt.version != 2
         || receipt.claim != claim
         || receipt.result != "callback returned"
+        || receipt.nested_subject.as_ref() != task.task.nested_cancel_subject()
     {
         return Err("terminal woken receipt changed".into());
     }
@@ -1198,6 +1217,47 @@ pub(crate) struct ConversationCancelReceipt {
     pub result: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_subject: Option<pi_rs_core::NestedToolSubject>,
+}
+
+fn stage_cancel_subject_report(
+    store: &durable_store::Store,
+    transaction: &mut task_store::OwnedBatch,
+    task: &Task,
+    conversation: Uuid,
+    tool: &crate::task_tool::Identity,
+) -> Result<(), Error> {
+    if let Some(Err(reason)) = task.nested_cancel_subject() {
+        crate::report::stage_batch(
+            store,
+            transaction,
+            &crate::runtime::ExtensionReportBatch {
+                conversation_id: conversation,
+                operation_id: task.id(),
+                phase: "subject_dropped".into(),
+                reports: vec![crate::extension::Report {
+                    extension: tool.tool_name().into(),
+                    operation: "subject".into(),
+                    error: reason.clone(),
+                }],
+            },
+        )
+        .map_err(|error| Error::Handler(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn valid_cancel_subject(subject: Option<&pi_rs_core::NestedToolSubject>, nested: bool) -> bool {
+    match subject {
+        None => true,
+        Some(Ok(subject)) => {
+            nested
+                && serde_json::to_string(subject)
+                    .is_ok_and(|json| json.encode_utf16().count() <= 1024)
+        }
+        Some(Err(reason)) => nested && reason.len() <= 4096,
+    }
 }
 
 /// Check the immutable claim before treating the receipt as evidence. The
@@ -1299,6 +1359,8 @@ fn validate_nested_cancel_terminal_evidence(
         || receipt_version == 0
         || evidence.receipt_version != receipt_version
         || receipt.result != "callback returned"
+        || !valid_cancel_subject(receipt.nested_subject.as_ref(), true)
+        || receipt.nested_subject.as_ref() != task.nested_cancel_subject()
         || identity.has_conversation_hooks() != (receipt.version == 2)
     {
         return Err("nested cancel terminal evidence mismatch".into());
@@ -4218,6 +4280,7 @@ pub struct FailureSettlement {
     attachment: Arc<Attachment>,
     running: task_store::StoredTask,
     reason: String,
+    subject: Option<pi_rs_core::NestedToolSubject>,
     completed: bool,
     check_pending: bool,
     attempt: usize,
@@ -4387,6 +4450,10 @@ impl DetachedInvocation {
 }
 
 impl AdmissionHandle<'_> {
+    pub(crate) fn owner_store(&self) -> &durable_store::Store {
+        self.lease.attachment.owner.store()
+    }
+
     /// The registry publication visible to this invocation. Save it with a
     /// registry wait and re-check availability after the wait wakes.
     pub fn registry_epoch(&self) -> Result<Uuid, Error> {
@@ -4408,6 +4475,7 @@ impl AdmissionHandle<'_> {
     pub(crate) fn admit_checkpointable_subagent(
         &self,
         request: crate::async_task_tool::ForegroundSubagentRequest,
+        notify_code_mode: bool,
         cancellation: &pi_rs_core::CancellationToken,
     ) -> Result<crate::owned_subagent::Admission, crate::runtime::Error> {
         use crate::runtime::Error as RuntimeError;
@@ -4420,6 +4488,7 @@ impl AdmissionHandle<'_> {
         harness.worker().admit_checkpointable_subagent(
             &self.running.task,
             request,
+            notify_code_mode,
             &|harness, task, publication| {
                 if task != &self.running.task
                     || cancellation.is_cancelled()
@@ -5823,6 +5892,7 @@ impl AdmissionHandle<'_> {
             claim: claim.clone(),
             result: "callback returned".into(),
             after_result: None,
+            nested_subject: None,
         };
         self.store_conversation_cancel_receipt_inner(
             handler,
@@ -5900,6 +5970,11 @@ impl AdmissionHandle<'_> {
         memo: Option<(&str, Option<Value>)>,
         nested: bool,
     ) -> Result<Option<Value>, HookFenceError> {
+        if !valid_cancel_subject(receipt.nested_subject.as_ref(), nested)
+            || receipt.nested_subject.is_some() && receipt.result != "callback returned"
+        {
+            return Err("invalid cancellation subject metadata".into());
+        }
         if identity_lease.as_deref() != Some(expected_identity) {
             return Err("conversation identity lease mismatch".into());
         }
@@ -5950,8 +6025,10 @@ impl AdmissionHandle<'_> {
             .entries
             .get(kind)
             .ok_or("missing definition")?;
-        if reg.conversation_checkpointable.is_none()
-            || reg.replay_safe
+        let Some((identity, _, _)) = &reg.conversation_checkpointable else {
+            return Err("conversation cancel registration changed".into());
+        };
+        if reg.replay_safe
             || reg.version != current.task.definition_version()
             || !std::ptr::addr_eq(reg.handler.as_ref(), handler)
             || reg
@@ -5960,6 +6037,11 @@ impl AdmissionHandle<'_> {
                 .is_none_or(|abort| !Arc::ptr_eq(abort, &reg.handler))
         {
             return Err("conversation cancel registration changed".into());
+        }
+        if receipt.nested_subject.is_some()
+            && identity.has_conversation_hooks() != (receipt.version == 2)
+        {
+            return Err("cancel subject evidence does not match the selected hooks".into());
         }
         let validator = self.validator.ok_or("missing harness")?;
         let (conversation, mut checks) = if nested {
@@ -6243,6 +6325,7 @@ impl AdmissionHandle<'_> {
             result: "callback returned".into(),
             after_result: None,
             snapshot_version: None,
+            nested_subject: None,
         };
         self.store_woken_conversation_cancel_receipt_inner(
             handler,
@@ -6267,6 +6350,13 @@ impl AdmissionHandle<'_> {
         snapshot: Option<&durable_store::Check>,
         memo: Option<(&str, Option<Value>)>,
     ) -> Result<Option<Value>, HookFenceError> {
+        if !valid_cancel_subject(
+            receipt.nested_subject.as_ref(),
+            matches!(self.running.task.owner(), TaskOwner::Task(_)),
+        ) || receipt.nested_subject.is_some() && receipt.after_result.is_none()
+        {
+            return Err("invalid interrupted subject metadata".into());
+        }
         if identity_lease.as_deref() != Some(expected_identity) {
             return Err("conversation identity lease mismatch".into());
         }
@@ -8165,6 +8255,31 @@ impl AdmissionHandle<'_> {
         Err("checkpointable progress conflicted with concurrent changes".into())
     }
 
+    pub(crate) fn report_checkpointable_subject(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        tool: &str,
+        reason: &str,
+    ) {
+        if !self.is_conversation_checkpointable() {
+            return;
+        }
+        for _ in 0..8 {
+            match self.replay_safe_durable_fence(
+                false,
+                self.running.task.replay_safe(),
+                Some(cancellation),
+                CheckpointableFence::SubjectReport { tool, reason },
+                (&[], &[]),
+            ) {
+                Err(HookFenceError::Conflict | HookFenceError::WriteLockBusy) => continue,
+                // The task result retains its warning even if the report
+                // stream is unavailable or the attempt loses its fence.
+                _ => return,
+            }
+        }
+    }
+
     pub(crate) fn read_checkpointable_progress(
         &self,
         attempt: Uuid,
@@ -8178,6 +8293,150 @@ impl AdmissionHandle<'_> {
             .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn code_mode_start(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        candidate: Option<&pi_rs_core::CodeModeStart>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.code_mode_start_compatible(cancellation, candidate, None)
+    }
+
+    pub(crate) fn code_mode_start_compatible(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        candidate: Option<&pi_rs_core::CodeModeStart>,
+        legacy_fingerprint: Option<&str>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        use crate::code_mode_journal::{START_KEY, start_definition, validate_start};
+        let task = &self.running.task;
+        if !task.replay_safe() || cancellation.is_cancelled() {
+            return Err("Code Mode startup requires a live replay-safe task".into());
+        }
+        let store = self.lease.attachment.owner.store();
+        let definition = start_definition();
+        for _ in 0..8 {
+            let mut docs = crate::document::TaskDocuments::new(store, task)
+                .map_err(|error| error.to_string())?;
+            let start = if let Some(existing) = docs
+                .defined_document(&definition, START_KEY)
+                .map_err(|error| error.to_string())?
+            {
+                let start = existing
+                    .value
+                    .start
+                    .ok_or("missing Code Mode startup snapshot")?;
+                if candidate.is_some_and(|candidate| start.fingerprint != candidate.fingerprint)
+                    && legacy_fingerprint != Some(start.fingerprint.as_str())
+                {
+                    return Err("Code Mode cannot resume a different script or VM".into());
+                }
+                validate_start(&start)?;
+                start
+            } else {
+                let candidate = candidate.ok_or("missing Code Mode startup snapshot")?;
+                validate_start(candidate)?;
+                docs.edit_defined_document(&definition, START_KEY, |document| {
+                    document.start = Some(candidate.clone());
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+                candidate.clone()
+            };
+            match self.commit_code_mode_documents(docs, cancellation) {
+                Ok(()) => return Ok(start),
+                Err(HookFenceError::Conflict) => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err("Code Mode startup conflicted with concurrent changes".into())
+    }
+
+    fn commit_code_mode_documents(
+        &self,
+        docs: crate::document::TaskDocuments<'_>,
+        cancellation: &pi_rs_core::CancellationToken,
+    ) -> Result<(), HookFenceError> {
+        let mut transaction = crate::document::Transaction::new();
+        docs.stage_acquisitions(&mut transaction)
+            .map_err(|error| error.to_string())?;
+        let batch = docs.into_batch().map_err(|error| error.to_string())?;
+        self.replay_safe_durable_fence(
+            false,
+            true,
+            Some(cancellation),
+            CheckpointableFence::ScriptJournal(transaction.task_document_acquisitions()),
+            (&batch.checks, &batch.mutations),
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn code_mode_journal(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        update: Option<&crate::code_mode_journal::CodeModeJournalBatch>,
+    ) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        use crate::code_mode_journal::{CodeModeDeliveryResult, KEY, definition};
+        let task = &self.running.task;
+        if !task.replay_safe() || cancellation.is_cancelled() {
+            return Err("Code Mode journal requires a live replay-safe task".into());
+        }
+        let store = self.lease.attachment.owner.store();
+        let definition = definition();
+        for _ in 0..8 {
+            let mut docs = crate::document::TaskDocuments::new(store, task)
+                .map_err(|error| error.to_string())?;
+            let saved = docs
+                .defined_document(&definition, KEY)
+                .map_err(|error| error.to_string())?
+                .map(|doc| doc.value)
+                .unwrap_or_default();
+            let next = match update {
+                Some(batch) => {
+                    let next = saved.updated(batch)?;
+                    for delivery in &batch.deliveries {
+                        match &delivery.result {
+                            CodeModeDeliveryResult::Tool(call)
+                                if !call.belongs_to(task.id())
+                                    || !docs.get_owned_child(call.task_id())?.is_terminal() =>
+                            {
+                                return Err(
+                                    "Code Mode delivery requires a settled direct child".into()
+                                );
+                            }
+                            CodeModeDeliveryResult::Foreground(call)
+                                if call
+                                    .outcome(store, task)
+                                    .map_err(|error| error.to_string())?
+                                    .is_none() =>
+                            {
+                                return Err(
+                                    "Code Mode delivery requires a settled foreground submission"
+                                        .into(),
+                                );
+                            }
+                            _ => (),
+                        }
+                    }
+                    next
+                }
+                None => saved.clone(),
+            };
+            if saved != next {
+                docs.edit_defined_document(&definition, KEY, |document| {
+                    *document = next.clone();
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+            }
+            match self.commit_code_mode_documents(docs, cancellation) {
+                Ok(()) => return Ok(next),
+                Err(HookFenceError::Conflict) => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err("Code Mode journal conflicted with concurrent changes".into())
+    }
+
     fn replay_safe_durable_fence(
         &self,
         test_namespace: bool,
@@ -8187,13 +8446,23 @@ impl AdmissionHandle<'_> {
         extra: (&[durable_store::Check], &[durable_store::Mutation]),
     ) -> Result<Vec<u8>, HookFenceError> {
         let write_intent = matches!(phase, CheckpointableFence::CreateIntent);
-        let hook_phase = matches!(phase, CheckpointableFence::Hook);
+        let after_subject_report = matches!(phase, CheckpointableFence::SubjectReport { .. })
+            && self.running.task.checkpoint().phase == "replay-safe-async-after";
+        let hook_phase = matches!(phase, CheckpointableFence::Hook) || after_subject_report;
         let reported = if let CheckpointableFence::Progress(reported) = phase {
             Some(reported)
         } else {
             None
         };
         let progress = reported.is_some();
+        let acquired = if let CheckpointableFence::ScriptJournal(acquired) = phase {
+            acquired
+        } else {
+            &[]
+        };
+        let dispatched = progress
+            || matches!(phase, CheckpointableFence::ScriptJournal(_))
+            || matches!(phase, CheckpointableFence::SubjectReport { .. }) && !after_subject_report;
         let attempt = self.running.task.attempt_id().ok_or("missing attempt")?;
         if (!self.standalone && (test_namespace || self.validator.is_none()))
             || self.abort
@@ -8269,7 +8538,7 @@ impl AdmissionHandle<'_> {
             Uuid::nil(),
         )
         .map_err(|e| e.to_string())?;
-        if progress {
+        if dispatched {
             let task_key = task_store::key(current.task.id());
             if !checks.iter().any(|check| {
                 check.key == task_key
@@ -8299,6 +8568,7 @@ impl AdmissionHandle<'_> {
         }
         let tasks = TaskStore::new(owner.store());
         let mut history = None;
+        let mut report = None;
         let mut ancestor = current.task.clone();
         let mut descendant = None;
         let mut seen = std::collections::HashSet::new();
@@ -8381,6 +8651,22 @@ impl AdmissionHandle<'_> {
                                 .map_err(|error| error.to_string())?,
                             );
                         }
+                        if let CheckpointableFence::SubjectReport { tool, reason } = phase {
+                            report = crate::report::prepare_batch(
+                                owner.store(),
+                                &crate::runtime::ExtensionReportBatch {
+                                    conversation_id: *id,
+                                    operation_id: current.task.id(),
+                                    phase: "subject_dropped".into(),
+                                    reports: vec![crate::extension::Report {
+                                        extension: tool.into(),
+                                        operation: "subject".into(),
+                                        error: reason.into(),
+                                    }],
+                                },
+                            )
+                            .map_err(|error| error.to_string())?;
+                        }
                         break;
                     }
                     let conversation = format!("runtime/conversation/{id}").into_bytes();
@@ -8400,18 +8686,17 @@ impl AdmissionHandle<'_> {
                 }
             }
         }
-        // A report can only follow dispatch of this exact reservation. Do not
-        // rerun the pre-dispatch absence checks against the committed intent.
-        let expected = if progress {
+        // Live handler writes follow dispatch of this exact reservation.
+        let expected = if dispatched {
             let entry = owner
                 .store()
                 .get(&key)
                 .map_err(|error| error.to_string())?
-                .ok_or("missing checkpointable progress intent")?;
+                .ok_or("missing checkpointable execution intent")?;
             let intent: Task = serde_json::from_slice(&entry.value)
-                .map_err(|_| "invalid checkpointable progress intent")?;
+                .map_err(|_| "invalid checkpointable execution intent")?;
             if intent != current.task {
-                return Err("checkpointable progress intent changed".into());
+                return Err("checkpointable execution intent changed".into());
             }
             durable_store::Expected::Version(entry.version)
         } else {
@@ -8435,8 +8720,12 @@ impl AdmissionHandle<'_> {
             checks.extend(history.checks);
             mutations.extend(history.mutations);
         }
+        if let Some(report) = report {
+            checks.extend(report.checks);
+            mutations.extend(report.mutations);
+        }
         #[cfg(test)]
-        if !progress {
+        if !dispatched {
             let hook = INTENT_COMMIT_HOOK
                 .lock()
                 .unwrap()
@@ -8476,7 +8765,7 @@ impl AdmissionHandle<'_> {
         hook_fence_test_hook::run(current.task.id(), test_phase);
         owner
             .store()
-            .commit(&checks, &mutations)
+            .commit_with_task_documents(&checks, &mutations, acquired)
             .map_err(|error| match error {
                 durable_store::Error::Conflict { .. } => HookFenceError::Conflict,
                 durable_store::Error::WriteLockBusy(_) => {
@@ -8643,9 +8932,39 @@ impl AdmissionHandle<'_> {
         self.admit_child(tool, ChildAdmission::Ordinary, key, input)
     }
 
+    pub(crate) fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, Error> {
+        let definitions = self.definitions.read().map_err(|_| Error::Poisoned)?;
+        let parent = definitions
+            .registry
+            .entries
+            .get(self.running.task.kind().ok_or(Error::Registration)?)
+            .filter(|entry| {
+                entry.cancellable_durable_async
+                    && entry.replay_safe
+                    && entry.version == self.running.task.definition_version()
+            })
+            .ok_or(Error::Registration)?;
+        let mut namespaces: Vec<_> = parent
+            .child_namespaces
+            .iter()
+            .map(|(name, namespace)| pi_rs_core::CodeModeNamespace {
+                name: name.clone(),
+                pending: namespace.pending,
+                tools: namespace
+                    .tools
+                    .iter()
+                    .map(|tool| tool.spec_ref().clone())
+                    .collect(),
+            })
+            .collect();
+        namespaces.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        Ok(namespaces)
+    }
+
     pub(crate) fn resolve_namespaced_child(
         &self,
         request: &crate::async_task_tool::NamespacedChildRequest,
+        observed_deadline: Option<i64>,
     ) -> Result<NamespacedToolResolution, Error> {
         const PENDING_WAIT_MILLIS: i64 = 60_000;
         if self.abort
@@ -8711,7 +9030,7 @@ impl AdmissionHandle<'_> {
 
         let unavailable = format!("Tool {} is not available", request.name);
         if namespace.pending {
-            let now = crate::runtime::wall_time_millis();
+            let now = crate::runtime::wall_time_millis().max(observed_deadline.unwrap_or_default());
             let until_millis = request
                 .until_millis
                 .unwrap_or_else(|| now.saturating_add(PENDING_WAIT_MILLIS));
@@ -8783,16 +9102,22 @@ impl AdmissionHandle<'_> {
     pub(crate) fn admit_namespaced_child(
         &self,
         tool: &crate::task_tool::TaskTool,
-        key: &str,
-        namespace: String,
-        name: String,
-        input: Value,
+        request: crate::async_task_tool::NamespacedChildRequest,
+        child_deadline_millis: Option<i64>,
     ) -> Result<Uuid, Error> {
-        let binding = crate::keyed_child::NamespacedBinding {
-            namespace,
-            requested: name,
+        let admission = crate::keyed_child::NamespacedAdmission {
+            binding: crate::keyed_child::NamespacedBinding {
+                namespace: request.namespace,
+                requested: request.name,
+            },
+            child_deadline_millis,
         };
-        self.admit_child(tool, ChildAdmission::Namespaced(&binding), key, input)
+        self.admit_child(
+            tool,
+            ChildAdmission::Namespaced(&admission),
+            &request.key,
+            request.input,
+        )
     }
 
     pub(crate) fn admit_sealed_child(
@@ -8893,12 +9218,14 @@ impl AdmissionHandle<'_> {
             ChildAdmission::Checkpointable | ChildAdmission::Namespaced(_) => {
                 let registry = &definitions.registry;
                 let parent_kind = parent.task.kind().ok_or(Error::Registration)?;
-                if let ChildAdmission::Namespaced(binding) = mode
+                if let ChildAdmission::Namespaced(admission) = mode
                     && (!parent.task.replay_safe()
                         || !registry
                             .entries
                             .get(parent_kind)
-                            .and_then(|entry| entry.child_namespaces.get(&binding.namespace))
+                            .and_then(|entry| {
+                                entry.child_namespaces.get(&admission.binding.namespace)
+                            })
                             .is_some_and(|namespace| {
                                 namespace.tools.iter().any(|candidate| {
                                     candidate.identity().as_ref() == Some(&tool_identity)
@@ -8950,7 +9277,7 @@ impl AdmissionHandle<'_> {
             child.input(),
             &child,
             match mode {
-                ChildAdmission::Namespaced(binding) => Some(binding.clone()),
+                ChildAdmission::Namespaced(admission) => Some(admission.clone()),
                 _ => None,
             },
         )
@@ -9044,7 +9371,7 @@ enum ChildAdmission<'a> {
     Ordinary,
     Sealed(&'a crate::async_task_tool::ToolIdentity),
     Checkpointable,
-    Namespaced(&'a crate::keyed_child::NamespacedBinding),
+    Namespaced(&'a crate::keyed_child::NamespacedAdmission),
 }
 
 impl ChildAdmission<'_> {
@@ -9238,7 +9565,12 @@ impl DetachedInvocation {
                     && !state.published.iter().any(|(id, _)| *id == *parent_id)
             }
             TaskState::Waiting(
-                WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids),
+                WaitFor::Tasks(ids)
+                | WaitFor::TasksAny(ids)
+                | WaitFor::TasksAnyUntil { children: ids, .. }
+                | WaitFor::TasksAnyOrRegistry { children: ids, .. }
+                | WaitFor::CodeModeWork { children: ids, .. }
+                | WaitFor::TasksFailFast(ids),
             ) => parent.task.attempt_id().is_none() && ids.contains(&self.running.task.id()),
             _ => false,
         };
@@ -9975,6 +10307,13 @@ impl DetachedInvocation {
                 }
                 InvocationResult::Handler(Err(_), _) => true,
                 InvocationResult::Handler(Ok(Step::Fail(_)), _) => true,
+                InvocationResult::Handler(Ok(Step::Succeed(_) | Step::Continue(_)), documents)
+                    if running.task.is_task_tool()
+                        && (running.task.child_wait_timed_out()
+                            || documents.cancel_children_on_completion) =>
+                {
+                    true
+                }
                 InvocationResult::Handler(Ok(Step::Succeed(_)), _) => {
                     running.task.is_task_tool() && !running.task.retains_task_children_on_success()
                 }
@@ -10230,15 +10569,39 @@ impl WakeReader {
                     result.active = true;
                 }
                 TaskState::Waiting(wait) => {
-                    let deadline = match wait {
-                        WaitFor::DeadlineMillis(at)
-                        | WaitFor::RegistryChange {
-                            until_millis: at, ..
-                        } => Some(*at),
-                        WaitFor::Sleep { until_millis, .. }
-                        | WaitFor::TypedSleep { until_millis, .. } => *until_millis,
-                        _ => None,
-                    };
+                    let deadline =
+                        match wait {
+                            WaitFor::DeadlineMillis(at)
+                            | WaitFor::RegistryChange {
+                                until_millis: at, ..
+                            }
+                            | WaitFor::TasksAnyUntil {
+                                until_millis: at, ..
+                            } => Some(*at),
+                            WaitFor::TasksAnyOrRegistry {
+                                registry_until_millis,
+                                until_millis,
+                                ..
+                            } => Some(until_millis.map_or(*registry_until_millis, |at| {
+                                at.min(*registry_until_millis)
+                            })),
+                            WaitFor::CodeModeWork {
+                                registry,
+                                submission_until_millis,
+                                until_millis,
+                                ..
+                            } => [
+                                registry.map(|(_, at)| at),
+                                *submission_until_millis,
+                                *until_millis,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .min(),
+                            WaitFor::Sleep { until_millis, .. }
+                            | WaitFor::TypedSleep { until_millis, .. } => *until_millis,
+                            _ => None,
+                        };
                     let ready = ts.wait_ready(item, now_millis)?
                         || stale_hook_gate(task, &definitions.registry, generation);
                     if ready
@@ -11310,8 +11673,16 @@ impl Scheduler {
                                 ));
                             }
                             checks.extend(descendant_checks);
+                            if !valid_cancel_subject(
+                                receipt.nested_subject.as_ref(),
+                                nested_conversation.is_some(),
+                            ) {
+                                return Err(Error::Ownership);
+                            }
                             let mut next = running.clone();
                             next.task.cancel().map_err(Error::Transition)?;
+                            next.task
+                                .set_nested_cancel_subject(receipt.nested_subject.clone());
                             let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
                             batch.checks.extend(checks);
                             batch.checks.push(claim_check);
@@ -11393,6 +11764,13 @@ impl Scheduler {
                                     .ok_or(Error::Ownership)?
                                     .0
                                     .clone();
+                                stage_cancel_subject_report(
+                                    store,
+                                    &mut batch,
+                                    &next.task,
+                                    *conversation,
+                                    &identity,
+                                )?;
                                 let evidence = NestedCancelTerminalEvidence {
                                     version: 1,
                                     conversation: *conversation,
@@ -11413,7 +11791,7 @@ impl Scheduler {
                                         .map_err(|e| Error::Handler(e.to_string()))?,
                                 });
                             }
-                            if selected_hooks {
+                            if selected_hooks || next.task.nested_cancel_subject().is_some() {
                                 let terminal_key =
                                     conversation_cancel_terminal_key(running.task.id());
                                 let terminal = ConversationCancelTerminalMarker {
@@ -11603,7 +11981,8 @@ impl Scheduler {
                                             true,
                                         ),
                                     ) {
-                                        (Some(harness), Ok((_, version, mut checks))) => {
+                                        (Some(harness), Ok(mut after)) => {
+                                            let checks = &mut after.checks;
                                             if let Ok((bound_conversation, binding)) = harness
                                                 .checkpointable_nested_cancel_conversation_checks(
                                                     &running.task,
@@ -11641,7 +12020,7 @@ impl Scheduler {
                                                     checks.extend(binding);
                                                     checks.extend(descendants);
                                                     _nested_identity_leases = leases;
-                                                    Some((version, checks))
+                                                    Some(after)
                                                 } else {
                                                     None
                                                 }
@@ -11656,6 +12035,9 @@ impl Scheduler {
                                 };
                                 let mut next = running.clone();
                                 next.task.fail(reason).map_err(Error::Transition)?;
+                                if let Some(after) = &after {
+                                    next.task.set_nested_cancel_subject(after.subject.clone());
+                                }
                                 let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
                                 batch.checks.extend(ancestry_checks);
                                 batch.checks.push(durable_store::Check {
@@ -11674,7 +12056,22 @@ impl Scheduler {
                                         expected: durable_store::Expected::Missing,
                                     });
                                 }
-                                if let Some((receipt_version, checks)) = after {
+                                if let Some(WokenAfterCandidate {
+                                    receipt_version,
+                                    checks,
+                                    ..
+                                }) = after
+                                {
+                                    if let Some((identity, _, _)) = &reg.conversation_checkpointable
+                                    {
+                                        stage_cancel_subject_report(
+                                            store,
+                                            &mut batch,
+                                            &next.task,
+                                            conversation,
+                                            identity,
+                                        )?;
+                                    }
                                     let key = woken_conversation_terminal_key(running.task.id());
                                     let marker = WokenConversationCancelTerminalMarker {
                                         version: 1,
@@ -11750,7 +12147,8 @@ impl Scheduler {
                                         boundary,
                                     ),
                                 ) {
-                                    (Some(harness), Ok((_, version, mut checks))) => {
+                                    (Some(harness), Ok(mut after)) => {
+                                        let checks = &mut after.checks;
                                         if let Ok(binding) = harness
                                             .checkpointable_cancel_conversation_checks(
                                                 &running.task,
@@ -11787,7 +12185,7 @@ impl Scheduler {
                                                 checks.extend(binding);
                                                 checks.extend(descendants);
                                                 _nested_identity_leases = leases;
-                                                Some((version, checks))
+                                                Some(after)
                                             } else {
                                                 None
                                             }
@@ -11807,7 +12205,12 @@ impl Scheduler {
                                 key: woken_key,
                                 expected: durable_store::Expected::Version(entry.version),
                             });
-                            if let Some((receipt_version, checks)) = after {
+                            if let Some(WokenAfterCandidate {
+                                receipt_version,
+                                checks,
+                                ..
+                            }) = after
+                            {
                                 let key = woken_conversation_terminal_key(running.task.id());
                                 let marker = WokenConversationCancelTerminalMarker {
                                     version: 1,
@@ -12854,6 +13257,7 @@ impl Scheduler {
                         running: current,
                         reason: "document conflict: execution outcome requires reconciliation"
                             .into(),
+                        subject: None,
                         completed: false,
                         check_pending: true,
                         attempt: 0,
@@ -13437,7 +13841,11 @@ impl Scheduler {
                 continue;
             }
             let handler = self.registered(&snapshot.task)?.handler.clone();
-            if !self.reserve_resolved(snapshot, Some(graph_version))? {
+            if !self.reserve_resolved(
+                snapshot,
+                Some(graph_version),
+                crate::runtime::wall_time_millis(),
+            )? {
                 return Ok(None);
             }
             let running = self
@@ -14134,6 +14542,7 @@ impl Scheduler {
         &mut self,
         snapshot: &task_store::StoredTask,
         graph_fence: Option<u64>,
+        now_millis: i64,
     ) -> Result<bool, Error> {
         if self.blocked_reason(&snapshot.task).is_some() {
             return Ok(false);
@@ -14172,7 +14581,7 @@ impl Scheduler {
                 }
             }
         }
-        let child_checks = self.ts().refresh_child_wake(&mut next.task)?;
+        let child_checks = self.ts().refresh_child_wake(&mut next.task, now_millis)?;
         next.task
             .start_attempt(Uuid::new_v4())
             .map_err(Error::Transition)?;
@@ -14292,6 +14701,7 @@ impl Scheduler {
         };
         if validate_conversation_cancel_receipt(&receipt, claim).is_err()
             || receipt.result != "callback returned"
+            || !valid_cancel_subject(receipt.nested_subject.as_ref(), true)
             || identity.has_conversation_hooks() != (receipt.version == 2)
         {
             return Ok(false);
@@ -14484,8 +14894,11 @@ impl Scheduler {
         }
         let mut next = item.clone();
         next.task.cancel().map_err(Error::Transition)?;
+        next.task
+            .set_nested_cancel_subject(receipt.nested_subject.clone());
         let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
         batch.checks.extend(checks);
+        stage_cancel_subject_report(store, &mut batch, &next.task, conversation, identity)?;
         let evidence = NestedCancelTerminalEvidence {
             version: 1,
             conversation,
@@ -14504,7 +14917,7 @@ impl Scheduler {
             key,
             value: serde_json::to_vec(&evidence).map_err(|e| Error::Handler(e.to_string()))?,
         });
-        if receipt.version == 2 {
+        if receipt.version == 2 || next.task.nested_cancel_subject().is_some() {
             let key = conversation_cancel_terminal_key(item.task.id());
             let terminal = ConversationCancelTerminalMarker {
                 version: 2,
@@ -14950,7 +15363,8 @@ impl Scheduler {
                                     nested_ancestry.is_some(),
                                 ),
                             ) {
-                                (Some(harness), Ok((_, version, mut checks))) => {
+                                (Some(harness), Ok(mut after)) => {
+                                    let checks = &mut after.checks;
                                     let binding = if nested_ancestry.is_some() {
                                         harness
                                             .checkpointable_nested_cancel_conversation_checks(
@@ -15003,7 +15417,7 @@ impl Scheduler {
                                             checks.extend(binding);
                                             checks.extend(descendants);
                                             _nested_identity_leases = leases;
-                                            Some((version, checks))
+                                            Some(after)
                                         } else {
                                             None
                                         }
@@ -15019,6 +15433,9 @@ impl Scheduler {
                         let mut next = item.clone();
                         next.task.fail("interrupted woken conversation cancel claim; reconciliation required".into())
                             .map_err(Error::Transition)?;
+                        if let Some(after) = &after {
+                            next.task.set_nested_cancel_subject(after.subject.clone());
+                        }
                         let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
                         batch
                             .checks
@@ -15121,7 +15538,23 @@ impl Scheduler {
                                 expected: durable_store::Expected::Missing,
                             },
                         ]);
-                        if let Some((receipt_version, checks)) = after {
+                        if let Some(WokenAfterCandidate {
+                            receipt_version,
+                            checks,
+                            ..
+                        }) = after
+                        {
+                            if let Some((identity, _, _)) = selected_reg
+                                .and_then(|reg| reg.conversation_checkpointable.as_ref())
+                            {
+                                stage_cancel_subject_report(
+                                    store,
+                                    &mut batch,
+                                    &next.task,
+                                    claim.conversation,
+                                    identity,
+                                )?;
+                            }
                             let key = woken_conversation_terminal_key(item.task.id());
                             let marker = WokenConversationCancelTerminalMarker {
                                 version: 1,
@@ -17463,7 +17896,12 @@ impl Scheduler {
                     continue;
                 }
                 if let TaskState::Waiting(
-                    WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids),
+                    WaitFor::Tasks(ids)
+                    | WaitFor::TasksAny(ids)
+                    | WaitFor::TasksAnyUntil { children: ids, .. }
+                    | WaitFor::TasksAnyOrRegistry { children: ids, .. }
+                    | WaitFor::CodeModeWork { children: ids, .. }
+                    | WaitFor::TasksFailFast(ids),
                 ) = snapshot.task.state()
                 {
                     let records = self.ts().list()?;
@@ -18038,9 +18476,11 @@ impl Scheduler {
                             hook();
                         }
                     }
-                    if !self
-                        .reserve_resolved(snapshot, independent_only.then_some(graph_version))?
-                    {
+                    if !self.reserve_resolved(
+                        snapshot,
+                        independent_only.then_some(graph_version),
+                        now_millis,
+                    )? {
                         if independent_only {
                             #[cfg(test)]
                             if let Some(hook) = independent_abort_conflict_hooks()
@@ -18133,7 +18573,7 @@ impl Scheduler {
             return Ok(TickReservation::Progress(progress));
         };
         let handler = self.registered(&snapshot.task)?.handler.clone();
-        if !self.reserve_resolved(&snapshot, None)? {
+        if !self.reserve_resolved(&snapshot, None, now_millis)? {
             return Ok(TickReservation::Progress(true));
         }
         let running = self
@@ -18283,14 +18723,17 @@ impl Scheduler {
             }
         };
         if let Step::Fail(reason) = step {
-            // Failure discards all staged effects, including child admissions.
-            return self.finish_running_failure(
+            // Retain the execution metadata. Failure still discards staged
+            // effects, including documents and child admissions.
+            return self.finish_running_owned_failure(
                 &running,
                 reason,
                 &owner,
                 _gate,
                 nonblocking_abort,
                 deferred,
+                true,
+                documents.take_nested_tool_subject(),
             );
         }
         let mut staged = std::mem::take(&mut documents.keyed_children);
@@ -18317,6 +18760,12 @@ impl Scheduler {
             }
         }
         let mut next = running.clone();
+        if running.task.is_task_tool()
+            && (running.task.child_wait_timed_out() || documents.cancel_children_on_completion)
+            && matches!(&step, Step::Continue(_) | Step::Succeed(_))
+        {
+            next.task.cancel_task_children_on_completion();
+        }
         let mut children = Vec::new();
         let mut wait_graph_fence = false;
         let mut undispatched_check = None;
@@ -18398,6 +18847,18 @@ impl Scheduler {
                 }
                 if let WaitFor::Tasks(ref waiting)
                 | WaitFor::TasksAny(ref waiting)
+                | WaitFor::TasksAnyUntil {
+                    children: ref waiting,
+                    ..
+                }
+                | WaitFor::TasksAnyOrRegistry {
+                    children: ref waiting,
+                    ..
+                }
+                | WaitFor::CodeModeWork {
+                    children: ref waiting,
+                    ..
+                }
                 | WaitFor::TasksFailFast(ref waiting) = condition
                 {
                     wait_graph_fence = true;
@@ -18424,8 +18885,12 @@ impl Scheduler {
                                     deferred,
                                 );
                             };
-                            if matches!(condition, WaitFor::TasksFailFast(_))
-                                && child.task.owner() != &TaskOwner::Task(next.task.id())
+                            if matches!(
+                                condition,
+                                WaitFor::TasksFailFast(_)
+                                    | WaitFor::TasksAnyOrRegistry { .. }
+                                    | WaitFor::CodeModeWork { .. }
+                            ) && child.task.owner() != &TaskOwner::Task(next.task.id())
                             {
                                 return self.reject_invalid_wait(
                                     &running,
@@ -18465,6 +18930,8 @@ impl Scheduler {
                 next.task.wait(condition).map_err(Error::Transition)?;
             }
             Step::Succeed(value) => {
+                next.task
+                    .set_nested_tool_subject(documents.take_nested_tool_subject());
                 // Include children staged in this transaction, which are not
                 // present in the committed graph snapshot yet.
                 let records = self.ts().list()?;
@@ -18528,7 +18995,12 @@ impl Scheduler {
             .collect();
         let retry_wait = match next.task.state() {
             TaskState::Waiting(
-                WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids),
+                WaitFor::Tasks(ids)
+                | WaitFor::TasksAny(ids)
+                | WaitFor::TasksAnyUntil { children: ids, .. }
+                | WaitFor::TasksAnyOrRegistry { children: ids, .. }
+                | WaitFor::CodeModeWork { children: ids, .. }
+                | WaitFor::TasksFailFast(ids),
             ) => ids.clone(),
             _ => Vec::new(),
         };
@@ -19443,6 +19915,7 @@ impl Scheduler {
             nonblocking_abort,
             deferred,
             true,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -19463,6 +19936,7 @@ impl Scheduler {
             nonblocking_abort,
             deferred,
             false,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -19475,11 +19949,13 @@ impl Scheduler {
         nonblocking_abort: bool,
         deferred: &mut Option<DeferredSettlement>,
         completed: bool,
+        subject: Option<pi_rs_core::NestedToolSubject>,
     ) -> Result<bool, Error> {
         let mut settlement = FailureSettlement {
             attachment: self.attachment.clone(),
             running: parent.clone(),
             reason,
+            subject,
             completed,
             check_pending: true,
             attempt: 0,
@@ -19561,6 +20037,7 @@ impl Scheduler {
             attachment: self.attachment.clone(),
             running: parent.clone(),
             reason,
+            subject: None,
             completed,
             check_pending,
             attempt: 0,
@@ -19624,6 +20101,8 @@ impl Scheduler {
                     .fail(settlement.reason.clone())
                     .map_err(Error::Transition)?;
             }
+            next.task
+                .set_nested_tool_subject(settlement.subject.clone());
             if settlement.completed {
                 next.task
                     .record_completed_attempt(&settlement.running.task)
@@ -20008,7 +20487,12 @@ pub(crate) fn validate_wait_graph(
         if !task.is_terminal()
             && !task.abort_requested()
             && let TaskState::Waiting(
-                WaitFor::Tasks(on) | WaitFor::TasksAny(on) | WaitFor::TasksFailFast(on),
+                WaitFor::Tasks(on)
+                | WaitFor::TasksAny(on)
+                | WaitFor::TasksAnyUntil { children: on, .. }
+                | WaitFor::TasksAnyOrRegistry { children: on, .. }
+                | WaitFor::CodeModeWork { children: on, .. }
+                | WaitFor::TasksFailFast(on),
             ) = task.state()
         {
             pending.extend(on.iter().map(|id| (*id, false)));
@@ -20320,16 +20804,11 @@ pub(crate) fn owned_child_cleanup_identity_leases(
     Ok(leases)
 }
 
-/// The terminal marker must have been committed with the cancelled root and
-/// the caller must retain its registration and identity through publication.
-pub(crate) fn authenticated_parked_terminal_descendants(
+/// Bind the terminal task to the exact successful parked cancellation receipt.
+pub(crate) fn parked_terminal_receipt_checks(
     store: &durable_store::Store,
     parent: &task_store::StoredTask,
-    tasks: &[task_store::StoredTask],
-    boundary: u64,
-    registry: &Registry,
-    harness: &crate::runtime::Harness,
-) -> Result<DescendantReconciliation, Error> {
+) -> Result<(ConversationCancelReceipt, Vec<durable_store::Check>), Error> {
     let task = parent.task.id();
     let key = conversation_cancel_terminal_key(task);
     let entry = store
@@ -20377,17 +20856,12 @@ pub(crate) fn authenticated_parked_terminal_descendants(
     let receipt: ConversationCancelReceipt =
         serde_json::from_slice(&receipt_entry.value).map_err(|e| Error::Handler(e.to_string()))?;
     validate_conversation_cancel_receipt(&receipt, &claim).map_err(Error::Handler)?;
-    if receipt.version != 2 || receipt.after_result.is_none() {
+    if receipt.result != "callback returned"
+        || receipt.nested_subject.as_ref() != parent.task.nested_cancel_subject()
+    {
         return Err(Error::Ownership);
     }
-    let (uncertain, mut checks, leases) = authenticated_unsafe_descendant_reconciliation_inner(
-        store, task, tasks, boundary, registry, harness, None, true,
-    )?;
-    checks.extend(
-        crate::async_task_tool::unsafe_park_proof::cancel_checks(store, &parent.task, boundary)
-            .map_err(Error::Handler)?,
-    );
-    checks.extend([
+    let checks = vec![
         claim_check,
         durable_store::Check {
             key,
@@ -20397,7 +20871,39 @@ pub(crate) fn authenticated_parked_terminal_descendants(
             key: receipt_key,
             expected: durable_store::Expected::Version(receipt_entry.version),
         },
-    ]);
+    ];
+    Ok((receipt, checks))
+}
+
+/// The terminal marker must have been committed with the cancelled root and
+/// the caller must retain its registration and identity through publication.
+pub(crate) fn authenticated_parked_terminal_descendants(
+    store: &durable_store::Store,
+    parent: &task_store::StoredTask,
+    tasks: &[task_store::StoredTask],
+    boundary: u64,
+    registry: &Registry,
+    harness: &crate::runtime::Harness,
+) -> Result<DescendantReconciliation, Error> {
+    let (receipt, receipt_checks) = parked_terminal_receipt_checks(store, parent)?;
+    if receipt.version != 2 || receipt.after_result.is_none() {
+        return Err(Error::Ownership);
+    }
+    let (uncertain, mut checks, leases) = authenticated_unsafe_descendant_reconciliation_inner(
+        store,
+        parent.task.id(),
+        tasks,
+        boundary,
+        registry,
+        harness,
+        None,
+        true,
+    )?;
+    checks.extend(
+        crate::async_task_tool::unsafe_park_proof::cancel_checks(store, &parent.task, boundary)
+            .map_err(Error::Handler)?,
+    );
+    checks.extend(receipt_checks);
     Ok((uncertain, checks, leases))
 }
 
@@ -20797,6 +21303,7 @@ mod tests {
             claim: claim.clone(),
             result: "callback returned".into(),
             after_result: None,
+            nested_subject: None,
         };
         let ancestry = vec![id, parent];
         let evidence = NestedCancelTerminalEvidence {
@@ -25207,6 +25714,7 @@ mod tests {
                         attachment: scheduler.attachment.clone(),
                         running,
                         reason: "exact failure".into(),
+                        subject: None,
                         completed: true,
                         check_pending: true,
                         attempt: 0,
@@ -27089,6 +27597,7 @@ mod tests {
             attachment: scheduler.attachment.clone(),
             running: running.clone(),
             reason: "retained failure".into(),
+            subject: None,
             completed: true,
             check_pending: true,
             attempt: 0,
@@ -28491,7 +29000,7 @@ mod tests {
             let child = scheduler.ts().load(b).unwrap().unwrap();
             scheduler.ts().update(&child, |t| t.cancel()).unwrap();
             let ready = scheduler.ts().load(parent_id).unwrap().unwrap();
-            assert!(scheduler.reserve_resolved(&ready, None).unwrap());
+            assert!(scheduler.reserve_resolved(&ready, None, 0).unwrap());
             let running = scheduler.ts().load(parent_id).unwrap().unwrap();
             let expected = if recovered { vec![a] } else { vec![b, a] };
             assert_eq!(running.task.ended_children(), Some(expected.as_slice()));
@@ -36442,6 +36951,7 @@ mod conversation_cancel_claim_schema_tests {
             claim: claim.clone(),
             result: "test".into(),
             after_result: None,
+            nested_subject: None,
         };
         assert!(validate_conversation_cancel_receipt(&receipt, &claim).is_ok());
         for index in 0..5 {

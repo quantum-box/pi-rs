@@ -1966,6 +1966,15 @@ fn record_tool_result(
         Outcome::Structured { data, attachments } => {
             (None, Some(data.clone()), attachments.clone())
         }
+        Outcome::StructuredWithDetails {
+            data,
+            attachments,
+            details,
+        } => (
+            Some(details.clone()),
+            Some(data.clone()),
+            attachments.clone(),
+        ),
         _ => (None, None, Vec::new()),
     };
     let mut derived_indices = Vec::new();
@@ -2190,7 +2199,7 @@ fn model_tool_content(
     index: usize,
     outcome: &Outcome,
 ) -> String {
-    if matches!(outcome, Outcome::Structured { .. })
+    if outcome.is_structured()
         && calls
             .get(index)
             .is_some_and(|call| filters.output_schemas.contains_key(&call.name))
@@ -7578,10 +7587,9 @@ impl Harness {
                     .map_err(|error| {
                         Error::Invalid(format!("invalid checkpointable raw result: {error}"))
                     })?;
-            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(
-                outcome @ Outcome::Structured { .. },
-            ) = evidence
-                && let Outcome::Structured { ref data, .. } = outcome
+            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome) = evidence
+                && let Outcome::Structured { ref data, .. }
+                | Outcome::StructuredWithDetails { ref data, .. } = outcome
                 && (!local_schema_references(schema)
                     || jsonschema::validator_for(schema)
                         .map_or(true, |validator| !validator.is_valid(data)))
