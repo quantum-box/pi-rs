@@ -159,23 +159,28 @@ pub(super) fn project_tool_results<'a>(
                 let Some(name) = calls.remove(call_id.as_str()) else {
                     continue;
                 };
+                let Ok(value) = serde_json::from_str::<Value>(content) else {
+                    continue;
+                };
+                let Some(response) = value.get("data") else {
+                    continue;
+                };
                 let Some(owner) = owners
                     .get(name)
                     .copied()
-                    .or_else(|| historical_tool_origin(name, is_structured.is_none()))
+                    .or_else(|| historical_tool_origin(name, *is_structured, response))
                 else {
                     continue;
                 };
                 let read_tool = readable.get(owner.server).copied();
                 if let Some((text, structured)) =
-                    project_result_with_files(content, owner, read_tool, files)
+                    project_result_with_files(response, owner, read_tool, files)
                 {
                     *content = text;
                     *is_structured = Some(structured);
                 } else if is_structured.is_none()
                     && owner.resource_read
-                    && serde_json::from_str::<Value>(content)
-                        .is_ok_and(|value| value["data"]["contents"].is_array())
+                    && response["contents"].is_array()
                 {
                     // Historical resource reads predate the structured provenance flag.
                     *is_structured = Some(true);
@@ -186,13 +191,24 @@ pub(super) fn project_tool_results<'a>(
     }
 }
 
-fn historical_tool_origin(name: &str, legacy_result: bool) -> Option<ToolOrigin<'_>> {
+fn historical_tool_origin<'a>(
+    name: &'a str,
+    is_structured: Option<bool>,
+    response: &Value,
+) -> Option<ToolOrigin<'a>> {
     let name = name.strip_prefix("mcp__")?;
-    // Only pre-provenance results can use the legacy resource spelling.
-    if legacy_result
-        && let Some((server, member)) = name.rsplit_once("__")
-        && is_legacy_resource_read(member)
-    {
+    let qualified = name.rsplit_once("__");
+    // Native journals retain the resources/read response as data.contents.
+    // A tools/call response uses data.content and may have structuredContent.
+    let recorded_read = is_structured == Some(true)
+        && response["contents"].is_array()
+        && response.get("content").is_none()
+        && response.get("structuredContent").is_none()
+        && response.get("isError").is_none();
+    let legacy_read = is_structured.is_none()
+        && qualified.is_some_and(|(_, member)| is_legacy_resource_read(member));
+    if recorded_read || legacy_read {
+        let (server, member) = qualified.unwrap_or((name, "read_resource"));
         return Some(ToolOrigin {
             server,
             member,
@@ -224,8 +240,9 @@ fn project_result(
     tool: &str,
     read_tool: Option<&str>,
 ) -> Option<(String, bool)> {
+    let value: Value = serde_json::from_str(content).ok()?;
     project_result_with_files(
-        content,
+        value.get("data")?,
         ToolOrigin {
             server,
             member: tool,
@@ -240,13 +257,11 @@ fn project_result(
 }
 
 fn project_result_with_files(
-    content: &str,
+    response: &Value,
     owner: ToolOrigin<'_>,
     read_tool: Option<&str>,
     files: FileReaders,
 ) -> Option<(String, bool)> {
-    let value: Value = serde_json::from_str(content).ok()?;
-    let response = value.get("data")?;
     let mut projected = if owner.resource_read
         && let Some(resources) = response["contents"].as_array()
     {
@@ -789,9 +804,97 @@ mod tests {
     }
 
     #[test]
+    fn mcp_model_content_restores_saved_resource_images_without_catalog_owners() {
+        use pi_rs::{Event, Invocation, Outcome, Record, Session};
+
+        for name in [
+            "mcp__docs__read_resource",
+            "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296",
+        ] {
+            let operation_id = uuid::Uuid::new_v4();
+            let events = [
+                Event::Created {
+                    session_id: uuid::Uuid::new_v4(),
+                },
+                Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: ToolCall {
+                            id: "read".into(),
+                            name: name.into(),
+                            arguments: r#"{"uri":"mock://image"}"#.into(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: None,
+                },
+                Event::ToolStarted {
+                    operation_id,
+                    tool_execution: None,
+                },
+                Event::ToolFinished {
+                    operation_id,
+                    outcome: Outcome::Structured {
+                        data: json!({
+                            "contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]
+                        }),
+                        attachments: vec![],
+                    },
+                    states: Default::default(),
+                },
+            ];
+            let records = (0_u64..)
+                .zip(events)
+                .map(|(index, event)| Record {
+                    timestamp: None,
+                    run_id: None,
+                    version: 3,
+                    id: index + 1,
+                    parent: (index > 0).then_some(index),
+                    event,
+                })
+                .collect();
+            let session = Session::from_records(records).unwrap();
+            let mut request = ModelRequest {
+                model: "fixture".into(),
+                max_output_tokens: 1,
+                tools: vec![],
+                messages: session.current_messages(),
+            };
+            assert!(matches!(
+                request.messages.last(),
+                Some(Message::Tool {
+                    is_structured: Some(true),
+                    ..
+                })
+            ));
+
+            project_tool_results(&mut request, []);
+            let Some(Message::Tool {
+                content,
+                is_structured: Some(true),
+                ..
+            }) = request.messages.last()
+            else {
+                panic!("expected a structured image result for {name}");
+            };
+            assert_eq!(
+                pi_rs::extract_tool_images(content.clone()).1,
+                [ImageContent {
+                    data: "YQ==".into(),
+                    mime_type: "image/png".into(),
+                }],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn mcp_model_content_compacts_large_structured_data_and_recognizes_historical_reads() {
         let owner =
-            historical_tool_origin("mcp__foo__bar__read_resource_resource", true).unwrap();
+            historical_tool_origin("mcp__foo__bar__read_resource_resource", None, &Value::Null)
+                .unwrap();
         assert_eq!(owner.server, "foo__bar");
         assert_eq!(owner.member, "read_resource_resource");
         assert!(owner.resource_read);
@@ -934,7 +1037,7 @@ mod tests {
     #[test]
     fn mcp_model_content_keeps_inline_output_without_usable_file_tools() {
         let long = "x".repeat(TEXT_PREVIEW_BYTES * 3);
-        let original = tool_content(json!({"content":[{"type":"text","text":long}]}));
+        let original = json!({"content":[{"type":"text","text":long}]});
         for read in [false, true] {
             let output = project_result_with_files(
                 &original,
@@ -949,7 +1052,7 @@ mod tests {
             assert_eq!(output, Some((long.clone(), false)));
         }
         let short_lines = "line\n".repeat(TEXT_PREVIEW_BYTES);
-        let original = tool_content(json!({"content":[{"type":"text","text":short_lines}]}));
+        let original = json!({"content":[{"type":"text","text":short_lines}]});
         let (output, _) = project_result_with_files(
             &original,
             ToolOrigin {
@@ -971,7 +1074,7 @@ mod tests {
     fn mcp_model_content_counts_crlf_in_the_read_page_budget() {
         let limit = pi_rs_workbench::coding::READ_PAGE_BYTES;
         let body = format!("{}\r\nlast line", "x".repeat(limit));
-        let original = tool_content(json!({"content":[{"type":"text","text":body}]}));
+        let original = json!({"content":[{"type":"text","text":body}]});
         let owner = ToolOrigin {
             server: "fixture",
             member: "get",
