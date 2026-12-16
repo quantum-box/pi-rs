@@ -296,6 +296,18 @@ mod tests {
                 r"\\server\other\shared\theme.json",
                 "//server/other/shared/theme.json",
             ),
+            (
+                r"C:\Work\package",
+                r"\\?\c:\work\shared\theme.json",
+                r"D:\work\shared\theme.json",
+                "D:/work/shared/theme.json",
+            ),
+            (
+                r"\\Server\Share\Work\package",
+                r"\\?\UNC\server\share\work\shared\theme.json",
+                r"\\server\other\work\shared\theme.json",
+                "//server/other/work/shared/theme.json",
+            ),
         ] {
             let root = Path::new(root);
             let same_volume = Path::new(same_volume);

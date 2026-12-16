@@ -94,6 +94,31 @@ fn decode_ascii_host(host: &str) -> Option<String> {
     (!decoded.is_empty()).then_some(decoded)
 }
 
+/// Decode the written path segments before the URL parser removes dot segments.
+/// Use these for syntax checks, and use to_file_path for the actual path.
+#[doc(hidden)]
+pub fn written_file_url_segments(input: &str) -> Vec<String> {
+    // Match the URL parser's whitespace and separator handling for file URLs.
+    let input = input
+        .trim_matches(|ch| ch <= '\u{20}')
+        .replace(['\t', '\n', '\r'], "");
+    let Some(rest) = input.strip_prefix("file://") else {
+        return Vec::new();
+    };
+    let authority_and_path = rest.split(['?', '#']).next().unwrap_or_default();
+    let Some(path_start) = authority_and_path.find(['/', '\\']) else {
+        return Vec::new();
+    };
+    authority_and_path[path_start..]
+        .split(['/', '\\'])
+        .map(|segment| {
+            percent_encoding::percent_decode_str(segment)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
 /// Node checks encoded separators before decoding the path as UTF-8.
 pub fn validate_path(path: &str, windows: bool) -> Result<(), String> {
     let input = path.as_bytes();

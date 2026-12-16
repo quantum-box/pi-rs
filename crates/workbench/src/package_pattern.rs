@@ -90,6 +90,66 @@ pub(crate) fn relative_path<'a>(
     })
 }
 
+/// Strip a theme path prefix lexically, using Windows ordinal case comparison
+/// on Windows. Preserve the spelling of the remaining path components.
+#[doc(hidden)]
+pub fn strip_theme_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    if let Some(relative) = strip_resource_prefix(path, root) {
+        return Some(relative);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+        let comparison = comparable_path(path);
+        let comparison_root = comparable_path(root);
+        let mut components = comparison.components();
+        for expected in comparison_root.components() {
+            let actual = components.next()?;
+            if actual == expected {
+                continue;
+            }
+            if !matches!(
+                (actual, expected),
+                (Component::Normal(_), Component::Normal(_))
+                    | (Component::Prefix(_), Component::Prefix(_))
+            ) {
+                return None;
+            }
+            let left: Vec<_> = actual.as_os_str().encode_wide().collect();
+            let right: Vec<_> = expected.as_os_str().encode_wide().collect();
+            let left_len = i32::try_from(left.len()).ok()?;
+            let right_len = i32::try_from(right.len()).ok()?;
+            // SAFETY: Each pointer is valid for its specified number of UTF-16 units.
+            if unsafe {
+                CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1)
+            } != CSTR_EQUAL
+            {
+                return None;
+            }
+        }
+        if matches!(
+            comparison_root.components().next_back(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..))
+        ) && components.clone().next() == Some(Component::RootDir)
+        {
+            components.next();
+        }
+        // The comparison spelling can simplify the Windows namespace prefix.
+        // Return the unchanged path suffix for the caller.
+        let mut original = path.components();
+        let prefix_len = original.clone().count().checked_sub(components.count())?;
+        for _ in 0..prefix_len {
+            original.next();
+        }
+        Some(original.as_path())
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 // An external file has a relative spelling only if both paths share a
 // filesystem root. Stop at the drive or share boundary on Windows.
 fn external_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
@@ -100,7 +160,7 @@ fn external_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
         .take_while(|ancestor| ancestor.is_absolute())
         .enumerate()
         .find_map(|(levels, ancestor)| {
-            let suffix = strip_resource_prefix(path, ancestor)?;
+            let suffix = strip_theme_prefix(path, ancestor)?;
             let parents: PathBuf = std::iter::repeat_n("..", levels).collect();
             Some(parents.join(suffix))
         })
@@ -168,7 +228,14 @@ impl<'a> ResourceMatcher<'a> {
         let comparison = comparable_path(path);
         let comparison_root = comparable_path(root);
         let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
-        let inside = relative_path(path, root, &comparison, &comparison_root);
+        let inside = relative_path(path, root, &comparison, &comparison_root).or_else(|| {
+            if allow_external_relative && cfg!(windows) {
+                strip_theme_prefix(&comparison, &comparison_root)
+                    .or_else(|| strip_theme_prefix(path, root))
+            } else {
+                None
+            }
+        });
         let relative = inside.map(Cow::Borrowed).or_else(|| {
             if !allow_external_relative {
                 return None;

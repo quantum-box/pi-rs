@@ -189,7 +189,10 @@ impl Runtime {
                     Ok(path) => path,
                     Err(error) => {
                         failed = true;
-                        eprintln!("Extension {}: {error}", item.extension_id);
+                        report_resource_warning(
+                            args,
+                            &format!("Extension {}: {error}", item.extension_id),
+                        );
                         return None;
                     }
                 };
@@ -197,10 +200,13 @@ impl Runtime {
                     Some(path)
                 } else {
                     failed = true;
-                    eprintln!(
-                        "Extension {}: resource {} was not found",
-                        item.extension_id,
-                        path.display()
+                    report_resource_warning(
+                        args,
+                        &format!(
+                            "Extension {}: resource {} was not found",
+                            item.extension_id,
+                            path.display()
+                        ),
                     );
                     None
                 }

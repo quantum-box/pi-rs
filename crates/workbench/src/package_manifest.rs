@@ -209,13 +209,20 @@ pub fn resource_patterns(pi: &Value, name: &str) -> Result<Vec<String>> {
         .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
         .transpose()?
         .unwrap_or_default();
-    validate_resource_pattern_entries(
-        patterns
-            .iter()
-            .map(String::as_str)
-            .filter(|pattern| name != "themes" || !is_literal_theme_source(pattern)),
-        false,
-    )?;
+    let sources = patterns.iter().filter_map(|pattern| {
+        if name != "themes" {
+            return Some(std::borrow::Cow::Borrowed(pattern.as_str()));
+        }
+        if pattern.starts_with("file://") {
+            let segments = pi_rs_file_url::written_file_url_segments(pattern);
+            return segments
+                .iter()
+                .any(|part| part.contains(['*', '?']))
+                .then(|| std::borrow::Cow::Owned(segments.join("/")));
+        }
+        (!is_literal_theme_source(pattern)).then_some(std::borrow::Cow::Borrowed(pattern.as_str()))
+    });
+    validate_resource_pattern_entries(sources, false)?;
     Ok(patterns)
 }
 
@@ -273,11 +280,15 @@ pub fn validate_resource_patterns(patterns: &[String], settings_filter: bool) ->
     validate_resource_pattern_entries(patterns.iter().map(String::as_str), settings_filter)
 }
 
-fn validate_resource_pattern_entries<'a>(
-    patterns: impl Iterator<Item = &'a str>,
+fn validate_resource_pattern_entries<P: AsRef<str>>(
+    patterns: impl Iterator<Item = P>,
     settings_filter: bool,
 ) -> Result<()> {
-    for pattern in patterns.filter(|pattern| !pattern.starts_with(['+', '-'])) {
+    for pattern in patterns {
+        let pattern = pattern.as_ref();
+        if pattern.starts_with(['+', '-']) {
+            continue;
+        }
         let pattern = pattern
             .strip_prefix('!')
             .unwrap_or(pattern)

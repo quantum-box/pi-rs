@@ -2680,9 +2680,11 @@ the pattern portion. A parent component in that portion prevents theme
 discovery for that entry. Positive theme path globs also collapse dot
 components and repeated separators. On Windows, a path rooted without its own
 volume uses the package's drive or share. Theme matching expands home-relative
-paths and file URLs. A positive theme glob starting with `~/` uses a literal `~` directory
-at the package root when present and expands against the home directory
-otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
+paths and file URLs. For file URLs, glob detection and the parent check use the
+decoded path segments before URL normalization. The query and fragment do not
+participate in matching. A positive theme glob starting with `~/` uses a
+literal `~` directory at the package root when present and expands against
+the home directory otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
 Cygwin, and WSL drive spellings before detecting volume-relative paths.
 Theme glob scans stay inside the package and honor its ignore rules. A positive
 theme glob skips files with a dot-prefixed component below the package root.
@@ -2699,11 +2701,13 @@ literal path, as in Pi. Literal delimiters may be unpaired. Manifest exclusions
 and settings filters still use glob matching.
 Explicit theme file paths resolve dot components against the package root before
 file lookup and override matching, without resolving symlink targets during
-normalization. Explicit directories with literal glob punctuation are
-enumerated using filesystem lookup, including case-insensitive Windows lookup.
+normalization. Named theme directories also resolve dot components before
+discovery. Explicit directories with literal glob punctuation are enumerated
+using filesystem lookup, including case-insensitive Windows lookup.
 Manifest overrides and package settings filters can match an explicitly listed
-external theme by its package-relative path on the same filesystem root. Across
-Windows drives or shares, use an absolute path for a path-specific filter.
+external theme by its package-relative path on the same filesystem root. On
+Windows, the common ancestor is compared without case. Across drives or shares,
+use an absolute path for a path-specific filter.
 Prompt path globs retain bounded traversal, and a parent after an unresolved
 glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination
@@ -8907,6 +8911,7 @@ Prompt descriptions without frontmatter use a bounded first-line preview.
 A missing literal path supplied with `--prompt-template` produces a warning
 once per resolved path. Other templates remain available. In RPC mode, the
 host writes resource warnings to stderr and keeps them out of JSON responses.
+This includes paths reported by extension resource discovery at startup.
 Native glob patterns that match no files remain errors.
 
 Native `grep` now applies inclusion and exclusion globs with the same

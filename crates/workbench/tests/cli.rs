@@ -13075,7 +13075,7 @@ fn rpc_discovered_prompt_reports_extension_source() {
 import json, sys
 request=json.load(sys.stdin)
 if request['type']=='describe': result={'id':'fixture','dependencies':[],'commands':[],'tools':[],'resource_discovery_hook':True}
-elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['missing/../my\u3000prompts/discovered.md'],'themePaths':[]}
+elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['missing/../my\u3000prompts/discovered.md'],'themePaths':['missing-theme.json']}
 else: result=None
 print(json.dumps({'version':1,'response':{'Ok':result}}))
 "##).unwrap();
@@ -13095,12 +13095,18 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             .arg(extension_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let mut input = child.0.stdin.take().unwrap();
     let output = child.0.stdout.take().unwrap();
+    let mut stderr = child.0.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        text
+    });
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -13118,6 +13124,10 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     let response = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = receiver.recv_timeout(remaining).unwrap();
+        assert!(
+            !event.to_string().contains("missing-theme.json"),
+            "resource warnings belong on stderr: {event}"
+        );
         if event["id"] == "commands" {
             break event;
         }
@@ -13147,7 +13157,19 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         std::thread::sleep(Duration::from_millis(10));
     };
     reader.join().unwrap();
-    assert!(status.success(), "RPC process exited with {status}");
+    let stderr = stderr_reader.join().unwrap();
+    assert!(
+        status.success(),
+        "RPC process exited with {status}: {stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.ends_with("missing-theme.json was not found"))
+            .count(),
+        1,
+        "{stderr}"
+    );
 }
 
 // Workers inherit the CLI's process group. Executable extensions have their own
