@@ -6191,14 +6191,14 @@ impl<'agent> Agent<'agent> {
         let mut request_tool_inputs = RequestToolInputs::new();
         for extension in &self.registry.extensions {
             if purpose == RequestPurpose::Turn {
-                let inputs: BTreeSet<_> = extension
-                    .tool_declaration_inputs()
-                    .iter()
-                    .copied()
-                    .filter(|name| request.tools.iter().any(|tool| tool.name == *name))
-                    .map(str::to_owned)
-                    .collect();
-                if !inputs.is_empty() {
+                let input_names = extension.tool_declaration_inputs();
+                if !input_names.is_empty() {
+                    let inputs = input_names
+                        .iter()
+                        .copied()
+                        .filter(|name| request.tools.iter().any(|tool| tool.name == *name))
+                        .map(str::to_owned)
+                        .collect();
                     request_tool_inputs.insert(extension.id().to_owned(), inputs);
                 }
             }

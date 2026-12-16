@@ -613,8 +613,9 @@ enabled nested tools. Checkpointable Code Mode uses its registered child
 catalog, which is independent of the conversation tool selection. The hint
 uses an exact bracket lookup when a JavaScript alias is ambiguous
 or invalid. The finalized diagnostic is retained with the tool result in
-conversation history and replayed with that result. Previously recorded
-results keep their original diagnostic. See the [upstream Durable hint](https://github.com/earendil-works/pi/blob/f6ff88b360de6c4919b5e885d005d43905b351c0/packages/durable/src/codemode/codemode.ts#L308-L327).
+conversation history and replayed with that result. If the advisor panics, the
+ordinary unavailable result is saved and recovery reuses it after commit.
+Previously recorded results keep their original diagnostic. See the [upstream Durable hint](https://github.com/earendil-works/pi/blob/f6ff88b360de6c4919b5e885d005d43905b351c0/packages/durable/src/codemode/codemode.ts#L308-L327).
 
 [Upstream Code Mode](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/docs/spec.md#L5130-L5211)
 can stop its VM while only parked nested calls remain. It replays its journal

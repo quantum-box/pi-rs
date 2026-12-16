@@ -1,10 +1,11 @@
 use pi_rs_core::{
-    Extension, ExtensionState, Message, Model, ModelEvent, ModelRequest, ModelStream, Notification,
-    Outcome, Registry, Result, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost, ToolLoadout,
-    ToolSpec,
+    Extension, ExtensionResult, ExtensionState, Message, Model, ModelEvent, ModelRequest,
+    ModelStream, Notification, Outcome, Registry, Result, SessionBuilder, Tool, ToolCall,
+    ToolContext, ToolHost, ToolLoadout, ToolSpec,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -348,6 +349,73 @@ async fn a_panicking_advisor_reports_an_error_and_keeps_dispatching() {
                 "broken".to_owned(),
                 "direct_call_error",
                 "advisor failed".to_owned()
+            );
+            2
+        ]
+    );
+}
+
+struct PanickingDeclarationProjection;
+
+impl Extension for PanickingDeclarationProjection {
+    fn id(&self) -> &str {
+        "broken-projection"
+    }
+
+    fn update_tool_declarations_with_request_inputs(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        _: Option<&ExtensionState>,
+        _: Option<&BTreeSet<String>>,
+    ) -> ExtensionResult<()> {
+        // Reusing a partially updated projection would let the inactive advisor answer.
+        tools.push(FixtureTool("advisor").spec());
+        panic!("declaration projection failed");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_projection_reports_an_error_and_keeps_dispatching() {
+    let mut registry = Registry::default();
+    registry
+        .register(extension(
+            "fixtures",
+            vec!["advisor", "plain", "probe", "script_only"],
+            None,
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(PanickingDeclarationProjection))
+        .unwrap();
+    registry
+        .set_active_tools(["plain".into(), "probe".into()])
+        .unwrap();
+    let mut session = SessionBuilder::new(Arc::new(AdviceModel(false)), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+    let mut diagnostics = Vec::new();
+    let reply = session
+        .prompt_with_observer("Try the tools", &mut |event| {
+            if let Notification::ExtensionLifecycleError {
+                extension,
+                event,
+                message,
+            } = event
+            {
+                diagnostics.push((extension.to_owned(), event, message.to_owned()));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply, "done");
+    assert_eq!(
+        diagnostics,
+        vec![
+            (
+                "broken-projection".to_owned(),
+                "update_tool_declarations_with_request_inputs",
+                "declaration projection failed".to_owned()
             );
             2
         ]

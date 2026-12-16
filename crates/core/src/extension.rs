@@ -2825,7 +2825,10 @@ pub trait Extension: Send + Sync {
     }
 
     /// Apply the projection for diagnostics. The request inputs contain the opted-in
-    /// names seen before this extension's original request hook ran.
+    /// names seen before this extension's original request hook ran. An empty
+    /// set means none were present. A missing entry means no inputs were recorded.
+    /// If a projection fails, the call receives the standard unavailable result.
+    /// A panic also emits an extension error.
     fn update_tool_declarations_with_request_inputs(
         &self,
         tools: &mut Vec<ToolSpec>,
@@ -4964,13 +4967,29 @@ impl Registry {
             .map(|(_, tool)| tool.spec.clone())
             .collect();
         for extension in &self.extensions {
-            extension
-                .update_tool_declarations_with_request_inputs(
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extension.update_tool_declarations_with_request_inputs(
                     &mut projected,
                     states.get(extension.id()),
                     request_tool_inputs.get(extension.id()),
                 )
-                .ok()?;
+            }));
+            match result {
+                Ok(result) => result.ok()?,
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                        .unwrap_or("tool declaration projection panicked");
+                    observer(crate::Notification::ExtensionLifecycleError {
+                        extension: extension.id(),
+                        event: "update_tool_declarations_with_request_inputs",
+                        message,
+                    });
+                    return None;
+                }
+            }
         }
         // Keep declarations added to the actual request by SDK request hooks.
         // Request-level removals do not change the committed tool selection.
