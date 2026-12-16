@@ -717,8 +717,9 @@ already returned, the original receipt must also be linked to those arguments.
 A receipt written before this link was added still provides evidence for
 reconciliation. Neither interruption is a successful tool result. Restoring
 a subject never retries the tool. Recovery records each subject attempt before
-calling it. If interruptions exhaust the restart limit, the child settles for
-reconciliation without a subject and retains its original receipt.
+calling it, including recovery from an interrupted nested woken claim. When the
+subject budget is exhausted, the child settles for reconciliation without a
+subject and retains its original receipt.
 On the [last abort attempt](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L322-L338)
 the subject callback is skipped, including when the restart limit is one.
 For opted-in at-most-once cancellation, the final attempt skips the selected
@@ -731,10 +732,11 @@ uncertain. If SQLite's writer is busy on the final woken abort attempt, the
 driver retains the callback-only receipt and retries the checked write for
 registrations with and without selected hooks. The retry requires the original
 claim, lease and graph evidence. During recovery of an interrupted
-nested woken claim, writer contention retains the subject evaluation in memory.
-A retry reuses it when the claim, tool registration, and evidence still match.
-With legacy graph tracking, changes under the fenced graph prefixes after
-receipt preparation require reconciliation.
+nested woken claim, writer contention or a conflict on a graph-wide prefix
+retains the subject evaluation in memory. A retry reuses the reserved
+evaluation when the claim, tool registration, and evidence still match. With
+legacy graph tracking, changes under the fenced graph prefixes after receipt
+preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
 on cancellation.
 At the restart limit, pi-rs gives a replay-safe conversation child one
@@ -745,10 +747,11 @@ committed park result and its arguments, or the verified wake dispatch from that
 same park. An interruption in the after phase uses the same execution
 evidence as cancellation. A child interrupted before its first verified
 dispatch has no subject. An interrupted subject callback consumes the chance.
-If the callback returns and SQLite's writer is busy, recovery retries the
-settlement with the retained subject and the same reserved attempt while the
-registration and evidence still match. The Tool does not execute again at the
-limit. pi-rs conversation registrations keep restart-limit `afterTool` disabled.
+If the callback returns and settlement encounters a busy SQLite writer or an
+unrelated write under the graph prefixes, recovery can retry settlement with the
+same subject and reserved attempt. The retry checks the registration and the
+original execution and ownership evidence. The Tool does not execute again at
+the limit. pi-rs conversation registrations keep restart-limit `afterTool` disabled.
 [Upstream runs `afterTool` and derives the subject at the limit](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/durable/src/harness/tool.ts#L429-L456).
 A standalone nested tool also retains its subject at the restart limit
 when cleanup runs and a verified execution intent has matching validated

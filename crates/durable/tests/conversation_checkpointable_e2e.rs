@@ -2707,7 +2707,11 @@ async fn replay_safe_child_restart_limit_worker() {
     let path = dir.join("db");
     let mut scheduler = Scheduler::open(&path, options).unwrap();
     #[cfg(feature = "test-hooks")]
-    if stage == "resume-busy" {
+    if matches!(
+        stage.as_str(),
+        "resume-busy" | "resume-graph-conflict" | "resume-evidence-conflict"
+    ) {
+        use durable_store::{Check, Expected, Mutation};
         use pi_rs_durable::{
             task::TaskOwner, task_scheduler::hook_fence_test_hook, task_store::TaskStore,
         };
@@ -2724,15 +2728,49 @@ async fn replay_safe_child_restart_limit_worker() {
             .unwrap()
             .task
             .id();
-        let observed = dir.join("subject-settlement-busy");
-        hook_fence_test_hook::install(child, "interrupted-subject-settlement", move || {
-            let writer = rusqlite::Connection::open(path).unwrap();
-            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-            hook_fence_test_hook::install(child, "interrupted-subject-busy", move || {
-                writer.execute_batch("ROLLBACK").unwrap();
-                std::fs::write(observed, b"busy").unwrap();
+        if stage == "resume-busy" {
+            let observed = dir.join("subject-settlement-busy");
+            hook_fence_test_hook::install(child, "interrupted-subject-settlement", move || {
+                let writer = rusqlite::Connection::open(path).unwrap();
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                hook_fence_test_hook::install(child, "interrupted-subject-busy", move || {
+                    writer.execute_batch("ROLLBACK").unwrap();
+                    std::fs::write(observed, b"busy").unwrap();
+                });
             });
-        });
+        } else {
+            let other = scheduler
+                .create_conversation(Config {
+                    model: "test".into(),
+                    system_prompt: String::new(),
+                    max_output_tokens: 100,
+                })
+                .unwrap();
+            let mut keys = vec![format!("runtime/conversation/{other}").into_bytes()];
+            if stage == "resume-evidence-conflict" {
+                keys.push(
+                    format!("durable/checkpointable-cancel-subject/{child}/arguments").into_bytes(),
+                );
+            }
+            let observed = dir.join("subject-settlement-conflict");
+            hook_fence_test_hook::install(child, "interrupted-subject-settlement", move || {
+                let mut checks = Vec::new();
+                let mut changes = Vec::new();
+                for key in keys {
+                    let entry = store.get(&key).unwrap().unwrap();
+                    checks.push(Check {
+                        key: key.clone(),
+                        expected: Expected::Version(entry.version),
+                    });
+                    changes.push(Mutation::Put {
+                        key,
+                        value: entry.value,
+                    });
+                }
+                store.commit(&checks, &changes).unwrap();
+                std::fs::write(observed, b"conflict").unwrap();
+            });
+        }
     }
     let driver = scheduler.start_tasks(registry).unwrap();
     let conversation_file = dir.join("conversation");
@@ -2760,19 +2798,29 @@ async fn replay_safe_child_restart_limit_worker() {
 
 #[tokio::test]
 async fn replay_safe_child_at_restart_limit_uses_recorded_arguments_once() {
-    exercise_restart_limit_subject(&[(false, false), (true, false)]).await;
+    exercise_restart_limit_subject(&[(false, "resume"), (true, "resume")]).await;
 }
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn replay_safe_child_at_restart_limit_retries_busy_settlement_without_recomputing_subject() {
-    exercise_restart_limit_subject(&[(false, true)]).await;
+    exercise_restart_limit_subject(&[(false, "resume-busy")]).await;
 }
 
-async fn exercise_restart_limit_subject(cases: &[(bool, bool)]) {
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn replay_safe_child_at_restart_limit_retries_only_unchanged_evidence_after_graph_conflict() {
+    exercise_restart_limit_subject(&[
+        (false, "resume-graph-conflict"),
+        (false, "resume-evidence-conflict"),
+    ])
+    .await;
+}
+
+async fn exercise_restart_limit_subject(cases: &[(bool, &str)]) {
     use pi_rs_durable::{task::TaskOwner, task_store::TaskStore};
 
-    for &(interrupt_subject, contend) in cases {
+    for &(interrupt_subject, resume) in cases {
         let dir = tempfile::tempdir().unwrap();
         let spawn = |stage: &str| {
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -2815,17 +2863,22 @@ async fn exercise_restart_limit_subject(cases: &[(bool, bool)]) {
             .filter(|row| matches!(row.task.owner(), TaskOwner::Task(_)))
             .collect();
         assert_eq!(children.len(), 2);
-        let mut worker = spawn(if contend { "resume-busy" } else { "resume" });
+        let mut worker = spawn(resume);
         let status = tokio::time::timeout(Duration::from_secs(15), worker.wait())
             .await
             .expect("restart-limit settlement did not finish")
             .unwrap();
         assert!(status.success());
-        if contend {
-            assert_eq!(
+        match resume {
+            "resume-busy" => assert_eq!(
                 std::fs::read(dir.path().join("subject-settlement-busy")).unwrap(),
                 b"busy"
-            );
+            ),
+            "resume-graph-conflict" | "resume-evidence-conflict" => assert_eq!(
+                std::fs::read(dir.path().join("subject-settlement-conflict")).unwrap(),
+                b"conflict"
+            ),
+            _ => {}
         }
 
         for child in children {
@@ -2837,7 +2890,7 @@ async fn exercise_restart_limit_subject(cases: &[(bool, bool)]) {
                 TaskState::Failed(reason) if reason == "restart limit"
             ));
             let right = task.input()["value"] == "right";
-            let expected = if right && !interrupt_subject {
+            let expected = if right && !interrupt_subject && resume != "resume-evidence-conflict" {
                 json!({"Ok":{"path":"normalized/path"}})
             } else {
                 Value::Null

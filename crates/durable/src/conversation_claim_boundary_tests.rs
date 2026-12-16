@@ -11619,7 +11619,7 @@ impl Tool for NestedWokenFixture {
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
-        if self.name == "child" && self.directory.join("contend-woken-recovery").exists() {
+        if self.name == "child" && self.directory.join("count-woken-subjects").exists() {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
@@ -11627,6 +11627,9 @@ impl Tool for NestedWokenFixture {
                 .open(self.directory.join("woken-subject-calls"))
                 .map_err(|e| e.to_string())?;
             writeln!(file, "called").map_err(|e| e.to_string())?;
+            while self.directory.join("pause-woken-subject").exists() {
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
         }
         if arguments["path"] == "nested/normalized" && self.name == "files__child" {
             return Err("namespace subject unavailable".into());
@@ -11902,7 +11905,11 @@ async fn nested_woken_evidence_worker() {
             arguments: "{}".into(),
         }),
         tools: vec![root.register(), child.register(), leaf.register()],
-        restart_limit: 4,
+        restart_limit: if dir.join("count-woken-subjects").exists() {
+            2
+        } else {
+            4
+        },
         max_turns: 4,
         uncertain_policy: UncertainPolicy::RequireReconciliation,
     };
@@ -13174,16 +13181,28 @@ async fn nested_woken_recovery_retries_busy_commit_without_recomputing_subject()
     exercise_nested_woken_live_receipt(false, NestedWokenSettlement::RecoverWithBusyWriter).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_skips_subject_after_interrupted_attempt_exhausts_budget() {
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::RecoverAfterSubjectCrash)
+        .await;
+}
+
 enum NestedWokenSettlement {
     Live,
     Recover,
     RecoverWithBusyWriter,
+    RecoverAfterSubjectCrash,
 }
 
 async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWokenSettlement) {
     let contend_recovery = matches!(settlement, NestedWokenSettlement::RecoverWithBusyWriter);
+    let interrupt_subject = matches!(settlement, NestedWokenSettlement::RecoverAfterSubjectCrash);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
+    if contend_recovery || interrupt_subject {
+        std::fs::write(dir.path().join("count-woken-subjects"), b"yes").unwrap();
+    }
     if selected {
         std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
     }
@@ -13246,6 +13265,24 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     if contend_recovery {
         std::fs::write(dir.path().join("contend-woken-recovery"), b"yes").unwrap();
     }
+    if interrupt_subject {
+        let pause = dir.path().join("pause-woken-subject");
+        std::fs::write(&pause, b"yes").unwrap();
+        let mut stopped = launch(true, false);
+        let entered = tokio::time::timeout(Duration::from_secs(10), async {
+            while !std::fs::read(dir.path().join("woken-subject-calls"))
+                .is_ok_and(|calls| calls == b"called\n")
+            {
+                assert!(stopped.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stopped.kill().unwrap();
+        stopped.wait().unwrap();
+        entered.expect("woken recovery did not enter subject evaluation");
+        std::fs::remove_file(pause).unwrap();
+    }
     let mut resumed = launch(true, false);
     // A contended write waits for SQLite's busy timeout before the retry.
     let terminal_timeout = Duration::from_secs(if contend_recovery { 20 } else { 5 });
@@ -13285,9 +13322,22 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
                         assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
                         assert!(child.task.nested_cutoff_subject().is_none());
                     } else {
-                        assert_eq!(child.task.nested_cutoff_subject(), Some(&expected));
+                        assert_eq!(
+                            child.task.nested_cutoff_subject(),
+                            (!interrupt_subject).then_some(&expected)
+                        );
                         assert!(child.task.nested_cancel_subject().is_none());
                         assert!(receipt["nested_subject"].is_null());
+                    }
+                    if contend_recovery || interrupt_subject {
+                        assert_eq!(child.task.restart_limit(), 2);
+                        let attempt = receipt["claim"]["cleanup_attempt"].as_str().unwrap();
+                        let key = format!(
+                            "durable/checkpointable-cancel-subject/{}/{attempt}/recovery-attempts",
+                            child.task.id(),
+                        );
+                        let budget = store.get(key.as_bytes()).unwrap().unwrap();
+                        assert_eq!(budget.value, 1_u32.to_be_bytes());
                     }
                     break (
                         child.task.id(),
@@ -13318,12 +13368,13 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         .unwrap()
         .unwrap();
     if !selected {
+        let expected = Ok(serde_json::Map::from_iter([(
+            "path".into(),
+            json!("nested/normalized"),
+        )]));
         assert_eq!(
             terminal.task.nested_cutoff_subject(),
-            Some(&Ok(serde_json::Map::from_iter([(
-                "path".into(),
-                json!("nested/normalized"),
-            )])))
+            (!interrupt_subject).then_some(&expected)
         );
     }
     let boundary = store.put_version().unwrap();
@@ -13386,6 +13437,8 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     );
     if contend_recovery {
         assert!(dir.path().join("woken-recovery-busy-observed").exists());
+    }
+    if contend_recovery || interrupt_subject {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("woken-subject-calls")).unwrap(),
             "called\n"
