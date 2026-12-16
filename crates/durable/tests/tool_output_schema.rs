@@ -4,7 +4,7 @@ use pi_rs_core::{
     ToolCall, ToolContext, ToolSpec,
 };
 use pi_rs_durable::{
-    extension::{Context, Extension, Hook},
+    extension::{Context, Extension, Hook, ToolCall as HookCall, ToolResult},
     keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
     model::{ProviderAdapter, ProviderAttempt, ProviderResultRequest},
     recovery::{ReplayPolicy, UncertainPolicy},
@@ -258,6 +258,87 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
             assert!(text.starts_with(IMAGE_SHAPED_TEXT), "{text}");
         }
         assert!(text.contains("metadata_truncated"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+struct ReplaceResult {
+    output: String,
+    structured_output: Option<Value>,
+}
+
+#[async_trait::async_trait]
+impl Hook for ReplaceResult {
+    async fn after_tool_result(
+        &self,
+        _: &HookCall,
+        result: &ToolResult,
+        _: &Context<'_>,
+    ) -> Result<Option<ToolResult>, String> {
+        let mut replacement = result.clone();
+        replacement.output.clone_from(&self.output);
+        if let Some(data) = &self.structured_output {
+            replacement.structured_output = Some(data.clone());
+        }
+        Ok(Some(replacement))
+    }
+}
+
+#[tokio::test]
+async fn block_backed_replacement_requires_matching_new_structured_metadata() {
+    let data = serde_json::from_str::<Value>(IMAGE_SHAPED_TEXT).unwrap()["data"].clone();
+    let output = Outcome::Structured {
+        data: data.clone(),
+        attachments: vec![],
+    }
+    .tool_content();
+    let old_data = json!({"value":7, "secret":"schema-secret"});
+    for (mode, new_data, saved_data, structured) in [
+        (2, Some(data.clone()), Some(data), true),
+        (2, None, None, false),
+        (0, None, Some(old_data.clone()), false),
+        (2, Some(old_data.clone()), Some(old_data), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = model("job");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let adapter = Arc::new(ResultMetadataAdapter(model.clone()));
+        let mut h = Harness::open_paused(&path, opts(model.clone(), mode, calls.clone())).unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        h.install_extension(Extension {
+            name: "replace-result".into(),
+            hooks: vec![Arc::new(ReplaceResult {
+                output: output.clone(),
+                structured_output: new_data,
+            })],
+            ..Default::default()
+        })
+        .unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        h.select_extensions(id, vec!["replace-result".into()])
+            .unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        h.submit_and_run(id, None, "go".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, opts(model, mode, calls.clone())).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        let view = h.view(id, std::num::NonZeroUsize::new(8).unwrap()).unwrap();
+        let (index, message) = view
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, message)| matches!(message, Message::Tool { .. }))
+            .unwrap();
+        let result = &view.state.tool_results[0];
+        let binding = &view.entry_blocks[&index];
+        assert_eq!(result.structured_output, saved_data);
+        assert_eq!(Some(binding.message_id), result.content_block_id);
+        assert_eq!(binding.blocks, vec![json!({"type":"text","text":output})]);
+        assert_eq!(json!(message)["is_structured"], structured);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
