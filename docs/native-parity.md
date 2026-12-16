@@ -820,12 +820,12 @@ wait and clears it when the run settles. Manual compaction reports
 `isCompacting: true` and `isStreaming: false`.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
-attempt emits its own `agent_start`. Each `agent_end` carries the messages
-from that attempt. Cancelling the retry wait settles the run after
-`auto_retry_end` without starting another attempt. pi-rs acknowledges
-`abort_retry` when the backend handles the command and marks the cancelled
-run with `agent_settled.aborted: true`. The interface emits native journal events
-alongside Pi-style
+attempt emits its own `agent_start` at dispatch. Each `agent_end` carries the
+messages from that attempt. pi-rs acknowledges `abort_retry` when the backend
+handles the command. The cancelled wait emits `auto_retry_end` and allows
+the usual settlement boundary to run. An explicit `abort` prevents
+continuation and publishes `agent_settled.aborted: true`. The interface emits
+native journal events alongside Pi-style
 message start, update and end events, including indexed text and reasoning
 blocks, tool calls, tool results and turn boundaries.
 JSON and RPC `tool_execution_end` events and tool result messages include
@@ -1292,9 +1292,9 @@ fixtures can expose settlement through their own adapter.
 A run-wide `abort()` during `before_agent_start` publishes an aborted
 settlement for a recorded SDK run. Rust preserves cancellation of the pending
 hook and stops before dispatching a model request. Cancelling only the backoff
-with `abort_retry()` produces `aborted: false` on the SDK settlement stream.
-The prompt still returns `Error::Cancelled`, and the existing extension and
-RPC notifications keep their native cancellation reporting.
+with `abort_retry()` produces `aborted: false` on the SDK settlement stream,
+in the extension settled hook, and in RPC. When the settlement boundary does
+not start another activity, the SDK prompt returns `Error::Cancelled`.
 [Pi startup abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
 [Pi retry abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
 
@@ -2698,13 +2698,14 @@ number and selects from the current steering queue. Older checkpoints without
 an attempt number still preserve which queue entries belong to the batch.
 Inputs accepted after selection remain queued until the next request boundary. Journals written without a
 batch checkpoint retain their legacy replay behavior. Summary requests still
-count toward the run's request and output limits. Cancelling only the response retry
-with `abort_retry` ends backoff without aborting the agent run. RPC, the SDK,
-and extension lifecycle hooks receive `aborted: false` in that case and
-`aborted: true` when the host aborts the run. RPC sends one pair of message notifications for
-each context-only extension message committed during the final drain or appended
-by the settled hook. A continuation granted by `agent_before_settle` after a
-pre-resend failure has its own RPC `agent_start` and `agent_end`.
+count toward the run's request and output limits. After `abort_retry`,
+`agent_before_settle` can request another activity. A host abort also stops
+any continuation proposed during that hook. If request preparation fails
+before the resend, RPC publishes already committed steering messages after
+`auto_retry_end`. A subsequent activity gets its own `agent_start` and
+`agent_end`. RPC publishes boundary drafts through `entry_appended`.
+Context-only messages sent through the host during the final drain or the
+settled hook emit `message_start` and `message_end`.
 
 An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary

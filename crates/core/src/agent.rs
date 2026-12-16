@@ -1085,6 +1085,7 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
 enum DriveReply {
     Saved(String),
     Advanced(String),
+    RetryWaitCancelled,
 }
 
 type InitialInput = (String, Vec<crate::ImageContent>);
@@ -2613,7 +2614,11 @@ impl<'agent> Agent<'agent> {
             None
         };
         let lifecycle = crate::lifecycle::enabled(self.registry);
-        if let Some(RecoveredBoundary::Stop(result)) = recovered {
+        if let Some(RecoveredBoundary::Stop {
+            result,
+            retry_wait_cancelled,
+        }) = recovered
+        {
             completion.settlement = self
                 .finish_run(
                     session,
@@ -2621,7 +2626,8 @@ impl<'agent> Agent<'agent> {
                     &result,
                     lifecycle,
                     true,
-                    None,
+                    retry_wait_cancelled.then_some(cancel),
+                    retry_wait_cancelled,
                     observer,
                     &mut completion.settled_triggers,
                 )
@@ -2846,6 +2852,7 @@ impl<'agent> Agent<'agent> {
             };
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
+            let mut retry_wait_cancelled = false;
             let mut replayed_reply = false;
             let mut reply_failed = false;
             let mut result = match start {
@@ -2884,7 +2891,7 @@ impl<'agent> Agent<'agent> {
                         ))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
-                    result.map(|reply| match reply {
+                    result.and_then(|reply| match reply {
                         // Start hooks may append entries for a future turn.
                         // Only the driver knows whether it reused an answer.
                         DriveReply::Saved(answer) => {
@@ -2893,9 +2900,13 @@ impl<'agent> Agent<'agent> {
                                 && !session.records()[run_start..].iter().any(|record| {
                                     matches!(record.event, Event::TurnEndBoundaryApplied { .. })
                                 });
-                            answer
+                            Ok(answer)
                         }
-                        DriveReply::Advanced(answer) => answer,
+                        DriveReply::Advanced(answer) => Ok(answer),
+                        DriveReply::RetryWaitCancelled => {
+                            retry_wait_cancelled = true;
+                            Err(Error::Cancelled)
+                        }
                     })
                 }
                 Err(error) => {
@@ -3009,21 +3020,25 @@ impl<'agent> Agent<'agent> {
                 }
             }
             let mut ended = false;
-            if boundary
+            // Stopping only the retry wait still allows the agent to settle normally
+            // or start another activity at the extension boundary.
+            if (boundary || (retry_wait_cancelled && has_activity_queue(session)))
                 && started
                 && settled
                 && !cancel.is_cancelled()
                 && (!in_process_continuation
+                    || retry_wait_cancelled
                     || session.records()[activity_head as usize..]
                         .iter()
                         .any(|record| matches!(record.event, Event::ModelRequested { .. })))
-                && !matches!(
-                    result,
-                    Err(Error::Cancelled
-                        | Error::Budget
-                        | Error::PendingOperation(_)
-                        | Error::Reconciliation(_))
-                )
+                && (retry_wait_cancelled
+                    || !matches!(
+                        result,
+                        Err(Error::Cancelled
+                            | Error::Budget
+                            | Error::PendingOperation(_)
+                            | Error::Reconciliation(_))
+                    ))
             {
                 if lifecycle {
                     let event = self.agent_end_event(session, run_id, run_state(&result));
@@ -3081,6 +3096,7 @@ impl<'agent> Agent<'agent> {
                     lifecycle && !preflight_failed,
                     ended,
                     Some(cancel),
+                    retry_wait_cancelled,
                     observer,
                     &mut completion.settled_triggers,
                 )
@@ -3112,6 +3128,7 @@ impl<'agent> Agent<'agent> {
         lifecycle: bool,
         ended: bool,
         run_cancellation: Option<&CancellationToken>,
+        retry_wait_cancelled: bool,
         observer: &mut Observer<'_>,
         settled_triggers: &mut Vec<Uuid>,
     ) -> Result<Option<crate::RunSettlement>> {
@@ -3121,13 +3138,34 @@ impl<'agent> Agent<'agent> {
             RunState::Completed | RunState::Cancelled | RunState::Failed
         );
         let cancelled = state == RunState::Cancelled;
+        let retry_wait_cancelled = retry_wait_cancelled
+            && run_cancellation.is_some_and(|token| !token.is_cancelled());
         commit(
             session,
             Event::Run {
                 state,
                 initial: None,
             },
-            observer,
+            &mut |event| {
+                if let Notification::Committed(record) = &event
+                    && retry_wait_cancelled
+                    && matches!(
+                        record.event,
+                        Event::Run {
+                            state: RunState::Cancelled,
+                            ..
+                        }
+                    )
+                {
+                    with_record_event_metadata(
+                        record.id,
+                        Some(serde_json::json!({"retryWaitCancelled": true})),
+                        || observer(event),
+                    );
+                } else {
+                    observer(event);
+                }
+            },
         )?;
         if lifecycle && !ended {
             self.notify_agent_end(session, run_id, state, observer)
@@ -3889,7 +3927,7 @@ impl<'agent> Agent<'agent> {
         let retry_scheduled = retry_marker != 0;
         let queue_boundary = retry_marker.max(retry_batch_reset(&session.branch(), run_id));
         let mut recovered_batch = if resuming {
-            pending_retry_input_batch(session, run_id, queue_boundary)
+            pending_retry_input_batch(session, run_id, queue_boundary, retry_scheduled)
                 .map(RetryInputBatch::from_checkpoint)
                 .transpose()?
         } else {
@@ -4550,7 +4588,7 @@ impl<'agent> Agent<'agent> {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
-                                _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
+                                _ = retry_wait.cancel.cancelled() => return Ok(DriveReply::RetryWaitCancelled),
                                 _ = &mut sleep => break Ok(()),
                                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                                     control.commit_pending(session, observer);
@@ -4633,7 +4671,7 @@ impl<'agent> Agent<'agent> {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
-                                _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
+                                _ = retry_wait.cancel.cancelled() => return Ok(DriveReply::RetryWaitCancelled),
                                 _ = &mut sleep => break Ok(()),
                                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                                     control.commit_pending(session, observer);
@@ -4930,7 +4968,7 @@ impl<'agent> Agent<'agent> {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => break Err(Error::Cancelled),
-                            _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
+                            _ = retry_wait.cancel.cancelled() => return Ok(DriveReply::RetryWaitCancelled),
                             _ = &mut sleep => break Ok(()),
                             control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                                 control.commit_pending(session, observer);
@@ -12087,7 +12125,7 @@ pub(crate) fn resumable_retry_run(session: &Session) -> Option<Uuid> {
             let run_id = latest_running_run(&branch)?;
             let boundary = retry_batch_reset(&branch, run_id);
             (pending_preparation_retry(session, run_id).is_some()
-                || pending_retry_input_batch(session, run_id, boundary).is_some())
+                || pending_retry_input_batch(session, run_id, boundary, false).is_some())
             .then_some(run_id)
         })
 }
@@ -12618,7 +12656,7 @@ pub fn record_event_metadata(record_id: u64) -> Option<serde_json::Value> {
     })
 }
 
-fn with_record_event_metadata<T>(
+pub(crate) fn with_record_event_metadata<T>(
     id: u64,
     value: Option<serde_json::Value>,
     f: impl FnOnce() -> T,
@@ -13454,6 +13492,7 @@ fn pending_retry_input_batch(
     session: &Session,
     run_id: Uuid,
     boundary: u64,
+    scheduled: bool,
 ) -> Option<&serde_json::Value> {
     let branch = session.branch();
     let (checkpoint, batch) = branch
@@ -13469,6 +13508,19 @@ fn pending_retry_input_batch(
             _ => None,
         })?;
     let summaries = aborted_threshold_summary_records(&branch, run_id);
+    // An unmarked preparation retry can explain a saved selection before
+    // dispatch. It cannot turn an ambiguous provider failure into a new
+    // preparation retry just because steering was selected afterwards.
+    if !scheduled
+        && let Some(last) = branch.iter().rev().find(|record| {
+            record.run_id == Some(run_id)
+                && !summaries.contains(&record.id)
+                && matches!(record.event, Event::ModelRequested { .. } | Event::ModelFinished { .. })
+        })
+        && !matches!(last.event, Event::ModelFinished { reply: Some(_), .. })
+    {
+        return None;
+    }
     retry_checkpoint_is_open(session, run_id, checkpoint, &summaries).then_some(batch)
 }
 

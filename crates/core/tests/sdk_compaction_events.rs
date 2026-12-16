@@ -386,6 +386,10 @@ impl pi_rs_core::Extension for RetrySettlementHook {
         "retry-settlement-hook"
     }
 
+    fn handles_agent_before_settle(&self) -> bool {
+        true
+    }
+
     fn handles_lifecycle(&self) -> bool {
         true
     }
@@ -446,6 +450,34 @@ async fn check_response_retry_settlement(abort_run: bool) {
     assert_eq!(*hook.0.lock().unwrap(), [abort_run]);
     assert_eq!(settlements.try_recv().unwrap().aborted, abort_run);
     assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
+
+    let journal = session.journal().unwrap();
+    let records = journal.records();
+    let boundary = records.iter().position(|record| {
+        matches!(&record.event, Event::SourceEntry { format, .. }
+            if format == "pi-rs:before-settle-plan-v1")
+    });
+    if abort_run {
+        assert!(boundary.is_none());
+    } else {
+        let boundary = boundary.expect("the cancelled wait reached the boundary");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry-settlement.jsonl");
+        Session::from_records(records[..=boundary].to_vec())
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        drop(journal);
+
+        let mut restored = SessionBuilder::new(model.clone(), "fixture")
+            .open(&path)
+            .unwrap();
+        let mut restored_settlements = restored.subscribe_run_settlement();
+        assert!(matches!(restored.resume().await, Err(Error::Cancelled)));
+        assert!(!restored_settlements.try_recv().unwrap().aborted);
+        assert_eq!(restored_settlements.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]

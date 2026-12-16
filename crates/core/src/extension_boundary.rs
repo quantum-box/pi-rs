@@ -86,6 +86,7 @@ enum BoundaryResult {
     Answer(String),
     Error,
     Cancelled,
+    RetryWaitCancelled,
 }
 
 impl BoundaryResult {
@@ -103,6 +104,7 @@ impl BoundaryResult {
                         .then_some(Self::AnswerAt(record.id))
                 })
                 .unwrap_or_else(|| Self::Answer(answer.clone())),
+            Err(Error::Cancelled) => Self::RetryWaitCancelled,
             Err(_) => Self::Error,
         }
     }
@@ -123,7 +125,7 @@ impl BoundaryResult {
             Self::Error => Err(Error::Session(
                 "previous activity failed before settlement".into(),
             )),
-            Self::Cancelled => Err(Error::Cancelled),
+            Self::Cancelled | Self::RetryWaitCancelled => Err(Error::Cancelled),
         }
     }
 }
@@ -132,7 +134,10 @@ pub(crate) enum RecoveredBoundary {
     Continue { activity_started: bool },
     TurnContinue,
     ProviderFailure(Error),
-    Stop(Result<String>),
+    Stop {
+        result: Result<String>,
+        retry_wait_cancelled: bool,
+    },
 }
 
 pub(crate) fn recover_agent_before_settle(
@@ -207,7 +212,12 @@ pub(crate) fn recover_agent_before_settle(
                     {
                         RecoveredBoundary::Continue { activity_started }
                     } else {
-                        RecoveredBoundary::Stop(plan.settled.restore(session))
+                        let retry_wait_cancelled =
+                            matches!(plan.settled, BoundaryResult::RetryWaitCancelled);
+                        RecoveredBoundary::Stop {
+                            result: plan.settled.restore(session),
+                            retry_wait_cancelled,
+                        }
                     },
                 ));
             }
@@ -939,7 +949,15 @@ fn persist_plan_suffix(
                 "boundary draft must append exactly one entry".into(),
             ));
         };
-        observer(Notification::Committed(record));
+        if matches!(draft, BoundaryDraft::CustomMessage { .. }) {
+            crate::agent::with_record_event_metadata(
+                record.id,
+                Some(json!({"boundaryDraft": true})),
+                || observer(Notification::Committed(record)),
+            );
+        } else {
+            observer(Notification::Committed(record));
+        }
     }
     Ok(plan.should_continue)
 }

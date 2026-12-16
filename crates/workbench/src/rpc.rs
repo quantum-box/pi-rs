@@ -3672,6 +3672,7 @@ fn forward_event(
             Ok(())
         }
         _ => {
+            let mut event = event;
             let suppress_summary_record = stream.suppress_summary_record(&event);
             for mapped in stream.observe(&event, args) {
                 emit(mapped)?;
@@ -3700,6 +3701,11 @@ fn forward_event(
                 )
             ) {
                 return Ok(());
+            }
+            if event["type"] == "record"
+                && let Some(fields) = event.as_object_mut()
+            {
+                fields.remove("_boundary_draft");
             }
             emit(event)
         }
