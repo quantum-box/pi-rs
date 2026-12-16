@@ -1380,7 +1380,10 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"fixture","dependencies":[],"
             &[temp.path().to_path_buf()],
         )
         .unwrap();
-    assert_eq!(snapshot.extension_candidates, [executable.clone()]);
+    assert_eq!(
+        snapshot.extension_candidates.as_slice(),
+        std::slice::from_ref(&executable)
+    );
     assert!(!descriptions.exists());
 
     let mut loader = NativeExtensionLoader {
