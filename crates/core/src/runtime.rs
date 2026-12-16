@@ -52,7 +52,7 @@ pub(crate) mod time {
     }
 
     /// Uses the host's monotonic performance clock when available.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, PartialOrd)]
     pub struct Instant(f64);
     impl Instant {
         pub fn now() -> Self {

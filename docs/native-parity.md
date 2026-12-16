@@ -8132,6 +8132,15 @@ must supply a stable key unique for each logical send within that callback.
 Identical keyed replays reuse the journal entry even when callback order
 changes; reusing a key with different content fails the run instead of retrying
 indefinitely. Executable extensions negotiate keyed-message support.
+Observing `turn_end` callbacks can also persist unkeyed branch-local data with
+`ToolHost::append_entry` after the assistant and tool results are durable.
+Executable callbacks use `lifecycle_host_calls`. Writes and usage records
+are serviced in request order and published after commit. The terminal and
+RPC use the same journal writer. Read saved entries through the session
+journal or an entry-enabled callback. If recovery reruns an unfinished
+callback, another unkeyed append from that callback creates another entry.
+[Upstream plan-mode handler](https://github.com/earendil-works/pi/blob/3bb36e890c0b1935567684a550ab48b83f1cba36/packages/coding-agent/examples/extensions/plan-mode/index.ts#L257-L265)
+
 The journal records completion of turn-end callbacks and application of deferred
 context. Recovery reruns an unfinished callback before returning an existing
 answer or advancing the tool turn, then applies deferred context once. Journal
