@@ -10,7 +10,10 @@ pub(crate) fn user_agent_suffix(identity: &ClientIdentity) -> Result<Option<Stri
         Some(UserAgentMode::Custom(value)) => value.clone(),
         Some(UserAgentMode::Short) => "pi-rs".to_owned(),
         Some(UserAgentMode::Detailed) | None => {
-            let version = identity.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
+            let version = identity
+                .version
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
             format!("pi-rs/{version}")
         }
     };
@@ -158,7 +161,9 @@ mod tests {
     #[test]
     fn invalid_user_agent_suffix_returns_a_redacted_config_error() {
         let identity = ClientIdentity {
-            user_agent: Some(UserAgentMode::Custom("private\r\nx-amz-user-agent: injected".into())),
+            user_agent: Some(UserAgentMode::Custom(
+                "private\r\nx-amz-user-agent: injected".into(),
+            )),
             ..Default::default()
         };
         assert!(matches!(
