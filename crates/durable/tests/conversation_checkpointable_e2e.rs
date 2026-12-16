@@ -2704,7 +2704,36 @@ async fn replay_safe_child_restart_limit_worker() {
     let stage = std::env::var("PI_CHILD_RESTART_LIMIT_STAGE").unwrap();
     let restore = std::env::var("PI_CHILD_RESTART_LIMIT_RESTORE").ok();
     let (options, registry) = restart_limit_setup(&dir, stage == "subject", restore.as_deref());
-    let mut scheduler = Scheduler::open(dir.join("db"), options).unwrap();
+    let path = dir.join("db");
+    let mut scheduler = Scheduler::open(&path, options).unwrap();
+    #[cfg(feature = "test-hooks")]
+    if stage == "resume-busy" {
+        use pi_rs_durable::{
+            task::TaskOwner, task_scheduler::hook_fence_test_hook, task_store::TaskStore,
+        };
+
+        let store = durable_store::Store::open(&path).unwrap();
+        let child = TaskStore::new(&store)
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                matches!(record.task.owner(), TaskOwner::Task(_))
+                    && record.task.input()["value"] == "right"
+            })
+            .unwrap()
+            .task
+            .id();
+        let observed = dir.join("subject-settlement-busy");
+        hook_fence_test_hook::install(child, "interrupted-subject-settlement", move || {
+            let writer = rusqlite::Connection::open(path).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            hook_fence_test_hook::install(child, "interrupted-subject-busy", move || {
+                writer.execute_batch("ROLLBACK").unwrap();
+                std::fs::write(observed, b"busy").unwrap();
+            });
+        });
+    }
     let driver = scheduler.start_tasks(registry).unwrap();
     let conversation_file = dir.join("conversation");
     if stage == "initial" {
@@ -2731,9 +2760,19 @@ async fn replay_safe_child_restart_limit_worker() {
 
 #[tokio::test]
 async fn replay_safe_child_at_restart_limit_uses_recorded_arguments_once() {
+    exercise_restart_limit_subject(&[(false, false), (true, false)]).await;
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn replay_safe_child_at_restart_limit_retries_busy_settlement_without_recomputing_subject() {
+    exercise_restart_limit_subject(&[(false, true)]).await;
+}
+
+async fn exercise_restart_limit_subject(cases: &[(bool, bool)]) {
     use pi_rs_durable::{task::TaskOwner, task_store::TaskStore};
 
-    for interrupt_subject in [false, true] {
+    for &(interrupt_subject, contend) in cases {
         let dir = tempfile::tempdir().unwrap();
         let spawn = |stage: &str| {
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -2776,12 +2815,18 @@ async fn replay_safe_child_at_restart_limit_uses_recorded_arguments_once() {
             .filter(|row| matches!(row.task.owner(), TaskOwner::Task(_)))
             .collect();
         assert_eq!(children.len(), 2);
-        let mut worker = spawn("resume");
+        let mut worker = spawn(if contend { "resume-busy" } else { "resume" });
         let status = tokio::time::timeout(Duration::from_secs(15), worker.wait())
             .await
             .expect("restart-limit settlement did not finish")
             .unwrap();
         assert!(status.success());
+        if contend {
+            assert_eq!(
+                std::fs::read(dir.path().join("subject-settlement-busy")).unwrap(),
+                b"busy"
+            );
+        }
 
         for child in children {
             let task = tasks.load(child.task.id()).unwrap().unwrap().task;

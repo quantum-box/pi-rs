@@ -7083,10 +7083,7 @@ impl AdmissionHandle<'_> {
             && (receipt.version != 1
                 || snapshot.is_some()
                 || !current.task.is_final_abort_attempt()
-                || !reg
-                    .conversation_checkpointable
-                    .as_ref()
-                    .is_some_and(|(identity, _, _)| identity.has_conversation_hooks()))
+                || !reg.handler.conversation_woken_cancel_enabled())
         {
             return Err("invalid final woken abort receipt".into());
         }
@@ -11679,8 +11676,8 @@ pub struct Scheduler {
     failed_migrations: HashMap<Uuid, (Arc<()>, String)>,
     // Interrupted invocations held until pending fail-fast marks have landed.
     deferred_recovery: HashSet<Uuid>,
-    // In-process subject evaluations awaiting a woken claim's terminal write.
-    woken_cutoff_subject_retries: HashMap<Uuid, (u64, Box<CutoffSubjectAttempt>)>,
+    // In-process subject evaluations awaiting an interrupted task's settlement.
+    cutoff_subject_retries: HashMap<Uuid, (u64, Box<CutoffSubjectAttempt>)>,
     unbound_cancel_roots: HashSet<Uuid>,
     // Synchronous tick cannot transfer a pending invocation in its return type.
     serial_pending: Option<PendingSettlement>,
@@ -14943,10 +14940,34 @@ impl Scheduler {
     }
 
     fn recover_interrupted_nested_subject(
+        &mut self,
+        item: &task_store::StoredTask,
+        graph_version: u64,
+        reason: &str,
+    ) -> Result<Option<bool>, Error> {
+        let id = item.task.id();
+        let mut retry = self
+            .cutoff_subject_retries
+            .remove(&id)
+            .filter(|(version, _)| *version == item.version)
+            .map(|(_, subject)| subject);
+        let result =
+            self.try_recover_interrupted_nested_subject(item, graph_version, reason, &mut retry)?;
+        if result == Some(false)
+            && let Some(subject) = retry
+        {
+            self.cutoff_subject_retries
+                .insert(id, (item.version, subject));
+        }
+        Ok(result)
+    }
+
+    fn try_recover_interrupted_nested_subject(
         &self,
         item: &task_store::StoredTask,
         graph_version: u64,
         reason: &str,
+        retry: &mut Option<Box<CutoffSubjectAttempt>>,
     ) -> Result<Option<bool>, Error> {
         let task = &item.task;
         let Some(harness) = self.validator.as_ref() else {
@@ -15008,35 +15029,62 @@ impl Scheduler {
             }
             None => (0, durable_store::Expected::Missing),
         };
-        if task.restarts().saturating_add(attempts) >= task.restart_limit() {
-            return Ok(None);
-        }
-        let mut reservation_checks = checks.clone();
-        reservation_checks.push(durable_store::Check {
+        let budget_check = checks.len();
+        checks.push(durable_store::Check {
             key: budget_key.clone(),
             expected,
         });
-        let reservation = durable_store::Mutation::Put {
-            key: budget_key,
-            value: (attempts + 1).to_be_bytes().to_vec(),
+        let evaluation = if let Some(previous) = retry.take().filter(|previous| {
+            Arc::ptr_eq(&previous.definition, &reg.identity)
+                && previous.arguments == arguments
+                && previous.conversation == conversation
+                && previous.matches_checks(&checks)
+        }) {
+            previous
+        } else {
+            if task.restarts().saturating_add(attempts) >= task.restart_limit() {
+                return Ok(None);
+            }
+            let next_count = (attempts + 1).to_be_bytes();
+            let reservation = durable_store::Mutation::Put {
+                key: budget_key.clone(),
+                value: next_count.to_vec(),
+            };
+            match store.commit_with_prefix_put_fence(
+                &checks,
+                &[reservation],
+                &[
+                    task_store::PREFIX,
+                    crate::ownership_edge::PREFIX,
+                    b"runtime/conversation/",
+                ],
+                graph_version,
+            ) {
+                Ok(()) => {}
+                Err(durable_store::Error::Conflict { .. }) => return Ok(Some(true)),
+                Err(durable_store::Error::WriteLockBusy(_)) => return Ok(Some(false)),
+                Err(error) => return Err(task_store::Error::from(error).into()),
+            }
+            let Some(reserved) = store
+                .get(&budget_key)
+                .map_err(task_store::Error::from)?
+                .filter(|entry| entry.value.as_slice() == next_count.as_slice())
+            else {
+                return Ok(None);
+            };
+            checks[budget_check].expected = durable_store::Expected::Version(reserved.version);
+            let Some(subject) = reg.handler.nested_cutoff_subject(task, &arguments) else {
+                return Ok(None);
+            };
+            Box::new(CutoffSubjectAttempt {
+                definition: reg.identity.clone(),
+                arguments,
+                conversation,
+                checks,
+                value: Some(subject),
+            })
         };
-        match store.commit_with_prefix_put_fence(
-            &reservation_checks,
-            &[reservation],
-            &[
-                task_store::PREFIX,
-                crate::ownership_edge::PREFIX,
-                b"runtime/conversation/",
-            ],
-            graph_version,
-        ) {
-            Ok(()) => {}
-            Err(durable_store::Error::Conflict { .. }) => return Ok(Some(true)),
-            Err(durable_store::Error::WriteLockBusy(_)) => return Ok(Some(false)),
-            Err(error) => return Err(task_store::Error::from(error).into()),
-        }
-
-        let Some(subject) = reg.handler.nested_cutoff_subject(task, &arguments) else {
+        let Some(subject) = &evaluation.value else {
             return Ok(None);
         };
         if !self.registry.is_conversation_checkpointable_task(task) {
@@ -15053,8 +15101,8 @@ impl Scheduler {
         }
         next.task.set_nested_tool_subject(Some(subject.clone()));
         let mut batch = tasks.prepare_save(&[Save::Update(&next)])?;
-        batch.checks.extend(checks);
-        if let Err(reason) = &subject {
+        batch.checks.extend(evaluation.checks.iter().cloned());
+        if let Err(reason) = subject {
             crate::report::stage_batch(
                 store,
                 &mut batch,
@@ -15071,8 +15119,17 @@ impl Scheduler {
             )
             .map_err(|error| Error::Handler(error.to_string()))?;
         }
-        self.commit_independent_abort_batch(&batch, graph_version)
-            .map(Some)
+        #[cfg(any(test, feature = "test-hooks"))]
+        hook_fence_test_hook::run(task.id(), "interrupted-subject-settlement");
+        let committed_or_conflicted = self.commit_independent_abort_batch(&batch, graph_version)?;
+        if !committed_or_conflicted {
+            // Writer contention has not started the terminal transaction.
+            // The reserved callback attempt already returned.
+            *retry = Some(evaluation);
+            #[cfg(any(test, feature = "test-hooks"))]
+            hook_fence_test_hook::run(task.id(), "interrupted-subject-busy");
+        }
+        Ok(Some(committed_or_conflicted))
     }
 
     fn independent_recovery_failure(
@@ -15571,7 +15628,7 @@ impl Scheduler {
             reservation_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failed_migrations: HashMap::new(),
             deferred_recovery: HashSet::new(),
-            woken_cutoff_subject_retries: HashMap::new(),
+            cutoff_subject_retries: HashMap::new(),
             unbound_cancel_roots: HashSet::new(),
             serial_pending: None,
             serial_pending_failed: false,
@@ -16624,12 +16681,11 @@ impl Scheduler {
                 .put_version()
                 .map_err(task_store::Error::from)?;
             let records = self.ts().list()?;
-            self.woken_cutoff_subject_retries
-                .retain(|id, (version, _)| {
-                    records
-                        .iter()
-                        .any(|record| record.task.id() == *id && record.version == *version)
-                });
+            self.cutoff_subject_retries.retain(|id, (version, _)| {
+                records
+                    .iter()
+                    .any(|record| record.task.id() == *id && record.version == *version)
+            });
             // The harness is bound only after attach. Defer interrupted work in
             // pending fail-fast ownership graphs, including conversation descendants,
             // until the normal graph-abort path has persisted the complete mark.
@@ -17160,7 +17216,7 @@ impl Scheduler {
                             next.task.set_nested_cancel_subject(after.subject.clone());
                         }
                         let mut subject_retry = self
-                            .woken_cutoff_subject_retries
+                            .cutoff_subject_retries
                             .remove(&item.task.id())
                             .filter(|(version, _)| *version == item.version)
                             .map(|(_, subject)| subject);
@@ -17339,7 +17395,7 @@ impl Scheduler {
                             }
                             Err(durable_store::Error::WriteLockBusy(_)) => {
                                 if let Some(subject) = subject_retry {
-                                    self.woken_cutoff_subject_retries
+                                    self.cutoff_subject_retries
                                         .insert(item.task.id(), (item.version, subject));
                                 }
                                 #[cfg(test)]

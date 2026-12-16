@@ -3646,7 +3646,8 @@ impl Handler for Executor {
                             "woken cancellation outcome unknown; reconciliation required".into(),
                         );
                     }
-                    let skip_after = self.block_results && task.is_final_abort_attempt();
+                    let final_abort = task.is_final_abort_attempt();
+                    let skip_after = self.block_results && final_abort;
                     let after = if self.block_results && !skip_after {
                         (if nested {
                             admission.nested_conversation_cancel_hook_snapshot()
@@ -3696,7 +3697,7 @@ impl Handler for Executor {
                         after_result,
                     };
                     let graph_start_boundary =
-                        admission.cancel_receipt_boundary(graph_start_boundary, skip_after)?;
+                        admission.cancel_receipt_boundary(graph_start_boundary, final_abort)?;
                     let receipt_admission =
                         admission.with_graph_start_boundary(graph_start_boundary);
                     let saved = receipt_admission.store_woken_conversation_cancel_completion(
@@ -3706,10 +3707,13 @@ impl Handler for Executor {
                         expected,
                         &marker,
                         snapshot.as_ref(),
-                        skip_after,
+                        final_abort,
                     );
                     if let Err(error) = saved {
-                        if snapshot.is_some() || skip_after {
+                        if snapshot.is_some()
+                            || skip_after
+                            || final_abort && matches!(error, HookFenceError::WriteLockBusy)
+                        {
                             let state = match error {
                                 crate::task_scheduler::HookFenceError::WriteLockBusy => {
                                     crate::task_scheduler::KnownCancelCommitState::Busy

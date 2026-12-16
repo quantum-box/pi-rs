@@ -936,7 +936,10 @@ async fn exercise_conversation_park_claim_with_late_publication(
     let retry_final_unhooked_receipt = case == "nested_claim_actual_final_abort_busy";
     let retry_final_park_receipt =
         retry_final_unhooked_receipt || case == "nested_claim_actual_selected_final_abort_busy";
-    let retry_final_woken_receipt = case == "selection_hook_woken_live_final_abort_busy";
+    let retry_final_woken_receipt = matches!(
+        case,
+        "selection_hook_woken_live_final_abort_busy" | "dispatch_woken_live_final_abort_busy"
+    );
     let substitute_final_park_receipt = case == "nested_claim_actual_selected_final_abort_foreign";
     let final_abort = retry_final_park_receipt
         || retry_final_woken_receipt
@@ -946,6 +949,7 @@ async fn exercise_conversation_park_claim_with_late_publication(
             "nested_claim_actual_selected_final_abort" | "selection_hook_woken_live_final_abort"
         );
     let case = match case {
+        "dispatch_woken_live_final_abort_busy" => "dispatch_woken_live_abort",
         "nested_claim_actual_final_abort_busy" => "nested_claim_actual",
         "nested_claim_actual_selected_final_abort"
         | "nested_claim_actual_selected_final_abort_busy"
@@ -2500,38 +2504,40 @@ async fn exercise_conversation_park_claim_with_late_publication(
             serde_json::to_vec(&(calls.load(Ordering::SeqCst), current)).unwrap(),
         )
         .unwrap();
+        if final_abort {
+            let entry = store
+                .get(&crate::task_scheduler::woken_conversation_receipt_key(
+                    root_id,
+                ))
+                .unwrap()
+                .unwrap();
+            let receipt: crate::task_scheduler::WokenConversationCancelReceipt =
+                serde_json::from_slice(&entry.value).unwrap();
+            assert_eq!(receipt.version, 1);
+            assert_eq!(receipt.claim.task, root_id);
+            assert_eq!(receipt.result, "callback returned");
+            assert!(receipt.after_result.is_none());
+            assert!(receipt.snapshot_version.is_none());
+            assert!(receipt.nested_subject.is_none());
+            assert!(
+                store
+                    .get(&crate::task_store::callback_start_key(root_id))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .get(&crate::conversation_signal::callback_start_key(
+                        conversation
+                    ))
+                    .unwrap()
+                    .is_none()
+            );
+        }
         if case == "selection_hook_woken_live" {
             if final_abort {
                 assert_eq!(completed_leaf.as_ref().unwrap().load(Ordering::SeqCst), 1);
                 assert_eq!(after_calls.load(Ordering::SeqCst), 0);
-                let entry = store
-                    .get(&crate::task_scheduler::woken_conversation_receipt_key(
-                        root_id,
-                    ))
-                    .unwrap()
-                    .unwrap();
-                let receipt: crate::task_scheduler::WokenConversationCancelReceipt =
-                    serde_json::from_slice(&entry.value).unwrap();
-                assert_eq!(receipt.version, 1);
-                assert_eq!(receipt.claim.task, root_id);
-                assert_eq!(receipt.result, "callback returned");
-                assert!(receipt.after_result.is_none());
-                assert!(receipt.snapshot_version.is_none());
-                assert!(receipt.nested_subject.is_none());
-                assert!(
-                    store
-                        .get(&crate::task_store::callback_start_key(root_id))
-                        .unwrap()
-                        .is_none()
-                );
-                assert!(
-                    store
-                        .get(&crate::conversation_signal::callback_start_key(
-                            conversation
-                        ))
-                        .unwrap()
-                        .is_none()
-                );
             }
             std::fs::write(
                 dir.join("selected-live-result"),
@@ -7050,7 +7056,10 @@ async fn woken_production_callback_and_receipt_survive_process_kill() {
 #[tokio::test]
 async fn woken_live_abort_worker() {
     if std::env::var_os("PI_TEST_WOKEN_LIVE_DIR").is_some() {
-        let case = match std::env::var_os("PI_TEST_SELECTED_WOKEN_LIVE").as_deref() {
+        let case = match std::env::var_os("PI_TEST_WOKEN_LIVE_MODE").as_deref() {
+            Some(mode) if mode == std::ffi::OsStr::new("unhooked-final-busy") => {
+                "dispatch_woken_live_final_abort_busy"
+            }
             Some(mode) if mode == std::ffi::OsStr::new("final-busy") => {
                 "selection_hook_woken_live_final_abort_busy"
             }
@@ -8032,20 +8041,25 @@ async fn selected_woken_after_receipt_kill_reopens_blocked_with_result() {
 
 #[tokio::test]
 async fn selected_woken_live_abort_runs_after_but_stays_blocked() {
-    exercise_selected_woken_live_abort("1").await;
+    exercise_woken_live_abort("1").await;
 }
 
 #[tokio::test]
 async fn final_selected_woken_live_abort_skips_after_and_stays_blocked() {
-    exercise_selected_woken_live_abort("final").await;
+    exercise_woken_live_abort("final").await;
 }
 
 #[tokio::test]
 async fn final_selected_woken_live_abort_preserves_receipt_after_repeated_contention() {
-    exercise_selected_woken_live_abort("final-busy").await;
+    exercise_woken_live_abort("final-busy").await;
 }
 
-async fn exercise_selected_woken_live_abort(mode: &'static str) {
+#[tokio::test]
+async fn final_unhooked_woken_live_abort_preserves_receipt_after_repeated_contention() {
+    exercise_woken_live_abort("unhooked-final-busy").await;
+}
+
+async fn exercise_woken_live_abort(mode: &'static str) {
     let final_abort = mode != "1";
     use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
@@ -8059,7 +8073,7 @@ async fn exercise_selected_woken_live_abort(mode: &'static str) {
                     "--nocapture",
                 ])
                 .env("PI_TEST_WOKEN_LIVE_DIR", &dir)
-                .env("PI_TEST_SELECTED_WOKEN_LIVE", mode)
+                .env("PI_TEST_WOKEN_LIVE_MODE", mode)
                 .env("PI_TEST_CHECKPOINT_PROGRESS", "woken")
                 .env("PI_TEST_CONVERSATION_RECEIPT_KILL_DIR", &dir)
                 .env("PI_CONV_ASYNC_KILL_WAKE", dir.join("wake"))
@@ -8080,6 +8094,9 @@ async fn exercise_selected_woken_live_abort(mode: &'static str) {
         serde_json::from_slice(&std::fs::read(dir.path().join("live-result")).unwrap()).unwrap();
     assert_eq!(calls, 1);
     assert!(matches!(task.state(), TaskState::Failed(_)));
+    if mode == "unhooked-final-busy" {
+        return;
+    }
     let value = std::fs::read_to_string(dir.path().join("selected-live-result")).unwrap();
     let expected_count = usize::from(!final_abort);
     assert!(value.starts_with(&format!("{expected_count} ")), "{value}");
