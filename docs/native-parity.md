@@ -1035,6 +1035,11 @@ Native needs the edited text earlier to avoid persisting the original in the
 recovery journal. Preflight and recovery use this edited prompt with its original
 attachments. A run interrupted before its first model request can resume from
 this checkpoint even without a saved preflight plan or compaction record.
+With `--no-extensions` and no explicit extension, an RPC connection that only
+sends `get_messages` leaves the pending preflight dormant. Like Pi,
+`get_messages` reads the conversation without starting generation. The saved
+text and images appear in history once the user message commits. A `prompt`
+starts the worker, which resumes the checkpoint before processing the new input.
 Resuming the checkpoint skips the completed edit. RPC acknowledges
 a prepared image prompt before the `agent_start` hook and emits the initial
 message after the `agent_start` notification. The edited image prompt stays in
