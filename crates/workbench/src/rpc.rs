@@ -7010,7 +7010,7 @@ mod tests {
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
             "providers": {
                 (PROVIDER): {"baseUrl":BASE, "apiKey":KEY},
-                "ollama": {"baseUrl":"http://ollama.invalid", "models":[{"id":"fixture"}]}
+                "ollama": {"baseUrl":"https://ollama.invalid", "models":[{"id":"fixture"}]}
             }
         }))
         .unwrap();
