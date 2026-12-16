@@ -377,6 +377,7 @@ mod tests {
                     content: "The abandoned branch".into(),
                 },
                 blocks: None,
+                input_entry: None,
                 context_replacement: true,
                 compaction: None,
                 branch_summary: Some(Box::new(SessionBranchSummary {

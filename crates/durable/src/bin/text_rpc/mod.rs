@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::{RoutedModel, emit};
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+const REQUEST_QUEUE_CAPACITY: usize = 16;
 // This RPC loop emits user events and reads snapshots serially. A watermark
 // lets the terminal distinguish identical inputs across the snapshot boundary.
 static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -494,8 +495,18 @@ fn publish_compaction_end(
 
 pub(super) async fn run(
     scheduler: &mut Scheduler,
+    id: Uuid,
+    model: &RoutedModel,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_input(scheduler, id, model, input_reader(), emit).await
+}
+
+async fn run_with_input(
+    scheduler: &mut Scheduler,
     mut id: Uuid,
     model: &RoutedModel,
+    mut input: tokio::sync::mpsc::Receiver<Result<Value, String>>,
+    mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut inputs = RpcInputContext::new(model);
     let state = inputs.prepare(scheduler, id, model)?;
@@ -510,7 +521,7 @@ pub(super) async fn run(
         .running_submission()
         .map(|input| {
             seen.insert(input.id);
-            let mut turn = Turn::start(input, emit)?;
+            let mut turn = Turn::start(input, &mut output)?;
             turn.update_retry_backoff(state.model_retry_backoff())?;
             Ok::<_, io::Error>(turn)
         })
@@ -527,24 +538,29 @@ pub(super) async fn run(
     if watching {
         scheduler.schedule(id);
     }
-    let mut input = input_reader();
     let mut input_open = true;
+    let mut queued = VecDeque::new();
     let mut summary: Option<PendingSummary> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(50));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    while input_open || watching || summary.is_some() {
+    while input_open || !queued.is_empty() || watching || summary.is_some() {
         let switched = tokio::select! {
             result = &mut interrupt => {
                 result?;
                 return Err("interrupted".into());
             }
-            received = input.recv(), if input_open => {
+            received = async {
+                match queued.pop_front() {
+                    Some(request) => Some(request),
+                    None => input.recv().await,
+                }
+            }, if input_open || !queued.is_empty() => {
                 if let Some(Ok(request)) = &received
                     && request["type"] == "get_tree"
                 {
-                    reply_tree(scheduler, id, request)?;
+                    reply_tree(scheduler, id, request, &mut output)?;
                     continue;
                 }
                 match received {
@@ -552,37 +568,60 @@ pub(super) async fn run(
                         && !matches!(request["type"].as_str(), Some("get_state" | "get_messages" | "get_entries" | "get_tree")) => {
                         if request["type"] == "abort" {
                             let pending = summary.take().unwrap();
-                            reply(&pending.request, Err("Branch summary cancelled".into()))?;
-                            reply(&request, Ok(None))?;
+                            output(&response(&pending.request, Err("Branch summary cancelled".into())))?;
+                            output(&response(&request, Ok(None)))?;
                         } else {
-                            reply(&request, Err("Wait for the branch summary to finish".into()))?;
+                            output(&response(&request, Err("Wait for the branch summary to finish".into())))?;
                         }
                         None
                     }
                     Some(Ok(request)) if request["type"] == "navigate_entry" && request["summarize"] == true => {
                         match start_summary(scheduler, model, id, watching, &request) {
                             Ok(pending) => summary = Some(pending),
-                            Err(error) => reply(&request, Err(error))?,
+                            Err(error) => output(&response(&request, Err(error)))?,
                         }
                         None
                     }
                     Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry" | "navigate_entry")) => {
-                        // Finish the ordinary navigation before reading the next RPC request.
-                        let result = tokio::select! {
-                            result = &mut interrupt => {
-                                result?;
-                                return Err("interrupted".into());
+                        let result = {
+                            let navigation = switch_session_entry(scheduler, model, id, watching, &request);
+                            tokio::pin!(navigation);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    result = &mut interrupt => {
+                                        result?;
+                                        return Err("interrupted".into());
+                                    }
+                                    result = &mut navigation => break Ok(result),
+                                    received = input.recv(), if request["type"] == "navigate_entry"
+                                        && input_open && queued.len() < REQUEST_QUEUE_CAPACITY => {
+                                        match received {
+                                            Some(Ok(abort)) if abort["type"] == "abort" => break Err(abort),
+                                            // Requests other than abort observe the settled navigation.
+                                            Some(request) => queued.push_back(request),
+                                            None => input_open = false,
+                                        }
+                                    }
+                                }
                             }
-                            result = switch_session_entry(scheduler, model, id, watching, &request) => result,
                         };
-                        Some((request, result))
+                        match result {
+                            Ok(result) => Some((request, result)),
+                            Err(abort) => {
+                                // Dropping navigation cancels its hook before we reply.
+                                output(&response(&request, Err("Branch summary cancelled".into())))?;
+                                output(&response(&abort, Ok(None)))?;
+                                None
+                            }
+                        }
                     }
                     Some(request) => {
                         #[cfg(feature = "experimental-compaction-deferred")]
                         if matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                             inputs.prepare(scheduler, id, model)?;
                         }
-                        watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request, emit).await?;
+                        watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request, &mut output).await?;
                         None
                     }
                     None => {
@@ -604,7 +643,7 @@ pub(super) async fn run(
                 Some((pending.request.clone(), result))
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, emit).await?;
+                watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, &mut output).await?;
                 #[cfg(feature = "experimental-compaction-deferred")]
                 if !watching && matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                     inputs.prepare(scheduler, id, model)?;
@@ -640,7 +679,7 @@ pub(super) async fn run(
                 }
                 Ok(Some(data))
             });
-            reply(&request, result)?;
+            output(&response(&request, result))?;
         }
     }
     Ok(())
@@ -839,7 +878,7 @@ fn session_switch(
 }
 
 fn input_reader() -> tokio::sync::mpsc::Receiver<Result<Value, String>> {
-    let (sender, receiver) = tokio::sync::mpsc::channel(16);
+    let (sender, receiver) = tokio::sync::mpsc::channel(REQUEST_QUEUE_CAPACITY);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         loop {
@@ -1643,7 +1682,12 @@ fn publish_compaction_and_turns(
 
 // A deeply nested tree must stay encoded throughout the response. Passing it
 // through the ordinary Value output would reconstruct a recursive tree.
-fn reply_tree(scheduler: &Scheduler, id: Uuid, request: &Value) -> io::Result<()> {
+fn reply_tree(
+    scheduler: &Scheduler,
+    id: Uuid,
+    request: &Value,
+    output: impl FnOnce(&Value) -> io::Result<()>,
+) -> io::Result<()> {
     #[derive(serde::Serialize)]
     struct TreeResponse<'a> {
         #[serde(flatten)]
@@ -1656,12 +1700,8 @@ fn reply_tree(scheduler: &Scheduler, id: Uuid, request: &Value) -> io::Result<()
             response: response(request, Ok(None)),
             data: &data,
         }),
-        Err(error) => reply(request, Err(error)),
+        Err(error) => output(&response(request, Err(error))),
     }
-}
-
-fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
-    emit(&response(request, result))
 }
 
 fn message_update(message: Value, mut event: Value) -> io::Result<()> {
@@ -2884,6 +2924,131 @@ mod occurrence_tests {
         assert_eq!(summary["type"], "branch_summary");
         assert_eq!(summary["summary"], "Recorded answer");
         assert!(summary.get("fromHook").is_none());
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_abort_cancels_navigation_while_the_hook_is_pending() {
+        use pi_rs_core::TreeDecision;
+        use pi_rs_durable::extension::{BranchSummaryRequest, Extension, Hook};
+        use tokio::sync::mpsc;
+
+        struct LabelHook(mpsc::Sender<CancellationToken>);
+
+        #[async_trait::async_trait]
+        impl Hook for LabelHook {
+            async fn before_session_navigation(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                user_wants_summary: bool,
+                cancel: &CancellationToken,
+            ) -> Result<Option<BranchSummaryDecision>, String> {
+                assert!(!user_wants_summary);
+                if request.instructions == Some("pause") {
+                    self.0.send(cancel.clone()).await.unwrap();
+                    std::future::pending::<()>().await;
+                }
+                Ok(Some(
+                    TreeDecision {
+                        label: Some("Edited prompt".into()),
+                        ..Default::default()
+                    }
+                    .into(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (harness, id, original) = recorded_branch(&db).await;
+        drop(harness);
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let (started, mut hook_started) = mpsc::channel(1);
+        scheduler
+            .install_extension(Extension {
+                name: "navigation-label".into(),
+                hooks: vec![Arc::new(LabelHook(started))],
+                ..Default::default()
+            })
+            .unwrap();
+        scheduler
+            .select_extensions(id, vec!["navigation-label".into()])
+            .unwrap();
+
+        let target = original.entries[0].entry.id();
+        let before = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let model = branch_summary_fixture_route();
+        let (requests, input) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
+        let (output, mut replies) = mpsc::unbounded_channel::<Value>();
+        let rpc = run_with_input(&mut scheduler, id, &model, input, |frame| {
+            output.send(frame.clone()).map_err(io::Error::other)
+        });
+        let client = async {
+            for summarize in [Some(false), None] {
+                let mut request = json!({
+                    "type":"navigate_entry", "id":"navigate", "entryId":target,
+                    "instructions":"pause"
+                });
+                if let Some(summarize) = summarize {
+                    request["summarize"] = json!(summarize);
+                }
+                requests.send(Ok(request.clone())).await.unwrap();
+                let cancellation = hook_started.recv().await.unwrap();
+                let list = json!({"type":"get_entries", "id":"list"});
+                requests.send(Ok(list.clone())).await.unwrap();
+                let abort = json!({"type":"abort", "id":"stop"});
+                requests.send(Ok(abort.clone())).await.unwrap();
+
+                assert_eq!(
+                    replies.recv().await.unwrap(),
+                    response(&request, Err("Branch summary cancelled".into()))
+                );
+                assert_eq!(replies.recv().await.unwrap(), response(&abort, Ok(None)));
+                assert!(cancellation.is_cancelled());
+                assert_eq!(
+                    replies.recv().await.unwrap(),
+                    response(&list, Ok(Some(before.clone())))
+                );
+            }
+
+            // A later navigation still returns the draft and writes its label.
+            requests
+                .send(Ok(json!({
+                    "type":"navigate_entry", "id":"retry", "entryId":target, "summarize":false
+                })))
+                .await
+                .unwrap();
+            requests
+                .send(Ok(json!({"type":"get_entries", "id":"after"})))
+                .await
+                .unwrap();
+            drop(requests);
+            let moved = replies.recv().await.unwrap();
+            assert_eq!(moved["id"], "retry");
+            assert_eq!(moved["success"], true);
+            assert_eq!(
+                moved["data"]["editorDraft"]["content"][0]["text"],
+                "Recorded prompt"
+            );
+            assert_eq!(moved["data"]["messages"], json!([]));
+            let after = replies.recv().await.unwrap();
+            assert_eq!(after["id"], "after");
+            let entries = after["data"]["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), original.entries.len() + 1);
+            let label = entries.last().unwrap();
+            assert_eq!(label["type"], "label");
+            assert_eq!(label["targetId"], json!(target));
+            assert_eq!(label["label"], "Edited prompt");
+        };
+
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(rpc, client) })
+                .await
+                .expect("the RPC should handle abort before the waiting hook times out");
+        result.unwrap();
         scheduler.shutdown().await.unwrap();
     }
 
