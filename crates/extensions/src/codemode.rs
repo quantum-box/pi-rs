@@ -1815,7 +1815,9 @@ fn install_globals(
                                     .await;
                             }
                             nested_tool_value(&name, outcome, || {
-                                owner.as_deref().or_else(|| namespaces.get(&name).map(String::as_str))
+                                owner
+                                    .as_deref()
+                                    .or_else(|| namespaces.get(&name).map(String::as_str))
                             })
                         }
                         Err(error) => json!({"ok":false,"error":error.to_string()}),
