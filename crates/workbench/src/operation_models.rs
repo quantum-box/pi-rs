@@ -1002,39 +1002,45 @@ impl Catalogue {
                         );
                     }
                 }
-                let key_base = match &configured_binding {
-                    Some(binding) => binding.as_deref(),
-                    // Credentials from an isolated profile require a configured URL.
-                    None if isolated && !separate_bundled_route => {
-                        provider["baseUrl"].as_str().or(inferred_base.as_deref())
-                    }
-                    None => provider["baseUrl"]
-                        .as_str()
-                        .or(default_base)
-                        .or(inferred_base.as_deref().filter(|_| !separate_bundled_route)),
-                };
-                let use_configured_auth = match key_base {
-                    Some(base) => endpoint_for(base)?.1 == endpoint,
-                    None if isolated
-                        && !separate_bundled_route
-                        && has_configured_base
-                        && !declared_routes.is_empty() =>
-                    {
-                        // A base URL and a complete route can resolve to the same endpoint.
-                        let bases = model_binding_bases(route_definitions());
-                        declared_routes.iter().zip(bases).all(|(route, base)| {
-                            route.api == Some(api)
-                                && base
-                                    .filter(|base| {
-                                        !cloudflare
-                                            || base.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER)
-                                                == cloudflare_default
-                                    })
-                                    .and_then(|base| endpoint_for(base).ok())
-                                    .is_some_and(|(_, candidate)| candidate == endpoint)
-                        })
-                    }
-                    None => false,
+                let use_configured_auth = if isolated
+                    && !separate_bundled_route
+                    && provider["baseUrl"].as_str().is_none()
+                {
+                    has_configured_base
+                        && !declared_routes.is_empty()
+                        && declared_routes
+                            .iter()
+                            .zip(model_binding_bases(route_definitions()))
+                            .filter(|(route, _)| {
+                                // Distinct models can share a base across APIs. Replacements
+                                // still have to agree with that model's earlier routes.
+                                inferred_base.is_none()
+                                    || (route.definition["type"] == model["type"]
+                                        && route.definition["id"] == model["id"])
+                            })
+                            .all(|(route, base)| {
+                                route.api == Some(api)
+                                    && base
+                                        .filter(|base| {
+                                            !cloudflare
+                                                || base.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER)
+                                                    == cloudflare_default
+                                        })
+                                        .and_then(|base| endpoint_for(base).ok())
+                                        .is_some_and(|(_, candidate)| candidate == endpoint)
+                            })
+                } else {
+                    let key_base = match &configured_binding {
+                        Some(binding) => binding.as_deref(),
+                        None => provider["baseUrl"]
+                            .as_str()
+                            .or(default_base)
+                            .or(inferred_base.as_deref().filter(|_| !separate_bundled_route)),
+                    };
+                    key_base
+                        .map(endpoint_for)
+                        .transpose()?
+                        .is_some_and(|(_, candidate)| candidate == endpoint)
                 };
                 let inherited: BTreeMap<String, String> = if provider["headers"].is_null() {
                     BTreeMap::new()
@@ -6910,6 +6916,7 @@ mod tests {
     #[test]
     fn inherited_bundled_api_binds_provider_auth_to_an_unambiguous_model_url() {
         let relay = "https://relay.invalid/v1";
+        let with_slash = format!("{relay}/");
         for (id, bundled_api, provider_api) in [
             (
                 "black-forest-labs/flux-3-image",
@@ -6923,6 +6930,8 @@ mod tests {
             let query = format!("{complete}?profile=other");
             for (earlier_base, last_base, earlier_api, unambiguous) in [
                 (relay, relay, None, true),
+                (with_slash.as_str(), relay, None, true),
+                (with_slash.as_str(), relay, Some(provider_api), false),
                 (complete.as_str(), relay, None, true),
                 (relay, complete.as_str(), None, true),
                 ("https://earlier.invalid/v1", relay, None, false),
@@ -6971,10 +6980,15 @@ mod tests {
         let id = "black-forest-labs/flux-3-image";
         let relay = "https://relay.invalid/v1";
         let complete = "https://relay.invalid/v1/images";
-        for mixed_kinds in [false, true] {
+        for (last_image_base, mixed_kinds, provider_base, inherits_auth) in [
+            (complete, false, None, true),
+            (complete, true, None, false),
+            (relay, true, None, true),
+            (complete, true, Some(relay), true),
+        ] {
             let mut models = vec![
                 json!({"type": "image", "id": id, "baseUrl": relay}),
-                json!({"type": "image", "id": id, "baseUrl": complete}),
+                json!({"type": "image", "id": id, "baseUrl": last_image_base}),
             ];
             if mixed_kinds {
                 models.push(json!({
@@ -6984,6 +6998,7 @@ mod tests {
             let config = json!({
                 "openrouter": {
                     "api": "pi-image",
+                    "baseUrl": provider_base,
                     "apiKey": "fixture-key",
                     "headers": {"X-Provider": "fixture-provider"},
                     "models": models
@@ -7012,14 +7027,14 @@ mod tests {
             assert_eq!(image.endpoint.as_str(), complete);
             assert_eq!(
                 image.api_key.as_deref(),
-                (!mixed_kinds).then_some("fixture-key")
+                inherits_auth.then_some("fixture-key")
             );
             assert_eq!(
                 image
                     .configured_headers(&image.endpoint)
                     .get("x-provider")
                     .map(String::as_str),
-                (!mixed_kinds).then_some("fixture-provider")
+                inherits_auth.then_some("fixture-provider")
             );
 
             let other = lookup("fixture", Kind::Image);
@@ -7030,11 +7045,16 @@ mod tests {
             if mixed_kinds {
                 let classifier = lookup("openrouter", Kind::Classifier);
                 assert_eq!(classifier.endpoint.as_str(), format!("{relay}/decision"));
-                assert!(classifier.api_key.is_none());
-                assert!(
+                assert_eq!(
+                    classifier.api_key.as_deref(),
+                    inherits_auth.then_some("fixture-key")
+                );
+                assert_eq!(
                     classifier
                         .configured_headers(&classifier.endpoint)
-                        .is_empty()
+                        .get("x-provider")
+                        .map(String::as_str),
+                    inherits_auth.then_some("fixture-provider")
                 );
             }
         }

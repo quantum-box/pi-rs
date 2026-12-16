@@ -3035,11 +3035,13 @@ previous entry's URL. In a Pi-only operation profile, a metadata-only
 replacement retains its bundled route. A bundled replacement that supplies
 model headers can use a configured provider URL while keeping its inherited
 API. User model headers and override headers in these profiles require a
-configured route. The provider key and headers bind to the provider URL or,
-when absent, to a single unambiguous configured model URL. Different URL
-forms also qualify when all configured routes for the provider use the same
-operation API and resolve to the same request endpoint. Explicit URLs from
-earlier declarations still count when checking that binding.
+configured route. The provider key and headers bind to the provider URL.
+Without a provider URL, distinct models can share credentials through a
+common configured base. A model inherits those credentials only if all
+declarations of its type and ID use the same operation API and resolve to
+the same request endpoint. Different base URLs can share credentials if all
+configured routes for the provider use the same operation API and resolve
+to the same request endpoint.
 Overrides merge partial cost rates and nested input
 limits, and support image `output` or classifier `contextWindow` and `compat`.
 Model override headers take precedence at the configured endpoint. Pi-only
