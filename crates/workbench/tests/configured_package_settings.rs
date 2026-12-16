@@ -727,6 +727,11 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
 
     // Normalizing ".." from the two settings bases selects different parents.
     // The loaded spelling uses workspace/current, which is also the SDK package.
+    // Isolate this settings root from the auto-discovered addon above.
+    let parent_agent = workspace.join("parent-agent");
+    let parent_link = root.join("parent-link");
+    fs::create_dir(&parent_agent).unwrap();
+    symlink(&parent_agent, &parent_link).unwrap();
     let alternate = root.join("current");
     let alternate_info = json!({
         "path": second_executable, "source": "local", "scope": "user", "origin": "top-level",
@@ -758,11 +763,11 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
             symlink(target, &alternate).unwrap();
         }
         fs::write(
-            linked_agent.join("settings.json"),
+            parent_link.join("settings.json"),
             json!({"packages": [user_source], "extensions": [entry]}).to_string(),
         )
         .unwrap();
-        let mut rpc = Rpc::start(&linked_workspace, &linked_agent, &[]);
+        let mut rpc = Rpc::start(&linked_workspace, &parent_link, &[]);
         assert_rpc_commands(
             rpc.request("get_commands", id).await,
             [&other_info, expected],
