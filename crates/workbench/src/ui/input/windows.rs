@@ -41,6 +41,12 @@ impl Reader {
         Self::new()
     }
 
+    pub fn discard_buffered_input(&mut self) {
+        self.decoder = Decoder::default();
+        self.surrogate = None;
+        self.reply_surrogate = None;
+    }
+
     pub fn drain(&mut self, max: Duration, idle: Duration) -> io::Result<()> {
         super::drain_console_records(max, idle, wait_for_console, || {
             // Discard raw records rather than decoding them: partial VT replies,

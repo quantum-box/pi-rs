@@ -16681,7 +16681,15 @@ exit 1
             if action == "missing" {
                 std::fs::remove_file(&editor).unwrap();
             }
-            master.write_all(&[7]).unwrap();
+            let fullscreen_save = mode == "fullscreen" && action == "save";
+            let open_editor: &[u8] = if fullscreen_save {
+                // Queue Ctrl+G and Enter together so the reader can decode
+                // both before the full-screen handoff.
+                b"\x07\r"
+            } else {
+                b"\x07"
+            };
+            master.write_all(open_editor).unwrap();
             let mut output = Vec::new();
 
             if mode == "fullscreen" && action != "missing" {
@@ -16731,7 +16739,7 @@ exit 1
                     libc::ECHO | libc::ICANON
                 );
                 assert_ne!(modes.c_oflag & libc::OPOST, 0);
-                let editor_action = if mode == "fullscreen" && action == "save" {
+                let editor_action = if fullscreen_save {
                     // This line must reach the editor after the replay probe was discarded.
                     master.write_all(b"EDITOR_INPUT\n").unwrap();
                     "read"
@@ -16772,11 +16780,18 @@ exit 1
                     true
                 })
             });
-            if mode == "fullscreen" && action == "save" {
+            if fullscreen_save {
                 assert_eq!(
                     std::fs::read_to_string(root.path().join("editor-input")).unwrap(),
                     "EDITOR_INPUT\n"
                 );
+                // The buffered Enter must not submit the edited draft. Fresh
+                // input after resume must still append to that draft.
+                master.write_all(b"-AFTER-SAVE").unwrap();
+                expected_draft.push_str("-AFTER-SAVE");
+                output_until(&mut master, |text| {
+                    completed_frame(text, |frame| frame.contains(expected_draft.as_str()))
+                });
             }
             if mode == "fullscreen" && action == "cancel" {
                 // The cancelled editor did not read stdin. A fresh key must reach

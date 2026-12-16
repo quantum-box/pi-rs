@@ -10141,6 +10141,8 @@ async fn run_terminal(
                         &mut view,
                         &mut _terminal,
                         #[cfg(any(unix, windows))]
+                        &mut input,
+                        #[cfg(any(unix, windows))]
                         &mut editor_colors,
                         true,
                     )?;
@@ -11025,6 +11027,8 @@ async fn run_terminal(
                             &theme,
                             &mut view,
                             &mut _terminal,
+                            #[cfg(any(unix, windows))]
+                            &mut input,
                             #[cfg(any(unix, windows))]
                             &mut editor_colors,
                             false,
@@ -14771,6 +14775,7 @@ fn open_external_editor(
     theme: &Theme,
     view: &mut View,
     terminal: &mut Option<Terminal>,
+    #[cfg(any(unix, windows))] input: &mut crate::ui::input::Reader,
     #[cfg(any(unix, windows))] editor_colors: &mut Option<ColorQueries>,
     dialog: bool,
 ) -> Result<Option<RunningExternalEditor>> {
@@ -14812,6 +14817,10 @@ fn open_external_editor(
         .and_then(|terminal| terminal.raw_mode.take());
     drop(terminal.take());
     let replay = if let Some(mode) = replay_mode {
+        // Flushing the terminal at the end of replay cannot remove input that
+        // the reader already decoded alongside the shortcut.
+        #[cfg(any(unix, windows))]
+        input.discard_buffered_input();
         let result = mode.run_editor_replay(|| view.replay_transcript(args, theme, true));
         if super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(None);
