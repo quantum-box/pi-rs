@@ -1,15 +1,17 @@
 //! Shared implementation used by the native host installer and the CLI adapter.
 use super::{PackageInstallPermissions, PackageTool, contained_file, open_package_directory};
+use crate::package_filter::resolve_filter_pattern;
 use crate::package_manifest::{
-    PackageManifest, is_native_executable, local_startup_manifest_with, manifest_pi,
-    read_optional_manifest, read_scoped_manifest,
+    PackageManifest, extension_stem_matches, is_native_executable, local_startup_manifest_with,
+    manifest_pi, read_optional_manifest, read_scoped_manifest, resource_patterns,
 };
-use crate::package_pattern::{has_extglob, has_path_glob};
+use crate::package_pattern::{ResourceMatcher, comparable_path, has_extglob, has_path_glob};
 use crate::process_cleanup::{Children, owns_kill_target};
 use cap_std::fs::Dir;
 use pi_rs::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -462,9 +464,7 @@ pub fn collect_executables(
     let extensions = if let Some(names) = pi.get("extensions") {
         let names: Vec<String> = serde_json::from_value(names.clone())?;
         for name in &names {
-            if scoped.is_some()
-                && (name.starts_with(['!', '+', '-']) || has_path_glob(name) || has_extglob(name))
-            {
+            if scoped.is_some() && !is_literal_executable_source(name) {
                 continue;
             }
             let path = root.join(name);
@@ -478,11 +478,7 @@ pub fn collect_executables(
                         "package extension path must be relative to its approved root: {name}"
                     )));
                 }
-                match dir.metadata(relative) {
-                    Ok(metadata) => is_scoped_executable(relative, &metadata),
-                    Err(error) if missing_entry(&error) => false,
-                    Err(error) => return Err(scoped_extension_error(relative, error)),
-                }
+                scoped_executable_at(dir, relative)?
             } else {
                 path.is_file()
             };
@@ -502,6 +498,85 @@ pub fn collect_executables(
         extension_files()?
     };
     Ok(extensions)
+}
+
+/// Add only explicitly declared source files selected by an exact home override.
+pub(crate) fn restore_local_home_extensions(
+    root: &Path,
+    home: &Path,
+    candidates: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let scope = open_package_directory(root)?;
+    let manifest =
+        local_startup_manifest_with(root, |name| read_scoped_manifest(&scope, root, name))?;
+    let patterns = resource_patterns(manifest_pi(&manifest.manifest)?, "extensions")?;
+    let includes: HashSet<PathBuf> = patterns
+        .iter()
+        .filter_map(|rule| rule.strip_prefix('+'))
+        .filter(|target| {
+            let target = target
+                .strip_prefix("./")
+                .or_else(|| target.strip_prefix(".\\"))
+                .unwrap_or(target);
+            target.starts_with("~/") || (cfg!(windows) && target.starts_with("~\\"))
+        })
+        .map(|target| {
+            resolve_filter_pattern(target, true, || Some(home.to_owned()))
+                .map(|(resolved, _)| PathBuf::from(resolved))
+        })
+        .collect::<Result<_>>()?;
+    if includes.is_empty() {
+        return Ok(());
+    }
+    let excludes: Vec<_> = patterns
+        .iter()
+        .filter_map(|rule| rule.strip_prefix('-'))
+        .map(|target| {
+            let resolved = resolve_filter_pattern(target, true, || Some(home.to_owned()))
+                .map(|(resolved, _)| resolved)
+                .unwrap_or_else(|_| target.to_owned());
+            (target, resolved)
+        })
+        .collect();
+    let mut seen: HashSet<_> = candidates.iter().cloned().collect();
+    for source in patterns
+        .iter()
+        .filter(|name| is_literal_executable_source(name))
+    {
+        let relative = Path::new(source);
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            continue;
+        }
+        let path = root.join(relative);
+        if includes.contains(comparable_path(&path).as_ref())
+            && !seen.contains(&path)
+            && !excludes.iter().any(|(target, resolved)| {
+                ResourceMatcher::new(resolved, true, true).matches(&path, root)
+                    || ResourceMatcher::new(target, true, true).matches(&path, root)
+                    || extension_stem_matches(&path, target)
+            })
+            && scoped_executable_at(&scope, relative)?
+        {
+            seen.insert(path.clone());
+            candidates.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn is_literal_executable_source(name: &str) -> bool {
+    !name.starts_with(['!', '+', '-']) && !has_path_glob(name) && !has_extglob(name)
+}
+
+fn scoped_executable_at(scope: &Dir, relative: &Path) -> Result<bool> {
+    match scope.metadata(relative) {
+        Ok(metadata) => Ok(is_scoped_executable(relative, &metadata)),
+        Err(error) if missing_entry(&error) => Ok(false),
+        Err(error) => Err(scoped_extension_error(relative, error)),
+    }
 }
 
 fn scoped_executables(root: &Path, scope: &Dir, relative: &Path) -> Result<Vec<PathBuf>> {

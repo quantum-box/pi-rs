@@ -1118,7 +1118,17 @@ fn extension_discovery_uses_native_candidates_and_stem_overrides() {
             "extensions/nested/tool.exe",
             "tools/worker.exe"
         ]),
-        [nested, runner.clone(), elsewhere]
+        [runner.clone(), nested.clone(), elsewhere.clone()]
+    );
+    // Matching the same files in a different source order changes command precedence.
+    assert_eq!(
+        discover(&[
+            "tools/worker.exe",
+            "extensions/nested/tool.exe",
+            "extensions/*.exe",
+            "!helper"
+        ]),
+        [elsewhere, nested, runner.clone()]
     );
     assert_eq!(
         discover(&["extensions/@(helper|runner).exe"]),

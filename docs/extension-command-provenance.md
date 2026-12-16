@@ -36,6 +36,14 @@ home supplied by its host. Default package loading keeps restored executables at
 their source positions. Packages configured with `autoload: false` retain their
 settings rule order.
 
+For installed local packages, SDK hosts can pass an explicit home to
+`prepare_configured_packages_with_home`. After read approval, preparation
+applies exact manifest `+~/...` restores to declared executable files within
+the approved source root and honors force exclusions. The installation
+receipt keeps its original candidates. `prepare_configured_packages` uses
+the receipt candidates as before. Both APIs pass the prepared candidate list
+to discovery, where even an empty list is authoritative.
+
 For relative entries and auto-discovered extensions, RPC preserves a symlinked
 settings directory's spelling when the normalized path resolves to the loaded
 executable. It falls back to the load path's spelling if that path is missing

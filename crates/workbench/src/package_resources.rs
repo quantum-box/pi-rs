@@ -21,7 +21,10 @@ use crate::package_pattern::{
 
 mod prepared;
 mod settings;
-pub use prepared::{PreparedConfiguredPackages, PreparedPackageSlot, prepare_configured_packages};
+pub use prepared::{
+    PreparedConfiguredPackages, PreparedPackageSlot, prepare_configured_packages,
+    prepare_configured_packages_with_home,
+};
 pub(crate) use settings::declaration_source;
 pub use settings::{
     ConfiguredPackageApproval, ConfiguredPackagePlan, ConfiguredPackageSlot,

@@ -269,9 +269,12 @@ filters accept Git Bash/MSYS, Cygwin, and WSL drive spellings such as `/c/...`,
 Package resource filters expand home-relative paths and local `file://` URLs
 before matching, including exact `+` and `-` overrides, as in upstream Pi.
 Positive extglobs such as `prompts/@(review|triage).md` work in package filters
-for bounded ASCII patterns and paths without dot-prefixed components. Package
-settings filters also support a single negated group with literal alternatives
-and a supported suffix, such as `prompts/!(review|triage).md`. Exact path and
+for bounded ASCII patterns and paths. Each hidden component requires a literal
+leading dot in the matching branch. With an extension settings filter, manifest
+ordering appends a hidden executable matched by both `!bin/.@(restored|other)`
+and `+bin/.restored`. Package settings filters also support a single negated group
+with literal alternatives and a supported suffix, such as
+`prompts/!(review|triage).md`. Exact path and
 force-inclusion rules still apply. With `autoload: false`, a path takes its
 position from the first matching pattern and its enabled state from the
 last matching pattern. Unmatched paths remain available to a lower-scope

@@ -9,7 +9,8 @@ use super::{
     PackageReadGrant, PackageSettingsScope, validate_directory_path,
 };
 use crate::package_install::{
-    InstalledPackage, PackageInstallPermissions, PackageSource, install_or_reuse, validate_source,
+    InstalledPackage, PackageInstallPermissions, PackageSource, cli::restore_local_home_extensions,
+    install_or_reuse, validate_source,
 };
 
 /// One prepared declaration in the configured package plan's precedence order.
@@ -21,7 +22,7 @@ pub struct PreparedPackageSlot {
     pub grant: PackageReadGrant,
     /// Comparison-only spelling for absolute filters. Reads use the grant directory.
     pub filter_root: Option<PathBuf>,
-    /// Installed packages supply the installer's candidates, including an
+    /// Installed packages supply the prepared candidates, including an
     /// empty list. A direct local root uses the existing discovery scanner.
     pub extension_candidates: Option<Vec<PathBuf>>,
 }
@@ -48,8 +49,30 @@ pub async fn prepare_configured_packages(
     plan: &ConfiguredPackagePlan,
     cache: &Path,
     permissions: &PackageInstallPermissions,
+    approve_resource_reads: impl FnMut(&InstalledPackage) -> bool,
+) -> Result<PreparedConfiguredPackages> {
+    prepare_configured_packages_with_home(plan, cache, permissions, None, approve_resource_reads)
+        .await
+}
+
+/// Prepare configured packages with an optional absolute home supplied by the host.
+///
+/// After installed-resource read approval, exact manifest `+~/...` rules
+/// can restore declared executables within an installed local source. The
+/// result is stored in the prepared candidates for this call. The approval
+/// callback receives the original installation and its receipt candidates.
+/// Discovery uses the prepared candidates, and execution still requires
+/// separate host authorization.
+pub async fn prepare_configured_packages_with_home(
+    plan: &ConfiguredPackagePlan,
+    cache: &Path,
+    permissions: &PackageInstallPermissions,
+    home: Option<&Path>,
     mut approve_resource_reads: impl FnMut(&InstalledPackage) -> bool,
 ) -> Result<PreparedConfiguredPackages> {
+    if let Some(home) = home {
+        validate_directory_path(home, "package filter home")?;
+    }
     if plan.slots.len() > MAX_PATHS {
         return Err(Error::Config("too many package directories".into()));
     }
@@ -92,7 +115,7 @@ pub async fn prepare_configured_packages(
         targets.push(target);
     }
 
-    let mut installed_sources: Vec<(&PackageSource, InstalledPackage)> = Vec::new();
+    let mut installed_sources: Vec<(&PackageSource, PathBuf, Vec<PathBuf>)> = Vec::new();
     let mut slots = Vec::with_capacity(plan.slots.len());
     for (slot, target) in plan.slots.iter().zip(&targets) {
         let filter_root = match &slot.target {
@@ -104,7 +127,7 @@ pub async fn prepare_configured_packages(
             ConfiguredPackageTarget::Install(source) => {
                 let install_index = if let Some(index) = installed_sources
                     .iter()
-                    .position(|(prepared_source, _)| *prepared_source == source)
+                    .position(|(prepared_source, _, _)| *prepared_source == source)
                 {
                     index
                 } else {
@@ -122,15 +145,24 @@ pub async fn prepare_configured_packages(
                             slot.scope, slot.index
                         )));
                     }
+                    let mut candidates = installed.executable_candidates;
+                    if let Some(home) = home
+                        && matches!(source, PackageSource::Local(_))
+                    {
+                        restore_local_home_extensions(&installed.root, home, &mut candidates)
+                            .map_err(|error| {
+                                Error::Config(format!(
+                                    "{:?} package {} extension preparation failed: {error}",
+                                    slot.scope, slot.index
+                                ))
+                            })?;
+                    }
                     let index = installed_sources.len();
-                    installed_sources.push((source, installed));
+                    installed_sources.push((source, installed.root, candidates));
                     index
                 };
-                let (_, installed) = &installed_sources[install_index];
-                (
-                    installed.root.clone(),
-                    Some(installed.executable_candidates.clone()),
-                )
+                let (_, root, candidates) = &installed_sources[install_index];
+                (root.clone(), Some(candidates.clone()))
             }
         };
         slots.push(PreparedPackageSlot {

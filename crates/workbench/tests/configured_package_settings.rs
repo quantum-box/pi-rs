@@ -382,6 +382,142 @@ mod command_fixture {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn explicit_home_restores_only_prepared_local_candidates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use pi_rs_workbench::package_install::{
+        InstalledPackage, PackageInstallPermissions, PackageSource, install_or_reuse,
+    };
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
+        prepare_configured_packages, prepare_configured_packages_with_home,
+    };
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().canonicalize().unwrap();
+    let root = home.join("package");
+    let other_home = home.join("other-home");
+    let cache = home.join("cache");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir(root.join("extensions")).unwrap();
+    fs::create_dir(&other_home).unwrap();
+    fs::create_dir(&cache).unwrap();
+
+    let restored = root.join("bin/.restored");
+    for path in [
+        restored.clone(),
+        root.join("bin/.blocked"),
+        root.join("bin/.wildcard"),
+        root.join("extensions/undeclared"),
+        home.join("outside"),
+    ] {
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(root.join("bin/.non-executable"), "").unwrap();
+
+    let manifest_path = root.join("pi-package.json");
+    let manifest = json!({"pi": {"extensions": [
+        "bin/.restored",
+        "bin/.blocked",
+        "bin/.wildcard",
+        "bin/.non-executable",
+        "!bin/.*",
+        "!extensions/undeclared",
+        "+~/package/bin/.restored",
+        "+~/package/bin/.blocked",
+        "-~/package/bin/.blocked",
+        "+~/package/bin/.wild*",
+        "+~/package/bin/.non-executable",
+        "+~/package/extensions/undeclared",
+        "+~/outside",
+    ]}});
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+    let source = PackageSource::Local(root);
+    let plan = ConfiguredPackagePlan {
+        slots: vec![ConfiguredPackageSlot {
+            scope: PackageSettingsScope::User,
+            index: 0,
+            group: 0,
+            target: ConfiguredPackageTarget::Install(source.clone()),
+            filters: PackageResourceFilters::default(),
+        }],
+        excluded: Vec::new(),
+    };
+    let permissions = PackageInstallPermissions::default();
+    let receipt = install_or_reuse(source.clone(), &cache, &permissions)
+        .await
+        .unwrap();
+    assert!(receipt.executable_candidates.is_empty());
+    let approve = |installed: &InstalledPackage| {
+        assert_eq!(installed, &receipt);
+        true
+    };
+
+    fs::write(&manifest_path, "invalid manifest").unwrap();
+    let denied =
+        prepare_configured_packages_with_home(&plan, &cache, &permissions, Some(&home), |_| false)
+            .await
+            .unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("installed resource read approval denied")
+    );
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+    let legacy = prepare_configured_packages(&plan, &cache, &permissions, approve)
+        .await
+        .unwrap();
+    let mut prepared =
+        prepare_configured_packages_with_home(&plan, &cache, &permissions, Some(&home), approve)
+            .await
+            .unwrap();
+    assert_eq!(
+        prepared.slots[0].extension_candidates.as_deref(),
+        Some(std::slice::from_ref(&restored))
+    );
+    let other = prepare_configured_packages_with_home(
+        &plan,
+        &cache,
+        &permissions,
+        Some(&other_home),
+        approve,
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy.slots[0].extension_candidates, Some(Vec::new()));
+    assert_eq!(other, legacy);
+    assert_eq!(
+        install_or_reuse(source, &cache, &permissions)
+            .await
+            .unwrap(),
+        receipt
+    );
+
+    let load = |prepared: &PreparedConfiguredPackages| {
+        ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                prepared,
+                Some(&home),
+            )
+            .unwrap()
+            .0
+            .extension_candidates
+    };
+    assert_eq!(load(&prepared), [restored]);
+    prepared.slots[0].extension_candidates = Some(Vec::new());
+    assert!(load(&prepared).is_empty());
+    assert!(load(&legacy).is_empty());
+    assert!(load(&other).is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
     use std::sync::Arc;
 
@@ -467,6 +603,13 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
         "+bin/.restored",
     ];
     let hidden_reinclude_filtered = ["bin/.hidden", "middle", "bin/.restored"];
+    let hidden_extglob_reinclude = [
+        "bin/.hidden",
+        "bin/.restored",
+        "middle",
+        "!bin/.@(restored|other)",
+        "+bin/.restored",
+    ];
     for (id, manifest, settings_patterns, expected) in [
         ("literals", &literals[..], None, &literals[..]),
         ("mixed", &mixed[..], None, &mixed_order[..]),
@@ -488,6 +631,18 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
             "hidden-reinclude-filtered",
             &hidden_reinclude[..],
             Some(&hidden_reinclude[..3]),
+            &hidden_reinclude_filtered[..],
+        ),
+        (
+            "hidden-extglob-reinclude-default",
+            &hidden_extglob_reinclude[..],
+            None,
+            &hidden_extglob_reinclude[..3],
+        ),
+        (
+            "hidden-extglob-reinclude-filtered",
+            &hidden_extglob_reinclude[..],
+            Some(&hidden_extglob_reinclude[..3]),
             &hidden_reinclude_filtered[..],
         ),
     ] {
