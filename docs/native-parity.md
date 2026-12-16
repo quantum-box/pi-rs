@@ -4691,7 +4691,9 @@ Alt+V for this action. Clipboard reads run off the UI thread and report progress
 Images use the same bounded PNG preparation as local file reads, retain alpha,
 and can be sent alone or with text as a prompt, steering input or follow-up.
 Prompt-template and skill expansion retain draft images. Ctrl+C clears an idle
-draft, including its attachments. User keybindings can override the action.
+draft, including its attachments. With the text field empty, Backspace removes
+the last attached image. Repeat events reported by the terminal only edit
+text. User keybindings can override these actions.
 
 Tests cover pixel validation, alpha preservation, draft delivery and image-only
 input validation. Native drafts hold the prepared image in memory. Pi v1.5.0
@@ -5162,7 +5164,67 @@ Core and SDK tests cover active controls, branch history and idle operations.
 Explicit and automatic compaction accept queue controls while awaiting their
 summary response. SDK and frontend callers use the same acknowledged control
 channel, and late SDK controls are drained before the operation closes. Existing
-callers of `Agent::summarize` keep the original interface.
+callers of `Agent::summarize` keep the original interface. The opted-in
+durable TUI shows deferred inputs alongside the ordinary queue in up to eight
+dimmed preview rows, with steering before follow-ups. Alt+Up, or Alt+Q on
+Windows/WSL, restores ordinary queued inputs and pending deferred inputs
+whose withdrawal the companion confirms for the current connection. With
+deferred inputs enabled, queue editing requires a companion that advertises
+protection for activated deferred inputs. After a reconnect, companions that
+preview deferred inputs show those pending inputs as read-only. The current
+companion leaves activated inputs queued while their run can still place them.
+If Esc ends that run, its activated inputs that were still waiting are moved
+into the editor with the ordinary queue. Any parked batch left by an earlier
+interrupt can be recovered with the dequeue shortcut, including after
+reopening the same conversation. Each dequeue takes at most one parked batch.
+The companion saves the withdrawal until the terminal confirms receipt, so a
+lost reply can be recovered with `/recover-withdrawn`. The editor waits for an
+explicit send. After clearing the queue, the same conversation can navigate
+its tree and generate a branch summary. With deferred inputs enabled, the TUI
+restores the ordinary queue on Esc only if the companion advertises
+`durableAbortRestorePreservesActivated: 1`. Earlier companions without parked
+recovery leave activated inputs in the conversation.
+The TUI and companion reject a mixed withdrawal if the queued inputs and
+the draft present when the shortcut was pressed would exceed the 4 MiB RPC
+request limit. This preserves the queue and editor draft. Esc still stops the
+run. When a client omits the draft size, the companion measures the queued
+inputs against an empty draft. Use `/recover-withdrawn next` to restore one
+parked input when a whole batch cannot fit, with other inputs staying queued.
+`/recover-deferred` is a TUI command when launched with
+`--resume-deferred-compaction-inputs`.
+When both sides support withdrawal recovery, the opted-in TUI requests that the
+companion save one unconfirmed withdrawal per conversation, up to 16 MiB, in
+the same database transaction as the withdrawal. A scoped request still saves
+withdrawn ordinary inputs if the compaction settles before the request arrives.
+If the reply is interrupted, `/recover-withdrawn` restores the withdrawn
+ordinary queue entries and the original deferred text and images to the editor
+in that conversation. If a saved draft exceeds the RPC limit,
+`/recover-withdrawn next` restores one input that fits. If even one legacy input exceeds the current request limit,
+an empty editor can open it for editing. Shorten the text to fit. When the text
+field is empty, Backspace (or the configured backward-delete key) removes the
+last attached image. After sending or clearing the draft, run the command again
+for the remaining inputs. Moving through the same conversation with `/tree`
+keeps unsent text and images. A successful fork carries ordinary draft text
+and images into the new session and drops only content withdrawn from the
+source. If a clipboard read is in progress, confirm the fork again after the
+paste finishes. Pasted images stay in the editor until an explicit send. A
+failed fork keeps the draft and any pending confirmation in the source
+conversation. The companion removes each restored input or the whole draft
+after the TUI confirms receipt.
+
+Once the companion accepts a deferred input, the original text is available in
+the submitting terminal's prompt history while compaction continues. When that
+same submission reaches the transcript, it keeps its existing place in prompt
+history. On reconnect, pending previews leave prompt history unchanged.
+Committed messages populate history as usual. [Upstream compaction queue history](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5105-L5110)
+
+As in upstream Pi, sending a draft starts a new undo history. This applies to
+ordinary prompts, queued inputs and restored drafts as soon as the TUI sends
+the request, including while it awaits acknowledgement. When the companion
+refuses a submission, its text and images return alongside any newer draft
+content and form the starting point for undo. Withdrawn text and images keep
+their source conversation when restored. Later text edits can be undone.
+A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
 cancelling that summary, and completing a later compaction without restoring the
