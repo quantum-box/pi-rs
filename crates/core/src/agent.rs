@@ -1142,6 +1142,7 @@ struct DriveStart<'a> {
     migration_complete: &'a mut bool,
     input: Option<InitialInput>,
     input_finalized: bool,
+    retain_interrupted_delivery: bool,
     force_request: bool,
     settled_previous_pass: bool,
     in_process_continuation: bool,
@@ -2673,6 +2674,8 @@ impl<'agent> Agent<'agent> {
         };
 
         let tool_call_sink = owner.event_sinks().map(|events| &events.model_tool_calls);
+        // SDK cancellation during ordinary supplement delivery leaves it uncommitted.
+        let retain_interrupted_delivery = !matches!(owner, RunOwner::Sdk(_));
         let recovered_handoff_compaction =
             recover_handoff_compaction
                 && Box::pin(self.prepare_handoff_compaction_recovery(
@@ -2947,6 +2950,7 @@ impl<'agent> Agent<'agent> {
                                 migration_complete: &mut migration_complete,
                                 input: effective_input.take(),
                                 input_finalized,
+                                retain_interrupted_delivery,
                                 force_request,
                                 settled_previous_pass,
                                 in_process_continuation,
@@ -3020,7 +3024,8 @@ impl<'agent> Agent<'agent> {
                     };
                     self.commit_starting_image_prompt(session, run_id, source, observer)
                         .await?;
-                    let admitted_user = started
+                    let admitted_user = retain_interrupted_delivery
+                        && started
                         && cancel.is_cancelled()
                         && has_committed_starting_user_message(&session.branch(), run_id);
                     if image_admitted
@@ -3768,6 +3773,7 @@ impl<'agent> Agent<'agent> {
             migration_complete,
             input,
             input_finalized,
+            retain_interrupted_delivery,
             force_request,
             settled_previous_pass,
             in_process_continuation,
@@ -3927,6 +3933,7 @@ impl<'agent> Agent<'agent> {
                 // A text prompt whose migration overlapped cancellation still
                 // goes through its message edits when migration returns.
                 let cancelled_before_delivery = cancel.is_cancelled();
+                let cancelled_text = images.is_empty() && cancelled_before_delivery;
                 let event = if images.is_empty() {
                     Event::User {
                         content,
@@ -3941,14 +3948,18 @@ impl<'agent> Agent<'agent> {
                 };
                 let event = if input_finalized {
                     event
-                } else if cancelled_before_delivery {
-                    self.edit_input_event(session, event, observer).await
-                } else {
+                } else if retain_interrupted_delivery && !cancelled_before_delivery {
                     self.edit_admitted_start_message(session, event, cancel, observer)
                         .await
+                } else {
+                    self.edit_input_event(session, event, observer).await
                 };
                 commit(session, event, observer)?;
-                if cancel.is_cancelled() {
+                if cancelled_text || (retain_interrupted_delivery && cancel.is_cancelled()) {
+                    if !retain_interrupted_delivery {
+                        self.retain_admitted_preflight_messages(session, plan, cancel, observer)
+                            .await?;
+                    }
                     return Err(Error::Cancelled);
                 }
             } else {
@@ -3989,14 +4000,16 @@ impl<'agent> Agent<'agent> {
             }
         }
         if let Some((queue_cutoff, plan)) = plan {
-            let delivery = if has_committed_starting_user_message(&session.branch(), run_id) {
+            let delivery = if retain_interrupted_delivery
+                && has_committed_starting_user_message(&session.branch(), run_id)
+            {
                 PreflightMessageDelivery::RetainAdmitted
             } else {
                 PreflightMessageDelivery::Normal
             };
             self.commit_preflight_messages(session, queue_cutoff, plan, delivery, cancel, observer)
                 .await?;
-            if cancel.is_cancelled() {
+            if retain_interrupted_delivery && cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
         }

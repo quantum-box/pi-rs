@@ -834,8 +834,10 @@ message and tool results. If an `agent_before_settle` boundary runs, the
 failure and its `agent_end` are published before the hook's entries. A
 continuation emits a fresh `agent_start`. A turn triggered from an
 `agent_settled` extension callback has its own `agent_start` and `agent_end`,
-with the result of that run. RPC publishes `agent_settled` after the worker
-finishes the chain. Rejected prompts before
+with the result of that run. If an abort interrupts the next run before
+`agent_start`, the preceding run's `agent_end` keeps its own result and
+`agent_settled` reports the abort. RPC publishes `agent_settled` after the
+worker finishes the chain. Rejected prompts before
 `agent_start` do not start a turn. Further preparation failures while waiting
 emit `auto_retry_start` for each scheduled retry.
 pi-rs acknowledges `abort_retry` when the backend handles the command. The
@@ -973,9 +975,10 @@ extension migration fails. If abort or shutdown arrives during extension
 migration after RPC acknowledges a prompt as started, the conversation retains
 one copy of the prompt with its input transformation and any completed message
 edits, followed by its saved startup supplements. If a message hook is
-interrupted after admission, delivery keeps completed edits and saves the
-remaining admitted messages. `agent_end.messages` lists the input followed by
-its supplements. An admitted extension image retained after a preflight
+interrupted after admission, RPC delivery keeps edits completed before the
+abort and saves the remaining admitted messages. `agent_end.messages` lists
+the input followed by its supplements. An admitted extension image retained
+after a preflight
 migration failure appears between `agent_start` and `agent_end`, followed by
 `agent_settled`. The migration diagnostic is preserved. Settlement reports
 `aborted: true` when a run abort overlaps the failure.

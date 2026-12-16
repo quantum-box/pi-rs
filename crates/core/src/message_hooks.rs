@@ -527,11 +527,16 @@ impl MessageHooks {
         let started = Instant::now();
         let callback = AssertUnwindSafe(async { event.dispatch(handler).await }).catch_unwind();
         let result = if let Some(cancel) = &self.cancel {
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return None,
                 result = timeout(duration, callback) => result,
+            };
+            // The callback can cancel the token and return in the same poll.
+            if cancel.is_cancelled() {
+                return None;
             }
+            result
         } else {
             timeout(duration, callback).await
         };
@@ -1152,6 +1157,70 @@ mod tests {
         assert!(session.records().iter().any(|record| matches!(&record.event,
             crate::Event::ModelFinished { reply: Some(reply), .. } if reply.content == "one two/first"
         )));
+    }
+
+    #[tokio::test]
+    async fn admitted_user_edit_keeps_only_edits_completed_before_abort() {
+        struct Edit {
+            id: &'static str,
+            cancel: Option<CancellationToken>,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for Edit {
+            fn id(&self) -> &str {
+                self.id
+            }
+
+            fn handles_message_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn message_lifecycle(
+                &self,
+                event: &MessageLifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<Option<Message>> {
+                let MessageLifecycleEvent::End {
+                    message: Message::User { content },
+                    ..
+                } = event
+                else {
+                    return Ok(None);
+                };
+                if let Some(cancel) = &self.cancel {
+                    assert_eq!(content, "question/first");
+                    cancel.cancel();
+                }
+                Ok(Some(Message::User {
+                    content: format!("{content}/{}", self.id),
+                }))
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let mut registry = Registry::default();
+        for (id, token) in [("first", None), ("abort", Some(cancel.clone()))] {
+            registry
+                .register(Arc::new(Edit { id, cancel: token }))
+                .unwrap();
+        }
+        let session = Session::with_store(MemoryStore::default()).unwrap();
+        let mut hooks = MessageHooks::for_session(&registry, &session, Duration::from_secs(2))
+            .unwrap()
+            .with_cancellation(Some(&cancel));
+        let input_id = Some(uuid::Uuid::new_v4());
+        let event = hooks
+            .user(Event::User {
+                content: "question".into(),
+                input_id,
+            })
+            .await;
+        assert!(cancel.is_cancelled());
+        assert!(matches!(
+            event,
+            Event::User { content, input_id: id } if content == "question/first" && id == input_id
+        ));
     }
 
     #[tokio::test(start_paused = true)]

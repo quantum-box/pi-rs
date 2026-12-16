@@ -1970,6 +1970,144 @@ print(json.dumps({"version":1,"response":response}))
     assert!(session.pending_custom_trigger().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn rpc_preserves_completed_run_when_its_settled_trigger_is_aborted_before_start() {
+    use pi_rs::{Event, RunState, Session};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("session.jsonl");
+    let extension = root.join("settled-trigger-abort.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+triggered = root / "triggered"
+if "--pi-rs-extension-v2" in sys.argv:
+    request = json.loads(sys.stdin.readline())["request"]
+    if request["event"]["type"] == "agent_settled" and not triggered.exists():
+        assert not request["event"]["aborted"]
+        triggered.touch()
+        print(json.dumps({"type":"send_message","delivery":"triggerTurn",
+                          "message":{"customType":"startup","content":"follow-up","display":True}}), flush=True)
+        assert json.loads(sys.stdin.readline()) == {"Ok":None}
+    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+    sys.exit()
+
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"settled-trigger-abort","dependencies":[],"commands":[],"tools":[],
+              "lifecycle_hook":True,"lifecycle_host_calls":True,"before_agent_start_hook":True}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+elif request["type"] == "before_agent_start":
+    if triggered.exists():
+        (root / "trigger-preflight-entered").touch()
+        time.sleep(15)
+    result = {}
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = loopback_model(root);
+    let server = std::thread::spawn(move || {
+        let (socket, request) = read_loopback_request(&listener);
+        assert!(request["messages"].to_string().contains("initial prompt"));
+        write_loopback_response(
+            socket,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first answer\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        );
+    });
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"initial prompt"}));
+    assert_eq!(rpc.response("prompt")["data"]["disposition"], "started");
+    wait_for_callback_file(
+        root,
+        "trigger before_agent_start",
+        "trigger-preflight-entered",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({"type":"abort","id":"abort"}));
+
+    let mut order = Vec::new();
+    loop {
+        let event = rpc.next();
+        match event["type"].as_str() {
+            Some("agent_start") => order.push("agent_start"),
+            Some("agent_end") => {
+                order.push("agent_end");
+                assert_eq!(event["success"], true, "{event}");
+                let messages = event["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 2, "{event}");
+                assert_eq!(messages[0]["content"][0]["text"], "initial prompt");
+                assert_eq!(messages[1]["content"][0]["text"], "first answer");
+                assert_eq!(messages[1]["stopReason"], "stop");
+            }
+            Some("agent_settled") => {
+                order.push("agent_settled");
+                assert_eq!(event["aborted"], true, "{event}");
+            }
+            Some("response") if event["id"] == "abort" => {
+                assert_abort_response(&event, json!("abort"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["agent_start", "agent_end", "agent_settled"]);
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+
+    let session = Session::snapshot(&journal).unwrap();
+    let terminal_states: Vec<_> = session
+        .records()
+        .iter()
+        .filter_map(|record| match record.event {
+            Event::Run { state: RunState::Completed, .. } => Some(RunState::Completed),
+            Event::Run { state: RunState::Cancelled, .. } => Some(RunState::Cancelled),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(terminal_states, [RunState::Completed, RunState::Cancelled]);
+    assert_eq!(
+        session
+            .records()
+            .iter()
+            .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn abort_retry_processes_queued_follow_up_before_rpc_settlement() {
     check_queued_follow_up_after_abort_retry(false);

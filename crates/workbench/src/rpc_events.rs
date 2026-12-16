@@ -36,6 +36,7 @@ pub(super) struct Stream {
     rpc_run_id: Option<Uuid>,
     rpc_run_end: Option<Value>,
     rpc_chained_run: bool,
+    rpc_unstarted_run_ended: bool,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -184,12 +185,14 @@ impl Stream {
             Some(REQUEST_PREPARATION_EVENT) if self.rpc_agent_active() => {
                 self.request_preparing = true;
             }
-            Some(RUN_ENDED_EVENT)
-                if self.rpc_run_id.is_some()
-                    && event["runId"].as_str().and_then(|id| id.parse().ok())
-                        == self.rpc_run_id =>
-            {
-                self.rpc_run_end = Some(event.clone());
+            Some(RUN_ENDED_EVENT) => {
+                let ended_run = event["runId"].as_str().and_then(|id| id.parse::<Uuid>().ok());
+                if ended_run.is_some() && ended_run == self.rpc_run_id {
+                    self.rpc_run_end = Some(event.clone());
+                } else if ended_run.is_some() && self.rpc_run_end.is_some() {
+                    // A later run ended before publishing its own agent_start.
+                    self.rpc_unstarted_run_ended = true;
+                }
             }
             Some(BEFORE_SETTLE_ERROR_EVENT) => {
                 if self.report_preparation_failure(
@@ -545,16 +548,18 @@ impl Stream {
         success: bool,
         error: Option<&str>,
     ) -> Vec<Value> {
-        // The worker's overall result may still describe the original prompt.
-        if self.rpc_chained_run
+        // The worker's overall result can describe a different run in the chain.
+        if (self.rpc_chained_run || self.rpc_unstarted_run_ended)
             && let Some(end) = self.rpc_run_end.take()
         {
-            return self.settle_rpc(
+            let events = self.settle_rpc(
                 args,
-                aborted,
+                aborted && !self.rpc_unstarted_run_ended,
                 end["success"] == true,
                 end["errorMessage"].as_str(),
             );
+            self.mark_aborted(aborted);
+            return events;
         }
         self.settle_rpc(args, aborted, success, error)
     }
