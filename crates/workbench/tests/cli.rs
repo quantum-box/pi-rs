@@ -2720,6 +2720,52 @@ mod openrouter_catalog_update {
     }
 
     #[tokio::test]
+    async fn unrelated_logout_keeps_openrouters_offline_catalog_for_both_file_sources() {
+        for stored_login in [false, true] {
+            let fixture = Fixture::new().await;
+            fixture.configure("fixture", !stored_login);
+            let auth_path = fixture.agents.join("auth.json");
+            let mut auth = json!({
+                "anthropic": {"type": "api_key", "key": "fixture-unrelated"}
+            });
+            if stored_login {
+                auth["openrouter"] = json!({
+                    "type": "api_key",
+                    "key": KEY,
+                    "endpoint": format!("{}/fixture/v1/chat/completions", fixture.url)
+                });
+            }
+            std::fs::write(&auth_path, auth.to_string()).unwrap();
+            fixture
+                .update(false, Some((200, account_models())), true)
+                .await;
+            let before = fixture.list(true, true).await;
+            assert_eq!(
+                before.keys().map(String::as_str).collect::<Vec<_>>(),
+                [ALLOWED]
+            );
+
+            let (logout, discovered) = fixture.run(&["logout", "anthropic"], None).await;
+            assert!(logout.status.success(), "{logout:?}");
+            assert!(!discovered);
+            let auth = std::fs::read_to_string(&auth_path).unwrap();
+            assert!(
+                serde_json::from_str::<Value>(&auth)
+                    .unwrap()
+                    .get("anthropic")
+                    .is_none()
+            );
+            assert_eq!(fixture.list(true, true).await, before);
+
+            if stored_login {
+                let (logout, _) = fixture.run(&["logout", "openrouter"], None).await;
+                assert!(logout.status.success(), "{logout:?}");
+                assert!(fixture.list(true, false).await.contains_key(BLOCKED));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn keeps_the_last_catalog_on_errors_and_restores_the_bundle_on_fallback() {
         let fixture = Fixture::new().await;
         let bundled = fixture.list(false, false).await;

@@ -12246,18 +12246,12 @@ fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
 
 fn update_model_scope(args: &mut Cli, picker: &Picker) {
     use super::model_selection::{
-        ScopedChoice, catalogs_from_references, qualified_model, scoped_choices,
+        ScopedChoice, catalogs_from_references, qualified_model, scoped_choices, thinking_suffix,
     };
     let Some((catalog, enabled)) = picker.model_scope() else {
         return;
     };
-    if enabled.is_empty()
-        || (picker.model_scope_enabled_all_by_edit()
-            && args
-                .model_scope
-                .iter()
-                .all(|choice| choice.thinking.is_none()))
-    {
+    if enabled.is_empty() {
         args.model_scope_patterns.clear();
         args.model_scope.clear();
         return;
@@ -12336,6 +12330,20 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
         };
         emitted.extend(remaining[..count].iter().map(|(id, _)| id.clone()));
         remaining = &remaining[count..];
+    }
+    // An earlier pattern can shadow the thinking level of every current
+    // match. Resolve each retained pattern on its own before clearing the scope.
+    if picker.model_scope_enabled_all_by_edit()
+        && !edited.iter().any(|pattern| {
+            thinking_suffix(pattern).is_some()
+                && scoped_choices([pattern.as_str()], &catalogs)
+                    .0
+                    .iter()
+                    .any(|choice| choice.thinking.is_some())
+        })
+    {
+        edited.clear();
+        selected.clear();
     }
     args.model_scope_patterns = edited;
     args.model_scope = selected;
@@ -21275,6 +21283,68 @@ exit {exit}
                 (first.to_owned(), Some("high")),
                 (second.to_owned(), Some("low")),
                 (added.to_owned(), Some("low"))
+            ]
+        );
+    }
+
+    #[test]
+    fn enabling_the_last_row_preserves_shadowed_thinking_patterns_in_order() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let first = "openrouter/openai/gpt-5.6-sol";
+        let unrelated = "openrouter/anthropic/claude-fable-5.2";
+        let patterns = [
+            first,
+            "openrouter/openai/gpt-*:low",
+            "openrouter/openai/gpt-*:high",
+        ];
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let mut view = View {
+            available_models: [first, unrelated].map(str::to_owned).to_vec(),
+            ..Default::default()
+        };
+        let catalogs =
+            crate::model_selection::catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(patterns.map(str::to_owned).to_vec(), &catalogs);
+        assert_eq!(args.model_scope.len(), 1);
+        assert!(args.model_scope[0].thinking.is_none());
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+
+        let picker = view.picker.as_mut().unwrap();
+        let keys = Keys::default();
+        picker.paste("claude-fable-5.2");
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == unrelated));
+        assert!(matches!(
+            picker.input(keys.first_binding("tui.select.confirm").unwrap(), &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        assert!(picker.model_scope_all_enabled());
+        update_model_scope(&mut args, picker);
+        save_model_scope(&mut args, picker, &path);
+        assert_eq!(
+            crate::config::read_object(&path).unwrap()["enabledModels"],
+            json!([patterns[0], patterns[1], patterns[2], unrelated])
+        );
+
+        let added = "openrouter/openai/gpt-6.2-sol";
+        view.update_available_models(
+            &mut args,
+            [first, unrelated, added].map(str::to_owned).to_vec(),
+        );
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(|choice| (choice.qualified(), choice.thinking.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (first.to_owned(), None),
+                (added.to_owned(), Some("low")),
+                (unrelated.to_owned(), None)
             ]
         );
     }

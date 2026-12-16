@@ -1082,6 +1082,7 @@ fn update_object_using_lock(
     block_on_lock: bool,
     update: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
 ) -> Result<bool> {
+    let auth_path = path;
     let path = match shared {
         Some(guard) => guard.auth_path_for(path)?,
         None => path,
@@ -1105,15 +1106,29 @@ fn update_object_using_lock(
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
     }
+    let catalog = shared
+        .and_then(|_| super::openrouter_catalog::AuthCatalog::load(auth_path))
+        .filter(super::openrouter_catalog::AuthCatalog::matches_auth_file);
     let mut value = match shared {
         Some(guard) => read_auth_object_locked(guard)?,
         None => read_object_unlocked(path)?,
     };
+    let catalog = catalog.and_then(|catalog| {
+        if !catalog.matches_auth_file() {
+            return None;
+        }
+        let login = super::model_auth::Keys::parse(&value).openrouter_revision()?;
+        Some((catalog, login))
+    });
     update(value.as_object_mut().expect("object"))?;
     if let Some(guard) = shared {
         guard.check()?;
     }
     write_json_with_guard(path, &value, shared)?;
+    if let (Some((catalog, login)), Some(guard)) = (catalog, shared) {
+        // The credential write is complete. A cache I/O error only loses the snapshot.
+        let _ = catalog.preserve(guard, login);
+    }
     Ok(true)
 }
 

@@ -3691,10 +3691,12 @@ the highlighted unavailable entry from the session scope. Ctrl+S saves the
 remaining patterns and IDs, including thinking suffixes, even if they cover
 every model in the current snapshot. When patterns overlap, the first
 matching pattern supplies the thinking level. Editing an unrelated row
-keeps those overlapping patterns available for future catalog matches. Enabling every model clears the scope
-restriction when the selection consists of exactly the available catalog
-and carries no model-specific thinking levels. Saving that selection removes
-the user-level `enabledModels` setting. A bulk action with no search
+keeps those overlapping patterns available for future catalog matches.
+Enabling every model clears the scope when the selection consists of exactly
+the available catalog and no retained pattern sets a thinking level. A
+thinking level shadowed by an earlier pattern stays available to future
+matches. Saving an unrestricted selection removes the user-level
+`enabledModels` setting. A bulk action with no search
 matches leaves the scope intact. Ctrl+P cycles through scoped models
 that are still available in the refreshed OpenRouter catalog, even if the
 scope picker was never opened.
@@ -8188,8 +8190,9 @@ The built-in OpenRouter provider accepts its standard and documented
 for chat completions and messages. A key explicitly bound to a single endpoint
 remains bound there. Interactive catalog refreshes use the command-line key
 when its chat endpoint resolves to the same `/models/user` URL, including the
-region and base path. A different server or authentication route skips the
-account catalog. Command-line keys, environment keys and credential commands
+region and base path. The session applies a completed refresh only when the
+OpenRouter route still uses the same catalog URL and credential source as
+the request. Command-line keys, environment keys and credential commands
 use session-only catalogs. `pi update --models` can publish OpenRouter results
 obtained with a literal key or login from the agent directory's configuration.
 
@@ -8199,9 +8202,14 @@ records the catalog URL digest, format version, credential source,
 configuration file metadata, and recognized model IDs with normalized limits
 and prices. It contains no keys or key fingerprints. RPC, print mode,
 `--list-models` and offline startup reuse the snapshot when its route and
-configuration match. Readers ignore older snapshots without source metadata. Shared publication holds the auth lock and checks that the
-OpenRouter login and models file still match the request. An unrelated
-auth edit can leave the OpenRouter login comparison unchanged.
+configuration match. Readers ignore older snapshots without source metadata.
+Shared publication holds the auth lock and checks that the OpenRouter login
+and models file still match the request. A snapshot backed by a literal
+models.json key stays valid while that key remains the selected source.
+When pi-rs rewrites auth.json for another provider, it carries a login-backed
+snapshot forward if the OpenRouter entry is identical. Edits outside the
+shared write path invalidate login-backed snapshots when the file metadata
+changes.
 
 When interactive startup needs to select an OpenRouter default and there is
 no matching nonempty snapshot, it refreshes the current account before

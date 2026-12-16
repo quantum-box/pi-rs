@@ -66,7 +66,10 @@ fn saved(bytes: &[u8], url: &Url, sources: &Value) -> Option<Value> {
     let mut value: Value = serde_json::from_slice(bytes).ok()?;
     (value["version"] == 2
         && value["route"] == route(url)
-        && value["sources"] == *sources
+        && value["sources"]["credentialSource"] == sources["credentialSource"]
+        && value["sources"]["files"]["models"] == sources["files"]["models"]
+        && (sources["credentialSource"] != "auth"
+            || value["sources"]["files"]["auth"] == sources["files"]["auth"])
         && value["models"].is_object())
     .then(|| value["models"].take())
 }
@@ -108,26 +111,80 @@ fn file_versions(directory: &Path) -> Result<Value> {
     }))
 }
 
+// An auth writer can carry an existing snapshot across its own replacement
+// while the shared auth lock still excludes login and catalog publication.
+pub(super) struct AuthCatalog {
+    auth_path: PathBuf,
+    path: PathBuf,
+    document: Value,
+}
+
+impl AuthCatalog {
+    pub(super) fn load(auth_path: &Path) -> Option<Self> {
+        let path = auth_path.with_file_name("openrouter-models.json");
+        if !std::fs::metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let bytes = read_cache(&path).ok()??;
+        if bytes.len() > MAX_BYTES {
+            return None;
+        }
+        let document: Value = serde_json::from_slice(&bytes).ok()?;
+        (document["version"] == 2
+            && document["sources"]["credentialSource"] == "auth"
+            && document["sources"]["files"]["auth"].is_array()
+            && document["models"].is_object())
+        .then(|| Self {
+            auth_path: auth_path.to_owned(),
+            path,
+            document,
+        })
+    }
+
+    pub(super) fn matches_auth_file(&self) -> bool {
+        file_version(&self.auth_path)
+            .is_ok_and(|version| self.document["sources"]["files"]["auth"] == version)
+    }
+
+    pub(super) fn preserve(
+        mut self,
+        guard: &super::auth_lock::Guard,
+        previous_login: [u8; 32],
+    ) -> Result<()> {
+        let version = file_version(&self.auth_path)?;
+        let auth = config::read_auth_object_locked(guard)?;
+        if model_auth::Keys::parse(&auth).openrouter_revision() == Some(previous_login)
+            && version == file_version(&self.auth_path)?
+        {
+            self.document["sources"]["files"]["auth"] = version;
+            guard.check()?;
+            config::write_json(&self.path, &self.document)?;
+        }
+        Ok(())
+    }
+}
+
 fn shared_sources(
     args: &Cli,
     profiles: &Profiles,
     provider: &super::Provider,
-    credential: &model_auth::Credential,
+    account: &Account,
     directory: &Path,
 ) -> Result<Option<Value>> {
-    let Some(literal) = credential.literal() else {
+    let Some(literal) = account
+        .credential
+        .as_ref()
+        .and_then(model_auth::Credential::literal)
+    else {
         return Ok(None);
     };
     let endpoint = profiles.endpoint(provider);
-    let stored = args.model_keys.credential(provider, endpoint).or_else(|| {
-        args.model_keys
-            .custom_credential(provider, endpoint, profiles)
-    });
-    let from_auth = stored.is_some();
+    let from_auth = account.source == CredentialSource::Auth;
     if !from_auth
-        && !profiles
-            .configured_api_key(provider, endpoint)
-            .is_some_and(|raw| raw == literal && !raw.contains('$'))
+        && !(account.source == CredentialSource::Models
+            && profiles
+                .configured_api_key(provider, endpoint)
+                .is_some_and(|raw| raw == literal && !raw.contains('$')))
     {
         // Environment variables and credential commands may change independently
         // of any file. A later process cannot verify their catalog.
@@ -164,6 +221,11 @@ fn shared_sources(
     {
         return Ok(None);
     }
+    let mut versions = versions;
+    if !from_auth {
+        // The reader still verifies that the selected key comes from models.json.
+        versions["auth"] = Value::Null;
+    }
     Ok(Some(
         json!({"credentialSource": if from_auth { "auth" } else { "models" }, "files": versions}),
     ))
@@ -181,11 +243,10 @@ fn cached_at(args: &Cli, profiles: Profiles, path: &Path) -> Profiles {
         && let Some(provider) = profiles.provider("openrouter")
         && let Some(url) = models_url(profiles.endpoint(&provider))
         && let Ok(Some(bytes)) = read_cache(path)
-        && let Some((Some(credential), false)) =
+        && let Some(account) =
             authorization(args, &profiles, &provider, &url, CredentialScope::Session)
         && let Some(directory) = path.parent()
-        && let Ok(Some(sources)) =
-            shared_sources(args, &profiles, &provider, &credential, directory)
+        && let Ok(Some(sources)) = shared_sources(args, &profiles, &provider, &account, directory)
         && let Some(catalog) = saved(&bytes, &url, &sources)
         && let Ok(updated) = profiles.with_openrouter_catalog(Some(&catalog))
     {
@@ -223,77 +284,133 @@ enum CredentialScope {
     Configured,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CredentialSource {
+    Inline,
+    Auth,
+    Models,
+    Environment,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Account {
+    url: Url,
+    credential: Option<model_auth::Credential>,
+    source: CredentialSource,
+}
+
+fn configured_credential(
+    args: &Cli,
+    profiles: &Profiles,
+    provider: &super::Provider,
+    endpoint: &str,
+) -> (Option<model_auth::Credential>, CredentialSource) {
+    let credential = args.configured_model_credential_for_profiles(profiles, provider, endpoint);
+    let source = if args.model_keys.credential(provider, endpoint).is_some()
+        || args
+            .model_keys
+            .custom_credential(provider, endpoint, profiles)
+            .is_some()
+    {
+        CredentialSource::Auth
+    } else if profiles.credential(provider, endpoint).is_some() {
+        CredentialSource::Models
+    } else {
+        CredentialSource::Environment
+    };
+    (credential, source)
+}
+
+fn session_credential(
+    args: &Cli,
+    profiles: &Profiles,
+    provider: &super::Provider,
+    endpoint: &str,
+) -> (Option<model_auth::Credential>, CredentialSource) {
+    if let Some(key) = args.model_override_token(provider, endpoint) {
+        return (
+            Some(model_auth::Credential::Literal(key)),
+            CredentialSource::Inline,
+        );
+    }
+    configured_credential(args, profiles, provider, endpoint)
+}
+
 fn authorization(
     args: &Cli,
     profiles: &Profiles,
     provider: &super::Provider,
     url: &Url,
     scope: CredentialScope,
-) -> Option<(Option<model_auth::Credential>, bool)> {
+) -> Option<Account> {
     let endpoint = profiles.endpoint(provider);
-    let credential = args.configured_model_credential_for_profiles(profiles, provider, endpoint);
     if profiles
         .header_settings(provider, endpoint, None)
         .overrides_catalog_authorization()
     {
         return None;
     }
-    if matches!(scope, CredentialScope::Session)
-        && let Some((_, initial_endpoint)) = args
+    let configured = configured_credential(args, profiles, provider, endpoint);
+    let selected = if matches!(scope, CredentialScope::Session) {
+        let bound = args
             .initial_connection
             .as_ref()
-            .filter(|(initial_provider, _)| initial_provider == provider)
-    {
-        let bound_endpoint = args
-            .initial_model_endpoint
-            .as_deref()
-            .unwrap_or(initial_endpoint);
-        // Both chat APIs can share a catalog if origin, base path and account agree.
-        if models_url(bound_endpoint).as_ref() != Some(url)
-            || profiles
-                .header_settings(provider, bound_endpoint, Some(&args.model))
-                .overrides_catalog_authorization()
-        {
-            return None;
-        }
-        if let Some(key) = args.model_override_token(provider, bound_endpoint) {
-            return Some((Some(model_auth::Credential::Literal(key)), true));
-        }
-        if args.configured_model_credential_for_profiles(profiles, provider, bound_endpoint)
-            != credential
-        {
-            return None;
-        }
-    }
-    Some((credential, false))
-}
+            .filter(|(initial, _)| initial == provider)
+            .map(|(_, endpoint)| args.initial_model_endpoint.as_deref().unwrap_or(endpoint));
+        let selected = if let Some(bound) = bound {
+            // Both chat APIs can share a catalog if origin, base path and account agree.
+            if models_url(bound).as_ref() != Some(url) {
+                return None;
+            }
+            let selected = session_credential(args, profiles, provider, bound);
+            if selected.1 != CredentialSource::Inline && selected != configured {
+                return None;
+            }
+            selected
+        } else {
+            configured
+        };
 
-#[derive(PartialEq)]
-pub(super) struct Account {
-    url: Url,
-    credential: Option<model_auth::Credential>,
-    inline: bool,
-    stored: bool,
+        if args.initial_connection.is_some() && args.provider == *provider && !args.model.is_empty()
+        {
+            let model = if args.model_is_literal {
+                args.model.as_str()
+            } else {
+                let id = super::model_selection::qualified_model(&args.model, profiles)
+                    .filter(|(named, _)| named == provider)
+                    .map_or(args.model.as_str(), |(_, id)| id);
+                super::model_selection::thinking_suffix(id)
+                    .filter(|_| !profiles.has_model_definition(provider, id))
+                    .map_or(id, |(model, _)| model)
+            };
+            let active_endpoint = args
+                .explicit_endpoint_for(provider)
+                .or_else(|| profiles.model_endpoint(provider, model))
+                .unwrap_or(endpoint);
+            if models_url(active_endpoint).as_ref() != Some(url)
+                || profiles
+                    .header_settings(provider, active_endpoint, Some(model))
+                    .overrides_catalog_authorization()
+                || session_credential(args, profiles, provider, active_endpoint) != selected
+            {
+                return None;
+            }
+        }
+        selected
+    } else {
+        configured
+    };
+    Some(Account {
+        url: url.clone(),
+        credential: selected.0,
+        source: selected.1,
+    })
 }
 
 pub(super) fn account(args: &Cli, profiles: &Profiles) -> Option<Account> {
     let provider = profiles.provider("openrouter")?;
-    let endpoint = profiles.endpoint(&provider);
-    let url = models_url(endpoint)?;
-    let (credential, inline) =
-        authorization(args, profiles, &provider, &url, CredentialScope::Session)?;
-    let stored = !inline
-        && (args.model_keys.credential(&provider, endpoint).is_some()
-            || args
-                .model_keys
-                .custom_credential(&provider, endpoint, profiles)
-                .is_some());
-    Some(Account {
-        url,
-        credential,
-        inline,
-        stored,
-    })
+    let url = models_url(profiles.endpoint(&provider))?;
+    authorization(args, profiles, &provider, &url, CredentialScope::Session)
 }
 
 pub(super) fn eligible(args: &Cli) -> bool {
@@ -307,8 +424,8 @@ pub(super) fn eligible(args: &Cli) -> bool {
                 CredentialScope::Session,
             )
         })
-        .is_some_and(|(credential, _)| {
-            credential.is_some() || args.model_profiles.has_openrouter_catalog()
+        .is_some_and(|account| {
+            account.credential.is_some() || args.model_profiles.has_openrouter_catalog()
         })
 }
 
@@ -389,8 +506,9 @@ async fn request(
 
 // A picker can be closed, superseded or outlive a credential change. Fetch
 // has no disk side effects. Only the owner of a current result may publish it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct Update {
+    account: Option<Account>,
     profile_revision: String,
     key_revision: Option<[u8; 32]>,
     previous: Option<[u8; 32]>,
@@ -398,20 +516,19 @@ pub(super) struct Update {
     document: Value,
 }
 
-#[cfg(test)]
-fn fingerprint(bytes: Option<&[u8]>) -> Option<[u8; 32]> {
-    bytes.map(|b| Sha256::digest(b).into())
-}
-
 fn cache_fingerprint(bytes: Option<&[u8]>, update: &Value) -> Option<[u8; 32]> {
-    let bytes = bytes?;
-    let current: Value = serde_json::from_slice(bytes).ok()?;
+    let mut current: Value = serde_json::from_slice(bytes?).ok()?;
     // A previous models.json generation cannot block the current one, even
     // if an editor saved it while an old writer was inside its final rename.
-    (current["version"] == update["version"]
-        && current["route"] == update["route"]
-        && current["sources"]["files"]["models"] == update["sources"]["files"]["models"])
-        .then(|| Sha256::digest(bytes).into())
+    if current["version"] != update["version"]
+        || current["route"] != update["route"]
+        || current["sources"]["files"]["models"] != update["sources"]["files"]["models"]
+    {
+        return None;
+    }
+    // An unrelated auth write can carry the same catalog to a new file generation.
+    current["sources"]["files"].as_object_mut()?.remove("auth");
+    Some(Sha256::digest(current.to_string()).into())
 }
 
 impl Update {
@@ -420,6 +537,7 @@ impl Update {
             || overridden(args, &args.model_profiles)
             || args.model_profiles.revision() != self.profile_revision
             || args.model_keys.openrouter_revision() != self.key_revision
+            || self.account.as_ref() != account(args, &args.model_profiles).as_ref()
         {
             return Ok(None);
         }
@@ -466,7 +584,9 @@ impl Update {
             return Ok(false);
         }
         // An unrelated auth.json edit can leave the OpenRouter login intact.
-        sources["files"]["auth"] = versions["auth"].clone();
+        if sources["credentialSource"] == "auth" {
+            sources["files"]["auth"] = versions["auth"].clone();
+        }
         let current = read_cache(path)?;
         if current
             .as_deref()
@@ -534,24 +654,21 @@ fn prepare_update(
     let Some((provider, url)) = refresh_target(args) else {
         return Ok(None);
     };
-    let Some((credential, inline)) =
-        authorization(args, &args.model_profiles, &provider, &url, scope)
-    else {
+    let Some(selected) = authorization(args, &args.model_profiles, &provider, &url, scope) else {
         return Ok(None);
     };
-    if credential.is_none() && !args.model_profiles.has_openrouter_catalog() {
+    if selected.credential.is_none() && !args.model_profiles.has_openrouter_catalog() {
         return Ok(None);
     }
-    let sources = match credential.as_ref() {
-        Some(credential) if !inline => shared_sources(
-            args,
-            &args.model_profiles,
-            &provider,
-            credential,
-            path.parent().expect("catalog directory"),
-        )?,
-        _ => None,
-    };
+    let sources = shared_sources(
+        args,
+        &args.model_profiles,
+        &provider,
+        &selected,
+        path.parent().expect("catalog directory"),
+    )?;
+    let credential = selected.credential.clone();
+    let account = matches!(scope, CredentialScope::Session).then_some(selected);
     if matches!(scope, CredentialScope::Configured) && sources.is_none() && credential.is_some() {
         return Err(Error::Config(
             "OpenRouter catalog caching requires a file-backed API key or login".into(),
@@ -567,6 +684,7 @@ fn prepare_update(
     };
     Ok(Some((
         Update {
+            account,
             profile_revision: args.model_profiles.revision().to_owned(),
             key_revision: args.model_keys.openrouter_revision(),
             previous,
@@ -690,7 +808,7 @@ mod tests {
             assert!(!overridden(&args, &args.model_profiles));
             let (_, url) = refresh_target(&args).unwrap();
             assert_eq!(url, models_url(&completions).unwrap());
-            let (credential, session_only) = authorization(
+            let account = authorization(
                 &args,
                 &args.model_profiles,
                 &provider,
@@ -699,15 +817,18 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                credential.as_ref().and_then(model_auth::Credential::literal),
+                account
+                    .credential
+                    .as_ref()
+                    .and_then(model_auth::Credential::literal),
                 Some("fixture-inline")
             );
-            assert!(session_only);
+            assert!(account.source == CredentialSource::Inline);
         }
 
         // Configured refreshes use the saved key independently of interactive CLI overrides.
         let args = fixture_args();
-        let (configured, session_only) = authorization(
+        let configured = authorization(
             &args,
             &args.model_profiles,
             &provider,
@@ -716,10 +837,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            configured.as_ref().and_then(model_auth::Credential::literal),
+            configured
+                .credential
+                .as_ref()
+                .and_then(model_auth::Credential::literal),
             Some("fixture-saved")
         );
-        assert!(!session_only);
+        assert!(configured.source == CredentialSource::Auth);
     }
 
     #[test]
@@ -775,7 +899,7 @@ mod tests {
         let url = models_url(&args.endpoint).unwrap();
         args.initial_connection = Some((super::super::Provider::Anthropic, args.endpoint.clone()));
         args.initial_model_endpoint = Some(args.endpoint.clone());
-        let (credential, session_only) = authorization(
+        let account = authorization(
             &args,
             &args.model_profiles,
             &provider,
@@ -784,10 +908,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            credential.as_ref().and_then(model_auth::Credential::literal),
+            account
+                .credential
+                .as_ref()
+                .and_then(model_auth::Credential::literal),
             Some("fixture-saved")
         );
-        assert!(!session_only);
+        assert!(account.source == CredentialSource::Auth);
     }
 
     #[test]
@@ -797,26 +924,16 @@ mod tests {
         args.model = "anthropic/claude-fable-5.2".into();
         args.bind_initial_model_endpoint();
         let url = models_url(&args.endpoint).unwrap();
-        let (_, session_only) = authorization(
-            &args,
-            &args.model_profiles,
-            &provider,
-            &url,
-            CredentialScope::Session,
-        )
-        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("openrouter-models.json");
         let saved = json!({"version":1,"route":route(&url),"models":{"openai/gpt-5.6-sol":{}}});
         config::write_json(&path, &saved).unwrap();
         let before = read_cache(&path).unwrap().unwrap();
-        let update = Update {
-            profile_revision: args.model_profiles.revision().to_owned(),
-            key_revision: args.model_keys.openrouter_revision(),
-            previous: fingerprint(Some(&before)),
-            session_only,
-            document: json!({"version":1,"route":route(&url),"models":{"openai/gpt-6.2-sol":{"maxTokens":8192}}}),
-        };
+        let (mut update, _, _) = prepare_update(&args, CredentialScope::Session, &path)
+            .unwrap()
+            .unwrap();
+        assert!(update.session_only);
+        update.document["models"] = json!({"openai/gpt-6.2-sol":{"maxTokens":8192}});
 
         assert!(update.publish_at(&mut args, &path).unwrap());
         assert!(args.openrouter_session_catalog);
@@ -835,10 +952,64 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_catalog_requires_the_same_session_authorization_at_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("openrouter-models.json");
+        let mut args = fixture_args();
+        args.model_profiles = Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "baseUrl": "https://relay.example/v1",
+                "api": "openai-completions",
+                "models": [
+                    {"id": "fixture/initial"},
+                    {"id": "fixture/same-account"},
+                    {"id": "fixture/other-account", "headers": {
+                        "Authorization": "Bearer fixture-other-key"
+                    }}
+                ]
+            }}
+        }))
+        .unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = "fixture/initial".into();
+        args.model_is_literal = true;
+        args.bind_initial_model_endpoint();
+
+        let (mut update, _, credential) = prepare_update(&args, CredentialScope::Session, &path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            credential
+                .as_ref()
+                .and_then(model_auth::Credential::literal),
+            Some("fixture-inline")
+        );
+        update.document["models"] = json!({"openai/gpt-6.2-sol":{}});
+
+        args.model = "fixture/other-account".into();
+        assert!(!eligible(&args));
+        assert!(!update.clone().publish_at(&mut args, &path).unwrap());
+        assert!(!args.model_profiles.has_openrouter_catalog());
+        assert!(!path.exists());
+
+        args.model = "fixture/same-account".into();
+        args.api_key = Some("fixture-replaced-inline".into());
+        assert!(!update.clone().publish_at(&mut args, &path).unwrap());
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        args.api_key = Some("fixture-inline".into());
+        assert!(update.publish_at(&mut args, &path).unwrap());
+        assert!(args.model_profiles.has_openrouter_catalog());
+    }
+
+    #[test]
     fn an_empty_account_cache_can_refresh_before_default_model_selection() {
         let mut args = fixture_args();
         args.model.clear();
         args.api_key = None;
+        args.initial_connection = Some((super::super::Provider::Anthropic, String::new()));
+        args.model_profiles = Profiles::load_data(&args.model_keys, &json!({})).unwrap();
         let empty = normalize_openrouter_catalog(&json!({"data":[]})).unwrap();
         let url = models_url(&args.endpoint).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -877,14 +1048,16 @@ mod tests {
         assert!(!needs_startup_refresh(&args, true));
         args.worker_settings_stdin = false;
 
-        let update = Update {
-            profile_revision: args.model_profiles.revision().to_owned(),
-            key_revision: args.model_keys.openrouter_revision(),
-            previous: fingerprint(Some(&bytes)),
-            session_only: false,
-            document: json!({"version":1,"route":route(&url),"models":{"openai/gpt-6.2-sol":{}}}),
-        };
+        let (mut update, _, _) = prepare_update(&args, CredentialScope::Session, &path)
+            .unwrap()
+            .unwrap();
+        assert!(!update.session_only);
+        update.document["models"] = json!({"openai/gpt-6.2-sol":{}});
         assert!(update.publish_at(&mut args, &path).unwrap());
+        assert_eq!(
+            saved(&read_cache(&path).unwrap().unwrap(), &url, &sources),
+            Some(json!({"openai/gpt-6.2-sol":{}}))
+        );
         assert!(!needs_startup_refresh(&args, true));
         let models = args.model_profiles.model_ids(&args.provider);
         assert_eq!(
@@ -903,6 +1076,7 @@ mod tests {
             let data = json!({"openrouter":{"type":"api_key","key":key}});
             config::write_json(&auth, &data).unwrap();
             Update {
+                account: None,
                 profile_revision: String::new(),
                 key_revision: model_auth::Keys::parse(&data).openrouter_revision(),
                 previous: None,
@@ -936,6 +1110,7 @@ mod tests {
         config::write_json(&auth, &previous).unwrap();
         let url = models_url("https://example.com/v1/chat/completions").unwrap();
         let stale = Update {
+            account: None,
             profile_revision: String::new(),
             key_revision: model_auth::Keys::parse(&previous).openrouter_revision(),
             previous: None,
@@ -967,7 +1142,7 @@ mod tests {
             json!({"credentialSource":"auth", "files":file_versions(dir.path()).unwrap()});
         let fresh = Update {
             key_revision: model_auth::Keys::parse(&current).openrouter_revision(),
-            previous: fingerprint(Some(&bytes)),
+            previous: cache_fingerprint(Some(&bytes), &stale.document),
             document: json!({
                 "version": 2, "route": route(&url), "sources":sources,
                 "models": {"openai/gpt-6.2-sol": {}}
@@ -1040,6 +1215,49 @@ mod tests {
     }
 
     #[test]
+    fn an_unrelated_auth_write_keeps_the_snapshot_and_the_pending_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("openrouter-models.json");
+        let auth_path = dir.path().join("auth.json");
+        let auth = json!({
+            "openrouter": {
+                "type": "api_key", "key": "fixture-stored",
+                "endpoint": "https://relay.example/v1/chat/completions"
+            },
+            "anthropic": {"type": "api_key", "key": "fixture-unrelated"}
+        });
+        config::write_json(&auth_path, &auth).unwrap();
+        let mut args = configure_fixture_models(dir.path(), "fixture-fallback");
+        let (mut first, _, _) = prepare_update(&args, CredentialScope::Configured, &path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.document["sources"]["credentialSource"], "auth");
+        first.document["models"] = json!({"openai/gpt-5.6-sol":{}});
+        assert!(first.save(&path).unwrap());
+        let (mut pending, _, _) = prepare_update(&args, CredentialScope::Configured, &path)
+            .unwrap()
+            .unwrap();
+        assert!(pending.previous.is_some());
+
+        config::update_object(&auth_path, |entries| {
+            entries.remove("anthropic");
+            Ok(())
+        })
+        .unwrap();
+        args.model_keys = model_auth::Keys::load_path(&auth_path).unwrap();
+        assert_eq!(
+            cached_at(&args, args.model_profiles.clone(), &path).model_ids(&args.provider),
+            ["openai/gpt-5.6-sol"]
+        );
+        pending.document["models"] = json!({"openai/gpt-6.2-sol":{}});
+        assert!(pending.save(&path).unwrap());
+        assert_eq!(
+            cached_at(&args, args.model_profiles.clone(), &path).model_ids(&args.provider),
+            ["openai/gpt-6.2-sol"]
+        );
+    }
+
+    #[test]
     fn rotating_the_models_file_key_rejects_old_responses_and_cached_models() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("openrouter-models.json");
@@ -1080,6 +1298,7 @@ mod tests {
         let sources =
             json!({"credentialSource":"models", "files":file_versions(dir.path()).unwrap()});
         let mut update = Update {
+            account: None,
             profile_revision: String::new(),
             key_revision: None,
             previous: None,
@@ -1097,7 +1316,7 @@ mod tests {
         update.document["models"] = Value::Null;
         assert!(!update.save(&path).unwrap());
         assert_eq!(read_cache(&path).unwrap().unwrap(), bytes);
-        update.previous = fingerprint(Some(&bytes));
+        update.previous = cache_fingerprint(Some(&bytes), &update.document);
         assert!(update.save(&path).unwrap());
         assert!(saved(&read_cache(&path).unwrap().unwrap(), &a, &sources).is_none());
     }
