@@ -12486,7 +12486,7 @@ fn bound_structured_tool_outcome(mut outcome: Outcome, max_bytes: usize) -> Resu
     if size <= max_bytes {
         return Ok(outcome);
     }
-    // The journal can omit the adapter's origin if the complete result otherwise fits.
+    // Drop only a recognized adapter origin and remeasure the retained payload and details.
     if outcome.drop_embedded_mcp_projection() && encoded_tool_output_bytes(&outcome)? <= max_bytes {
         return Ok(outcome);
     }
@@ -18757,7 +18757,6 @@ mod tree_tests {
     fn oversized_mcp_tool_outcomes_drop_only_embedded_origin_when_the_result_fits() {
         use serde_json::json;
 
-        let details = json!(["review", {"status": null}]);
         let attachments = vec![crate::AttachmentRef {
             id: "fixture".into(),
             media_type: "image/png".into(),
@@ -18768,15 +18767,25 @@ mod tree_tests {
                 json!(["fixture", "lookup"]),
                 json!({
                     "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
-                    "structuredContent":{"piRsLinkSource":"application data"}
+                    "structuredContent":{"piRsLinkSource":"application data"},
+                    "piRsResourceReader":{"piRsMcpProjectionOrigin":"mcp__application__read_resource"}
                 }),
             ),
             (
                 "piRsResourceReader",
                 json!("mcp__fixture__read_resource_12345678"),
-                json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+                json!({
+                    "contents":[{"uri":"mock://notes","text":"Notes"}],
+                    "piRsLinkSource":["application","lookup"]
+                }),
             ),
         ] {
+            let other_field = if field == "piRsLinkSource" {
+                "piRsResourceReader"
+            } else {
+                "piRsLinkSource"
+            };
+            let details = json!({"piRsMcpProjection":other_field,"status":null});
             let mut recorded = data.clone();
             recorded[field] = origin;
             let legacy = Outcome::StructuredWithDetails {
@@ -18809,7 +18818,12 @@ mod tree_tests {
             };
             let saved = bound_tool_outcome(patched.clone(), legacy_size).unwrap();
             assert_eq!(saved, expected);
-            let saved_size = serde_json::to_vec(&saved).unwrap().len();
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(replay, expected);
+            assert_eq!(saved.mcp_projection_field(), None);
+            assert_eq!(replay.mcp_projection_field(), None);
+            let saved_size = bytes.len();
             assert!(saved_size <= legacy_size);
             assert_eq!(
                 bound_tool_outcome(patched, saved_size - 1).unwrap(),
@@ -18821,31 +18835,88 @@ mod tree_tests {
     }
 
     #[test]
+    fn oversized_hook_result_without_details_keeps_its_structured_payload() {
+        use serde_json::json;
+
+        let mut data = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "piRsLinkSource":["s","t"],
+        });
+        let original = Outcome::StructuredWithDetails {
+            data: data.clone(),
+            attachments: vec![],
+            details: json!({"piRsMcpProjection":"piRsLinkSource"}),
+        };
+        data["structuredContent"] = json!({"text":"hook replacement"});
+        let replacement = data.clone();
+        data.as_object_mut().unwrap().shift_remove("piRsLinkSource");
+
+        let result = |data, details| match details {
+            Some(details) => Outcome::StructuredWithDetails {
+                data,
+                attachments: vec![],
+                details,
+            },
+            None => Outcome::Structured {
+                data,
+                attachments: vec![],
+            },
+        };
+        for details in [None, Some(serde_json::Value::Null)] {
+            let mut updated = result(replacement.clone(), details.clone());
+            let expected = result(data.clone(), details.clone());
+            let max_bytes = if details.is_none() {
+                updated.tool_content().len()
+            } else {
+                encoded_tool_output_bytes(&expected).unwrap()
+            };
+            original.reconcile_mcp_projection_after_hook(&mut updated);
+            assert_eq!(updated.mcp_projection_field(), Some("piRsLinkSource"));
+            assert!(encoded_tool_output_bytes(&updated).unwrap() > max_bytes);
+            let bytes = serde_json::to_vec(&updated).unwrap();
+            let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(replay.mcp_projection_field(), Some("piRsLinkSource"));
+            assert_eq!(bound_tool_outcome(replay, max_bytes).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn oversized_extension_results_keep_their_existing_size_limit_behavior() {
         use serde_json::json;
 
-        let data = json!({
-            "piRsResourceReader":"mcp__application__lookup",
-            "piRsLinkSource":{"piRsMcpProjectionOrigin":["application","lookup"],"tag":"keep"},
-            "content":[{"type":"text","text":"application data"}]
-        });
-        for details in [
-            json!({"label":"extension"}),
-            json!({"piRsMcpProjection":"piRsResourceReader"}),
+        for (field, ineligible_origin, payload) in [
+            (
+                "piRsLinkSource",
+                json!(true),
+                json!({"content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}]}),
+            ),
+            (
+                "piRsResourceReader",
+                json!("mcp__application__lookup"),
+                json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+            ),
         ] {
-            let outcome = Outcome::StructuredWithDetails {
-                data: data.clone(),
-                attachments: vec![],
-                details,
-            };
-            let size = serde_json::to_vec(&outcome).unwrap().len();
-            assert_eq!(bound_tool_outcome(outcome.clone(), size).unwrap(), outcome);
-            assert_eq!(
-                bound_tool_outcome(outcome, size - 1).unwrap(),
-                Outcome::Truncated {
-                    original_bytes: size,
-                }
-            );
+            for value in [
+                ineligible_origin.clone(),
+                json!({"piRsMcpProjectionOrigin":ineligible_origin}),
+            ] {
+                let mut data = payload.clone();
+                data[field] = value;
+                let outcome = Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!({"piRsMcpProjection":field}),
+                };
+                let size = serde_json::to_vec(&outcome).unwrap().len();
+                assert_eq!(outcome.mcp_projection_field(), None);
+                assert_eq!(bound_tool_outcome(outcome.clone(), size).unwrap(), outcome);
+                assert_eq!(
+                    bound_tool_outcome(outcome, size - 1).unwrap(),
+                    Outcome::Truncated {
+                        original_bytes: size,
+                    }
+                );
+            }
         }
     }
 

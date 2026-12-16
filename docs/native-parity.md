@@ -3218,12 +3218,17 @@ link-source fields for model projection. For new calls and during replay,
 Codemode omits only the field identified by the MCP adapter's recorded
 `piRsMcpProjection` marker. A result patch that replaces `details` stores the
 marker with the reserved field so the replacement details and resource
-origin both survive saving and replay. If the serialized result exceeds
-its byte limit, the runtime drops the embedded origin and measures the
-complete result again. If it fits, the result retains its content and
-replacement details. Replay can lose the reader hint when the origin is
-dropped. Results without a marker retain their fields, including application
-fields from extensions registered in namespaces whose names begin with
+origin both survive saving and replay. A link result uses a server/member
+pair and a resource-read result uses the published reader name. The runtime
+validates the origin's shape against the response before treating the
+field as adapter metadata. If a result exceeds its byte limit, the runtime
+can omit the embedded origin and measure the complete result again. A hook
+result without details retains its structured form and its original size
+accounting. A hook result with details retains those details, including
+explicit null or a key named like the adapter's marker. Dropping the origin
+can omit a reader hint or leave a historical read in structured form.
+Results without a valid marker retain their fields, including application
+fields from extensions in namespaces beginning with
 `mcp__`. The model sees a read command only when the recorded pair matches
 the assignment of the public tool name and its reader is visible.
 Assignments survive removal during the current session. Older journals

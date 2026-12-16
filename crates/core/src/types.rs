@@ -1779,7 +1779,8 @@ pub struct AttachmentRef {
 
 const MCP_PROJECTION_MARKER: &str = "piRsMcpProjection";
 const MCP_PROJECTION_ORIGIN: &str = "piRsMcpProjectionOrigin";
-const MCP_PROJECTION_FIELDS: [&str; 2] = ["piRsResourceReader", "piRsLinkSource"];
+const MCP_LINK_SOURCE: &str = "piRsLinkSource";
+const MCP_RESOURCE_READER: &str = "piRsResourceReader";
 
 fn marked_mcp_projection_origin(value: &Value) -> Option<&Value> {
     let fields = value.as_object()?;
@@ -1795,33 +1796,78 @@ fn resource_links(data: &Value) -> impl Iterator<Item = &Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|block| block["type"] == "resource_link")
+        .filter(|block| block["type"] == "resource_link" && block["uri"].is_string())
 }
 
-fn embedded_mcp_projection_field(fields: &serde_json::Map<String, Value>) -> Option<&'static str> {
-    MCP_PROJECTION_FIELDS.into_iter().find(|&field| {
-        fields
-            .get(field)
-            .and_then(marked_mcp_projection_origin)
-            .is_some()
-    })
+fn is_mcp_reader_name(name: &str) -> bool {
+    name.starts_with("mcp__")
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && (name.rsplit_once("__").is_some_and(|(_, member)| {
+            member
+                .strip_prefix("read_resource")
+                .is_some_and(|suffix| suffix.trim_start_matches("_resource").is_empty())
+        }) || name.rsplit_once('_').is_some_and(|(_, hash)| {
+            hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        }))
+}
+
+fn mcp_projection_payload_field(data: &Value) -> Option<&'static str> {
+    // A tool call and a resource read have disjoint projection fields. In
+    // particular, replacement details cannot mark the other field as origin.
+    if resource_links(data).next().is_some() {
+        Some(MCP_LINK_SOURCE)
+    } else if data.get("content").is_none()
+        && data
+            .get("contents")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().all(|item| {
+                    item["uri"].is_string()
+                        && (item["text"].is_string() || item["blob"].is_string())
+                })
+            })
+    {
+        Some(MCP_RESOURCE_READER)
+    } else {
+        None
+    }
+}
+
+fn valid_mcp_projection_origin(field: &str, value: &Value) -> bool {
+    match field {
+        MCP_LINK_SOURCE => value
+            .as_array()
+            .is_some_and(|origin| origin.len() == 2 && origin.iter().all(Value::is_string)),
+        MCP_RESOURCE_READER => value.as_str().is_some_and(is_mcp_reader_name),
+        _ => false,
+    }
 }
 
 impl Outcome {
-    /// Find the field explicitly marked by the native MCP adapter.
+    /// Find the field marked by the MCP adapter in either journal representation.
     #[doc(hidden)]
     pub fn mcp_projection_field(&self) -> Option<&'static str> {
-        let Self::StructuredWithDetails { data, details, .. } = self else {
-            return None;
+        let (data, details) = match self {
+            Self::Structured { data, .. } => (data, None),
+            Self::StructuredWithDetails { data, details, .. } => (data, Some(details)),
+            _ => return None,
         };
-        data.as_object()
-            .and_then(embedded_mcp_projection_field)
-            .or_else(|| {
-                let field = details.get(MCP_PROJECTION_MARKER)?.as_str()?;
-                MCP_PROJECTION_FIELDS
-                    .into_iter()
-                    .find(|&allowed| allowed == field)
-            })
+        let (field, _) = Self::mcp_projection_origin_in(data)?;
+        let marked = marked_mcp_projection_origin(&data[field]).is_some()
+            || details
+                .and_then(|details| details.get(MCP_PROJECTION_MARKER))
+                .and_then(Value::as_str)
+                == Some(field);
+        marked.then_some(field)
+    }
+
+    /// Validate a recorded origin against its MCP response shape.
+    #[doc(hidden)]
+    pub fn mcp_projection_origin_in(data: &Value) -> Option<(&'static str, &Value)> {
+        let field = mcp_projection_payload_field(data)?;
+        let origin = Self::mcp_projection_origin(data.get(field)?);
+        valid_mcp_projection_origin(field, origin).then_some((field, origin))
     }
 
     /// Read the origin in either journal representation.
@@ -1842,69 +1888,71 @@ impl Outcome {
     }
 
     pub(crate) fn reconcile_mcp_projection_after_hook(&self, updated: &mut Self) {
-        let Self::StructuredWithDetails { data: original, .. } = self else {
-            return;
+        let (original, original_details) = match self {
+            Self::Structured { data, .. } => (data, None),
+            Self::StructuredWithDetails { data, details, .. } => (data, Some(details)),
+            _ => return,
         };
         let Some(field) = self.mcp_projection_field() else {
             return;
         };
-        let Some(origin) = original.get(field) else {
-            return;
-        };
+        let origin = &original[field];
         let (data, details) = match updated {
-            Self::StructuredWithDetails { data, details, .. } => (data, Some(details)),
             Self::Structured { data, .. } => (data, None),
+            Self::StructuredWithDetails { data, details, .. } => (data, Some(details)),
             _ => return,
         };
         let same_origin = data.get(field).is_some_and(|value| {
             Self::mcp_projection_origin(value) == Self::mcp_projection_origin(origin)
         });
-        let same_links =
-            field != "piRsLinkSource" || resource_links(original).eq(resource_links(data));
-        if same_origin && same_links {
-            if details.is_none_or(|details| {
-                details.get(MCP_PROJECTION_MARKER).and_then(Value::as_str) != Some(field)
-            }) {
+        let same_payload = mcp_projection_payload_field(data) == Some(field)
+            && (field != MCP_LINK_SOURCE || resource_links(original).eq(resource_links(data)));
+        let carries_original_details_marker = marked_mcp_projection_origin(origin).is_none()
+            && original_details
+                .and_then(|details| details.get(MCP_PROJECTION_MARKER))
+                .and_then(Value::as_str)
+                == Some(field);
+
+        let retains_details = original_details == details.as_deref();
+        if same_origin && same_payload {
+            if !retains_details || !carries_original_details_marker {
                 self.retain_mcp_projection_on_details_change(data);
-            }
-            if let Self::Structured { data, attachments } = updated {
-                *updated = Self::StructuredWithDetails {
-                    data: data.take(),
-                    attachments: std::mem::take(attachments),
-                    details: Value::Null,
-                };
             }
             return;
         }
 
-        // The model also reads the origin from data in older journal entries.
-        // Drop a stale origin there and clear any inherited details marker.
-        if let Some(fields) = data.as_object_mut()
-            && (same_origin
-                || fields
-                    .get(field)
-                    .and_then(marked_mcp_projection_origin)
-                    .is_some())
-        {
+        // Remove the inherited origin, leaving a replacement value intact.
+        if same_origin && let Some(fields) = data.as_object_mut() {
             fields.shift_remove(field);
         }
-        if let Some(details) = details.and_then(|details| details.as_object_mut())
-            && details.get(MCP_PROJECTION_MARKER).and_then(Value::as_str) == Some(field)
+        if retains_details
+            && carries_original_details_marker
+            && let Some(details) = details.and_then(Value::as_object_mut)
         {
             details.shift_remove(MCP_PROJECTION_MARKER);
         }
     }
 
     pub(crate) fn drop_embedded_mcp_projection(&mut self) -> bool {
-        if let Self::StructuredWithDetails { data, .. } = self
-            && let Some(fields) = data.as_object_mut()
-            && let Some(field) = embedded_mcp_projection_field(fields)
+        let Some(field) = self.mcp_projection_field() else {
+            return false;
+        };
+        let data = match self {
+            Self::Structured { data, .. } | Self::StructuredWithDetails { data, .. } => data,
+            _ => return false,
+        };
+        let Some(fields) = data.as_object_mut() else {
+            return false;
+        };
+        if fields
+            .get(field)
+            .and_then(marked_mcp_projection_origin)
+            .is_none()
         {
-            fields.shift_remove(field);
-            true
-        } else {
-            false
+            return false;
         }
+        fields.shift_remove(field);
+        true
     }
 
     pub fn is_error(&self) -> bool {
