@@ -27,6 +27,14 @@ RECONNECT_CANARY = "fixture-secret-in-reconnect-error"
 AUTH_CANARY = "fixture-secret-in-auth-challenge"
 LONG_MCP_MEMBER = "a" * 60
 DOCS_LONG_MEMBER = f"v2__{LONG_MCP_MEMBER}"
+NESTED_ALIAS_METHODS = ("call", "bind", "apply", "toString")
+NESTED_ALIAS_LONG_PART = "x" * 22
+NESTED_ALIAS_MEMBERS = [
+    "_lookup__item__status",
+    *(f"_lookup__{method}__status" for method in NESTED_ALIAS_METHODS),
+    f"_lookup__{NESTED_ALIAS_LONG_PART}__call__end",
+]
+NESTED_ALIAS_CHILD_MEMBERS = ("status", "call", "bind", "apply")
 
 
 def shortened_mcp_name(server, member):
@@ -59,8 +67,12 @@ def stdio(root, mode):
         "long-name-second": [LONG_MCP_MEMBER],
         "registration-alias": ["_lookup", "look_up"],
         "registration-owner": ["lookup"],
-        "nested-registration-alias": ["_lookup__item__status"],
-        "nested-registration-owner": ["lookup__item__status"],
+        "nested-registration-alias": [
+            *NESTED_ALIAS_MEMBERS, "ping", "lookup",
+            *(f"lookup__{key}" for key in NESTED_ALIAS_CHILD_MEMBERS),
+        ],
+        "nested-registration-owner": [name.removeprefix("_") for name in NESTED_ALIAS_MEMBERS],
+        "nested-registration-child-owner": NESTED_ALIAS_CHILD_MEMBERS,
     }.get(mode, ["hello"])
     gate = {
         "ready": None,
@@ -74,6 +86,7 @@ def stdio(root, mode):
         "registration-owner": None,
         "nested-registration-alias": "tools/list",
         "nested-registration-owner": None,
+        "nested-registration-child-owner": None,
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
         "reconnect-success": "tools/list",
@@ -885,31 +898,78 @@ def check_codemode_nested_registration_alias(cli):
         root = Path(directory)
         server = "docs__v2__items"
         other = server + "_"
+        child = server + "__lookup"
         owner = f"mcp__{server}"
-        member = "_lookup__item__status"
+        member = NESTED_ALIAS_MEMBERS[0]
         original = f"{owner}__{member}"
         published = shortened_mcp_name(server, member)
         configure(
             root, mode="nested-registration-alias", server_name=server,
-            extra_servers=[(other, "nested-registration-owner"), ("docs", "ready")],
+            extra_servers=[
+                (other, "nested-registration-owner"),
+                (child, "nested-registration-child-owner"),
+                ("docs", "ready"),
+            ],
         )
         config_path = root / "mcp.json"
         config = json.loads(config_path.read_text())
-        for name in [other, "docs"]:
+        for name in [other, child, "docs"]:
             config["mcpServers"][name]["exposure"] = "direct"
         config_path.write_text(json.dumps(config))
+        save_scope = f"""
+const owner = {json.dumps(owner)};
+const scope = tools[owner];
+const legacyParent = scope._lookup;
+const lookup = scope.lookup;
+const checkProbes = async (...values) => {{
+    for (const value of values) {{
+        if ((await value) !== value || value.then !== undefined || value.toJSON !== undefined ||
+            JSON.stringify({{value}}) !== "{{}}") throw Error("member path probes");
+    }}
+}};
+await checkProbes(scope, legacyParent, lookup);
+"""
         check = f"""
-const scope = tools[{json.dumps(owner)}];
 const published = {json.dumps(published)};
 const original = {json.dumps(original)};
 const declaration = await api({json.dumps(owner + "._lookup.item.status")});
 if (!declaration.includes("tools." + published + "(") ||
     declaration.includes("tools." + original + "(")) throw Error(declaration);
-for (const call of [
-    scope[{json.dumps(member)}], scope._lookup.item.status,
-    scope["_lookup__item"].status, tools[published], tools[original],
-]) {{
+const catalog = (await describeNamespace(owner))?.tools.map(tool => tool.name) ?? [];
+const longMember = {json.dumps(NESTED_ALIAS_MEMBERS[-1])};
+const longPublished = {json.dumps(shortened_mcp_name(server, NESTED_ALIAS_MEMBERS[-1]))};
+if (!catalog.includes(longPublished) || longPublished.includes("__call__"))
+    throw Error("missing truncated alias " + longPublished);
+const greet = async (call) => {{
     if ((await call({{}})).content[0].text !== "late MCP greeting") throw Error("wrong result");
+}};
+for (const call of [
+    scope[{json.dumps(member)}], legacyParent.item.status,
+    scope["_lookup__item"].status, tools[published], tools[original],
+]) await greet(call);
+for (const method of {json.dumps(NESTED_ALIAS_METHODS)}) {{
+    await greet(legacyParent[method].status);
+    await greet(scope["_lookup__" + method + "__status"]);
+}}
+const longPath = legacyParent[{json.dumps(NESTED_ALIAS_LONG_PART)}].call.end;
+await checkProbes(longPath);
+await greet(longPath);
+await greet(scope[longMember]);
+
+// A child server's exact namespace spells this server's lookup tool.
+// Access to ping and lookup must still work, including through a saved view.
+await greet(scope.ping);
+for (const method of ["call", "bind", "apply"]) {{
+    if (lookup[method] !== Function.prototype[method] || scope.lookup[method] !== Function.prototype[method])
+        throw Error("lost the lookup tool's " + method);
+}}
+await greet((args) => lookup.call(undefined, args));
+await greet(scope.lookup.bind(undefined));
+await greet((args) => lookup.apply(undefined, [args]));
+await greet(scope.lookup.status);
+for (const key of {json.dumps(NESTED_ALIAS_CHILD_MEMBERS)}) {{
+    await greet(scope["lookup__" + key]);
+    await greet(tools[owner + "__lookup__" + key]);
 }}
 if (("_lookup" in scope) || Object.keys(scope).includes({json.dumps(member)})) {{
     throw Error("a lookup alias became an exported member");
@@ -921,11 +981,13 @@ return "nested alias kept its owner";
 """
         first = [(original, {}), ("codemode", {"code": f"""
 if (ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("already connected");
+{save_scope}
 await tools.write({{path: "release", content: "publish nested alias"}});
 {check}
 """})]
         follow_up = [(original, {}), ("codemode", {"code": f"""
 if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("missing registered tool");
+{save_scope}
 {check}
 """})]
         with model_fixture(root, first, stdio_gates=[root / "gated"], follow_up_calls=follow_up) as model:
@@ -944,8 +1006,15 @@ if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error(
                 assert "late MCP greeting" in direct, direct
                 assert json.loads(script)["data"]["isError"] is False, (script, process.stderr)
                 assert "nested alias kept its owner" in script, script
-            assert (root / "called").read_text().splitlines() == [member] * 8
+            expected_calls = [
+                *([member] * 4),
+                *(name for name in NESTED_ALIAS_MEMBERS[1:] for _ in range(2)),
+                "ping", "lookup", "lookup", "lookup", "lookup__status",
+                *(f"lookup__{key}" for key in NESTED_ALIAS_CHILD_MEMBERS),
+            ]
+            assert (root / "called").read_text().splitlines() == expected_calls * 2
             assert (root / other / "called").read_text().splitlines() == ["lookup__item__status"] * 4
+            assert (root / child / "called").read_text().splitlines() == list(NESTED_ALIAS_CHILD_MEMBERS) * 2
             assert not (root / "docs" / "called").exists()
 
 

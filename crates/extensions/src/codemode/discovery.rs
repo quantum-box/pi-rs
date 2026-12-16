@@ -72,6 +72,7 @@ impl Catalog {
 pub(super) struct Lookup {
     pub(super) answer: Value,
     pub(super) published_owners: BTreeMap<String, String>,
+    pub(super) published_original_names: BTreeMap<String, String>,
     pub(super) withdrawn_registered: BTreeSet<String>,
 }
 
@@ -577,15 +578,23 @@ impl Discovery {
         }
         // Include the full visible set so JavaScript can drop withdrawn
         // names from alias matching without changing its startup exports.
-        let published_owners = visible
+        let published_owners: BTreeMap<_, _> = visible
             .documents
             .iter()
             .filter(|doc| !self.registered_names.contains(&doc.tool.name))
             .map(|doc| (doc.tool.name.clone(), doc.namespace.clone()))
             .collect();
+        let published_original_names = published_owners
+            .keys()
+            .filter_map(|name| {
+                let original = visible.original_names.get(name)?;
+                Some((name.clone(), original.clone()))
+            })
+            .collect();
         Ok(Lookup {
             answer,
             published_owners,
+            published_original_names,
             withdrawn_registered: withdrawn_registered
                 .intersection(&self.registered_names)
                 .cloned()
@@ -609,16 +618,18 @@ impl Discovery {
             .collect()
     }
 
-    pub(super) fn snapshot_startup(&mut self) -> Arc<Vec<SearchDocument>> {
+    pub(super) fn snapshot_startup(
+        &mut self,
+    ) -> (Arc<Vec<SearchDocument>>, Arc<BTreeMap<String, String>>) {
         let mut initial = self
             .visible
             .get_mut()
             .expect("visible script tools")
             .clone();
         let (startup, _, _) = self.with_arrivals(&mut initial);
-        let documents = startup.documents.clone();
+        let result = (startup.documents.clone(), startup.original_names.clone());
         *self.visible.get_mut().expect("visible script tools") = startup;
-        documents
+        result
     }
 
     fn with_arrivals(&self, visible: &mut Catalog) -> (Catalog, Vec<&str>, BTreeSet<String>) {
