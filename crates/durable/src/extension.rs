@@ -2340,7 +2340,8 @@ impl Resolved {
                         };
                         chain.validated_candidate(|| {
                             let changed = value != input;
-                            if runtime && output_replaced(&input.output, &value.output, provenance) {
+                            if runtime && output_replaced(&input.output, &value.output, provenance)
+                            {
                                 remove_cloned_derived_diagnostics(
                                     &input.diagnostics,
                                     &mut value.diagnostics,
@@ -2429,9 +2430,9 @@ impl Resolved {
                                 );
                             }
                             if (candidate.diagnostics != current.diagnostics
-                                || BLOCK_METADATA_CHANNELS
-                                    .iter()
-                                    .any(|key| candidate.extra.get(*key) != visible.extra.get(*key)))
+                                || BLOCK_METADATA_CHANNELS.iter().any(|key| {
+                                    candidate.extra.get(*key) != visible.extra.get(*key)
+                                }))
                                 && !runtime_diagnostics_within_limits(&candidate.diagnostics)
                             {
                                 return Err("replacement diagnostics exceed limits".into());

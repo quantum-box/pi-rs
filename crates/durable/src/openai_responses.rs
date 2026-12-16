@@ -624,8 +624,7 @@ mod tests {
     use crate::transcript::MessageContentBlocks;
     use pi_rs_core::Outcome;
 
-    const PLAIN_JSON: &str =
-        r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
+    const PLAIN_JSON: &str = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
 
     fn image_read_envelope() -> String {
         // Minimal Base64 data is enough for URI serialization.

@@ -28201,7 +28201,10 @@ impl Harness {
                             tool_output_schema_rejects(
                                 schema,
                                 candidate.extra.get("structuredOutput"),
-                                candidate.extra.get("isError").and_then(serde_json::Value::as_bool)
+                                candidate
+                                    .extra
+                                    .get("isError")
+                                    .and_then(serde_json::Value::as_bool)
                                     == Some(true),
                             )
                         }) && finalize_metadata(candidate, true).is_ok_and(|metadata| {
@@ -46241,7 +46244,9 @@ mod scheduler_tests {
                         Self::PublishInvalidBlockMetadata => {
                             rewritten.output =
                                 vec![json!({"type":"text", "text":"rejected hook output"})];
-                            rewritten.extra.insert("attachments".into(), json!("not an array"));
+                            rewritten
+                                .extra
+                                .insert("attachments".into(), json!("not an array"));
                             OutputProvenance::Replaced
                         }
                         Self::AppendDiagnostics(count) => {
