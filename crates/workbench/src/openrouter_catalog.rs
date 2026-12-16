@@ -87,8 +87,11 @@ pub(super) fn cached(profiles: Profiles) -> Profiles {
 
 pub(super) fn overridden(args: &Cli, profiles: &Profiles) -> bool {
     profiles.provider("openrouter").is_some_and(|provider| {
-        args.explicit_endpoint_for(&provider)
-            .is_some_and(|endpoint| endpoint != profiles.endpoint(&provider))
+        args.explicit_endpoint_for(&provider).is_some_and(|endpoint| {
+            let configured = profiles.endpoint(&provider);
+            endpoint != configured
+                && models_url(endpoint).is_none_or(|url| Some(url) != models_url(configured))
+        })
     })
 }
 
@@ -113,26 +116,36 @@ enum CredentialScope {
 fn authorization(
     args: &Cli,
     provider: &super::Provider,
+    url: &Url,
     scope: CredentialScope,
-) -> (Option<model_auth::Credential>, bool) {
-    let endpoint = args.model_profiles.endpoint(provider);
-    // Reuse the chat override only on the initial provider and endpoint.
+) -> Option<(Option<model_auth::Credential>, bool)> {
     if matches!(scope, CredentialScope::Session)
-        && args.initial_connection.is_some()
-        && let Some(key) = args.model_override_token(provider, endpoint)
+        && let Some((_, initial_endpoint)) = args
+            .initial_connection
+            .as_ref()
+            .filter(|(initial_provider, _)| initial_provider == provider)
     {
-        return (Some(model_auth::Credential::Literal(key)), true);
+        let bound_endpoint = args
+            .initial_model_endpoint
+            .as_deref()
+            .unwrap_or(initial_endpoint);
+        if let Some(key) = args.model_override_token(provider, bound_endpoint) {
+            // Both chat APIs can share the same account catalog. Keep the
+            // override bound to the original origin and base path.
+            return (models_url(bound_endpoint).as_ref() == Some(url))
+                .then_some((Some(model_auth::Credential::Literal(key)), true));
+        }
     }
-    (args.configured_model_credential(provider, endpoint), false)
+    let endpoint = args.model_profiles.endpoint(provider);
+    Some((args.configured_model_credential(provider, endpoint), false))
 }
 
 pub(super) fn eligible(args: &Cli) -> bool {
-    refresh_target(args).is_some_and(|(provider, _)| {
-        args.model_profiles.has_openrouter_catalog()
-            || authorization(args, &provider, CredentialScope::Session)
-                .0
-                .is_some()
-    })
+    refresh_target(args)
+        .and_then(|(provider, url)| authorization(args, &provider, &url, CredentialScope::Session))
+        .is_some_and(|(credential, _)| {
+            credential.is_some() || args.model_profiles.has_openrouter_catalog()
+        })
 }
 
 fn needs_startup_refresh(args: &Cli, interactive_terminal: bool) -> bool {
@@ -309,7 +322,9 @@ async fn fetch_with_scope(args: &Cli, scope: CredentialScope) -> Result<Option<U
     let Some((provider, url)) = refresh_target(args) else {
         return Ok(None);
     };
-    let (credential, session_only) = authorization(args, &provider, scope);
+    let Some((credential, session_only)) = authorization(args, &provider, &url, scope) else {
+        return Ok(None);
+    };
     if credential.is_none() && !args.model_profiles.has_openrouter_catalog() {
         return Ok(None);
     }
@@ -409,15 +424,19 @@ mod tests {
     }
 
     #[test]
-    fn catalog_refresh_inherits_the_chat_override_only_on_its_bound_endpoint() {
+    fn catalog_refresh_uses_the_cli_key_across_chat_apis_on_the_same_base_url() {
         let mut args = fixture_args();
         let provider = args.provider.clone();
-        let (credential, session_only) = authorization(&args, &provider, CredentialScope::Session);
+        args.model = "anthropic/claude-fable-5.2".into();
+        args.bind_initial_model_endpoint();
+        let chat_endpoint = args.model_endpoint_for(&provider, Some(&args.model));
+        assert_eq!(chat_endpoint, "https://openrouter.ai/api/v1/messages");
+        let url = models_url(&args.endpoint).unwrap();
         let chat = args
             .model_request_authorization(
                 &args.model_profiles,
                 &provider,
-                &args.endpoint,
+                chat_endpoint,
                 Some(&args.model),
             )
             .0;
@@ -425,30 +444,93 @@ mod tests {
             chat.as_ref().and_then(model_auth::Credential::literal),
             Some("fixture-inline")
         );
-        assert_eq!(
-            credential
-                .as_ref()
-                .and_then(model_auth::Credential::literal),
-            Some("fixture-inline")
-        );
-        assert!(session_only);
 
+        for base in [
+            "https://openrouter.ai/api/v1",
+            "https://us.openrouter.ai/api/v1",
+            "https://eu.openrouter.ai/api/v1",
+            "https://relay.example/proxy/v1",
+        ] {
+            let completions = format!("{base}/chat/completions");
+            let messages = format!("{base}/messages");
+            args.model_profiles = Profiles::parse(&json!({
+                "providers": {"openrouter": {"baseUrl": base, "apiKey": "fixture-saved"}}
+            }))
+            .unwrap();
+            args.initial_connection = Some((provider.clone(), messages.clone()));
+            args.initial_model_endpoint = Some(messages);
+            args.endpoint_explicit = true;
+            assert!(!overridden(&args, &args.model_profiles));
+            let (_, url) = refresh_target(&args).unwrap();
+            assert_eq!(url, models_url(&completions).unwrap());
+            let (credential, session_only) =
+                authorization(&args, &provider, &url, CredentialScope::Session).unwrap();
+            assert_eq!(
+                credential.as_ref().and_then(model_auth::Credential::literal),
+                Some("fixture-inline")
+            );
+            assert!(session_only);
+        }
+
+        // Configured refreshes use the saved key independently of interactive CLI overrides.
+        let args = fixture_args();
         let (configured, session_only) =
-            authorization(&args, &provider, CredentialScope::Configured);
+            authorization(&args, &provider, &url, CredentialScope::Configured).unwrap();
         assert_eq!(
-            configured
-                .as_ref()
-                .and_then(model_auth::Credential::literal),
+            configured.as_ref().and_then(model_auth::Credential::literal),
             Some("fixture-saved")
         );
         assert!(!session_only);
+    }
 
-        args.initial_model_endpoint = Some("https://relay.example/v1/chat/completions".into());
-        let (credential, session_only) = authorization(&args, &provider, CredentialScope::Session);
+    #[test]
+    fn mismatched_cli_key_route_skips_refresh_without_a_saved_key_fallback() {
+        let mut args = fixture_args();
+        args.model_profiles = Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "baseUrl": "https://us.openrouter.ai/api/v1",
+                "apiKey": "fixture-other-account"
+            }}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({"openai/gpt-5.6-sol": {}})))
+        .unwrap();
+        let provider = args.provider.clone();
+        args.initial_connection = Some((
+            provider.clone(),
+            "https://us.openrouter.ai/api/v1/chat/completions".into(),
+        ));
+        let (_, url) = refresh_target(&args).unwrap();
+        for endpoint in [
+            "https://openrouter.ai/api/v1/messages",
+            "https://eu.openrouter.ai/api/v1/messages",
+            "https://us.openrouter.ai/different/v1/messages",
+            "https://us.openrouter.ai:8443/api/v1/messages",
+            "https://relay.example/api/v1/messages",
+        ] {
+            let mut args = args.clone();
+            args.initial_model_endpoint = Some(endpoint.into());
+            assert!(authorization(&args, &provider, &url, CredentialScope::Session).is_none());
+            assert!(!eligible(&args));
+
+            args.endpoint_explicit = true;
+            args.initial_connection = Some((provider.clone(), endpoint.into()));
+            assert!(overridden(&args, &args.model_profiles));
+            assert!(refresh_target(&args).is_none());
+        }
+    }
+
+    #[test]
+    fn a_different_providers_cli_key_is_not_used_for_openrouter() {
+        let mut args = fixture_args();
+        let provider = args.provider.clone();
+        let url = models_url(&args.endpoint).unwrap();
+        args.initial_connection = Some((super::super::Provider::Anthropic, args.endpoint.clone()));
+        args.initial_model_endpoint = Some(args.endpoint.clone());
+        let (credential, session_only) =
+            authorization(&args, &provider, &url, CredentialScope::Session).unwrap();
         assert_eq!(
-            credential
-                .as_ref()
-                .and_then(model_auth::Credential::literal),
+            credential.as_ref().and_then(model_auth::Credential::literal),
             Some("fixture-saved")
         );
         assert!(!session_only);
@@ -458,10 +540,13 @@ mod tests {
     fn runtime_key_catalog_leaves_the_shared_cache_intact() {
         let mut args = fixture_args();
         let provider = args.provider.clone();
-        let (_, session_only) = authorization(&args, &provider, CredentialScope::Session);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("models.json");
+        args.model = "anthropic/claude-fable-5.2".into();
+        args.bind_initial_model_endpoint();
         let url = models_url(&args.endpoint).unwrap();
+        let (_, session_only) =
+            authorization(&args, &provider, &url, CredentialScope::Session).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("openrouter-models.json");
         let saved = json!({"version":1,"route":route(&url),"models":{"openai/gpt-5.6-sol":{}}});
         config::write_json(&path, &saved).unwrap();
         let before = read_cache(&path).unwrap().unwrap();

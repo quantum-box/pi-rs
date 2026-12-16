@@ -8182,10 +8182,12 @@ their existing operation catalogs.
 The built-in OpenRouter provider accepts its standard and documented
 [US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
 for chat completions and messages. A key explicitly bound to a single endpoint
-remains bound there. An interactive refresh on that endpoint uses the same
-command-line key override as chat and keeps the result in the session. A shared
-cache refresh compares the OpenRouter login against the saved entry before
-publishing. Signing out of another provider leaves that comparison unchanged.
+remains bound there. Interactive catalog refreshes use the command-line key
+when its OpenRouter chat endpoint resolves to the same `/models/user` URL,
+including the region and base path. Those results stay in the session. If the
+URL differs, the session skips the refresh. A shared cache refresh compares
+the OpenRouter login against the saved entry before publishing. Signing out
+of another provider leaves that comparison unchanged.
 
 The native workbench starts from its pinned model snapshot. It does not download
 a newer pi.dev catalog during refresh. The agent directory's
@@ -8194,12 +8196,14 @@ recognized model IDs with normalized limits and prices. If an empty account
 snapshot leaves the selected OpenRouter provider without a default candidate,
 interactive startup refreshes it before selecting a model. RPC, print mode,
 `--list-models` and offline startup reuse this snapshot. A changed key takes
-effect at the next refresh. A different endpoint does not reuse the snapshot.
-A missing key or an HTTP 401, 403 or 404 restores the bundled list. Other
-failures leave the previous list available. A cancelled picker cannot publish
-its own pending refresh.
+effect at the next refresh. The snapshot applies only to its catalog URL.
+A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
+can still supply models through ordinary `/models` discovery. A picker that
+was using a filtered account catalog restarts ordinary discovery when that
+filter is removed. Other failures leave the previous list available. A
+cancelled picker cannot publish its own pending refresh.
 
-[Pi account catalog](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/ai/src/providers/openrouter-user-models.ts)
+[Pi account catalog](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/ai/src/providers/openrouter-user-models.ts)
 · [Pi refresh behavior](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/coding-agent/docs/providers.md#openrouter)
 
 ### Together catalog

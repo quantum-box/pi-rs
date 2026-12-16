@@ -1989,9 +1989,12 @@ impl View {
     }
 
     fn publish_openrouter(&mut self, args: &mut Cli, update: openrouter_catalog::Update) -> bool {
+        let was_filtered = args.model_profiles.has_openrouter_catalog();
         match update.publish(args) {
             Ok(true) => {
-                self.adopt_openrouter_catalog(args);
+                if let Some(intent) = self.reconcile_openrouter_refresh(args, was_filtered) {
+                    start_model_discovery(args, self, intent);
+                }
                 true
             }
             Ok(false) => false,
@@ -2002,6 +2005,34 @@ impl View {
                 false
             }
         }
+    }
+
+    fn reconcile_openrouter_refresh(
+        &mut self,
+        args: &mut Cli,
+        was_filtered: bool,
+    ) -> Option<ModelListIntent> {
+        if args.model_profiles.has_openrouter_catalog() {
+            self.adopt_openrouter_catalog(args);
+            return None;
+        }
+        if !was_filtered {
+            // A relay without /models/user still supplies its ordinary /models list.
+            return None;
+        }
+        self.adopt_openrouter_catalog(args);
+        // A discovery started with an account catalog cannot recover the relay's
+        // ordinary rows. Start fresh with the restored profiles and keep the picker.
+        self.model_list
+            .as_ref()
+            .map(|discovery| discovery.intent.clone())
+            .or_else(|| match self.picker.as_ref()?.title.as_str() {
+                "Select model" => Some(ModelListIntent::Select {
+                    query: String::new(),
+                }),
+                "Model Configuration" => Some(ModelListIntent::Scope),
+                _ => None,
+            })
     }
 
     fn adopt_openrouter_catalog(&mut self, args: &mut Cli) {
@@ -12111,6 +12142,10 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
     } else {
         view.append("Loading available models…");
     }
+    start_model_discovery(args, view, intent);
+}
+
+fn start_model_discovery(args: &Cli, view: &mut View, intent: ModelListIntent) {
     let args = args.clone();
     let thinking = matches!(intent, ModelListIntent::ThinkingSettings);
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -20350,6 +20385,138 @@ exit {exit}
         };
         select_model_row(&mut args, &mut view, None, &model, false).unwrap();
         assert_eq!(args.model, "openai/gpt-6.2-sol");
+    }
+
+    #[test]
+    fn openrouter_404_preserves_slow_relay_discovery_on_the_first_search_and_retry() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--provider", "openrouter"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"baseUrl": "https://relay.example/v1", "apiKey": "fixture"}}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        let mut view = View::default();
+
+        for (query, model) in [
+            (
+                "openrouter/fixture/relay-first",
+                "openrouter/fixture/relay-first-only",
+            ),
+            (
+                "openrouter/fixture/relay-retry",
+                "openrouter/fixture/relay-retry-only",
+            ),
+        ] {
+            let intent = ModelListIntent::Select { query: query.into() };
+            view.open_cached_model_picker(&args, &intent);
+            assert!(view.picker.is_none());
+
+            let (sender, receiver) = std::sync::mpsc::channel();
+            view.model_list = Some(ModelDiscovery {
+                receiver,
+                intent,
+                rebase_openrouter: false,
+            });
+            let was_filtered = args.model_profiles.has_openrouter_catalog();
+            // /models/user returned 404 before the relay's /models response.
+            args.model_profiles = args.model_profiles.with_openrouter_catalog(None).unwrap();
+            assert!(
+                view.reconcile_openrouter_refresh(&mut args, was_filtered)
+                    .is_none()
+            );
+            assert!(matches!(
+                view.poll_model_discovery(&args, view.model_list.as_ref().unwrap()),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            sender
+                .send(Ok(DiscoveredModelNames {
+                    models: vec![model.into()],
+                    provider_count: Some(1),
+                    llama_chat: None,
+                }))
+                .unwrap();
+            let discovery = view.model_list.take().unwrap();
+            let discovered = view
+                .poll_model_discovery(&args, &discovery)
+                .unwrap()
+                .unwrap();
+            assert_eq!(discovered.models, [model]);
+            finish_model_selector(&mut args, &mut view, None, discovered.models, query.into())
+                .unwrap();
+            assert!(matches!(
+                view.picker.take().and_then(|picker| picker.selected()),
+                Some(Selection::Model(id)) if id == model
+            ));
+            view.cancel_model_discovery();
+        }
+    }
+
+    #[test]
+    fn openrouter_fallback_retries_discovery_started_with_an_account_filter() {
+        use super::*;
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--provider", "openrouter"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"baseUrl": "https://relay.example/v1", "apiKey": "fixture"}}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        let account_model = "openai/gpt-6.2-sol";
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({(account_model): {}})))
+            .unwrap();
+        let mut view = View {
+            available_models: vec![format!("openrouter/{account_model}")],
+            ..Default::default()
+        };
+        let intent = ModelListIntent::Select { query: String::new() };
+        view.open_cached_model_picker(&args, &intent);
+        view.picker.as_mut().unwrap().paste("fixture/relay");
+        let (_filtered, receiver) = std::sync::mpsc::channel();
+        view.model_list = Some(ModelDiscovery {
+            receiver,
+            intent,
+            rebase_openrouter: false,
+        });
+
+        let was_filtered = args.model_profiles.has_openrouter_catalog();
+        args.model_profiles = args.model_profiles.with_openrouter_catalog(None).unwrap();
+        let intent = view
+            .reconcile_openrouter_refresh(&mut args, was_filtered)
+            .unwrap();
+        assert!(matches!(&intent, ModelListIntent::Select { query } if query.is_empty()));
+
+        // Supply the ordinary discovery response from the restarted request.
+        let relay_model = "openrouter/fixture/relay-only";
+        let (sender, receiver) = std::sync::mpsc::channel();
+        view.model_list = Some(ModelDiscovery {
+            receiver,
+            intent,
+            rebase_openrouter: false,
+        });
+        sender
+            .send(Ok(DiscoveredModelNames {
+                models: vec![relay_model.into(), format!("openrouter/{account_model}")],
+                provider_count: Some(1),
+                llama_chat: None,
+            }))
+            .unwrap();
+        let discovery = view.model_list.take().unwrap();
+        let discovered = view
+            .poll_model_discovery(&args, &discovery)
+            .unwrap()
+            .unwrap();
+        view.accept_discovered_picker_models(&mut args, None, discovered.models)
+            .unwrap();
+        assert!(matches!(
+            view.picker.as_ref().unwrap().selected(),
+            Some(Selection::Model(id)) if id == relay_model
+        ));
     }
 
     #[test]
