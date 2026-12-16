@@ -1613,10 +1613,9 @@ impl TranscriptChange {
         {
             let mut seen = std::collections::HashSet::new();
             if histories.len() != messages.len()
-                || histories.iter().any(|history| {
-                    history.as_ref().is_none_or(|h| {
-                        h.id.is_nil() || h.origin.is_nil() || h.commit == 0 || !seen.insert(h.id)
-                    })
+                || histories.last().is_none_or(Option::is_none)
+                || histories.iter().flatten().any(|h| {
+                    h.id.is_nil() || h.origin.is_nil() || h.commit == 0 || !seen.insert(h.id)
                 })
             {
                 return Err(Error::Invalid("invalid fork cut metadata".into()));
@@ -1791,7 +1790,7 @@ pub struct Conversation {
     #[serde(skip)]
     block_reset_proof: Option<BlockResetProof>,
     #[serde(skip)]
-    block_fork_cut: Option<usize>,
+    fork_projection_len: Option<usize>,
     /// Identity of the active context since its last reset or compaction.
     /// Older persisted conversations acquire one at the next compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3707,7 +3706,7 @@ enum SessionTreeEvent {
 enum SessionCheckout {
     Root,
     Entry {
-        id: Uuid,
+        id: Option<Uuid>,
         source: crate::transcript::Cursor,
         prefix_histories: Option<Vec<Option<MessageHistory>>>,
     },
@@ -10073,7 +10072,7 @@ impl Harness {
             state.transcript = Some(cursor);
             Some(batch)
         } else if expected == Expected::Missing
-            && let Some(len) = state.block_fork_cut
+            && let Some(len) = state.fork_projection_len
         {
             let source = state
                 .transcript
@@ -10081,17 +10080,21 @@ impl Harness {
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
             let (messages, blocks) =
                 self.read_transcript_blocks(source.transcript_id(), source.clone())?;
+            let block_source = !blocks.is_empty();
             let occurrences = self.resolved_occurrences(source.transcript_id(), source.clone())?;
             let expected_blocks: std::collections::BTreeMap<_, _> = blocks
                 .into_iter()
                 .filter(|(index, _)| *index < len)
                 .collect();
-            if !state.occurrence_epoch_proven
+            if len == 0
                 || len >= messages.len()
                 || messages.get(..len) != Some(state.messages.as_slice())
                 || expected_blocks != state.content_blocks
                 || occurrences.len() != messages.len()
-                || occurrences[..len].iter().any(|(_, h)| h.is_none())
+                || (block_source
+                    && (!state.occurrence_epoch_proven
+                        || occurrences[..len].iter().any(|(_, h)| h.is_none())))
+                || occurrences[len - 1].1.is_none()
             {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
@@ -10898,7 +10901,7 @@ impl Harness {
             content_blocks: Default::default(),
             pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
-            block_fork_cut: None,
+            fork_projection_len: None,
             context_generation: Some(Uuid::new_v4()),
             occurrence_epoch_proven: true,
             transcript: None,
@@ -11339,7 +11342,7 @@ impl Harness {
             .transpose()?;
         // Capture source versions before expanding or validating the seed, so
         // a rewrite during either read cannot authorize a different child.
-        let source_checks = if display_cut.is_some() {
+        let mut source_checks = if display_cut.is_some() {
             let source = transcript
                 .as_ref()
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
@@ -11436,7 +11439,7 @@ impl Harness {
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
-        let block_fork_cut = prefix.filter(|_| !blocks.is_empty()).map(|(len, _)| len);
+        let mut fork_projection_len = None;
         if let Some((len, expected_len)) = prefix {
             let messages = value
                 .get_mut("messages")
@@ -11446,8 +11449,30 @@ impl Harness {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
             messages.truncate(len);
-            if block_fork_cut.is_some() {
+            if blocks.is_empty() {
+                let source = transcript
+                    .as_ref()
+                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                let occurrences = self.resolved_occurrences(id, source.clone())?;
+                let retained = occurrences
+                    .get(..len)
+                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                if retained.iter().any(|(_, history)| history.is_none()) {
+                    // Share the checked projection so the unnumbered messages
+                    // keep their original positions without acquiring seed IDs.
+                    let anchor = self.fork_anchor_checks(id, cursor.0)?;
+                    let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
+                    source_checks.extend(self.legacy_transcript_checks(
+                        &transcript,
+                        source,
+                        key.as_bytes(),
+                    )?);
+                    source_checks.extend(anchor);
+                    fork_projection_len = Some(len);
+                }
+            } else {
                 blocks.retain(|index, _| *index < len);
+                fork_projection_len = Some(len);
             }
         }
         let record = crate::observer::Record { cursor, value };
@@ -11525,7 +11550,7 @@ impl Harness {
             content_blocks: blocks,
             pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
-            block_fork_cut,
+            fork_projection_len,
             context_generation: Some(Uuid::new_v4()),
             occurrence_epoch_proven: point
                 .documents
@@ -11533,7 +11558,7 @@ impl Harness {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()?
                 .unwrap_or(false),
-            transcript: if prefix.is_some() && block_fork_cut.is_none() {
+            transcript: if prefix.is_some() && fork_projection_len.is_none() {
                 None
             } else {
                 transcript
@@ -12827,10 +12852,16 @@ impl Harness {
             (Some(entry_id), None)
         };
         let draft = draft.cloned();
-        if tree.leaf_id == target && summary.is_none() {
+        let legacy_root_checks = match (target, &draft) {
+            (None, Some(draft)) => self.load_checkout_legacy_root(&mut state, draft)?,
+            _ => None,
+        };
+        if legacy_root_checks.is_none() && tree.leaf_id == target && summary.is_none() {
             return Ok(draft);
         }
-        let checks = if let Some(target) = target {
+        let checks = if let Some(checks) = legacy_root_checks {
+            checks
+        } else if let Some(target) = target {
             let entry = &tree
                 .entries
                 .iter()
@@ -12870,6 +12901,68 @@ impl Harness {
         );
         self.merge_admissions = merge;
         result.map(|()| draft)
+    }
+
+    // The first numbered user input can have an unnumbered predecessor even
+    // when it has no parent ID in the session tree.
+    fn load_checkout_legacy_root(
+        &self,
+        state: &mut Conversation,
+        draft: &SessionMessageEntry,
+    ) -> Result<Option<Vec<Check>>, Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let history = &draft.history;
+        let ViewCursor { cursor, remaining } =
+            self.original_occurrence_position(history, &draft.message)?;
+        if remaining != Some(1) {
+            return Ok(None);
+        }
+        let store = self.owner.store();
+        let transcript = crate::transcript::Transcript::new(store, history.origin);
+        let page = transcript.read_with_blocks(&cursor, std::num::NonZeroUsize::MIN)?;
+        let record = page.records.first().ok_or(InvalidSnapshot)?;
+        let (_, is_replacement, _) =
+            serde_json::from_value::<TranscriptChange>(record.value.clone())?.parts()?;
+        if is_replacement || !page.has_more {
+            return Ok(None);
+        }
+        let root = transcript.read_with_blocks(&page.next, std::num::NonZeroUsize::MIN)?;
+        let record = root.records.first().ok_or(InvalidSnapshot)?;
+        let TranscriptChange::Replace(messages) = serde_json::from_value(record.value.clone())?
+        else {
+            return Ok(None);
+        };
+        if root.has_more || record.content_blocks.is_some() {
+            return Err(InvalidSnapshot.into());
+        }
+        let anchor = self.fork_anchor_checks(history.origin, history.commit)?;
+        let mut checks = self.legacy_transcript_checks(&transcript, &cursor, &anchor[1].key)?;
+        let snapshot = store.get(&anchor[1].key)?.ok_or(InvalidSnapshot)?;
+        let snapshot: serde_json::Value = serde_json::from_slice(&snapshot.value)?;
+        if snapshot.get("_transcript") != Some(&serde_json::to_value(&cursor)?)
+            || snapshot.get("conversation_id") != Some(&serde_json::to_value(history.origin)?)
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        // Re-read after capturing the versions used by the eventual checkout.
+        let append = transcript.read_with_blocks(&cursor, std::num::NonZeroUsize::MIN)?;
+        let base = transcript.read_with_blocks(&append.next, std::num::NonZeroUsize::MIN)?;
+        if append.next != page.next || base.records.first().map(|r| &r.value) != Some(&record.value)
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        crate::fork::validate_context(&messages)?;
+        Self::restore_checkout_metadata(state, &snapshot)?;
+        state.messages = messages;
+        state.content_blocks.clear();
+        state.session_checkout = Some(SessionCheckout::Entry {
+            id: None,
+            source: page.next,
+            prefix_histories: None,
+        });
+        checks.extend(anchor);
+        Ok(Some(checks))
     }
 
     fn load_checkout_context(
@@ -12965,8 +13058,21 @@ impl Harness {
         };
         checks.extend(anchor);
         crate::fork::validate_context(&messages)?;
+        Self::restore_checkout_metadata(state, &snapshot)?;
         state.messages = messages;
         state.content_blocks = blocks;
+        state.session_checkout = Some(SessionCheckout::Entry {
+            id: Some(entry.id()),
+            source,
+            prefix_histories,
+        });
+        Ok(checks)
+    }
+
+    fn restore_checkout_metadata(
+        state: &mut Conversation,
+        snapshot: &serde_json::Value,
+    ) -> Result<(), Error> {
         state.session_info = serde_json::from_value(
             snapshot
                 .pointer("/documents/pi-rs~1runtime~1session-info")
@@ -12982,12 +13088,7 @@ impl Harness {
             .pointer("/documents/pi-rs~1runtime~1occurrence-epoch-proven")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        state.session_checkout = Some(SessionCheckout::Entry {
-            id: entry.id(),
-            source,
-            prefix_histories,
-        });
-        Ok(checks)
+        Ok(())
     }
 
     fn checkout_prefix_len(
@@ -13264,9 +13365,8 @@ impl Harness {
                 .position(|entry| entry.history.id == entry_id)
                 .ok_or(INVALID)?;
             let histories = self.text_fork_seed_histories(&seed, &seed_cut)?;
-            if histories.iter().any(Option::is_none) {
-                return Err(INVALID.into());
-            }
+            // The earlier unnumbered messages are context only. The selected
+            // seed entry itself still needs an authenticated original ID.
             let original = histories[index].as_ref().ok_or(INVALID)?;
             cut.source = original.origin;
             cut.source_observation = original.commit;
@@ -13288,7 +13388,7 @@ impl Harness {
         let ForkBoundary::Message { entry_id } = cut.boundary else {
             return Err(INVALID.into());
         };
-        self.authenticate_fork_anchor(cut.source, cut.source_observation)?;
+        let anchor = self.fork_anchor_checks(cut.source, cut.source_observation)?;
         let source = self
             .session_observation_transcript(cut.source, cut.source_observation)?
             .ok_or(INVALID)?;
@@ -13305,6 +13405,13 @@ impl Harness {
                 .all(|(entry, (message, _))| entry.blocks.is_none() && &entry.message == message)
         {
             return Err(INVALID.into());
+        }
+        if prefix.iter().any(|(_, history)| history.is_none()) {
+            let store = self.owner.store();
+            let transcript = crate::transcript::Transcript::new(store, cut.source);
+            let mut checks = self.legacy_transcript_checks(&transcript, &source, &anchor[1].key)?;
+            checks.extend(anchor);
+            store.commit(&checks, &[])?;
         }
         Ok(prefix.iter().map(|(_, history)| history.clone()).collect())
     }
@@ -14691,7 +14798,6 @@ impl Harness {
                     || messages.len() <= stable_prefix
                     || messages.len() >= active.len()
                     || histories.len() != messages.len()
-                    || histories.iter().any(Option::is_none)
                     || messages
                         .iter()
                         .zip(&active)
@@ -14703,6 +14809,12 @@ impl Harness {
                     || crate::fork::validate_context(&messages).is_err()
                 {
                     return Err(crate::fork::Error::InvalidSnapshot.into());
+                }
+                if histories.iter().any(Option::is_none) {
+                    let anchor = format!("runtime/fork/{origin}/{commit:020}");
+                    let checks =
+                        self.legacy_transcript_checks(&transcript, &position, anchor.as_bytes())?;
+                    self.owner.store().commit(&checks, &[])?;
                 }
                 active.truncate(messages.len());
             } else if let TranscriptChange::ReplaceCompacted {
@@ -15890,6 +16002,42 @@ impl Harness {
                 expected: Expected::Version(snapshot.version),
             },
         ])
+    }
+
+    // A legacy entry has no observation ID of its own. Require immutable
+    // versions along the chain anchored by the numbered entry's observation.
+    fn legacy_transcript_checks(
+        &self,
+        transcript: &crate::transcript::Transcript<'_>,
+        source: &crate::transcript::Cursor,
+        anchor: &[u8],
+    ) -> Result<Vec<Check>, Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let store = self.owner.store();
+        let checks = transcript.fork_source_checks(source)?;
+        if checks.is_empty() {
+            return Err(InvalidSnapshot.into());
+        }
+        let snapshot = store.get(anchor)?.ok_or(InvalidSnapshot)?;
+        let commit = store
+            .commit_for_version(anchor, snapshot.version)?
+            .ok_or(InvalidSnapshot)?;
+        for (index, check) in checks.iter().enumerate() {
+            let &Expected::Version(version) = &check.expected else {
+                return Err(InvalidSnapshot.into());
+            };
+            let written = store
+                .commit_for_version(&check.key, version)?
+                .ok_or(InvalidSnapshot)?;
+            if written > commit
+                || (index == 0 && written != commit)
+                || store.first_commit_for_key(&check.key)? != Some(written)
+            {
+                return Err(InvalidSnapshot.into());
+            }
+        }
+        Ok(checks)
     }
 
     fn verify_occurrence_origin(
@@ -41400,7 +41548,7 @@ mod scheduler_tests {
         use crate::input_entry::InputEntry;
         use serde_json::json;
 
-        for with_image in [false, true] {
+        for (with_image, with_legacy_root) in [(false, false), (true, false), (false, true)] {
             let dir = tempfile::tempdir().unwrap();
             let model = Arc::new(AutoBlockModel {
                 window: None,
@@ -41417,6 +41565,9 @@ mod scheduler_tests {
             .unwrap();
             let parent = h.create_conversation(config()).unwrap();
             h.select_provider_adapter(parent, true).unwrap();
+            if with_legacy_root {
+                install_inline_legacy_root(h, parent, "same body");
+            }
             let image_id = with_image.then(|| {
                 h.append_user_blocks(
                     parent,
@@ -41448,7 +41599,7 @@ mod scheduler_tests {
                 explicit_null.clone(),
             )
             .unwrap();
-            let prompt_index = usize::from(with_image);
+            let prompt_index = usize::from(with_image || with_legacy_root);
             let parent_state = h.conversation(parent).unwrap();
             let original = h
                 .resolved_occurrences(parent, parent_state.transcript.unwrap())
@@ -41470,7 +41621,10 @@ mod scheduler_tests {
                 .unwrap();
             assert_eq!(child_prefix.len(), prompt_index + 1);
             let child_history = child_prefix[prompt_index].1.as_ref().unwrap();
-            assert_eq!(child_history.id == prompt_history.id, with_image);
+            assert_eq!(
+                child_history.id == prompt_history.id,
+                with_image || with_legacy_root
+            );
             assert!(child_state.submissions.is_empty());
 
             let cancel = CancellationToken::new();
@@ -43254,7 +43408,7 @@ mod scheduler_tests {
             content_blocks: Default::default(),
             pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
-            block_fork_cut: None,
+            fork_projection_len: None,
             context_generation: Some(Uuid::new_v4()),
             occurrence_epoch_proven: true,
             transcript: None,
@@ -46029,21 +46183,12 @@ mod scheduler_tests {
         assert_eq!(reopened.messages, state.messages);
         assert_eq!(h.message_render_ids(&reopened).unwrap(), render_ids);
     }
-    #[tokio::test]
-    async fn migrated_input_entry_can_be_forked_and_checked_out_by_id() {
-        use crate::fork::Error::{InvalidCursor, InvalidSnapshot};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let model = placement_model();
-        model.release.add_permits(2);
-        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
-        let id = h.create_conversation(config()).unwrap();
+    fn install_inline_legacy_root(h: &Harness, id: Uuid, content: &str) {
         let mut legacy = h.conversation(id).unwrap();
         legacy.transcript = None;
         legacy.occurrence_epoch_proven = false;
         legacy.messages.push(Message::User {
-            content: "same body".into(),
+            content: content.into(),
         });
         let store = h.owner.store();
         let head = store
@@ -46064,6 +46209,19 @@ mod scheduler_tests {
                 ],
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrated_input_entry_can_be_forked_and_checked_out_by_id() {
+        use crate::fork::Error::{InvalidCursor, InvalidSnapshot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = placement_model();
+        model.release.add_permits(2);
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        install_inline_legacy_root(&h, id, "same body");
         let metadata = crate::input_entry::InputEntry {
             kind: "app.migrated".into(),
             data: Some(serde_json::Value::Null),
@@ -46157,6 +46315,274 @@ mod scheduler_tests {
         assert!(matches!(
             h.checkout_session_entry(id, entry_id),
             Err(Error::Fork(InvalidSnapshot))
+        ));
+    }
+
+    #[derive(Default)]
+    struct LegacyCheckoutModel(std::sync::Mutex<Vec<Vec<Message>>>);
+
+    #[async_trait::async_trait]
+    impl Model for LegacyCheckoutModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, pi_rs_core::Error> {
+            self.0.lock().unwrap().push(request.messages);
+            Ok(stream::iter(vec![
+                Ok(ModelEvent::Text("answer".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn reediting_the_first_numbered_input_keeps_the_authenticated_legacy_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = Arc::new(LegacyCheckoutModel::default());
+        let opts = || Options {
+            model: model.clone(),
+            ..options(placement_model())
+        };
+        let mut h = Harness::open_paused(&path, opts()).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        install_inline_legacy_root(&h, id, "legacy context");
+        let metadata = crate::input_entry::InputEntry {
+            kind: "app.first".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        h.submit_with_entry(
+            id,
+            None,
+            "first numbered input".into(),
+            AdmissionOptions::default(),
+            metadata.clone(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        h.resume_conversation(id, &cancel).await.unwrap();
+        let tree = h
+            .session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap();
+        let first = tree.entries.first().unwrap();
+        let entry_id = first.entry.id();
+        assert_eq!(first.parent_id, None);
+
+        let draft = h.navigate_session_entry(id, entry_id).unwrap().unwrap();
+        assert_eq!(draft.history.id, entry_id);
+        assert_eq!(draft.input_entry.as_ref(), Some(&metadata));
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, opts()).unwrap();
+        let limit = std::num::NonZeroUsize::new(16).unwrap();
+        let root_view = h.view_positioned(id, limit).unwrap();
+        let [legacy] = root_view.entries.as_slice() else {
+            panic!("expected the unnumbered root");
+        };
+        assert!(legacy.history.is_none());
+        let tree = h
+            .session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap();
+        assert_eq!(tree.leaf_id, None);
+        assert!(tree.entries.iter().any(|node| node.entry.id() == entry_id));
+        h.submit_and_run(id, None, "edited input".into(), &cancel)
+            .await
+            .unwrap();
+        let seen = model.0.lock().unwrap();
+        let users: Vec<_> = seen
+            .last()
+            .unwrap()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["legacy context", "edited input"]);
+        drop(seen);
+
+        let (mut candidate, version) = h.load(id).unwrap();
+        let original_messages = candidate.messages.clone();
+        let checks = h
+            .load_checkout_legacy_root(&mut candidate, &draft)
+            .unwrap()
+            .unwrap();
+        let transcript = crate::transcript::Transcript::new(h.owner.store(), id);
+        let (key, _) = transcript.entry_evidence(&legacy.position.cursor).unwrap();
+        let store = h.owner.store();
+        let value = store.get(&key).unwrap().unwrap().value;
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: key.clone(),
+                    value,
+                }],
+            )
+            .unwrap();
+        let evidence = crate::task_store::OwnedBatch {
+            checks,
+            mutations: Vec::new(),
+        };
+        assert!(matches!(
+            h.save_composed_locked(
+                &candidate,
+                Expected::Version(version),
+                None,
+                &[],
+                &[],
+                Some(&evidence),
+            ),
+            Err(Error::Storage(durable_store::Error::Conflict { key: failed })) if failed == key
+        ));
+        assert!(matches!(
+            h.navigate_session_entry(id, entry_id),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+        assert_eq!(h.conversation(id).unwrap().messages, original_messages);
+    }
+
+    #[test]
+    fn legacy_root_survives_repeated_forks_from_an_interior_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler =
+            Scheduler::open_paused(dir.path().join("db"), options(placement_model())).unwrap();
+        let id = scheduler.harness.create_conversation(config()).unwrap();
+        install_inline_legacy_root(&scheduler.harness, id, "same body");
+        scheduler
+            .stage_input_with_entry(
+                id,
+                "same body".into(),
+                InputMode::Steer,
+                crate::input_entry::InputEntry {
+                    kind: "app.excluded".into(),
+                    data: None,
+                },
+            )
+            .unwrap();
+        let h = &mut scheduler.harness;
+        let metadata = crate::input_entry::InputEntry {
+            kind: "app.selected".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        h.submit_with_entry(
+            id,
+            None,
+            "same body".into(),
+            AdmissionOptions::default(),
+            metadata.clone(),
+        )
+        .unwrap();
+        let limit = std::num::NonZeroUsize::new(16).unwrap();
+        let root_view = h.view_positioned(id, limit).unwrap();
+        let [steer, prompt, legacy] = root_view.entries.as_slice() else {
+            panic!("expected two inputs after the unnumbered root");
+        };
+        let selected = prompt.history.as_ref().unwrap();
+        assert!(!selected.commit_boundary);
+        assert_eq!(steer.history.as_ref().unwrap().commit, selected.commit);
+        assert!(legacy.history.is_none());
+
+        let child = h.fork_by_entry_id(id, selected.id).unwrap();
+        let mut fork = child;
+        for _ in 0..3 {
+            let view = h.view_positioned(fork, limit).unwrap();
+            let [visible, root] = view.entries.as_slice() else {
+                panic!("fork should end at the selected prompt");
+            };
+            assert!(root.history.is_none());
+            assert_eq!(visible.history.as_ref(), Some(selected));
+            assert_eq!(root.message, visible.message);
+            let page = h
+                .session_messages(&h.session_messages_start(fork).unwrap(), limit)
+                .unwrap();
+            let [entry] = page.entries.as_slice() else {
+                panic!("only the original selected input belongs in history");
+            };
+            assert_eq!(&entry.history, selected);
+            assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+            let tree = h
+                .session_tree(&h.session_entries_start(fork).unwrap())
+                .unwrap();
+            assert_eq!(tree.leaf_id, Some(selected.id));
+            assert_eq!(tree.entries.len(), 1);
+            let next = h.fork_at_position(fork, visible.position.clone()).unwrap();
+            let cut = h.fork_parent(next).unwrap().unwrap();
+            assert_eq!(cut.conversation, fork);
+            assert_eq!(cut.source, id);
+            assert_eq!(cut.source_observation, selected.commit);
+            fork = next;
+        }
+
+        // Persist the older text seed format using the normal runtime commit
+        // so its provisional IDs have the same evidence as an existing fork.
+        let mut old_seed = h.conversation(child).unwrap();
+        old_seed.id = Uuid::new_v4();
+        old_seed.transcript = None;
+        let mut batch = crate::task_store::OwnedBatch {
+            checks: Vec::new(),
+            mutations: Vec::new(),
+        };
+        h.fork_parent(child)
+            .unwrap()
+            .unwrap()
+            .append_to(old_seed.id, &mut batch)
+            .unwrap();
+        h.fork_membership_proof(id)
+            .unwrap()
+            .append_to(old_seed.id, &mut batch)
+            .unwrap();
+        h.save_composed_locked(&old_seed, Expected::Missing, None, &[], &[], Some(&batch))
+            .unwrap();
+        let old_view = h.view_positioned(old_seed.id, limit).unwrap();
+        let [copied, old_legacy] = old_view.entries.as_slice() else {
+            panic!("expected the old full text seed");
+        };
+        assert_ne!(copied.history.as_ref().unwrap().id, selected.id);
+        assert!(matches!(
+            h.fork_at_position(old_seed.id, old_legacy.position.clone()),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+        let legacy_grandchild = h
+            .fork_at_position(old_seed.id, copied.position.clone())
+            .unwrap();
+        let history = h
+            .session_messages(&h.session_messages_start(legacy_grandchild).unwrap(), limit)
+            .unwrap();
+        let [entry] = history.entries.as_slice() else {
+            panic!("expected the original numbered input");
+        };
+        assert_eq!(&entry.history, selected);
+        assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+
+        // A validly encoded rewrite of the old predecessor must not be
+        // accepted by either fork publication or an existing projection.
+        let transcript = crate::transcript::Transcript::new(h.owner.store(), id);
+        let (key, _) = transcript.entry_evidence(&legacy.position.cursor).unwrap();
+        let store = h.owner.store();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&store.get(&key).unwrap().unwrap().value).unwrap();
+        stored["value"]["Replace"][0] = serde_json::to_value(Message::User {
+            content: "changed legacy root".into(),
+        })
+        .unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&stored).unwrap(),
+                }],
+            )
+            .unwrap();
+        assert!(matches!(
+            h.fork_by_entry_id(id, selected.id),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+        assert!(matches!(
+            h.view_positioned(child, limit),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
         ));
     }
 
