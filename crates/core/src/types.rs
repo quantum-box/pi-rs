@@ -1800,16 +1800,26 @@ fn resource_links(data: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn is_mcp_reader_name(name: &str) -> bool {
+    fn reader_member(name: &str) -> bool {
+        name.strip_prefix("mcp__")
+            .and_then(|name| name.rsplit_once("__"))
+            .and_then(|(_, member)| member.strip_prefix("read_resource"))
+            .is_some_and(|suffix| suffix.trim_start_matches("_resource").is_empty())
+    }
+
+    // A hash alone is ambiguous. Only truncation to the public 64-byte
+    // limit can remove the logical reader member from a generated alias.
     name.starts_with("mcp__")
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && (name.rsplit_once("__").is_some_and(|(_, member)| {
-            member
-                .strip_prefix("read_resource")
-                .is_some_and(|suffix| suffix.trim_start_matches("_resource").is_empty())
-        }) || name.rsplit_once('_').is_some_and(|(_, hash)| {
-            hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        }))
+        && (reader_member(name)
+            || name.rsplit_once('_').is_some_and(|(stem, hash)| {
+                (name.len() == 64 || reader_member(stem))
+                    && hash.len() == 8
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }))
 }
 
 fn mcp_projection_payload_field(data: &Value) -> Option<&'static str> {
@@ -1856,7 +1866,9 @@ impl Outcome {
         let (field, _) = Self::mcp_projection_origin_in(data)?;
         let marked = marked_mcp_projection_origin(&data[field]).is_some()
             || details
-                .and_then(|details| details.get(MCP_PROJECTION_MARKER))
+                .and_then(Value::as_object)
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get(MCP_PROJECTION_MARKER))
                 .and_then(Value::as_str)
                 == Some(field);
         marked.then_some(field)
@@ -1907,11 +1919,9 @@ impl Outcome {
         });
         let same_payload = mcp_projection_payload_field(data) == Some(field)
             && (field != MCP_LINK_SOURCE || resource_links(original).eq(resource_links(data)));
-        let carries_original_details_marker = marked_mcp_projection_origin(origin).is_none()
-            && original_details
-                .and_then(|details| details.get(MCP_PROJECTION_MARKER))
-                .and_then(Value::as_str)
-                == Some(field);
+        // mcp_projection_field already validated the exact marker. A
+        // wrapped origin leaves the hook's details entirely application-owned.
+        let carries_original_details_marker = marked_mcp_projection_origin(origin).is_none();
 
         let retains_details = original_details == details.as_deref();
         if same_origin && same_payload {

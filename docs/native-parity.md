@@ -3276,14 +3276,20 @@ Codemode omits only the field identified by the MCP adapter's recorded
 `piRsMcpProjection` marker. A result patch that replaces `details` stores the
 marker with the reserved field so the replacement details and resource
 origin both survive saving and replay. A link result uses a server/member
-pair and a resource-read result uses the published reader name. The runtime
-validates the origin's shape against the response before treating the
-field as adapter metadata. If a result exceeds its byte limit, the runtime
+pair and a resource-read result uses the published reader name. The adapter supplies a single-key details object. Extra keys make
+that object application data. The runtime validates the origin's shape
+against the response before treating the field as adapter metadata.
+A hashed reader alias must retain its reader member unless the name
+reaches the 64-byte limit and the member may have been shortened. If a result exceeds its byte limit, the runtime
 can omit the embedded origin and measure the complete result again. A hook
 result without details retains its structured form and its original size
 accounting. A hook result with details retains those details, including
-explicit null or a key named like the adapter's marker. Dropping the origin
-can omit a reader hint or leave a historical read in structured form.
+explicit null or a key named like the adapter's marker. If the adapter's
+reader name would put the result over the byte limit, a journal that supports
+record metadata saves the name alongside the result. This keeps images in
+model input after a catalog change without changing the saved payload or
+hook details. A store without record metadata may leave a historical read
+in structured form. Omitting a link origin can remove a suggested reader.
 Results without a valid marker retain their fields, including application
 fields from extensions in namespaces beginning with
 `mcp__`. The model sees a read command only when the recorded pair matches

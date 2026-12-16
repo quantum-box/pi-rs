@@ -1146,7 +1146,18 @@ mod tests {
                     event,
                 })
                 .collect();
-            let session = Session::from_records(records).unwrap();
+            // At the exact size boundary the adapter's origin is saved in
+            // record metadata, leaving only the resource and hook data here.
+            let session = if name == short && reused && !embedded {
+                let mut entries: Vec<Record> = records;
+                let Event::ToolFinished {
+                    outcome: Outcome::StructuredWithDetails { data, .. }, ..
+                } = &mut entries.last_mut().unwrap().event else { unreachable!() };
+                data.as_object_mut().unwrap().remove("piRsResourceReader").unwrap();
+                Session::from_records_with_metadata(entries, [(4, json!({"piRsResourceReader":name}))].into()).unwrap()
+            } else {
+                Session::from_records(records).unwrap()
+            };
             let mut request = ModelRequest {
                 model: "fixture".into(),
                 max_output_tokens: 1,

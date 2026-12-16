@@ -240,7 +240,7 @@ async fn mcp_projection_tracks_the_link_across_structured_hook_edits() {
     let marked = Outcome::StructuredWithDetails {
         data: data.clone(),
         attachments: vec![],
-        details: json!({"piRsMcpProjection":"piRsLinkSource","note":"keep"}),
+        details: json!({"piRsMcpProjection":"piRsLinkSource"}),
     };
     let wrapped = ToolResultPatchV2 {
         details: Some(json!({"note":"keep"})),
@@ -351,7 +351,7 @@ async fn mcp_projection_tracks_the_link_across_structured_hook_edits() {
                             if &value == original_details
                                 && value["piRsMcpProjection"] == "piRsLinkSource" =>
                         {
-                            Some(json!({"note":"keep"}))
+                            Some(json!({}))
                         }
                         value => value,
                     };
