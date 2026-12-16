@@ -393,6 +393,7 @@ enum SelectionDiscovery {
     Idle,
     Workspace,
     Ollama,
+    Proxy,
 }
 
 #[derive(Clone)]
@@ -408,9 +409,17 @@ struct CompleteCatalog {
     provider: Provider,
     endpoint: String,
     ollama_scope: Option<rpc::ModelCacheScope>,
+    qwen_proxy_fingerprint: Option<String>,
     // None records a rejected discovery without treating it as an empty success.
     models: Option<Vec<String>>,
     generation: u64,
+}
+
+impl CompleteCatalog {
+    fn matches_proxy(&self, proxy_fingerprint: Option<&str>) -> bool {
+        !model_selection::is_qwen_token_plan(&self.provider)
+            || self.qwen_proxy_fingerprint.as_deref() == proxy_fingerprint
+    }
 }
 
 #[derive(Clone)]
@@ -1568,13 +1577,13 @@ impl Cli {
         } else {
             None
         };
-        self.complete_catalogs
-            .iter()
-            .find(|catalog| {
-                &catalog.provider == provider
-                    && catalog.endpoint == endpoint
-                    && catalog.ollama_scope == ollama_scope
-            })
+        let proxy_fingerprint = http_proxy::fingerprint(&self.settings);
+        self.complete_catalogs.iter().find(|catalog| {
+            &catalog.provider == provider
+                && catalog.endpoint == endpoint
+                && catalog.ollama_scope == ollama_scope
+                && catalog.matches_proxy(proxy_fingerprint.as_deref())
+        })
     }
 
     fn complete_catalog(
@@ -1590,6 +1599,9 @@ impl Cli {
             } else {
                 None
             },
+            qwen_proxy_fingerprint: model_selection::is_qwen_token_plan(&catalog.provider)
+                .then(|| http_proxy::fingerprint(&self.settings))
+                .flatten(),
             models: Some(catalog.advertised_models.clone()?),
             generation,
         })
@@ -1599,6 +1611,7 @@ impl Cli {
         if catalog.endpoint != self.endpoint_for(&catalog.provider)
             || (catalog.provider == Provider::Ollama
                 && catalog.ollama_scope != self.ollama_catalog_scope())
+            || !catalog.matches_proxy(http_proxy::fingerprint(&self.settings).as_deref())
         {
             return;
         }
@@ -1982,17 +1995,24 @@ impl Cli {
                 discarded_ollama_catalog |= !keep;
                 keep
             } else {
-                !degraded && !workspace_changed
+                !degraded
+                    && !workspace_changed
+                    && catalog.matches_proxy(proxy_fingerprint.as_deref())
             }
         });
         if workspace_changed {
             self.discovered_models.clear();
             self.model_scope.clear();
         } else if proxy_changed || discarded_ollama_catalog {
-            self.discovered_models
-                .retain(|(provider, _)| provider != Provider::Ollama.id());
+            let stale_provider = |provider: &Provider| {
+                *provider == Provider::Ollama
+                    || (proxy_changed && model_selection::is_qwen_token_plan(provider))
+            };
+            self.discovered_models.retain(|(id, _)| {
+                Provider::named(id).is_none_or(|provider| !stale_provider(&provider))
+            });
             self.model_scope
-                .retain(|choice| choice.provider != Provider::Ollama);
+                .retain(|choice| !stale_provider(&choice.provider));
         }
         let mut catalogs = if degraded {
             Vec::new()
@@ -2080,10 +2100,11 @@ impl Cli {
         let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
         let discovery = match self.selection_discovery_retry {
             _ if workspace_changed => SelectionDiscovery::Workspace,
-            // Fresh discovery can use a route that has no cacheable identity.
-            SelectionDiscovery::Idle if proxy_changed || discarded_ollama_catalog => {
-                SelectionDiscovery::Ollama
+            SelectionDiscovery::Idle | SelectionDiscovery::Ollama if proxy_changed => {
+                SelectionDiscovery::Proxy
             }
+            // Fresh discovery can use a route that has no cacheable identity.
+            SelectionDiscovery::Idle if discarded_ollama_catalog => SelectionDiscovery::Ollama,
             retry => retry,
         };
         if !degraded && (discovery != SelectionDiscovery::Idle || saved_relay_provider.is_some()) {
@@ -2122,6 +2143,12 @@ impl Cli {
                             SelectionDiscovery::Idle => false,
                             SelectionDiscovery::Workspace => true,
                             SelectionDiscovery::Ollama => provider == Provider::Ollama,
+                            SelectionDiscovery::Proxy => {
+                                provider == Provider::Ollama
+                                    || (model_selection::is_qwen_token_plan(&provider)
+                                        && args.retirement_requires_relay_catalog(&provider)
+                                        && args.advertised_models(&provider).is_none())
+                            }
                         };
                         let workspace_probe =
                             refresh && (in_scope || needs_default || retired_default);
@@ -2202,6 +2229,7 @@ impl Cli {
                                     endpoint: self.endpoint_for(&provider).to_owned(),
                                     provider: provider.clone(),
                                     ollama_scope: Some(scope),
+                                    qwen_proxy_fingerprint: None,
                                     models: None,
                                     generation,
                                 });

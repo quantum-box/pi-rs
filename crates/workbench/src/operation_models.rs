@@ -706,36 +706,57 @@ pub(super) fn pi_operation_defaults(provider: &Value) -> bool {
     })
 }
 
+struct OperationDefinition {
+    model: Value,
+    declared: bool,
+    separate_bundled_route: bool,
+}
+
 // A declaration replaces an entry in place, or appends to the provider's list.
-fn model_definitions(bundled: &Value, profile: &Value, isolated: bool) -> Vec<(Value, bool)> {
+fn model_definitions(bundled: &Value, profile: &Value, isolated: bool) -> Vec<OperationDefinition> {
     let mut models: Vec<_> = bundled["models"]
         .as_array()
         .into_iter()
         .flatten()
         .cloned()
-        .map(|model| (model, false))
+        .map(|model| OperationDefinition {
+            model,
+            declared: false,
+            separate_bundled_route: isolated,
+        })
         .collect();
     for definition in profile["models"].as_array().into_iter().flatten() {
         if !matches!(definition["type"].as_str(), Some("classifier" | "image")) {
             continue;
         }
         let mut model = definition.clone();
-        if let Some((previous, declared)) = models.iter_mut().find(|(previous, _)| {
-            previous["type"] == definition["type"] && previous["id"] == definition["id"]
+        if let Some(previous) = models.iter_mut().find(|entry| {
+            entry.model["type"] == definition["type"] && entry.model["id"] == definition["id"]
         }) {
-            // The isolated Pi profile keeps its explicit API and endpoint rules.
-            if !isolated || *declared {
+            // A metadata-only replacement can retain the bundled route even
+            // when a sibling operation declares a separate Pi endpoint.
+            let keep_bundled = previous.separate_bundled_route
+                && profile["api"].is_null()
+                && profile["baseUrl"].is_null()
+                && model["api"].is_null()
+                && model["baseUrl"].is_null();
+            if !previous.separate_bundled_route || keep_bundled {
                 if model["api"].is_null() {
-                    model["api"] = previous["api"].clone();
+                    model["api"] = previous.model["api"].clone();
                 }
                 if model["baseUrl"].is_null() && profile["baseUrl"].is_null() {
-                    model["baseUrl"] = previous["baseUrl"].clone();
+                    model["baseUrl"] = previous.model["baseUrl"].clone();
                 }
             }
-            *previous = model;
-            *declared = true;
+            previous.model = model;
+            previous.declared = true;
+            previous.separate_bundled_route = keep_bundled;
         } else {
-            models.push((model, true));
+            models.push(OperationDefinition {
+                model,
+                declared: true,
+                separate_bundled_route: false,
+            });
         }
     }
     models
@@ -815,8 +836,8 @@ impl Catalogue {
                 }
             }
 
-            // Credential binding uses the original profile, including superseded
-            // declarations, so model upserts do not widen the credential scope.
+            // Include superseded routes when binding credentials. A typed
+            // replacement may inherit a route from an earlier declaration.
             let configured_binding = configured_model_binding(name, profile);
             let mut inferred_profile = profile.clone();
             if isolated
@@ -835,8 +856,12 @@ impl Catalogue {
                 None
             };
 
-            for (model, declared) in model_definitions(bundled, user_profile, isolated) {
-                let separate_bundled_route = isolated && !declared;
+            for OperationDefinition {
+                model,
+                declared,
+                separate_bundled_route,
+            } in model_definitions(bundled, user_profile, isolated)
+            {
                 let provider = if separate_bundled_route {
                     bundled
                 } else {
@@ -1085,12 +1110,13 @@ pub(super) fn cloudflare_model_binding(models: &[Value]) -> Option<Option<String
         return None;
     }
     let binding = (|| {
-        let first = models.first()?["baseUrl"].as_str()?;
+        let mut bases = model_binding_bases(models);
+        let first = bases.next()??;
         let expected = operation_endpoints(first, Api::WorkersAiSystemOne, true)
             .ok()?
             .1;
-        for model in models {
-            let base = model["baseUrl"].as_str()?;
+        for base in bases {
+            let base = base?;
             if operation_endpoints(base, Api::WorkersAiSystemOne, true)
                 .ok()?
                 .1
@@ -1142,12 +1168,34 @@ pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<O
     }
 }
 
+// Keep each declared route in the binding check, even if a later definition
+// replaces it. Only a typed replacement can inherit a missing base URL.
+fn model_binding_bases(models: &[Value]) -> impl Iterator<Item = Option<&str>> {
+    let mut previous_bases = BTreeMap::new();
+    models.iter().map(move |model| {
+        let base = &model["baseUrl"];
+        let (Some(kind @ ("image" | "classifier")), Some(id)) =
+            (model["type"].as_str(), model["id"].as_str())
+        else {
+            return base.as_str();
+        };
+        let key = (kind, id);
+        if let Some(base) = base.as_str() {
+            previous_bases.insert(key, base);
+            Some(base)
+        } else if base.is_null() {
+            previous_bases.get(&key).copied()
+        } else {
+            None
+        }
+    })
+}
+
 fn unambiguous_model_base(provider: &Value) -> Option<String> {
     let models = provider["models"].as_array()?;
     let mut bases = BTreeSet::new();
-    for model in models {
-        let raw = model["baseUrl"].as_str()?;
-        let mut base = Url::parse(raw).ok()?;
+    for base in model_binding_bases(models) {
+        let mut base = Url::parse(base?).ok()?;
         let path = base.path().trim_end_matches('/').to_owned();
         base.set_path(&path);
         bases.insert(base.to_string());
@@ -6574,6 +6622,8 @@ mod tests {
             "https://openrouter.ai/api/v1/images"
         );
         assert_eq!(image.descriptor()["name"], "Replacement");
+        assert!(image.api_key.is_none());
+        assert!(!image.configured_headers(&image.endpoint).contains_key("x-provider"));
         let classifier = entries
             .iter()
             .find(|entry| entry.api.kind() == Kind::Classifier)
@@ -6591,6 +6641,51 @@ mod tests {
         assert!(classifier.api_key.is_none());
     }
 
+    #[tokio::test]
+    async fn replacing_an_operation_definition_keeps_credentials_on_its_inherited_route() {
+        use clap::Parser;
+
+        let operation = Operations::with_client(Cli::parse_from(["pi"]), reqwest::Client::new());
+        let settings = super::super::config::Settings::default();
+        for (provider, api, kind) in [
+            ("fixture-relay", "pi-decision", "classifier"),
+            ("fixture-relay", "pi-image", "image"),
+            ("fixture-relay", "typesafe-system-one", "classifier"),
+            (
+                "cloudflare-workers-ai",
+                "cloudflare-workers-ai-system-one",
+                "classifier",
+            ),
+        ] {
+            let config = json!({(provider):{
+                "apiKey":"fixture-key",
+                "headers":{"X-Provider":"fixture-provider"},
+                "models":[
+                    {"type":kind,"id":"fixture","api":api,
+                     "baseUrl":"http://127.0.0.1:1/v1","headers":{"X-Old":"old"}},
+                    {"type":kind,"id":"fixture","name":"Replacement","headers":{"X-New":"new"}}
+                ]
+            }});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == "fixture")
+                .unwrap();
+            let (endpoint, headers) = operation
+                .request_target(entry, &Keys::default(), &settings)
+                .await
+                .unwrap();
+            assert_eq!(endpoint.path(), format!("/v1/{}", entry.api.route()));
+            assert_eq!(endpoint.port(), Some(1));
+            assert_eq!(entry.descriptor()["name"], "Replacement");
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            assert_eq!(headers["x-provider"], "fixture-provider");
+            assert_eq!(headers["x-new"], "new");
+            assert!(!headers.contains_key("x-old"));
+        }
+    }
+
     #[test]
     fn replacing_a_decision_definition_keeps_ambiguous_credentials_unbound() {
         let config = json!({"relay":{
@@ -6599,7 +6694,8 @@ mod tests {
             "headers":{"X-Private":"ambiguous-header"},
             "models":[
                 {"type":"classifier","id":"judge","baseUrl":"https://first.example/v1"},
-                {"type":"classifier","id":"judge","baseUrl":"https://last.example/v1"}
+                {"type":"classifier","id":"judge","baseUrl":"https://last.example/v1"},
+                {"type":"classifier","id":"judge","name":"Replacement"}
             ]
         }});
         let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();

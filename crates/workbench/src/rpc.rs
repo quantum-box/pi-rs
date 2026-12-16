@@ -5733,6 +5733,180 @@ mod tests {
     }
 
     #[test]
+    fn qwen_history_restore_refreshes_the_catalog_after_a_same_directory_proxy_change() {
+        use std::io::BufReader;
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_QWEN_RELAY_PROXY_REFRESH";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rpc::tests::qwen_history_restore_refreshes_the_catalog_after_a_same_directory_proxy_change",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let provider_id = "qwen-token-plan-individual";
+        let saved = "qwen4-max-preview";
+        let old_id = "QWEN4-MAX-PREVIEW";
+        let current = "relay-current";
+        let base = "http://127.0.0.1:1/v1";
+        let settings_path = super::super::config::agent_dir().join("settings.json");
+        let write_settings = |proxy: &str| {
+            std::fs::write(
+                &settings_path,
+                json!({"defaultProvider":provider_id, "defaultModel":current, "httpProxy":proxy})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        write_settings("http://127.0.0.1:2");
+
+        let mut args = Cli::parse_from(["pi", "--no-trust", "--no-extensions"]);
+        args.workspace = workspace.clone();
+        args.session = workspace.join("launch.jsonl");
+        args.settings =
+            super::super::config::Settings::load_from_paths(&workspace, false, &settings_path)
+                .unwrap();
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{(provider_id):{
+                "baseUrl":base, "apiKey":"fixture-key", "models":[{"id":current}]
+            }}
+        }))
+        .unwrap();
+        let provider = args.model_profiles.provider(provider_id).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).into();
+        args.model = current.into();
+        args.remember_initial_selection();
+
+        let mut old_catalog = super::super::model_selection::Catalog::static_models(
+            &args,
+            provider.clone(),
+            vec![old_id.into()],
+        );
+        old_catalog.advertised_models = Some(vec![old_id.into()]);
+        let old = args
+            .complete_catalog(&old_catalog, next_model_generation(&args))
+            .unwrap();
+        args.remember_advertised_models(old.clone());
+        args.discovered_models
+            .push((provider_id.into(), old_id.into()));
+        assert_eq!(args.advertised_models(&provider).unwrap(), [old_id]);
+
+        let history = workspace.join("history.jsonl");
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(provider_id), saved, Some("low"))
+            .unwrap();
+        session
+            .append_user_with_images("history".into(), vec![], None)
+            .unwrap();
+        drop(session);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        write_settings(&format!("http://{}", listener.local_addr().unwrap()));
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "missing catalog request"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.starts_with("CONNECT 127.0.0.1:1 ") {
+                read_fixture_headers(&mut reader);
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+            assert!(
+                line.starts_with("GET /v1/models ")
+                    || line.starts_with("GET http://127.0.0.1:1/v1/models "),
+                "{line}"
+            );
+            read_fixture_headers(&mut reader);
+            let body = json!({"data":[{"id":current}]}).to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        });
+
+        let switched = command(
+            &json!({"type":"switch_session","sessionPath":history}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["cancelled"], false);
+        assert_eq!(args.model, current);
+        assert_eq!(args.advertised_models(&provider).unwrap(), [current]);
+        assert!(!args.discovered_models.iter().any(|(_, id)| id == old_id));
+        server.join().unwrap();
+
+        // An earlier lookup completing late cannot republish the old list.
+        let old = CompleteCatalog {
+            generation: next_model_generation(&args),
+            ..old
+        };
+        args.remember_advertised_models(old);
+        assert_eq!(args.advertised_models(&provider).unwrap(), [current]);
+
+        fn read_fixture_headers(reader: &mut impl BufRead) {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route() {
         use std::io::BufReader;
         use std::net::TcpListener;
@@ -6112,7 +6286,7 @@ mod tests {
                     }
                 );
                 assert!(args.advertised_models(&Provider::Ollama).is_none());
-                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Ollama);
+                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Proxy);
                 command(
                     &json!({"type":"switch_session","sessionPath":retry_session}),
                     &mut args,

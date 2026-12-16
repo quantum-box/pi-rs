@@ -2081,6 +2081,7 @@ mod tests {
                 provider: args.provider.clone(),
                 endpoint: args.endpoint.clone(),
                 ollama_scope: None,
+                qwen_proxy_fingerprint: None,
                 models: Some(advertised.clone()),
                 generation: 0,
             });
@@ -2157,6 +2158,7 @@ mod tests {
                     provider: args.provider.clone(),
                     endpoint: endpoint.into(),
                     ollama_scope: None,
+                    qwen_proxy_fingerprint: None,
                     models: Some(if listed {
                         vec![retired.into()]
                     } else {

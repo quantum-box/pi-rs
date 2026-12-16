@@ -577,7 +577,9 @@ selection uses the advertised ID's
 own settings. A scope that excludes the saved model can select another model.
 RPC `new_session` uses
 the latest successful relay catalog discovered by `set_model` or
-`get_available_models` within the same workspace and route.
+`get_available_models` within the same workspace, endpoint, and proxy
+configuration. Changing `httpProxy` invalidates the previous relay catalog,
+including when switching to a session in the same directory.
 If the relay confirms retirement, the first available scoped model takes
 precedence over the provider fallback. When discovery remains
 unavailable, RPC `set_model` can return to a retired relay model retained at
@@ -3026,7 +3028,11 @@ the separate image output rate when the model declares one.
 In `models.json`, `imageModelOverrides` and `classifierModelOverrides` apply
 after `models` definitions and match the provider, model type, and ID.
 `modelOverrides` continues to apply to chat. A definition adds or replaces the
-entry of its type and ID. Overrides merge partial cost rates and nested input
+entry of its type and ID. A replacement that inherits its model-level URL
+keeps the provider key and headers when the declared routes identify a single
+endpoint. Explicit URLs from earlier declarations still count when checking
+whether the provider credentials can be bound to an endpoint.
+Overrides merge partial cost rates and nested input
 limits, and support image `output` or classifier `contextWindow` and `compat`.
 Model override headers take precedence at the configured endpoint. Pi-only
 provider defaults and override headers stay off the remaining bundled routes.

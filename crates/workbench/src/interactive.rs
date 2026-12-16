@@ -14445,6 +14445,7 @@ mod tests {
                 provider: args.provider.clone(),
                 endpoint: args.endpoint.clone(),
                 ollama_scope: None,
+                qwen_proxy_fingerprint: None,
                 models: Some(vec![advertised.into()]),
                 generation: 0,
             });
