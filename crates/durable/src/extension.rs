@@ -220,9 +220,9 @@ impl Memo for DurableMemo {
 }
 
 tokio::task_local! {
-    // The borrowed call and hook whose legacy pass has already run. Each
-    // block chain sets its own scope, even when it reuses the call and context.
-    static SKIP_LEGACY_BRIDGE: Option<(usize, usize)>;
+    // Identify the hook instance, and compare the call by value so a clone of
+    // that call still belongs to this callback. A separate chain resets the scope.
+    static SKIP_LEGACY_BRIDGE: Option<(usize, ToolCall)>;
 }
 
 /// Committed data and durable task-scoped memo access supplied by the host.
@@ -573,12 +573,13 @@ pub trait Hook: Send + Sync {
         _nested: bool,
         ctx: &Context<'_>,
     ) -> Result<Option<ToolBlockResult>, String> {
-        let callback = (
-            std::ptr::from_ref(call) as usize,
-            std::ptr::from_ref(self).cast::<()>() as usize,
-        );
+        let hook = std::ptr::from_ref(self).cast::<()>() as usize;
         if SKIP_LEGACY_BRIDGE
-            .try_with(|suppressed| *suppressed == Some(callback))
+            .try_with(|suppressed| {
+                suppressed
+                    .as_ref()
+                    .is_some_and(|(instance, original)| *instance == hook && original == call)
+            })
             .unwrap_or(false)
             || result.output.len() != 1
         {
@@ -1022,7 +1023,7 @@ mod legacy_block_bridge_tests {
                 .await?;
             assert!(reports.is_empty());
             assert!(
-                self.after_tool_blocks(call, &inner, nested, ctx)
+                self.after_tool_blocks(&call.clone(), &inner, nested, ctx)
                     .await?
                     .is_none()
             );
@@ -1099,23 +1100,6 @@ fn runtime_diagnostics_within_limits(diagnostics: &[crate::runtime::ToolDiagnost
                     .as_ref()
                     .is_none_or(|code| code.len() <= 256)
         })
-}
-
-fn check_runtime_result_metadata(candidate: &ToolBlockResult) -> Result<(), String> {
-    if !runtime_diagnostics_within_limits(&candidate.diagnostics)
-        || serde_json::to_vec(&(
-            candidate.extra.get("details"),
-            candidate.extra.get("structuredOutput"),
-            candidate.attachment_values(),
-            &candidate.diagnostics,
-        ))
-        .map_err(|error| error.to_string())?
-        .len()
-            > 65_536
-    {
-        return Err("replacement metadata exceeds limits".into());
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1967,7 +1951,13 @@ impl Resolved {
         let mut replaced = false;
         for e in &self.extensions {
             for h in &e.hooks {
-                match protect(async { h.after_tool(call, &result, ctx).await }).await {
+                match protect(async {
+                    SKIP_LEGACY_BRIDGE
+                        .scope(None, h.after_tool(call, &result, ctx))
+                        .await
+                })
+                .await
+                {
                     Ok(Some(value)) => {
                         replaced |= value.is_string();
                         result = value;
@@ -2005,7 +1995,11 @@ impl Resolved {
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 match protect(async {
-                    hook.after_tool_result_with_provenance(call, &result, ctx)
+                    SKIP_LEGACY_BRIDGE
+                        .scope(
+                            None,
+                            hook.after_tool_result_with_provenance(call, &result, ctx),
+                        )
                         .await
                 })
                 .await
@@ -2266,8 +2260,11 @@ impl Resolved {
                     && let Some(input) = Self::durable_text_result(&chain.result)?
                 {
                     let replacement = protect(async {
-                        let Some((mut value, provenance)) = hook
-                            .after_tool_result_with_provenance(call, &input, ctx)
+                        let Some((mut value, provenance)) = SKIP_LEGACY_BRIDGE
+                            .scope(
+                                None,
+                                hook.after_tool_result_with_provenance(call, &input, ctx),
+                            )
                             .await?
                         else {
                             return Ok(None);
@@ -2286,7 +2283,9 @@ impl Resolved {
                             candidate.extra.remove("structuredOutput");
                         }
                         if runtime {
-                            check_runtime_result_metadata(&candidate)?;
+                            if !runtime_diagnostics_within_limits(&candidate.diagnostics) {
+                                return Err("replacement diagnostics exceed limits".into());
+                            }
                         } else if changed {
                             validate(&candidate)?;
                         }
@@ -2335,12 +2334,8 @@ impl Resolved {
                         hook.after_tool_blocks_with_provenance(call, visible, nested, ctx)
                             .await
                     };
-                    let suppressed = runtime.then(|| {
-                        (
-                            std::ptr::from_ref(call) as usize,
-                            Arc::as_ptr(hook).cast::<()>() as usize,
-                        )
-                    });
+                    let suppressed =
+                        runtime.then(|| (Arc::as_ptr(hook).cast::<()>() as usize, call.clone()));
                     let Some((mut candidate, provenance)) =
                         SKIP_LEGACY_BRIDGE.scope(suppressed, callback).await?
                     else {
@@ -2362,13 +2357,13 @@ impl Resolved {
                                 &chain.derived,
                             );
                         }
-                        if BLOCK_METADATA_CHANNELS
-                            .iter()
-                            .any(|key| candidate.extra.get(*key) != visible.extra.get(*key))
+                        if (candidate.diagnostics != current.diagnostics
+                            || BLOCK_METADATA_CHANNELS
+                                .iter()
+                                .any(|key| candidate.extra.get(*key) != visible.extra.get(*key)))
+                            && !runtime_diagnostics_within_limits(&candidate.diagnostics)
                         {
-                            // Bound the metadata returned by the callback before restoring
-                            // the private fields that it could not see.
-                            check_runtime_result_metadata(&candidate)?;
+                            return Err("replacement diagnostics exceed limits".into());
                         }
                     }
                     if hidden.is_some() {
