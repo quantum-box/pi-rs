@@ -242,6 +242,12 @@ pub(super) fn resolve(
             }
         }
         if kind == Kind::Prompt && !allow_glob && !path.exists() {
+            if matches!(input, ExplicitPath::Cli(_)) {
+                let warning = format!("{}: prompt template path does not exist", path.display());
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
             continue;
         }
         if !allow_glob && !skill_file_is_markdown(kind, &path, warnings) {
@@ -735,7 +741,8 @@ fn expand_glob(
 ) -> Result<Vec<PathBuf>> {
     let lexical_parents = explicit && kind == Kind::Prompt;
     let prefer_literal_dirs = explicit && kind == Kind::Skill;
-    let (root, suffix) = split_glob_path(base, path, lexical_parents, prefer_literal_dirs);
+    let (root, suffix, resolved_prefix) =
+        split_glob_path(base, path, lexical_parents, prefer_literal_dirs);
     // Try the longest literal prefix first. A directory name may contain
     // the opening part of a brace glob that continues in another component.
     // Only the complete pattern can give a definitive syntax error.
@@ -754,7 +761,7 @@ fn expand_glob(
         .chain(alternatives)
         .peekable();
     while let Some((prefix, suffix)) = candidates.next() {
-        let matcher = match resource_matcher(prefix, suffix, path, lexical_parents) {
+        let matcher = match resource_matcher(prefix, suffix, path, resolved_prefix.as_deref()) {
             Ok(matcher) => matcher,
             Err(_) if candidates.peek().is_some() => continue,
             Err(error) => return Err(error),
@@ -774,7 +781,7 @@ fn resource_matcher(
     root: &Path,
     suffix: &Path,
     path: &Path,
-    lexical_parents: bool,
+    resolved_prefix: Option<&Path>,
 ) -> Result<globset::GlobMatcher> {
     let spelling = path.to_string_lossy();
     let suffix = suffix.to_string_lossy();
@@ -782,8 +789,18 @@ fn resource_matcher(
     // Keep those bytes in the pattern by splitting the original spelling.
     let split = spelling.rfind(&*suffix).expect("suffix of the glob path");
     let (prefix, suffix) = spelling.split_at(split);
-    let escaped = if lexical_parents && Path::new(prefix) != root {
-        format!("{}/{}", globset::escape(&root.to_string_lossy()), suffix)
+    let escaped = if let Some(resolved_prefix) = resolved_prefix {
+        let mut pattern = globset::escape(&root.to_string_lossy());
+        let remaining_prefix = resolved_prefix
+            .strip_prefix(root)
+            .expect("the walk root is a prefix of the resolved glob");
+        if !remaining_prefix.as_os_str().is_empty() {
+            pattern.push('/');
+            pattern.push_str(&remaining_prefix.to_string_lossy());
+        }
+        pattern.push('/');
+        pattern.push_str(suffix);
+        pattern
     } else {
         globset::escape(prefix) + suffix
     };
@@ -808,7 +825,7 @@ fn split_glob_path<'a>(
     path: &'a Path,
     lexical_parents: bool,
     prefer_literal_dirs: bool,
-) -> (PathBuf, &'a Path) {
+) -> (PathBuf, &'a Path, Option<PathBuf>) {
     use std::path::Component;
 
     let mut root = PathBuf::new();
@@ -831,9 +848,9 @@ fn split_glob_path<'a>(
                         break suffix;
                     }
                     if lexical_parents && first_pattern.is_none() {
-                        // A CLI prompt can cancel an existing directory with
-                        // "..". If it survives, keep it as part of the glob.
-                        first_pattern = Some((root.clone(), suffix));
+                        // If this directory survives "..", walk from its parent
+                        // so this component can match as a glob.
+                        first_pattern = Some(root.clone());
                     }
                 }
             }
@@ -842,17 +859,21 @@ fn split_glob_path<'a>(
             // Resolve the literal prefix lexically, even if the directory
             // is missing or is a symlink. Unresolved patterns end the prefix above.
             root.pop();
-            if first_pattern
-                .as_ref()
-                .is_some_and(|(prefix, _)| *prefix == root)
-            {
+            if first_pattern.as_ref() == Some(&root) {
                 first_pattern = None;
             }
         } else {
             root.push(component);
         }
     };
-    first_pattern.unwrap_or((root, remainder))
+    if lexical_parents {
+        // Rebuild the examined prefix after lexical resolution. Keep the
+        // untouched suffix from the first unresolved pattern or final name.
+        let walk_root = first_pattern.unwrap_or_else(|| root.clone());
+        (walk_root, remainder, Some(root))
+    } else {
+        (root, remainder, None)
+    }
 }
 
 #[cfg(unix)]
@@ -1554,6 +1575,58 @@ mod glob_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("matched no files"), "{error}");
+    }
+
+    #[test]
+    fn explicit_prompt_glob_resolves_parents_after_a_patterned_literal_directory() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(workspace.join("group[12]/sub")).unwrap();
+        std::fs::create_dir(workspace.join("group[12]/sub[3]")).unwrap();
+        for folder in ["group1", "group3", "group[12]"] {
+            let folder = workspace.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("review-a.md"), "prompt").unwrap();
+        }
+        std::fs::write(workspace.join("review-a.md"), "outside the glob").unwrap();
+
+        let mut args = Cli::try_parse_from(["pi", "--no-prompt-templates"]).unwrap();
+        args.workspace = workspace.clone();
+        let expected = workspace.join("group1/review-a.md");
+        let mut warnings = Vec::new();
+        for pattern in [
+            "group[12]/sub/../review*.md",
+            "group[12]/missing/../review*.md",
+            "group[12]/sub[3]/../review*.md",
+        ] {
+            let paths = resolve(
+                &args,
+                Kind::Prompt,
+                &[],
+                &[ExplicitPath::Cli(pattern.into())],
+                &mut warnings,
+            )
+            .unwrap();
+            assert_eq!(paths.as_slice(), std::slice::from_ref(&expected), "{pattern}");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        for pattern in [
+            "group[12]/missing[3]/../review*.md",
+            "group[12]/no-match-*/../../review*.md",
+        ] {
+            let error = resolve(
+                &args,
+                Kind::Prompt,
+                &[],
+                &[ExplicitPath::Cli(pattern.into())],
+                &mut warnings,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("matched no files"), "{error}");
+        }
     }
 
     #[cfg(unix)]

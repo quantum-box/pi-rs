@@ -1042,6 +1042,8 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     }
     let prompt_url = reqwest::Url::from_file_path(root.path().join("url[1] notes.md")).unwrap();
     let missing_url = reqwest::Url::from_file_path(root.path().join("missing[1].md")).unwrap();
+    let plain_missing_url =
+        reqwest::Url::from_file_path(root.path().join("missing url.md")).unwrap();
     std::fs::write(
         prompts.join("unicode-space.md"),
         "---\nother: value\n---\n\u{0085}\nvisible",
@@ -1099,6 +1101,12 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
             prompt_url.as_str(),
             "--prompt-template",
             missing_url.as_str(),
+            "--prompt-template",
+            "missing-parent/../missing.md",
+            "--prompt-template",
+            plain_missing_url.as_str(),
+            "--prompt-template",
+            "missing.md",
             "--mode",
             "rpc",
         ])
@@ -1188,11 +1196,17 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     drop(input);
     let result = child.wait_with_output().unwrap();
     reader.join().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(!stderr.contains("missing-parent"), "{stderr}");
+    for name in ["missing.md", "missing url.md", "missing[1].md"] {
+        let warning = format!("{name}: prompt template path does not exist");
+        assert_eq!(
+            stderr.lines().filter(|line| line.ends_with(&warning)).count(),
+            1,
+            "{stderr}"
+        );
+    }
 }
 
 fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStream>, String) {

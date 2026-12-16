@@ -3391,10 +3391,11 @@ Native positive globs use the original spelling as a pattern. During glob
 expansion a pattern component matches directory names even when a directory
 exists with the pattern's literal spelling. An expanded home directory is a
 literal prefix. Explicit CLI skill globs use the literal-prefix precedence
-described below. Explicit CLI prompt globs resolve `..` lexically in their
-literal directory prefix, including through missing directories and before
-following symlinks. A glob component without a literal directory match stays
-in the pattern.
+described below. Explicit CLI prompt globs resolve `..` lexically before
+following symlinks. Resolution can pass through missing literal directories
+and through existing directories whose names contain glob metacharacters.
+Surviving pattern components still match as globs. The first unresolved
+pattern and the rest of its suffix keep their original spelling.
 CLI resource paths resolve from the working directory and expand home-relative
 paths such as `~//path` from the home directory. Skills, prompt templates and
 themes use the same scoped discovery. Explicit CLI paths take precedence,
@@ -4136,7 +4137,9 @@ automatic discovery is disabled.
 A CLI fixture combines a relative workspace, `--project`, explicit skill and
 native-extension globs, prompt brace expansion and settings-based patterns.
 Legacy named project skills remain distinct from explicit skill paths. Empty
-required patterns report an error before starting a model request.
+required patterns report an error before starting a model request. Missing
+literal CLI prompt templates, including local file URLs, report the resolved
+path as a warning and leave other templates available.
 
 ### Argument preparation checkpoint
 

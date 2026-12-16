@@ -1730,7 +1730,14 @@ mod tests {
         ];
         let resources = Resources::load(&args).unwrap();
         assert_eq!(resources.prompts["valid"].body, "available");
-        assert!(resources.warnings.is_empty(), "{:?}", resources.warnings);
+        let workspace = root.canonicalize().unwrap();
+        assert_eq!(
+            resources.warnings,
+            ["missing.md", "missing-directory", "broken-link.md"].map(|name| format!(
+                "{}: prompt template path does not exist",
+                workspace.join(name).display()
+            ))
+        );
         std::fs::write(root.join("literal[1].md"), "literal").unwrap();
         args.prompt_template = vec!["literal[1].md".into()];
         assert_eq!(
