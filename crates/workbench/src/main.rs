@@ -3433,15 +3433,19 @@ async fn execute(
                 return model_selection::exact(value, available, provider).map(String::as_str);
             };
             let named = model_selection::unqualified(value, provider);
-            // A configured short ID or another spelling of the advertised ID
-            // can carry its own route and metadata.
+            // A spelling from the provider catalog applies to that endpoint.
+            let endpoint = args.endpoint_for(&args.provider);
+            let on_catalog_route = |model: &str| {
+                args.model_endpoint_for(&args.provider, Some(model)) == endpoint
+            };
             let configured = model_selection::exact(
                 value,
                 args.model_profiles.configured_model_ids(&args.provider),
                 provider,
             )
             .filter(|configured| {
-                configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id)
+                (configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id))
+                    && (!on_catalog_route(configured) || !on_catalog_route(id))
             });
             Some(configured.unwrap_or(id))
         };

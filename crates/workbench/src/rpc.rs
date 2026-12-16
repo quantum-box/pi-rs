@@ -5809,6 +5809,7 @@ mod tests {
             let endpoint = format!("http://{address}/v1");
             let other_endpoint = format!("http://{address}/other/v1");
             let (listener_closed, wait_for_close) = std::sync::mpsc::channel();
+            let (requests_finished, wait_for_requests) = std::sync::mpsc::channel::<()>();
             let server = std::thread::spawn(move || {
                 let read_request = |socket: &std::net::TcpStream| {
                     let mut reader = BufReader::new(socket);
@@ -5822,6 +5823,30 @@ mod tests {
                         }
                     }
                     request
+                };
+                let read_http_request = |socket: &mut std::net::TcpStream| {
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut line = read_request(socket);
+                    let tunneled = line.starts_with("CONNECT ");
+                    if !same_proxy && tunneled {
+                        socket
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .unwrap();
+                        line = read_request(socket);
+                    }
+                    (line, tunneled)
+                };
+                let serve_native_probe = |socket: &mut std::net::TcpStream, line: &str| {
+                    if line.starts_with("GET /api/ps ")
+                        || (proxy_switch && line.starts_with("GET /relay/api/ps "))
+                    {
+                        socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                        true
+                    } else {
+                        false
+                    }
                 };
                 let initial = json!({"data":[{"id":alpha},{"id":beta}]}).to_string();
                 let updated = json!({"data":[{"id":alpha},{"id":gamma}]}).to_string();
@@ -5857,19 +5882,11 @@ mod tests {
                     if matches!(reply, ConnectionRefused) {
                         drop(listener);
                         listener_closed.send(()).unwrap();
-                        return None;
+                        return;
                     }
                     let mut socket = loop {
                         let (mut socket, _) = listener.accept().unwrap();
-                        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                        let mut line = read_request(&socket);
-                        let tunneled = line.starts_with("CONNECT ");
-                        if !same_proxy && tunneled {
-                            socket
-                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                                .unwrap();
-                            line = read_request(&socket);
-                        }
+                        let (line, tunneled) = read_http_request(&mut socket);
                         if line.starts_with("GET /relay/v1/models ") {
                             assert!(
                                 proxy_switch && !listed_relay,
@@ -5885,19 +5902,14 @@ mod tests {
                             .unwrap();
                             continue;
                         }
-                        let native_probe = line.starts_with("GET /api/ps ")
-                            || (proxy_switch && line.starts_with("GET /relay/api/ps "));
-                        assert!(native_probe || line.starts_with(&format!("GET {path} ")), "{line}");
-                        if native_probe {
-                            socket
-                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .unwrap();
-                        } else {
-                            if expect_tunnel {
-                                assert!(tunneled, "session switch must use the new proxy");
-                            }
-                            break socket;
+                        if serve_native_probe(&mut socket, &line) {
+                            continue;
                         }
+                        assert!(line.starts_with(&format!("GET {path} ")), "{line}");
+                        if expect_tunnel {
+                            assert!(tunneled, "session switch must use the new proxy");
+                        }
+                        break socket;
                     };
                     let (status, content_length) = match reply {
                         CloseBeforeHeaders => continue,
@@ -5911,9 +5923,36 @@ mod tests {
                     )
                     .unwrap();
                 }
-                // Keep the listener open until both switches finish so a
-                // relay attempt after the final Ollama response can be detected.
-                proxy_switch.then_some(listener)
+                if proxy_switch {
+                    // Session restore and scoped cycling can still look up thinking
+                    // capabilities after the final catalog response.
+                    listener.set_nonblocking(true).unwrap();
+                    loop {
+                        // Check completion before accepting so queued requests are
+                        // checked even if the client has already finished.
+                        let finished = matches!(
+                            wait_for_requests.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected)
+                        );
+                        match listener.accept() {
+                            Ok((mut socket, _)) => {
+                                socket.set_nonblocking(false).unwrap();
+                                let (line, _) = read_http_request(&mut socket);
+                                assert!(
+                                    serve_native_probe(&mut socket, &line),
+                                    "unexpected request after the final Ollama catalog: {line}"
+                                );
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if finished {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("could not accept fixture connection: {error}"),
+                        }
+                    }
+                }
             });
 
             let mut args = Cli::try_parse_from([
@@ -6073,12 +6112,14 @@ mod tests {
                     }
                 );
                 assert!(args.advertised_models(&Provider::Ollama).is_none());
+                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Ollama);
                 command(
                     &json!({"type":"switch_session","sessionPath":retry_session}),
                     &mut args,
                     &mut None,
                 )
                 .unwrap();
+                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
             } else {
                 args.workspace = target;
                 args.session = target_session;
@@ -6126,11 +6167,8 @@ mod tests {
             } else {
                 assert!(advertised.is_none(), "{reply:?}");
             }
-            if let Some(listener) = server.join().unwrap() {
-                listener.set_nonblocking(true).unwrap();
-                let error = listener.accept().expect_err("unexpected relay connection");
-                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-            }
+            drop(requests_finished);
+            server.join().unwrap();
         }
     }
 

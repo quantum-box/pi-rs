@@ -588,13 +588,14 @@ retired IDs without adding entries.
 An explicit retired model ID on a custom relay keeps the command-line
 spelling when no configured or discovered ID matches. For scoped discovery
 on a custom Qwen relay, `--model provider/id` looks for `id` and then the
-literal `provider/id` in the relay's advertised IDs. A user-configured short
-ID or a case-insensitive configured match for the advertised ID takes
-precedence and keeps its model-specific route. If the relay has no match, the
-lookup checks the combined catalog. If the complete reference has no exact
-match and ends in a valid thinking suffix, the same lookup is repeated without
-that suffix. Matches use the selected catalog entry's spelling. These rules
-also apply with an explicit `--provider`.
+literal `provider/id` in the relay's advertised IDs. A matching configured
+model keeps its ID and metadata if either spelling routes to a different
+endpoint from the one queried. When both spellings use the queried endpoint,
+pi-rs sends the advertised spelling and uses that ID's metadata. If the relay
+has no match, the lookup checks the combined catalog. If the complete
+reference has no exact match and ends in a valid thinking suffix, the same
+lookup is repeated without that suffix. Matches use the selected catalog
+entry's spelling. These rules also apply with an explicit `--provider`.
 User catalog entries keep their configured IDs. The international providers
 default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
@@ -5995,9 +5996,11 @@ switch triggers fresh discovery for scoped Ollama models even in the same
 directory and after an initial lookup failure. This also applies when the
 route's authentication settings prevent catalog caching. If discovery triggered
 by this proxy change alone fails, the next switch in the same directory retries
-only Ollama. An authentication failure during workspace discovery discards the prior
-list. A successful response replaces it, including an empty model list. Older
-results cannot restore discarded IDs.
+only Ollama. Scoped RPC cycling uses the resolved scope without fetching a
+model list. It can query native thinking capabilities through `/api/ps`.
+An authentication failure during workspace discovery discards the prior list.
+A successful response replaces it, including an empty model list. Older results
+cannot restore discarded IDs.
 
 CLI and RPC loopback checks cover provider validation, qualified discovery,
 thinking suffixes, and literal tagged IDs through a worker. Workspace tests

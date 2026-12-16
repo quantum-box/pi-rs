@@ -12137,6 +12137,9 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         BundledBase,
         ConfiguredBase,
         ConfiguredBaseAndTag,
+        ConfiguredBaseInheritedRoute,
+        ConfiguredBaseSameRoute,
+        ConfiguredBaseAndAdvertisedRoute,
     }
 
     let international = "qwen-token-plan-individual";
@@ -12240,6 +12243,34 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::ConfiguredBaseAndTag,
             ":xhigh",
         ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseInheritedRoute,
+            "",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseSameRoute,
+            ":high",
+        ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::ConfiguredBase,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseAndAdvertisedRoute,
+            ":xhigh",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12249,12 +12280,16 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         );
         let configured_base = matches!(
             catalog,
-            Catalog::ConfiguredBase | Catalog::ConfiguredBaseAndTag
+            Catalog::ConfiguredBase
+                | Catalog::ConfiguredBaseAndTag
+                | Catalog::ConfiguredBaseInheritedRoute
+                | Catalog::ConfiguredBaseSameRoute
+                | Catalog::ConfiguredBaseAndAdvertisedRoute
         );
+        let use_configured_route =
+            matches!(catalog, Catalog::ConfiguredBase) && !matches!(route, Route::Endpoint);
         let base = match catalog {
-            Catalog::BundledBase | Catalog::ConfiguredBase | Catalog::ConfiguredBaseAndTag => {
-                "qwen4-max"
-            }
+            _ if configured_base || matches!(catalog, Catalog::BundledBase) => "qwen4-max",
             _ if suffix.is_empty() => "relay-custom",
             _ => "qwen4-max-preview",
         };
@@ -12293,12 +12328,35 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         }
         if configured_base {
             let address = listener.local_addr().unwrap();
+            let alternate_url = format!("http://{address}/configured/v1");
             let mut model = reasoning.clone();
             model["id"] = json!(base);
-            model["baseUrl"] = json!(format!("http://{address}/configured/v1"));
+            match catalog {
+                Catalog::ConfiguredBaseInheritedRoute
+                | Catalog::ConfiguredBaseAndAdvertisedRoute => {}
+                Catalog::ConfiguredBaseSameRoute => {
+                    model["baseUrl"] = json!(format!("http://{address}/v1/"));
+                }
+                _ => model["baseUrl"] = json!(alternate_url),
+            }
             model["thinkingLevelMap"]["xhigh"] = json!("xhigh");
-            profile["models"] = json!([model]);
-            profile["apiKey"] = json!("fixture");
+            let mut models = vec![model];
+            if matches!(catalog, Catalog::ConfiguredBaseAndAdvertisedRoute) {
+                let mut alternate = reasoning.clone();
+                alternate["id"] = json!(advertised_base);
+                alternate["baseUrl"] = json!(alternate_url);
+                models.push(alternate);
+            }
+            profile["models"] = json!(models);
+            if !matches!(route, Route::Endpoint) {
+                profile["apiKey"] = json!("fixture");
+            }
+
+            // The advertised spelling has its own effort mapping on the provider route.
+            let mut advertised_reasoning = reasoning.clone();
+            advertised_reasoning["thinkingLevelMap"] =
+                json!({"low":"medium","high":null,"xhigh":"max"});
+            profile["modelOverrides"][advertised_base.as_str()] = advertised_reasoning;
         }
         let models = json!({"providers":{
             (provider):profile,
@@ -12310,10 +12368,15 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::Full | Catalog::Configured => json!([{"id":full_id}]),
             Catalog::Both => json!([{"id":full_id}, {"id":tag}, {"id":advertised_base}]),
             Catalog::ConfiguredAndShort => json!([{"id":tag}]),
-            Catalog::Base | Catalog::BundledBase | Catalog::ConfiguredBase => {
-                json!([{"id":advertised_base}])
-            }
+            Catalog::Base
+            | Catalog::BundledBase
+            | Catalog::ConfiguredBase
+            | Catalog::ConfiguredBaseInheritedRoute
+            | Catalog::ConfiguredBaseSameRoute => json!([{"id":advertised_base}]),
             Catalog::ConfiguredBaseAndTag => json!([{"id":advertised_base}, {"id":full_id}]),
+            Catalog::ConfiguredBaseAndAdvertisedRoute => {
+                json!([{"id":advertised_base}, {"id":base}])
+            }
         };
         let server = std::thread::spawn(move || {
             let mut listed = false;
@@ -12399,16 +12462,21 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         if !matches!(scope, Scope::None) {
             assert!(listed, "{command:?}");
         }
-        assert_eq!(
-            configured_route,
-            matches!(catalog, Catalog::ConfiguredBase),
-            "{command:?}"
-        );
+        assert_eq!(configured_route, use_configured_route, "{command:?}");
         let (expected_id, expected_effort) = match catalog {
             Catalog::Full | Catalog::Configured | Catalog::ConfiguredBaseAndTag => {
                 (full_id.as_str(), "low")
             }
-            Catalog::ConfiguredBase => (base, if suffix.is_empty() { "low" } else { "xhigh" }),
+            Catalog::ConfiguredBaseAndAdvertisedRoute => (base, "xhigh"),
+            Catalog::ConfiguredBase if use_configured_route => {
+                (base, if suffix.is_empty() { "low" } else { "xhigh" })
+            }
+            Catalog::ConfiguredBase
+            | Catalog::ConfiguredBaseInheritedRoute
+            | Catalog::ConfiguredBaseSameRoute => (
+                advertised_base.as_str(),
+                if suffix.is_empty() { "medium" } else { "max" },
+            ),
             Catalog::Both | Catalog::ConfiguredAndShort => (tag.as_str(), "low"),
             Catalog::BundledBase if suffix.is_empty() => (advertised_base.as_str(), "low"),
             Catalog::Base | Catalog::BundledBase => (advertised_base.as_str(), "xhigh"),
