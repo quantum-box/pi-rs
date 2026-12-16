@@ -490,6 +490,61 @@ async fn ordered_mode_is_explicit_and_fenced_by_adapter_identity() {
 }
 
 #[tokio::test]
+async fn ordered_google_replays_saved_envelopes_with_unsupported_images_as_text() {
+    use pi_rs_durable::model::ProviderResultRequest;
+
+    let adapter = GoogleAdapter::new_ordered_tool_blocks("http://127.0.0.1:1", "key").unwrap();
+    let a = attempt();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+    let note = "[warn] saved result";
+    for (model, mime, data, expands) in [
+        ("gemini-3-flash", "image/gif", gif, false),
+        ("gemini-2.5-flash", "image/png", png, false),
+        ("gemini-3-flash", "image/png", png, true),
+    ] {
+        let mut envelope = json!({
+            "data":{"content":[{"type":"image","mimeType":mime,"data":data}]},
+            "attachments":[{"id":"asset","media_type":mime}]
+        });
+        let output = format!("{envelope}\r\n{note}");
+        let mut req = ordered_tool_request();
+        req.request.request.model = model.into();
+        let Message::Tool { is_structured, .. } = &mut req.request.request.messages[2] else {
+            panic!("fixture must have a tool result");
+        };
+        *is_structured = Some(true);
+        let binding = req.tool_blocks.get_mut(&2).unwrap();
+        binding.blocks = vec![json!({"type":"text","text":output})];
+        let reference = format!("pi-{}-1", binding.message_id);
+        let result = ProviderResultRequest {
+            request: req,
+            tool_errors: [(2, true)].into_iter().collect(),
+        };
+
+        let body = adapter
+            .prepare_with_result_metadata(&a, &result)
+            .await
+            .unwrap();
+        let response = &body["contents"][2]["parts"][0]["functionResponse"];
+        if expands {
+            envelope["data"]["content"][0]["data"] = json!("[image attached]");
+            assert_eq!(
+                response["response"]["error"],
+                json!([envelope.to_string(), {"$ref":reference}, note])
+            );
+            assert_eq!(response["parts"][0]["inlineData"]["data"], data);
+        } else {
+            assert_eq!(response["response"]["error"], output);
+            assert!(response.get("parts").is_none());
+        }
+        adapter
+            .validate_with_result_metadata(&a, &result, &body)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn google_tool_result_reaches_fake_http() {
     let response = Box::leak(
         sse(r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#)

@@ -474,12 +474,16 @@ fn wire_request_with_blocks(
                 if binding.is_some() && request.messages.iter().filter(|m| matches!(m, Message::Tool { call_id: other, .. } if other == call_id)).count() != 1 {
                     return Err(Error::Config("ambiguous tool result call ID".into()));
                 }
+                let ordered_binding = binding.filter(|_| ordered_tool_blocks);
+                let ordered_image_type =
+                    |mime: &str| matches!(mime, "image/png" | "image/jpeg" | "image/webp");
                 let projected = if let Some(tools) = tools {
-                    tool_projection::blocks(tools, index, false)?
+                    tool_projection::blocks_with_bound_image_support(tools, index, false, |mime| {
+                        ordered_binding.is_none() || (gemini_v3 && ordered_image_type(mime))
+                    })?
                 } else {
                     tool_projection::inline_blocks(content, *is_structured)
                 };
-                let ordered_binding = binding.filter(|_| ordered_tool_blocks);
                 let mut texts = Vec::new();
                 let mut images = Vec::new();
                 let mut ordered = Vec::new();
@@ -497,10 +501,7 @@ fn wire_request_with_blocks(
                                 if !gemini_v3 {
                                     return Err(Error::Config("ordered Google tool images require a recognized Gemini 3 or later model".into()));
                                 }
-                                if !matches!(
-                                    image.mime_type.as_str(),
-                                    "image/png" | "image/jpeg" | "image/webp"
-                                ) {
+                                if !ordered_image_type(&image.mime_type) {
                                     return Err(Error::Config(
                                         "unsupported Google function response image type".into(),
                                     ));

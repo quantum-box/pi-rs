@@ -16,7 +16,7 @@ use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
-    SessionBranchSummaryPlan, Status, Submission, ToolAttempt,
+    SessionBranchSummaryPlan, Status, Submission, ToolAttempt, ToolResultMetadata,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -1433,26 +1433,8 @@ fn foreground_subagent_view(
         .map(|(index, message)| {
             let mut message = json!(message);
             if let Some(binding) = entry_blocks.remove(&index) {
-                // Infer the type only for older results without a saved flag.
-                if message["is_structured"].is_null()
-                    && let Some(result) = metadata_by_block.get(&binding.message_id)
-                    && !result.metadata_truncated
-                {
-                    let is_structured = !result.redacted
-                        && result.structured_output.as_ref().is_some_and(|data| {
-                            let envelope = json!({"data": data, "attachments": result.attachments});
-                            binding.blocks.first().is_some_and(|block| {
-                                block["type"] == "text"
-                                    && block["text"].as_str().is_some_and(|text| {
-                                        text.strip_prefix(envelope.to_string().as_str())
-                                            .and_then(pi_rs_core::tool_output_note)
-                                            .is_some()
-                                    })
-                            })
-                        });
-                    message["is_structured"] = json!(is_structured);
-                }
-                message["contentBlocks"] = Value::Array(binding.blocks);
+                let result = metadata_by_block.get(&binding.message_id).copied();
+                foreground_bound_blocks(&mut message, binding.blocks, result);
             }
             message
         })
@@ -1467,6 +1449,95 @@ fn foreground_subagent_view(
         "activeToolCallId": active_tool.map(|call| call.id.as_str()),
         "toolProgress": child_view.tool_progress,
     }))
+}
+
+fn foreground_bound_blocks(
+    message: &mut Value,
+    mut blocks: Vec<Value>,
+    result: Option<&ToolResultMetadata>,
+) {
+    let saved_type = message["is_structured"].as_bool();
+    let has_native_images = blocks.iter().any(|block| block["type"] == "image");
+    if (saved_type.is_none() || (saved_type == Some(true) && has_native_images))
+        && let Some(result) = result.filter(|result| !result.metadata_truncated)
+    {
+        // Older publications could keep a rich envelope ahead of a hook's
+        // native image. Match this occurrence's metadata to distinguish it from a quote.
+        let verified_text = result
+            .structured_output
+            .as_ref()
+            .filter(|_| !result.redacted)
+            .and_then(|data| {
+                let first = blocks.first().filter(|block| block["type"] == "text")?;
+                let text = first["text"].as_str()?;
+                let envelope = json!({"data": data, "attachments": result.attachments}).to_string();
+                text.strip_prefix(envelope.as_str())
+                    .and_then(pi_rs_core::tool_output_note)
+                    .map(|_| text)
+            });
+        if saved_type.is_none() {
+            message["is_structured"] = json!(verified_text.is_some());
+        }
+        if has_native_images
+            && let Some(text) = verified_text
+            && blocks[0].as_object().is_some_and(|block| block.len() == 2)
+            && let Some(projected) = pi_rs_core::project_tool_output_images(text, Some(true))
+        {
+            blocks.splice(..1, projected.blocks);
+        }
+    }
+    message["contentBlocks"] = Value::Array(blocks);
+}
+
+#[cfg(test)]
+mod foreground_block_tests {
+    use super::*;
+
+    #[test]
+    fn foreground_restores_a_saved_envelope_before_an_appended_image() {
+        let image = json!({"type":"image","mimeType":"image/png","data":"aGk="});
+        let appended = json!({"type":"image","mimeType":"image/png","data":"AA=="});
+        let mut envelope = json!({
+            "data":{"content":[image]},
+            "attachments":[{"id":"asset","media_type":"image/png"}]
+        });
+        let metadata: ToolResultMetadata = serde_json::from_value(json!({
+            "operation_id": Uuid::new_v4(),
+            "call_id": "read-1",
+            "tool": "read",
+            "is_error": false,
+            "structured_output": envelope["data"],
+            "attachments": envelope["attachments"]
+        }))
+        .unwrap();
+        let note = "[warn] saved result";
+        let text = format!("{envelope}\r\n{note}");
+        let saved = vec![json!({"type":"text","text":text}), appended.clone()];
+        envelope["data"]["content"][0]["data"] = json!("[image attached]");
+
+        let mut message = json!({"role":"tool","is_structured":true});
+        foreground_bound_blocks(&mut message, saved.clone(), Some(&metadata));
+        assert_eq!(
+            message["contentBlocks"],
+            json!([
+                {"type":"text","text":envelope.to_string()},
+                image,
+                {"type":"text","text":note},
+                appended
+            ])
+        );
+
+        let mut other_metadata = metadata.clone();
+        other_metadata.structured_output = Some(json!({"content":[saved[0], appended]}));
+        for result in [Some(&other_metadata), None] {
+            let mut message = json!({"role":"tool","is_structured":true});
+            foreground_bound_blocks(&mut message, saved.clone(), result);
+            assert_eq!(message["contentBlocks"], json!(saved));
+        }
+        let mut message = json!({"role":"tool","is_structured":false});
+        foreground_bound_blocks(&mut message, saved.clone(), Some(&metadata));
+        assert_eq!(message["contentBlocks"], json!(saved));
+    }
 }
 
 fn response(request: &Value, result: Result<Option<Value>, String>) -> Value {

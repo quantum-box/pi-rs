@@ -148,6 +148,17 @@ pub fn blocks(
     index: usize,
     allow_detail: bool,
 ) -> Result<Vec<Block>> {
+    blocks_with_bound_image_support(request, index, allow_detail, |_| true)
+}
+
+/// Keep a saved text binding literal when its inferred images cannot be sent.
+/// Native image blocks are still decoded and left to the adapter to validate.
+pub fn blocks_with_bound_image_support(
+    request: &DurableToolRequest,
+    index: usize,
+    allow_detail: bool,
+    supports_image: impl Fn(&str) -> bool,
+) -> Result<Vec<Block>> {
     let Message::Tool {
         content,
         is_structured,
@@ -166,10 +177,16 @@ pub fn blocks(
             && let Some(projected) =
                 pi_rs_core::project_bound_tool_output_images(&binding.blocks, *is_structured)
         {
-            return decode_blocks(
+            let expanded = decode_blocks(
                 projected.blocks.iter().chain(&binding.blocks[1..]),
                 allow_detail,
-            );
+            )?;
+            if expanded.iter().all(|block| match block {
+                Block::Text(_) => true,
+                Block::Image { image, .. } => supports_image(&image.mime_type),
+            }) {
+                return Ok(expanded);
+            }
         }
         return decode_blocks(&binding.blocks, allow_detail);
     }
