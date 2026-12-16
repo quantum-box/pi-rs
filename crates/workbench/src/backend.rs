@@ -4402,7 +4402,7 @@ mod live_model_tests {
                 .unwrap();
             assert_model(&selected, "xhigh");
 
-            let live = LiveModelRun::new(&selected, rpc, session.session_id());
+            let live = LiveModelRun::new(&selected, rpc, session.session_id(), None, None);
             let run_id = live.id;
             let control = live.control.clone();
             let state = Mutex::new(ControlState {
