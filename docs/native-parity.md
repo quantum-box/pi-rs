@@ -1874,14 +1874,17 @@ For agent runs, MCP servers connect in the background and enable their
 discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
-a prompt will run the model, after command dispatch and input hooks. Catalog
-rechecks before the first model request and before dispatching its tool calls
-share that deadline, including for catalogs first published in that request.
-When it expires, model requests and tool dispatch use the last available
-catalog while unfinished rechecks continue in the background. A failed `tools/list`
-recheck keeps the last successful catalog for model requests and tool calls.
-A subsequent successful recheck updates the catalog. Signing out cancels the
-server's outstanding recheck and closes its connection before reporting success.
+a prompt will run the model, after command dispatch and input hooks. Once a
+server publishes tools, model requests and tool dispatch use the last successful
+catalog while automatic `tools/list` rechecks run in the background. Each server
+has at most one outstanding recheck, bounded by its request timeout and ten
+seconds. A completed successful recheck can update the catalog at the next model
+or dispatch boundary. A failed recheck leaves the catalog available for retry at
+a later boundary. A list-change notification makes the catalog eligible for a
+recheck. For a dropped transport, a call to that server or an explicit refresh
+can reconnect. An explicit refresh waits for the resulting list. Signing out
+cancels the server's outstanding recheck and closes its connection before
+reporting success.
 The MCP manager is available during startup. Late tools appear on subsequent
 requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share
@@ -3787,9 +3790,9 @@ string `entryId` format.
 
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
-a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
-asynchronously. The session records usage from this hook during MCP refreshes,
-including a refresh before tool execution. An in-flight model request and its
+a tool, initial MCP discovery, or a turn-end hook. The extension hook starts
+asynchronously. The session records usage from this hook while the first prompt
+waits for direct MCP discovery. An in-flight model request and its
 response metadata keep the original level. The next model request, including
 a follow-up within the same run, uses the new selection.
 For a live llama.cpp router selection, the response reports the worker's

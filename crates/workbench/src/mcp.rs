@@ -17,7 +17,8 @@ use rmcp::{
         CallToolResponse, ErrorData, PaginatedRequestParams, ProtocolVersion, SubscriptionFilter,
     },
     service::{
-        ClientInitializeError, ClientServiceExt, NotificationContext, RunningService, ServiceError,
+        ClientInitializeError, ClientServiceExt, NotificationContext, Peer, RunningService,
+        ServiceError,
     },
     transport::{
         StreamableHttpClientTransport, TokioChildProcess, Transport,
@@ -1173,37 +1174,78 @@ impl McpExtension {
     /// Keep a notified catalog between turns and poll when notifications are unavailable.
     /// A failed listing keeps the last successful snapshot eligible for another recheck.
     pub async fn refresh_if_changed(&self) -> Result<Option<Self>> {
-        let service = self.connection.active_service().await?;
-        let signal = &service.service().catalog;
-        if Arc::ptr_eq(signal, &self.catalog.signal) {
+        match self.catalog_recheck() {
+            Some(recheck) => Ok(recheck.await),
+            None => Ok(None),
+        }
+    }
+
+    /// Prepare a bounded read from the live peer without waiting for a tool or reconnecting.
+    #[doc(hidden)]
+    pub fn catalog_recheck(
+        &self,
+    ) -> Option<impl std::future::Future<Output = Option<Self>> + Send + use<>> {
+        let service = self.connection.service.try_lock().ok()?;
+        if self.is_retired() || service.is_closed() || service.peer().is_transport_closed() {
+            return None;
+        }
+        let signal = service.service().catalog.clone();
+        let revision = signal.revision.load(Ordering::SeqCst);
+        if Arc::ptr_eq(&signal, &self.catalog.signal) {
             let no_tools = service
                 .peer_info()
                 .is_some_and(|info| info.capabilities.tools.is_none());
             let unchanged = signal.listening.load(Ordering::SeqCst)
-                && signal.revision.load(Ordering::SeqCst) == self.catalog.revision
+                && revision == self.catalog.revision
                 && self.catalog.checked_at.elapsed() < CATALOG_FALLBACK;
             if no_tools || unchanged {
-                return Ok(None);
+                return None;
             }
         }
+        let peer = service.peer().clone();
         drop(service);
-        match Self::discover(self.connection.clone(), self.exposure.clone()).await {
-            Ok(refreshed) => Ok(Some(refreshed)),
-            Err(_) => {
-                eprintln!(
-                    "MCP {}: tool catalog refresh failed. Keeping the previous catalog.",
-                    self.server_name
-                );
-                Ok(None)
+        let connection = self.connection.clone();
+        let exposure = self.exposure.clone();
+        let timeout = connection.timeout.min(STARTUP_LIMIT);
+        Some(async move {
+            match Self::list_catalog(
+                connection.clone(),
+                exposure,
+                peer,
+                signal,
+                revision,
+                timeout,
+            )
+            .await
+            {
+                Ok(refreshed) => Some(refreshed),
+                Err(_) => {
+                    eprintln!(
+                        "MCP {}: tool catalog refresh failed. Keeping the previous catalog.",
+                        connection.name
+                    );
+                    None
+                }
             }
-        }
+        })
     }
 
     /// Check whether a background refresh still describes the current service.
     pub async fn catalog_is_current(&self) -> bool {
-        let service = self.connection.service.lock().await;
+        self.matches_live_service(&*self.connection.service.lock().await)
+    }
+
+    /// Check a finished recheck against the current service when its lock is available.
+    #[doc(hidden)]
+    pub fn try_catalog_is_current(&self) -> Option<bool> {
+        let service = self.connection.service.try_lock().ok()?;
+        Some(self.matches_live_service(&service))
+    }
+
+    fn matches_live_service(&self, service: &McpService) -> bool {
         !self.is_retired()
             && !service.is_closed()
+            && !service.peer().is_transport_closed()
             && Arc::ptr_eq(&self.catalog.signal, &service.service().catalog)
     }
 
@@ -1217,17 +1259,25 @@ impl McpExtension {
     }
 
     async fn discover(connection: Arc<Connection>, exposure: Option<String>) -> Result<Self> {
-        let name = &connection.name;
         let timeout = connection.timeout;
         let service = connection.service.lock().await;
         let peer = service.peer().clone();
-        let info = peer.peer_info();
         let signal = service.service().catalog.clone();
-        // A notification received during discovery leaves this snapshot dirty.
         let revision = signal.revision.load(Ordering::SeqCst);
-        // Use the peer for the read-only request so a slow listing does not block
-        // tool calls or transport shutdown.
         drop(service);
+        Self::list_catalog(connection, exposure, peer, signal, revision, timeout).await
+    }
+
+    async fn list_catalog(
+        connection: Arc<Connection>,
+        exposure: Option<String>,
+        peer: Peer<RoleClient>,
+        signal: Arc<CatalogSignal>,
+        revision: u64,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let name = &connection.name;
+        let info = peer.peer_info();
         let definitions = if info
             .as_ref()
             .is_some_and(|info| info.capabilities.tools.is_some())
@@ -1248,6 +1298,7 @@ impl McpExtension {
         };
         let catalog = Arc::new(CatalogSnapshot {
             signal,
+            // A notification received during discovery leaves this snapshot dirty.
             revision,
             checked_at: Instant::now(),
             definitions,
@@ -3400,7 +3451,7 @@ for line in sys.stdin:
         let script = r#"
 import json, sys
 
-lists = iter(["old", None, "updated", "manual"])
+lists = iter(["old", None, "updated", None, "manual"])
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -3459,10 +3510,78 @@ for line in sys.stdin:
         assert_eq!(updated.remote_tool_names(), ["updated"]);
         assert!(updated.refresh_if_changed().await.unwrap().is_none());
 
+        assert!(updated.refresh().await.is_err());
+        assert_eq!(updated.remote_tool_names(), ["updated"]);
         let refreshed = updated.refresh().await.unwrap();
         assert_eq!(refreshed.remote_tool_names(), ["manual"]);
         assert!(refreshed.refresh_if_changed().await.unwrap().is_none());
         refreshed.close().await;
+    }
+
+    #[tokio::test]
+    async fn catalog_recheck_leaves_reconnect_to_the_next_tool_call() {
+        let script = r#"
+import json, pathlib, sys
+
+with pathlib.Path(sys.argv[1]).open("a") as starts:
+    starts.write("started\n")
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        result = {
+            "protocolVersion": "2025-11-25",
+            "serverInfo": {"name": "fixture", "version": "1"},
+            "capabilities": {"tools": {}},
+        }
+    elif request["method"] == "tools/list":
+        result = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
+    elif request["method"] == "tools/call":
+        assert request["params"]["name"] == "hello"
+        result = {"content": [{"type": "text", "text": "welcome back"}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+        let workspace = tempfile::tempdir().unwrap();
+        let starts = workspace.path().join("starts");
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let config = serde_json::from_value(json!({
+            "command": command, "args": ["-c", script, starts], "timeout": 5,
+        }))
+        .unwrap();
+        let server = McpExtension::connect("fixture", &config, workspace.path())
+            .await
+            .unwrap();
+        let tool = server.tools().pop().unwrap();
+        server
+            .connection
+            .service
+            .lock()
+            .await
+            .close()
+            .await
+            .unwrap();
+
+        assert!(server.refresh_if_changed().await.unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+        assert_eq!(server.remote_tool_names(), ["hello"]);
+
+        let result = tool
+            .invoke(
+                json!({}),
+                ToolContext {
+                    operation_id: Uuid::new_v4(),
+                    cancellation: pi_rs::CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!result.is_error(), "{result:?}");
+        assert!(result.tool_content().contains("welcome back"), "{result:?}");
+        assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+        server.close().await;
     }
 
     #[tokio::test]
