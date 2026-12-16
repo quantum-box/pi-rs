@@ -1503,7 +1503,10 @@ impl MutationGuard {
                 keys.push((MutationKey::local(place), MutationMode::Exclusive));
                 keys.extend(
                     MutationKey::spellings(None, place, known).map(|(key, mode)| {
-                        (key, unused_alternate.map_or(mode, MutationMode::UnusedAlternate))
+                        (
+                            key,
+                            unused_alternate.map_or(mode, MutationMode::UnusedAlternate),
+                        )
                     }),
                 );
                 targets.push(target.map(|(target, _)| target));

@@ -160,10 +160,7 @@ pub fn unix_account_home() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn lookup_unix_account_home(
-    mut lookup: impl FnMut(
-        libc::uid_t,
-        &mut [u8],
-    ) -> std::result::Result<Option<OsString>, libc::c_int>,
+    mut lookup: impl FnMut(libc::uid_t, &mut [u8]) -> std::result::Result<Option<OsString>, libc::c_int>,
 ) -> Option<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let mut size = 1024;
