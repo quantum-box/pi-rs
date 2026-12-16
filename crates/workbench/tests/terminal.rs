@@ -7820,11 +7820,20 @@ fn model_argument_completion_inserts_before_submitting_in_both_modes() {
 }
 
 fn model_argument_enter_after_credential_reload_keeps_the_draft() {
-    check_model_argument_enter_after_credential_reload(&[]);
-    check_model_argument_enter_after_credential_reload(&["--models", "fixture/*,gated/*"]);
+    for mode in ["regular", "fullscreen"] {
+        check_model_argument_enter_after_credential_reload(mode, &[]);
+        check_model_argument_enter_after_credential_reload(
+            mode,
+            &["--models", "fixture/*,gated/*"],
+        );
+    }
 }
 
-fn check_model_argument_enter_after_credential_reload(scope_args: &[&str]) {
+fn check_model_argument_enter_after_credential_reload(mode: &str, scope_args: &[&str]) {
+    const DRAFT: &str = "/model gated/refresh98-lock";
+    const SELECTED: &str = "› gated/refresh98-locked";
+
+    let scoped = !scope_args.is_empty();
     let home = tempfile::tempdir().unwrap();
     let journal = home.path().join("session.jsonl");
     let auth = home.path().join("auth.json");
@@ -7858,7 +7867,7 @@ fn check_model_argument_enter_after_credential_reload(scope_args: &[&str]) {
                 "--no-mcp",
                 "--no-extensions",
                 "--tui-mode",
-                "fullscreen",
+                mode,
                 "--provider",
                 "fixture",
                 "--model",
@@ -7868,40 +7877,57 @@ fn check_model_argument_enter_after_credential_reload(scope_args: &[&str]) {
             .arg(&journal)
             .args(scope_args),
     );
-    wait_for_fixture_frame(&mut master, home.path(), "fullscreen", "Enter to send");
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Enter to send");
 
     std::fs::create_dir(&lock).unwrap();
     master.write_all(b"/reload\r").unwrap();
-    wait_for_fixture_frame(&mut master, home.path(), "fullscreen", "Reloaded settings");
-    master.write_all(b"/model gated/refresh98-locked").unwrap();
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Reloaded settings");
+    master.write_all(DRAFT.as_bytes()).unwrap();
     wait_for_widget_frame(&mut master, |frame| {
         let text = completion_terminal_text(frame);
-        text.contains("/model gated/refresh98-locked") && text.contains("› gated/refresh98-locked")
+        text.contains(DRAFT) && text.contains(SELECTED)
     });
     let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+    if scoped {
+        // Fullscreen shows the picker in place of the transcript. Dismiss it
+        // before releasing the reload, then reopen it after seeing the notice.
+        master.write_all(b"\x1b").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains(DRAFT) && !text.contains("Autocomplete")
+        });
+    }
     std::fs::write(&auth, "{}").unwrap();
     std::fs::remove_dir(lock).unwrap();
     wait_for_widget_frame(&mut master, |frame| {
         let text = completion_terminal_text(frame);
         text.contains("Provider credentials reloaded")
-            && text.contains("/model gated/refresh98-locked")
-            && if scope_args.is_empty() {
-                !text.contains("Autocomplete")
-            } else {
-                // As in Pi, a credential-only reload keeps the explicit session scope.
-                text.contains("› gated/refresh98-locked")
-            }
+            && text.contains(DRAFT)
+            && !text.contains("Autocomplete")
     });
 
-    // Enter consumes the stale confirmation or inserts the scoped candidate.
-    // The following edit shows that either path kept the command in the draft.
-    master.write_all(b"\rx").unwrap();
-    wait_for_fixture_frame(
-        &mut master,
-        home.path(),
-        "fullscreen",
-        "/model gated/refresh98-lockedx",
-    );
+    if scoped {
+        // As in Pi, a credential-only reload retains the resolved session scope.
+        master.write_all(b"e").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model gated/refresh98-locke") && text.contains(SELECTED)
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model gated/refresh98-locked") && !text.contains("Autocomplete")
+        });
+    } else {
+        // The reload removed the open picker. The first Enter still belongs to it.
+        master.write_all(b"\rx").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            home.path(),
+            mode,
+            "/model gated/refresh98-lockx",
+        );
+    }
     assert_eq!(
         pi_rs::Session::snapshot(&journal).unwrap().records().len(),
         initial,
@@ -7909,7 +7935,7 @@ fn check_model_argument_enter_after_credential_reload(scope_args: &[&str]) {
 
     master.write_all(b"\x15").unwrap();
     submit_model_query(&mut master, "fixture/other");
-    wait_for_fixture_frame(&mut master, home.path(), "fullscreen", "Model: other");
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Model: other");
     assert_eq!(
         pi_rs::Session::snapshot(&journal)
             .unwrap()

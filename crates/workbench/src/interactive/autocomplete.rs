@@ -18,6 +18,7 @@ use super::{
 use crate::backend::AutocompleteSuggestionFiles;
 use crate::model_selection::{ScopedChoice, cached_catalogs, compare_rank};
 use crate::ui::editor::{completion_quotes, completion_separator};
+use crate::ui::keys::Keys;
 use crate::ui::picker::Selection;
 use crate::ui::session_search::fuzzy_score_units;
 
@@ -941,11 +942,20 @@ impl View {
     }
 
     pub(super) fn model_argument_refresh_waiting(&self) -> bool {
-        self.dynamic_autocomplete.is_suggesting()
+        self.picker.is_none()
+            && self.dynamic_autocomplete.is_suggesting()
             && self
                 .model_argument_confirmation
                 .as_ref()
                 .is_some_and(|previous| self.autocomplete_current(&previous.draft))
+    }
+
+    pub(super) fn cancel_model_argument_refresh(&mut self, keys: &Keys, key: KeyEvent) -> bool {
+        if !keys.matches("tui.select.cancel", key) || !self.model_argument_refresh_waiting() {
+            return false;
+        }
+        self.close_completion_menu();
+        true
     }
 
     pub(super) fn confirm_stale_model_argument(&mut self) -> bool {
@@ -1707,7 +1717,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{keys::Keys, picker::Input};
+    use crate::ui::picker::Input;
     use crossterm::event::{KeyCode, KeyModifiers};
 
     #[test]
@@ -1935,6 +1945,55 @@ mod tests {
             Input::Select(Selection::Completion { text, .. })
                 if text == "fixture/vendor/pinned:high"
         ));
+    }
+
+    #[test]
+    fn model_argument_cancel_while_extension_refreshes_discards_late_suggestions() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let keys = Keys::default();
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for key in [escape, ctrl_c] {
+            let mut view = View::default();
+            view.editor.replace("/model refresh98".into());
+            let draft = view.autocomplete_draft();
+            view.model_argument_confirmation = Some(ModelArgumentConfirmation {
+                draft: draft.clone(),
+                selected: "ollama/refresh98".into(),
+            });
+            let id = set_pending(
+                &mut view,
+                AutocompleteCall::GetSuggestions {
+                    draft: draft.clone(),
+                    force: false,
+                },
+            );
+
+            assert!(!view.draft_receives_interrupt(&args, &keys, escape));
+            assert!(view.cancel_model_argument_refresh(&keys, key));
+            assert!(view.autocomplete_current(&draft));
+            assert!(view.draft_receives_interrupt(&args, &keys, escape));
+            assert_eq!(
+                view.take_autocomplete_cancellation(),
+                Some(json!({"type":"cancel_autocomplete", "id":id})),
+            );
+            assert!(!view.receive_dynamic_autocomplete(
+                &args,
+                None,
+                &json!({"id":id,"reply":{
+                    "type":"suggestions","prefix":"refresh98",
+                    "items":[{"value":"ollama/refresh98"}]
+                }}),
+            ));
+
+            view.update_available_models(&mut args, vec!["ollama/refresh98".into()]);
+            assert!(!view.refresh_model_argument_completion(&args, None));
+            assert!(view.picker.is_none());
+            assert!(view.autocomplete_current(&draft));
+            assert!(!view.confirm_stale_model_argument());
+        }
     }
 
     fn take_file_selection(view: &mut View) -> bool {

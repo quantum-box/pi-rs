@@ -3114,6 +3114,7 @@ impl View {
             || self.dialog().is_some()
             || self.share_blocks_input()
             || self.remote_task.is_some()
+            || (keys.matches("tui.select.cancel", key) && self.model_argument_refresh_waiting())
         {
             return false;
         }
@@ -9737,10 +9738,10 @@ async fn run_terminal(
                     ]
                     .iter()
                     .any(|action| keys.matches(action, key));
-                if view.picker.is_none()
-                    && picker_navigation
-                    && view.model_argument_refresh_waiting()
-                {
+                if view.cancel_model_argument_refresh(&keys, key) {
+                    continue;
+                }
+                if picker_navigation && view.model_argument_refresh_waiting() {
                     // Keep menu navigation out of the draft while the wrapper replies.
                     continue;
                 }
