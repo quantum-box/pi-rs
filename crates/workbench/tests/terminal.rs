@@ -17470,39 +17470,69 @@ fn short_fullscreen_preview_shows_the_change_after_a_shared_prefix() {
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("sample.txt");
-    let release = root.path().join("release-preview-ack");
+    let release_ack = root.path().join("release-preview-ack");
     let prefix = "猫".repeat(4096);
-    let original = format!("{prefix}変更前\n");
-    let updated = format!("{prefix}変更後\n");
+    let original = format!("{prefix}変更前\nsecond-before\n");
+    let updated = format!("{prefix}変更後\nsecond-after\n");
     std::fs::write(&path, &original).unwrap();
-    let (endpoint, server) = edit_preview_model(
-        vec![json!({"path":"sample.txt","oldText":"変更前","newText":"変更後"})],
+    let (started, request) = std::sync::mpsc::channel();
+    let (release_model, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({
+            "path":"sample.txt",
+            "oldText":"変更前\nsecond-before",
+            "newText":"変更後\nsecond-after"
+        })],
         1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
     );
-    let mut command = gated_edit_preview_command(root.path(), &endpoint, &release);
+    let mut command = gated_edit_preview_command(root.path(), &endpoint, &release_ack);
     command.args(["--tui-mode", "fullscreen", "--no-session"]);
-    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 80, 7);
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, 80, 7);
     output_until(&mut master, |text| {
         completed_frame(text, |frame| frame.contains("pi v"))
     });
-    master.write_all(b"edit the end of the line\r").unwrap();
+    master.write_all(b"edit both lines\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "the blocked model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+
+    master
+        .write_all(b"\x1b[200~first draft line\nsecond draft line\x1b[201~")
+        .unwrap();
+    let has_draft =
+        |text: &str| text.contains("first draft line") && text.contains("second draft line");
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| has_draft(&completion_terminal_text(frame)))
+    });
+    release_model.send(()).unwrap();
 
     let mut output = Vec::new();
     wait_for_synchronized_frame(
         &mut master,
         &mut output,
-        "both changed endings before dispatch",
+        "both changed endings and the draft before dispatch",
         |frame| {
             let plain = completion_terminal_text(frame);
-            plain.contains("-1 … ")
+            has_draft(&plain)
+                && plain.contains("edit sample.txt")
+                && plain.contains("-1 … ")
                 && plain.contains("+1 … ")
                 && plain.contains("変更前")
                 && plain.contains("変更後")
+                && !plain.contains("Edit preview omitted")
                 && !plain.contains("Edit fixture finished")
         },
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-    std::fs::write(&release, "").unwrap();
+    std::fs::write(&release_ack, "").unwrap();
     wait_for_synchronized_frame(
         &mut master,
         &mut output,
@@ -17514,6 +17544,22 @@ fn short_fullscreen_preview_shows_the_change_after_a_shared_prefix() {
         },
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
+
+    resize_widget_terminal(&master, &process, 60, 480);
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "both committed changes in the larger fullscreen frame",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("Edit fixture finished")
+                && plain.matches("変更前").count() == 1
+                && plain.matches("変更後").count() == 1
+                && plain.matches("-2 second-before").count() == 1
+                && plain.matches("+2 second-after").count() == 1
+                && !plain.contains("@@ -")
+        },
+    );
     server.join().unwrap();
 }
 

@@ -148,12 +148,12 @@ pub(super) fn render_numbered_preview(
     let gap = || Line::themed("...", theme, "toolDiffContext");
     if height >= 2
         && let (Some((old, _)), Some((new, _))) = (removed, added)
-        && (new == old + 1
+        && new > old
+        && (rows[old..new].iter().all(|row| row.kind == Kind::Removed)
             || (new == old + 2
                 && rows[old + 1].kind == Kind::Text
                 && rows[old + 1].text == " ..."
                 && rows[old].prefix(1)[1..].trim() == rows[new].prefix(1)[1..].trim()))
-        && rows.get(new + 1).is_none_or(|row| row.kind != Kind::Added)
         && let Some(focused) = focus_wrapped_replacement(&rows[old], &rows[new], width)
     {
         let mut excerpt = render_rows(&focused, 1, theme, width, wrap_words, |_, _| {});
@@ -405,8 +405,12 @@ mod tests {
     fn clipped_numbered_preview_shows_the_two_changes_after_a_common_prefix() {
         let theme = Theme::system();
         let prefix = "猫e\u{301}".repeat(512);
-        for gap in ["", " ...\n"] {
-            let diff = format!("- 1 {prefix}前suffix\n{gap}+ 1 {prefix}後suffix");
+        for (between, after) in [
+            ("", ""),
+            (" ...\n", ""),
+            ("- 2 second-before\n", "\n+ 2 second-after"),
+        ] {
+            let diff = format!("- 1 {prefix}前suffix\n{between}+ 1 {prefix}後suffix{after}");
             let rows = render_numbered_preview(&diff, &theme, 24, 2);
             let text = |row: &Line| {
                 row.spans

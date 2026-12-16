@@ -4070,6 +4070,7 @@ If the diff exceeds the space beneath its heading, the live frame shows a
 numbered excerpt including both additions and deletions when present. If
 wrapping would hide the first changed text of a replacement, the excerpt
 preserves the line numbers and shows the change within the available columns.
+This also applies to the first removed and added rows of a multiline replacement.
 The preview and execution result share the 50 KiB numbered diff limit and retain
 both kinds of changes when present. When one side uses less of the byte budget,
 the other side can use the remainder. If two clipped change rows share a long
@@ -4088,10 +4089,14 @@ when its full numbered diff matches execution before hooks for the same
 operation. A verified numbered diff can stand in for the unchanged built-in
 patch when the patch has no end-of-file newline markers. This also applies to
 a byte-limited patch when the numbered excerpt includes all the changed rows
-that survived in the patch. The standard rows retain a patch with additional
-changes or newline markers and any patch rewritten by a result hook. Structured results with details and text
-results with structured content show their result content alongside the
-numbered diff. Use Ctrl+O to expand result text and retained patch lines
+that survived in the patch. When reopening history, the standard renderer
+compares the saved patch headers, line positions, and row text with the saved
+numbered diff. It shows matching rows once, including when the patch ends at
+the output limit. It retains patches with extra or changed rows, different
+file headers, or end-of-file newline markers. During live execution it also
+retains any patch rewritten by a result hook. Structured results with details
+and text results with structured content show their result content alongside
+the numbered diff. Use Ctrl+O to expand result text and retained patch lines
 hidden by the ordinary tool output limit.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only

@@ -4750,6 +4750,7 @@ impl View {
             finished,
             parts,
             name,
+            arguments,
             numbered_diff,
             ..
         }) = self
@@ -4792,7 +4793,7 @@ impl View {
                 .and_then(|details| details["patch"].as_str())
                 .filter(|patch| !patch.is_empty())
                 .filter(|patch| {
-                    !execution.is_some_and(|(_, displayed, equivalent_patch)| {
+                    let redundant = if let Some((_, displayed, equivalent_patch)) = execution {
                         equivalent_patch.is_some_and(|verified| {
                             (keep_matching_preview
                                 || diff.is_some_and(|diff| {
@@ -4800,7 +4801,21 @@ impl View {
                                 }))
                                 && format!("{:x}", Sha256::digest(patch.as_bytes())) == verified
                         })
-                    })
+                    } else {
+                        diff.is_some_and(|diff| {
+                            pi_rs::parse_tool_arguments(arguments).is_ok_and(|args| {
+                                args.get("path")
+                                    .or_else(|| args.get("file_path"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|path| {
+                                        pi_rs_workbench::coding::recorded_edit_patch_is_redundant(
+                                            path, diff, patch,
+                                        )
+                                    })
+                            })
+                        })
+                    };
+                    !redundant
                 });
             *numbered_diff = diff.map(str::to_owned);
             *failed = !matches!(
@@ -20252,6 +20267,94 @@ exit {exit}
                     .any(|part| matches!(part, ToolPart::EditPreview { .. })),
                 keep_preview
             );
+        }
+    }
+
+    #[test]
+    fn restored_edit_renders_equivalent_patches_once_and_keeps_distinct_patches() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{Event, Invocation, Outcome, Record, ToolCall};
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let header = "--- sample.txt\n+++ sample.txt\n@@ -1,1 +1,1 @@";
+        let numbered = "-1 old\n+1 new";
+        for (patch, retained) in [
+            (format!("{header}\n-old\n+new\n"), None),
+            (
+                format!("{header}\n-old\n[Output truncated at 50 KiB]"),
+                None,
+            ),
+            (format!("{header}\n-old\n+hook\n"), Some("+1 hook")),
+            (
+                format!("{header}\n-old\n+new\n\\ No newline at end of file\n"),
+                Some("\\ No newline at end of file"),
+            ),
+        ] {
+            let initial = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+            let mut records = initial.records().to_vec();
+            let operation_id = uuid::Uuid::new_v4();
+            for event in [
+                Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: ToolCall {
+                            id: "edit-call".into(),
+                            name: "edit".into(),
+                            arguments: r#"{"path":"sample.txt","oldText":"old","newText":"new"}"#
+                                .into(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: None,
+                },
+                Event::ToolStarted {
+                    operation_id,
+                    tool_execution: None,
+                },
+                Event::ToolFinished {
+                    operation_id,
+                    outcome: Outcome::SucceededWithDetails {
+                        output: "committed".into(),
+                        details: json!({"diff":numbered,"patch":patch,"firstChangedLine":1}),
+                    },
+                    states: Default::default(),
+                },
+            ] {
+                let last = records.last().unwrap();
+                records.push(Record {
+                    id: last.id + 1,
+                    parent: Some(last.id),
+                    version: last.version,
+                    timestamp: None,
+                    run_id: None,
+                    event,
+                });
+            }
+            let session = Session::from_records(records).unwrap();
+            let mut view = View::default();
+            view.restore_session(&args, &session).unwrap();
+            let edit = view
+                .lines
+                .iter()
+                .find(|entry| matches!(entry, Entry::Tool { name, .. } if name == "edit"))
+                .unwrap();
+            for expanded in [false, true] {
+                let visible: String = edit
+                    .render(&Theme::system(), 80, expanded, true, Default::default())
+                    .into_iter()
+                    .flat_map(|line| line.spans.into_iter().map(|span| span.text))
+                    .collect();
+                assert!(visible.contains("+1 new"), "{visible}");
+                if let Some(retained) = retained {
+                    assert!(visible.contains(retained), "{visible}");
+                } else {
+                    assert_eq!(visible.matches("-1 old").count(), 1, "{visible}");
+                    assert_eq!(visible.matches("+1 new").count(), 1, "{visible}");
+                    assert!(!visible.contains("@@ -"), "{visible}");
+                }
+            }
         }
     }
 

@@ -4847,6 +4847,98 @@ fn redundant_edit_patch_digest(
         .then(|| edit_diff_sha256(&format!("{prefix}{OUTPUT_TRUNCATED}")))
 }
 
+/// Compare the saved result's two views when the live execution digest is unavailable.
+#[doc(hidden)]
+pub fn recorded_edit_patch_is_redundant(path: &str, diff: &str, patch: &str) -> bool {
+    match_recorded_edit_patch(path, diff, patch).is_some()
+}
+
+fn match_recorded_edit_patch(path: &str, diff: &str, patch: &str) -> Option<()> {
+    let prefix = patch.strip_suffix(OUTPUT_TRUNCATED);
+    if prefix.is_none() && !patch.ends_with('\n') {
+        return None;
+    }
+    let body = prefix
+        .unwrap_or(patch)
+        .strip_prefix(format!("--- {path}\n+++ {path}").as_str())?;
+    if body.is_empty() {
+        // The bounded patch can end at the file headers without showing any rows.
+        return prefix.map(|_| ());
+    }
+
+    let mut numbered = diff
+        .strip_suffix(OUTPUT_TRUNCATED)
+        .unwrap_or(diff)
+        .lines()
+        .filter(|line| {
+            line.strip_prefix(' ')
+                .is_none_or(|rest| rest.trim_start_matches(' ') != "...")
+        });
+    let mut patch = body.strip_prefix('\n')?.lines().peekable();
+    while let Some(header) = patch.next() {
+        let (old_range, new_range) = header
+            .strip_prefix("@@ -")?
+            .strip_suffix(" @@")?
+            .split_once(" +")?;
+        let mut old = edit_patch_range(old_range)?;
+        let mut new = edit_patch_range(new_range)?;
+        let mut matched_row = false;
+        while patch.peek().is_some_and(|line| !line.starts_with("@@ ")) {
+            let (kind, text) = patch.next()?.split_at_checked(1)?;
+            let number = match kind {
+                "-" => old.next()?,
+                "+" => new.next()?,
+                " " => {
+                    new.next()?;
+                    old.next()?
+                }
+                // This includes EOF newline markers, which the numbered view cannot express.
+                _ => return None,
+            };
+            if numbered_edit_row(numbered.next()?)? != (kind, number, text) {
+                return None;
+            }
+            matched_row = true;
+        }
+
+        if !old.is_empty() || !new.is_empty() {
+            if prefix.is_none() || patch.peek().is_some() {
+                return None;
+            }
+            if !matched_row {
+                // A byte-limited patch can end just after the last hunk header.
+                let (kind, number, _) = numbered_edit_row(numbered.next()?)?;
+                let start = if kind == "+" { new.start } else { old.start };
+                if number != start {
+                    return None;
+                }
+            }
+            return Some(());
+        }
+    }
+
+    // A full patch must account for every numbered row. A bounded patch can
+    // omit a suffix that is still shown in the numbered diff.
+    (prefix.is_some() || numbered.next().is_none()).then_some(())
+}
+
+fn edit_patch_range(range: &str) -> Option<std::ops::Range<usize>> {
+    let (start, count) = range.split_once(',')?;
+    let count = count.parse::<usize>().ok()?;
+    let start = start.parse::<usize>().ok()?;
+    let start = start.checked_add(usize::from(count == 0))?;
+    Some(start..start.checked_add(count)?)
+}
+
+fn numbered_edit_row(row: &str) -> Option<(&str, usize, &str)> {
+    let (kind, rest) = row.split_at_checked(1)?;
+    if !matches!(kind, "+" | "-" | " ") {
+        return None;
+    }
+    let (number, text) = rest.trim_start_matches(' ').split_once(' ')?;
+    Some((kind, number.parse().ok()?, text))
+}
+
 fn bounded_numbered_edit_diff(diff: &str) -> String {
     if diff.len() <= MAX_OUTPUT_BYTES {
         return diff.to_owned();
@@ -8072,6 +8164,69 @@ mod tests {
         let args = json!({"path":"sample.txt","oldText":"one","newText":"two"});
         assert!(preview_local_edit(root.path(), &args).unwrap().is_ok());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn recorded_edit_patch_matches_multiple_hunks_and_byte_limited_prefixes() {
+        let path = "sample.txt";
+        let context: String = (1..=12).map(|line| format!("context-{line}\n")).collect();
+        let covers = |diff: &str, patch: &str| recorded_edit_patch_is_redundant(path, diff, patch);
+
+        let original = format!("first-before\n{context}last-before\n");
+        let edited = format!("first-after\ninserted\n{context}last-after\n");
+        let result = crate::text_edit::EditDiff::new(&original, &edited);
+        let numbered = result.numbered_diff();
+        let patch = result.unified_patch(path);
+        assert_eq!(
+            patch.lines().filter(|row| row.starts_with("@@ ")).count(),
+            2
+        );
+        assert!(covers(&numbered, &patch));
+        assert!(!covers(
+            &numbered,
+            &patch.replace("last-after", "hook-after")
+        ));
+        assert!(!covers(
+            &numbered,
+            &patch.replace(" context-12", " hook-context")
+        ));
+        assert!(!covers(
+            &numbered,
+            &patch.replace("+++ sample.txt", "+++ redirected.txt")
+        ));
+
+        for (before, after) in [("", "inserted\n"), ("removed\n", "")] {
+            let result = crate::text_edit::EditDiff::new(before, after);
+            assert!(covers(&result.numbered_diff(), &result.unified_patch(path)));
+        }
+        for (before, after) in [("same", "same\n"), ("same\n", "same")] {
+            let result = crate::text_edit::EditDiff::new(before, after);
+            let patch = result.unified_patch(path);
+            assert!(patch.contains("\\ No newline at end of file"));
+            assert!(!covers(&result.numbered_diff(), &patch));
+        }
+
+        let long = "x".repeat(60 * 1024);
+        let original = format!("first-before\n{context}old{long}\n");
+        let edited = format!("first-after\ninserted\n{context}new{long}\n");
+        let result = crate::text_edit::EditDiff::new(&original, &edited);
+        let numbered = bounded_numbered_edit_diff(&result.numbered_diff());
+        let patch = bounded(result.unified_patch(path));
+        assert!(numbered.ends_with(OUTPUT_TRUNCATED));
+        assert!(patch.ends_with(OUTPUT_TRUNCATED));
+        assert!(covers(&numbered, &patch));
+        assert!(!covers(
+            &numbered,
+            &patch.replace("+first-after", "+hook-after")
+        ));
+
+        // When the first changed row is too long, only the hunk header fits in the patch.
+        let original = format!("old{long}\n");
+        let result = crate::text_edit::EditDiff::new(&original, "new\n");
+        let numbered = bounded_numbered_edit_diff(&result.numbered_diff());
+        let patch = bounded(result.unified_patch(path));
+        assert!(covers(&numbered, &patch));
+        assert!(!covers(&numbered, &patch.replace("@@ -1,1", "@@ -2,1")));
     }
 
     #[test]
