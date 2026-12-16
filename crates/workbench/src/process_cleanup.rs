@@ -154,25 +154,27 @@ async fn observe_exit(child: &mut dyn ChildWrapper) -> std::io::Result<()> {
         return Ok(());
     };
     loop {
-        // WNOWAIT lets us observe EOF-driven exit without releasing the PGID.
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        let status = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as _,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if status == -1 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+        {
+            // WNOWAIT lets us observe EOF-driven exit without releasing the PGID.
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let status = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as _,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if status == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        if unsafe { info.assume_init().si_pid() } != 0 {
-            return Ok(());
+            if unsafe { info.assume_init().si_pid() } != 0 {
+                return Ok(());
+            }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

@@ -2925,12 +2925,12 @@ impl Transport<RoleClient> for OwnedStdio {
 
     fn send(
         &mut self,
-        message: rmcp::transport::TxJsonRpcMessage<RoleClient>,
+        message: rmcp::service::TxJsonRpcMessage<RoleClient>,
     ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
         self.pipe.send(message)
     }
 
-    async fn receive(&mut self) -> Option<rmcp::transport::RxJsonRpcMessage<RoleClient>> {
+    async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleClient>> {
         self.pipe.receive().await
     }
 
