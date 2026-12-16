@@ -63,7 +63,7 @@ enum RetryAttempt {
     Initial,
     Waiting,
     Resumed,
-    EndedBeforeResend,
+    Finished,
 }
 
 #[derive(Default)]
@@ -366,20 +366,27 @@ impl Stream {
             self.retry_attempt = RetryAttempt::Waiting;
         } else if event["type"] == "auto_retry_end" {
             match self.retry_attempt {
+                RetryAttempt::Resumed
+                    if self.rpc_agent == RpcAgentState::Active && event["success"] == false =>
+                {
+                    // Close the failed attempt before the extension boundary
+                    // can start another RPC activity.
+                    events.extend(self.settle(false, false));
+                    self.retry_attempt = RetryAttempt::Finished;
+                    self.retryable_failure = false;
+                }
                 RetryAttempt::Resumed => {
-                    // A resumed attempt reports recovery after message_end and
-                    // exhaustion after its terminal agent_end.
                     self.retry_end = Some(event);
                     return;
                 }
                 RetryAttempt::Waiting if event["success"] == false => {
-                    self.retry_attempt = RetryAttempt::EndedBeforeResend;
+                    self.retry_attempt = RetryAttempt::Finished;
                 }
                 _ => {}
             }
         }
         events.push(event);
-        if self.retry_attempt == RetryAttempt::EndedBeforeResend {
+        if self.retry_attempt == RetryAttempt::Finished {
             self.flush_retry_inputs(events);
         }
     }
@@ -408,11 +415,11 @@ impl Stream {
             self.finish_message(None, &mut events);
         }
         self.finish_turn(&mut events);
-        // A retry stopped before dispatch has already ended its last attempt.
+        // Waiting and finished retries have already emitted their last agent_end.
         self.flush_retry_inputs(&mut events);
         if !matches!(
             self.retry_attempt,
-            RetryAttempt::Waiting | RetryAttempt::EndedBeforeResend
+            RetryAttempt::Waiting | RetryAttempt::Finished
         ) {
             events.push(self.agent_end(success, false));
         }
@@ -435,7 +442,7 @@ impl Stream {
             }
             Event::SourceEntry { format, .. }
                 if self.rpc_agent == RpcAgentState::Active
-                    && self.retry_attempt == RetryAttempt::EndedBeforeResend
+                    && self.retry_attempt == RetryAttempt::Finished
                     && format == "pi-rs:before-settle-activity-v1" =>
             {
                 self.retry_attempt = RetryAttempt::Initial;
@@ -733,7 +740,7 @@ impl Stream {
             // A steering message can commit before request preparation fails.
             // Wait for dispatch before opening the retry's RPC activity.
             RetryAttempt::Waiting => self.retry_inputs.push(message),
-            RetryAttempt::EndedBeforeResend => Self::emit_message(&message, events),
+            RetryAttempt::Finished => Self::emit_message(&message, events),
             _ => {
                 self.begin_turn(events);
                 self.message(message, events);
@@ -1402,7 +1409,7 @@ mod streaming_tool_tests {
         let args = Cli::parse_from(["pi", "--mode", "rpc"]);
         let mut stream = Stream {
             rpc_agent: RpcAgentState::Active,
-            retry_attempt: RetryAttempt::EndedBeforeResend,
+            retry_attempt: RetryAttempt::Finished,
             ..Default::default()
         };
         let message = |content: &str| pi_rs::CustomMessage {
@@ -1460,11 +1467,13 @@ mod streaming_tool_tests {
             AbortAtBoundary,
             SteerThenPreparationFails,
             SteerThenResend,
+            ResendFailsThenContinue,
         }
 
         #[derive(Default)]
         struct RetryModel {
             fail_preparation: bool,
+            fail_resend: bool,
             preparation_failed: AtomicBool,
             requests: Mutex<Vec<Vec<Message>>>,
         }
@@ -1491,6 +1500,9 @@ mod streaming_tool_tests {
                 requests.push(request.messages);
                 if requests.len() == 1 {
                     return Err(Error::RetryableModel("temporary failure".into()));
+                }
+                if self.fail_resend && requests.len() == 2 {
+                    return Err(Error::RetryableModel("resend failed".into()));
                 }
                 Ok(Box::pin(futures_util::stream::iter([
                     Ok(ModelEvent::Text("recovered".into())),
@@ -1572,6 +1584,7 @@ mod streaming_tool_tests {
             Scenario::AbortAtBoundary,
             Scenario::SteerThenPreparationFails,
             Scenario::SteerThenResend,
+            Scenario::ResendFailsThenContinue,
         ] {
             let steer = matches!(
                 scenario,
@@ -1579,11 +1592,15 @@ mod streaming_tool_tests {
             );
             let resumed = matches!(
                 scenario,
-                Scenario::CancelWaitContinue | Scenario::SteerThenPreparationFails
+                Scenario::CancelWaitContinue
+                    | Scenario::SteerThenPreparationFails
+                    | Scenario::ResendFailsThenContinue
             );
             let aborted = matches!(scenario, Scenario::AbortRun | Scenario::AbortAtBoundary);
+            let resend_failed = scenario == Scenario::ResendFailsThenContinue;
             let model = Arc::new(RetryModel {
                 fail_preparation: scenario == Scenario::SteerThenPreparationFails,
+                fail_resend: resend_failed,
                 ..Default::default()
             });
             let hook = Arc::new(Hook {
@@ -1631,6 +1648,9 @@ mod streaming_tool_tests {
                                 .is_some_and(|metadata| metadata["retryWaitCancelled"] == true);
                         }
                         if let Some(draft) = boundary_draft_event(record) {
+                            if resend_failed {
+                                assert_eq!(events.last().unwrap()["type"], "auto_retry_end");
+                            }
                             boundary_drafts += 1;
                             draft
                         } else {
@@ -1643,7 +1663,7 @@ mod streaming_tool_tests {
                                 backoff.notify_one();
                             } else if scenario == Scenario::AbortRun {
                                 control.abort();
-                            } else {
+                            } else if !resend_failed {
                                 control.abort_retry().unwrap();
                             }
                         }
@@ -1685,11 +1705,11 @@ mod streaming_tool_tests {
             let requests = model.requests.lock().unwrap();
             assert_eq!(
                 requests.len(),
-                if succeeded { 2 } else { 1 },
+                1 + usize::from(succeeded) + usize::from(resend_failed),
                 "{scenario:?}"
             );
             if resumed {
-                assert!(requests[1].iter().any(
+                assert!(requests.last().unwrap().iter().any(
                     |message| matches!(message, Message::User { content } if content == "boundary context"),
                 ));
             }
@@ -1725,6 +1745,16 @@ mod streaming_tool_tests {
                     "agent_end",
                 ]);
             } else {
+                if resend_failed {
+                    expected.extend([
+                        "agent_start",
+                        "turn_start",
+                        "message_start",
+                        "message_end",
+                        "turn_end",
+                        "agent_end",
+                    ]);
+                }
                 expected.push("auto_retry_end");
                 if steer {
                     expected.extend(["message_start", "message_end"]);
@@ -1747,6 +1777,18 @@ mod streaming_tool_tests {
                 .collect();
             assert_eq!(kinds, expected, "{scenario:?}");
             assert_eq!(events[7]["willRetry"], true, "{scenario:?}");
+            if resend_failed {
+                let failed = &events[14];
+                assert_eq!(failed["willRetry"], false);
+                assert_eq!(failed["success"], false);
+                assert_eq!(failed["messages"], json!([events[12]["message"]]));
+                assert_eq!(failed["messages"][0]["stopReason"], "error");
+                assert_eq!(events[15]["success"], false);
+                assert_eq!(
+                    events[15]["finalError"],
+                    Error::RetryableModel("resend failed".into()).to_string()
+                );
+            }
             assert_eq!(events.last().unwrap()["aborted"], aborted, "{scenario:?}");
             if succeeded {
                 let end = &events[events.len() - 2];

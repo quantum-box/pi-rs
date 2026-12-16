@@ -411,6 +411,60 @@ impl pi_rs_core::Extension for RetrySettlementHook {
 }
 
 #[tokio::test]
+async fn cancelling_sdk_backoff_runs_one_queued_follow_up_as_a_new_activity() {
+    use pi_rs_core::{Message, Notification, RetryEvent};
+
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(0),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    let controls = session.controls();
+    controls
+        .set_retry_settings(RetrySettings {
+            base_delay_ms: 60_000,
+            max_agent_delay_ms: 60_000,
+            ..RESPONSE_RETRY
+        })
+        .unwrap();
+    let mut settlements = session.subscribe_run_settlement();
+    let waiting = tokio::sync::Notify::new();
+    let mut retries = Vec::new();
+    let mut observe = |notification: Notification<'_>| {
+        if let Notification::Retry(event) = notification {
+            if matches!(event, RetryEvent::Start { .. }) {
+                waiting.notify_one();
+            }
+            retries.push(event);
+        }
+    };
+    let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt_with_observer("first", &mut observe), async {
+            waiting.notified().await;
+            controls.follow_up("queued").await.unwrap();
+            controls.abort_retry().unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+    assert!(matches!(
+        retries.as_slice(),
+        [
+            RetryEvent::Start { .. },
+            RetryEvent::End { success: false, .. }
+        ]
+    ));
+    assert!(!settlements.try_recv().unwrap().aborted);
+    assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
+    let requests = model.turn_messages.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(matches!(requests[1].last(), Some(Message::User { content }) if content == "queued"));
+}
+
+#[tokio::test]
 async fn cancelling_only_backoff_and_aborting_the_run_settle_differently() {
     for abort_run in [false, true] {
         check_response_retry_settlement(abort_run).await;

@@ -2702,10 +2702,18 @@ count toward the run's request and output limits. After `abort_retry`,
 `agent_before_settle` can request another activity. A host abort also stops
 any continuation proposed during that hook. If request preparation fails
 before the resend, RPC publishes already committed steering messages after
-`auto_retry_end`. A subsequent activity gets its own `agent_start` and
-`agent_end`. RPC publishes boundary drafts through `entry_appended`.
+`auto_retry_end`. If the resend itself fails, RPC emits that attempt's
+`agent_end` before `auto_retry_end`. A subsequent activity gets its own
+`agent_start` and `agent_end`. RPC publishes boundary drafts through
+`entry_appended`.
 Context-only messages sent through the host during the final drain or the
 settled hook emit `message_start` and `message_end`.
+
+A saved settlement plan can resume a continuation with an unanswered model
+request. The journal writes `ModelRequested` before calling the adapter, so
+recovery can issue the request again when there is no saved completion. A saved
+reply is replayed from the journal. See
+[journal recovery](extensions.md#persistence-and-recovery).
 
 An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary
@@ -5492,8 +5500,11 @@ Each attempt stays within the existing model-request bound. Failed partial
 responses remain in diagnostic history and are omitted from the next request.
 Usage settlement failures remain outside the retryable provider outcome, for
 both completed and failed responses.
-Inputs received during backoff remain queued. Retry waits are cancellable and
-their control state is cleared when the waiting future is dropped.
+Inputs received during backoff remain queued. Cancelling a retry wait leaves
+the low-level `Agent::run` caller in control of the next prompt. An owned SDK
+session follows Pi's post-run queue handling and starts a new activity for a
+waiting follow-up. Cancelling the entire run stops both paths. Retry control
+state is cleared when the waiting future is dropped.
 
 RPC supports `set_auto_retry` and `abort_retry`, with `auto_retry_start` and
 `auto_retry_end` events. The terminal displays the retry wait, attempt count and

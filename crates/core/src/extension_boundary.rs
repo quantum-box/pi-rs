@@ -1589,6 +1589,14 @@ mod tests {
             .unwrap()
             .id;
         let activity = activity_marker_id(&session, run).unwrap();
+        let second_request = session
+            .records()
+            .iter()
+            .find(|record| {
+                record.id > activity && matches!(record.event, Event::ModelRequested { .. })
+            })
+            .unwrap()
+            .id;
         let second_answer = session
             .records()
             .iter()
@@ -1613,6 +1621,9 @@ mod tests {
             (marker, 1),
             (marker + 1, 1),
             (activity, 1),
+            // ModelRequested is written before dispatch. An unanswered model
+            // request can be issued again under the saved continuation plan.
+            (second_request, 1),
             (second_reply, 0),
             (second_answer, 0),
         ] {

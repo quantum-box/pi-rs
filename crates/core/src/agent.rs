@@ -2368,7 +2368,6 @@ impl<'agent> Agent<'agent> {
                 .unwrap_or_else(|| self.limits.clone()),
         };
         let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(AgentRunActivity::Active));
-        let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
         let checked_out_handoff_recovery = run_events.is_some()
             && handoff.is_none()
             && branch_recovery == Some(run_id)
@@ -2383,7 +2382,7 @@ impl<'agent> Agent<'agent> {
                 cancel,
                 on_started,
                 observer,
-                tool_call_sink,
+                run_events,
                 &mut completion,
                 run_events.is_some() && (handoff.is_some() || checked_out_handoff_recovery),
             )
@@ -2520,7 +2519,7 @@ impl<'agent> Agent<'agent> {
                     cancel,
                     on_started,
                     observer,
-                    tool_call_sink,
+                    run_events,
                     &mut completion,
                     handoff.is_some() && run_events.is_some(),
                 )
@@ -2593,7 +2592,7 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
-        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        run_events: Option<&crate::sdk::RunEventSinks>,
         completion: &mut RunCompletion,
         recover_handoff_compaction: bool,
     ) -> Result<String> {
@@ -2602,6 +2601,7 @@ impl<'agent> Agent<'agent> {
             dispatch_agent_before_settle, has_activity_queue, recover_agent_before_settle,
         };
 
+        let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
         let recovered_handoff_compaction =
             recover_handoff_compaction
                 && Box::pin(self.prepare_handoff_compaction_recovery(
@@ -3020,9 +3020,14 @@ impl<'agent> Agent<'agent> {
                 }
             }
             let mut ended = false;
-            // Stopping only the retry wait still allows the agent to settle normally
-            // or start another activity at the extension boundary.
-            if (boundary || (retry_wait_cancelled && has_activity_queue(session)))
+            // The SDK owns its queue and starts a new activity after abort_retry.
+            // For a direct Agent run, leave the follow-up queued for the caller.
+            let settle_boundary = if retry_wait_cancelled && has_activity_queue(session) {
+                run_events.is_some()
+            } else {
+                boundary
+            };
+            if settle_boundary
                 && started
                 && settled
                 && !cancel.is_cancelled()
