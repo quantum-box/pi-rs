@@ -3520,7 +3520,7 @@ impl Handler for Executor {
                             "woken cancellation outcome unknown; reconciliation required".into(),
                         );
                     }
-                    let after = if self.block_results {
+                    let after = if self.block_results && !task.is_final_abort_attempt() {
                         (if nested {
                             admission.nested_conversation_cancel_hook_snapshot()
                         } else {
@@ -4244,7 +4244,8 @@ impl Handler for Executor {
                             &marker,
                         )
                     };
-                    if known.is_err() {
+                    let retry_failed = known.is_err();
+                    if retry_failed {
                         if nested {
                             admission.retire_nested_conversation_cancel_unknown(
                                 &receipt.claim,
@@ -4261,9 +4262,12 @@ impl Handler for Executor {
                             )?;
                         }
                     }
-                    return Err(format!(
-                        "conversation cancel result requires reconciliation: {error}"
-                    ));
+                    // A saved final-abort receipt can now authorize normal settlement.
+                    if retry_failed || !skip_after {
+                        return Err(format!(
+                            "conversation cancel result requires reconciliation: {error}"
+                        ));
+                    }
                 }
                 #[cfg(test)]
                 crate::task_scheduler::report_conversation_receipt_saved(task.id());

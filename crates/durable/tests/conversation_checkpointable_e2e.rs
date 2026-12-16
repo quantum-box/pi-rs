@@ -27,6 +27,7 @@ enum LiveChildrenControl {
     Normal,
     CountSubjects(Arc<std::sync::atomic::AtomicUsize>),
     HoldAfterUnsafeReceipt,
+    HoldDuringReceiptRecovery,
     ExpectUnsafeReceipt,
     FailParent,
     FailParentDuringAfter,
@@ -85,6 +86,15 @@ impl Tool for LiveChildrenTool {
             let value = arguments["value"].as_str().unwrap();
             let journal = self.journal.as_ref().unwrap();
             std::fs::write(journal.join(format!("receipt-{value}")), b"ready").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        if matches!(self.control, LiveChildrenControl::HoldDuringReceiptRecovery)
+            && arguments["value"] == "left"
+        {
+            let journal = self.journal.as_ref().unwrap();
+            std::fs::write(journal.join("recovery-subject"), b"ready").unwrap();
             loop {
                 std::thread::park();
             }
@@ -160,6 +170,16 @@ impl DurableAsyncTool for LiveChildrenTool {
                 args["value"].as_str().unwrap().into(),
             )));
         }
+        if let Some(dir) = &self.journal {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("parent-effects"))
+                .unwrap()
+                .write_all(b"x")
+                .unwrap();
+        }
         if matches!(
             self.control,
             LiveChildrenControl::ParkChildren { park_parent: true }
@@ -214,7 +234,11 @@ impl DurableAsyncTool for LiveChildrenTool {
                 .wait_child_result(child, Duration::from_secs(15))
                 .await?
                 .ok_or("child did not settle")?;
-            if matches!(self.control, LiveChildrenControl::ExpectUnsafeReceipt) {
+            if matches!(
+                self.control,
+                LiveChildrenControl::ExpectUnsafeReceipt
+                    | LiveChildrenControl::HoldDuringReceiptRecovery
+            ) {
                 assert_eq!(
                     result,
                     AsyncTaskResult::Uncertain(Outcome::Succeeded(expected.clone()))
@@ -231,10 +255,14 @@ impl DurableAsyncTool for LiveChildrenTool {
                 );
             }
         }
-        if self.hold_after_results {
+        if self.hold_after_results
+            || matches!(self.control, LiveChildrenControl::HoldDuringReceiptRecovery)
+        {
             let marker = self.journal.as_ref().unwrap().join("results-observed");
             std::fs::write(marker, b"ready").unwrap();
-            std::future::pending::<()>().await;
+            if self.hold_after_results {
+                std::future::pending::<()>().await;
+            }
         }
         let summary = if self.expect_uncertain_child {
             "children need reconciliation"
@@ -1688,6 +1716,8 @@ async fn exercise_immediately_admitted_siblings(
     }
 }
 
+const RECEIPT_RECOVERY_RESTART_LIMIT: u32 = 2;
+
 #[tokio::test]
 async fn immediately_admitted_siblings_crash_worker() {
     let Some(dir) = std::env::var_os("PI_IMMEDIATE_CHILD_CRASH_DIR") else {
@@ -1698,7 +1728,9 @@ async fn immediately_admitted_siblings_crash_worker() {
     let unsafe_parent = std::env::var_os("PI_IMMEDIATE_PARENT_UNSAFE").is_some();
     let ordinary_root = std::env::var_os("PI_IMMEDIATE_ORDINARY_PARENT").is_some();
     let stop_after_receipt = std::env::var_os("PI_IMMEDIATE_CHILD_STOP_AFTER_RECEIPT").is_some();
-    let (options, registry) = live_children_setup(
+    let receipt_recovery = std::env::var("PI_IMMEDIATE_CHILD_RECEIPT_RECOVERY").ok();
+    let resume_receipt_recovery = receipt_recovery.as_deref() == Some("resume");
+    let (mut options, registry) = live_children_setup(
         Arc::new(tokio::sync::Semaphore::new(0)),
         Arc::new(tokio::sync::Semaphore::new(
             if (unsafe_children || unsafe_parent) && !stop_after_receipt {
@@ -1708,19 +1740,42 @@ async fn immediately_admitted_siblings_crash_worker() {
             },
         )),
         Some(dir.clone()),
-        true,
+        !resume_receipt_recovery,
         unsafe_children,
-        if stop_after_receipt {
+        if resume_receipt_recovery {
+            LiveChildrenParent::Controlled(LiveChildrenControl::HoldDuringReceiptRecovery)
+        } else if stop_after_receipt {
             LiveChildrenParent::Controlled(LiveChildrenControl::HoldAfterUnsafeReceipt)
         } else if ordinary_root {
             LiveChildrenParent::Ordinary { unsafe_parent }
         } else {
             LiveChildrenParent::Checkpointable { unsafe_parent }
         },
-        false,
+        resume_receipt_recovery,
     );
+    if receipt_recovery.is_some() {
+        options.restart_limit = RECEIPT_RECOVERY_RESTART_LIMIT;
+    }
     let mut scheduler = Scheduler::open(dir.join("db"), options).unwrap();
-    let _driver = scheduler.start_tasks(registry).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    if resume_receipt_recovery {
+        let conversation = std::fs::read_to_string(dir.join("conversation"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        scheduler.schedule(conversation);
+        scheduler.wait(conversation).await.unwrap();
+        assert!(
+            scheduler
+                .conversation(conversation)
+                .unwrap()
+                .tool_results
+                .is_empty()
+        );
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+        return;
+    }
     let conversation = scheduler
         .create_conversation(Config {
             model: "test".into(),
@@ -1762,6 +1817,86 @@ async fn interrupted_unsafe_children_keep_subjects_after_receipt_before_settleme
 }
 
 #[tokio::test]
+async fn repeatedly_interrupted_unsafe_child_receipt_recovery_stops_calling_subject() {
+    use pi_rs_durable::{
+        async_task_tool::read_unsafe_durable_receipts, task::TaskOwner, task_store::TaskStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = |stage: &str| {
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "immediately_admitted_siblings_crash_worker"])
+            .env("PI_IMMEDIATE_CHILD_CRASH_DIR", dir.path())
+            .env("PI_IMMEDIATE_CHILD_UNSAFE", "1")
+            .env("PI_IMMEDIATE_CHILD_STOP_AFTER_RECEIPT", "1")
+            .env("PI_IMMEDIATE_CHILD_RECEIPT_RECOVERY", stage)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let recovery_marker = dir.path().join("recovery-subject");
+    for interruption in 0..=RECEIPT_RECOVERY_RESTART_LIMIT {
+        let (stage, markers): (&str, &[&str]) = if interruption == 0 {
+            ("initial", &["receipt-left", "receipt-right"])
+        } else {
+            ("resume", &["recovery-subject"])
+        };
+        let mut worker = spawn(stage);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !markers.iter().all(|name| dir.path().join(name).exists()) {
+                assert!(worker.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker did not enter subject at the expected crash boundary");
+        worker.kill().await.unwrap();
+        if interruption > 0 {
+            std::fs::remove_file(&recovery_marker).unwrap();
+        }
+    }
+
+    let mut worker = spawn("resume");
+    let status = tokio::time::timeout(Duration::from_secs(15), worker.wait())
+        .await
+        .expect("receipt recovery called subject past the restart limit")
+        .unwrap();
+    assert!(status.success());
+    assert!(!recovery_marker.exists());
+    assert!(dir.path().join("results-observed").exists());
+
+    let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+    let tasks = TaskStore::new(&store).list().unwrap();
+    let children: Vec<_> = tasks
+        .iter()
+        .filter(|row| matches!(row.task.owner(), TaskOwner::Task(_)))
+        .collect();
+    assert_eq!(children.len(), 2);
+    for child in children {
+        let value = child.task.input()["value"].as_str().unwrap();
+        assert_eq!(std::fs::read(dir.path().join(value)).unwrap(), b"x");
+        assert!(matches!(
+            child.task.state(),
+            TaskState::Failed(reason) if reason.contains("requires reconciliation")
+        ));
+        let receipts = read_unsafe_durable_receipts(&store, child.task.id()).unwrap();
+        let [receipt] = receipts.as_slice() else {
+            panic!("expected exactly one saved receipt for {value}");
+        };
+        assert_eq!(receipt.outcome, Outcome::Succeeded(value.into()));
+        let stored = serde_json::to_value(&child.task).unwrap();
+        if value == "left" {
+            assert!(stored["nested_tool_subject"].is_null());
+        } else {
+            assert_eq!(
+                stored["nested_tool_subject"],
+                json!({"Ok":{"path":"normalized/path"}})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn interrupted_unsafe_children_omit_subjects_for_unproven_receipts() {
     exercise_live_children_recovery(true, false, false, CrashEvidence::UnprovenReceipts).await;
 }
@@ -1774,6 +1909,19 @@ async fn interrupted_unsafe_parent_does_not_restart_its_immediate_children() {
 #[tokio::test]
 async fn interrupted_unsafe_ordinary_parent_does_not_replay_children_or_parent() {
     exercise_live_children_recovery(false, true, true, CrashEvidence::Original).await;
+}
+
+#[tokio::test]
+async fn interrupted_unsafe_parents_do_not_restore_unverified_child_subjects() {
+    for ordinary_root in [false, true] {
+        exercise_live_children_recovery(
+            false,
+            true,
+            ordinary_root,
+            CrashEvidence::ChangedArguments,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -2035,6 +2183,20 @@ async fn exercise_live_children_recovery(
             );
             assert!(child.task.replay_safe());
             assert_eq!(child.task.state(), &TaskState::Cancelled);
+            let stored = serde_json::to_value(&child.task).unwrap();
+            let expected = match (evidence, child.task.input()["value"].as_str()) {
+                (CrashEvidence::ChangedArguments, _) => Value::Null,
+                (CrashEvidence::Original, Some("left")) => {
+                    warned_child = Some(child.task.id());
+                    json!({"Err":"leaf subject unavailable"})
+                }
+                (CrashEvidence::Original, Some("right")) => {
+                    json!({"Ok":{"path":"normalized/path"}})
+                }
+                (_, value) => panic!("unexpected child input or recovery evidence: {value:?}"),
+            };
+            assert_eq!(stored["nested_tool_subject"], expected);
+            assert!(stored["nested_cancel_subject"].is_null());
         }
         assert!(state.tool_results.is_empty());
     } else if unsafe_children {
@@ -2091,7 +2253,12 @@ async fn exercise_live_children_recovery(
         };
         assert_eq!(warning.conversation_id, conversation);
         assert_eq!(warning.operation_id, child);
-        assert_eq!(warning.reports[0].error, "leaf subject unavailable");
+        let [report] = warning.reports.as_slice() else {
+            panic!("expected one subject diagnostic: {warning:?}");
+        };
+        assert_eq!(report.extension, "leaf");
+        assert_eq!(report.operation, "subject");
+        assert_eq!(report.error, "leaf subject unavailable");
     } else {
         assert_eq!(reports_after_restart, reports_before_restart);
     }
@@ -2103,12 +2270,14 @@ async fn exercise_live_children_recovery(
     for key in ["left", "right"] {
         assert_eq!(std::fs::read(dir.path().join(key)).unwrap(), b"x");
     }
-    if ordinary_root {
+    if unsafe_parent || ordinary_root {
         let expected_attempts = if unsafe_parent { 1 } else { 2 };
         assert_eq!(
             std::fs::read(dir.path().join("parent-effects")).unwrap(),
             b"x".repeat(expected_attempts)
         );
+    }
+    if ordinary_root {
         let store = durable_store::Store::open(dir.path().join("db")).unwrap();
         let records = pi_rs_durable::task_store::TaskStore::new(&store)
             .list()

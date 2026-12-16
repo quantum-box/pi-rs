@@ -14607,7 +14607,7 @@ impl Scheduler {
         if !self.registry.is_conversation_checkpointable_task(task) {
             return Ok(None);
         }
-        let Ok((conversation, checks)) =
+        let Ok((conversation, mut checks)) =
             harness.checkpointable_nested_running_conversation_checks(task, &self.registry)
         else {
             return Ok(None);
@@ -14616,6 +14616,69 @@ impl Scheduler {
         if self.has_prior_outcome(&owner, task) || !self.separate_from_failures(&owner, task) {
             return Ok(Some(false));
         }
+        if let Some(receipt_checks) = receipt_checks {
+            checks.extend(receipt_checks);
+        }
+        checks.extend([
+            intent_check,
+            dispatch_check,
+            durable_store::Check {
+                key: arguments_key,
+                expected: durable_store::Expected::Version(entry.version),
+            },
+            durable_store::Check {
+                key: prefix,
+                expected: durable_store::Expected::PrefixUnchangedSince(graph_version),
+            },
+        ]);
+        // Persist the attempt before calling subject() so a crash cannot reset
+        // the budget. The execution and its receipt keep their original versions.
+        let budget_key = format!(
+            "durable/checkpointable-cancel-subject/{}/{}/recovery-attempts",
+            task.id(),
+            intent.attempt
+        )
+        .into_bytes();
+        let (attempts, expected) = match store.get(&budget_key).map_err(task_store::Error::from)? {
+            Some(entry) => {
+                let Ok(bytes) = entry.value.as_slice().try_into() else {
+                    return Ok(None);
+                };
+                (
+                    u32::from_be_bytes(bytes),
+                    durable_store::Expected::Version(entry.version),
+                )
+            }
+            None => (0, durable_store::Expected::Missing),
+        };
+        if task.restarts().saturating_add(attempts) >= task.restart_limit() {
+            return Ok(None);
+        }
+        let mut reservation_checks = checks.clone();
+        reservation_checks.push(durable_store::Check {
+            key: budget_key.clone(),
+            expected,
+        });
+        let reservation = durable_store::Mutation::Put {
+            key: budget_key,
+            value: (attempts + 1).to_be_bytes().to_vec(),
+        };
+        match store.commit_with_prefix_put_fence(
+            &reservation_checks,
+            &[reservation],
+            &[
+                task_store::PREFIX,
+                crate::ownership_edge::PREFIX,
+                b"runtime/conversation/",
+            ],
+            graph_version,
+        ) {
+            Ok(()) => {}
+            Err(durable_store::Error::Conflict { .. }) => return Ok(Some(true)),
+            Err(durable_store::Error::WriteLockBusy(_)) => return Ok(Some(false)),
+            Err(error) => return Err(task_store::Error::from(error).into()),
+        }
+
         let Some(subject) = reg.handler.nested_cutoff_subject(task, &intent.arguments) else {
             return Ok(None);
         };
@@ -14634,21 +14697,6 @@ impl Scheduler {
         next.task.set_nested_tool_subject(Some(subject.clone()));
         let mut batch = tasks.prepare_save(&[Save::Update(&next)])?;
         batch.checks.extend(checks);
-        if let Some(checks) = receipt_checks {
-            batch.checks.extend(checks);
-        }
-        batch.checks.extend([
-            intent_check,
-            dispatch_check,
-            durable_store::Check {
-                key: arguments_key,
-                expected: durable_store::Expected::Version(entry.version),
-            },
-            durable_store::Check {
-                key: prefix,
-                expected: durable_store::Expected::PrefixUnchangedSince(graph_version),
-            },
-        ]);
         if let Err(reason) = &subject {
             crate::report::stage_batch(
                 store,
@@ -16250,16 +16298,43 @@ impl Scheduler {
                     }));
                 }
             }
-            // A held failure is itself cancellation intent; its descendants must
-            // not be recovered before that graph is marked either.
+            let mut interrupted_parents = HashSet::new();
             for record in &records {
-                if matches!(record.task.state(), TaskState::CompletingFailed(_))
-                    && !record.task.abort_requested()
-                    && has_owned_work(self.owner().store(), record.task.id(), &records, true)?
+                let task = &record.task;
+                if task.abort_requested() {
+                    continue;
+                }
+                // A held failure is cancellation intent. Wait for the graph mark.
+                if matches!(task.state(), TaskState::CompletingFailed(_))
+                    && has_owned_work(self.owner().store(), task.id(), &records, true)?
                 {
-                    pending_roots.push(record.task.id());
+                    pending_roots.push(task.id());
+                } else if task.state() == &TaskState::Running
+                    && task.is_task_tool()
+                    && !task.replay_safe()
+                    && !live.contains(&task.id())
+                {
+                    interrupted_parents.insert(task.id());
                 }
             }
+            // Recovering a child to Ready clears the attempt that authenticates
+            // its execution arguments. Let the interrupted parent recover first
+            // so its failure cascade can mark the child while it is still Running.
+            pending_roots.extend(records.iter().filter_map(|record| {
+                let task = &record.task;
+                (matches!(task.owner(), TaskOwner::Task(parent) if interrupted_parents.contains(parent))
+                    && task.state() == &TaskState::Running
+                    && task.is_task_tool()
+                    && task.replay_safe()
+                    && !task.is_background()
+                    && !task.abort_requested()
+                    && !live.contains(&task.id())
+                    && matches!(
+                        task.checkpoint().phase.as_str(),
+                        "initial" | "replay-safe-async-prepared"
+                    ))
+                .then_some(task.id())
+            }));
             let pending = !pending_roots.is_empty();
             if pending {
                 let graph = crate::ownership_edge::CleanupGraph::load(self.owner().store())
@@ -33217,6 +33292,55 @@ mod tests {
             s.get(parent.id()).unwrap().unwrap().state(),
             TaskState::Failed(_)
         ));
+    }
+
+    #[test]
+    fn interrupted_unsafe_task_tool_parent_preserves_running_child_attempt() {
+        for (parent_id, child_id) in [(1, 2), (2, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let scheduler = Scheduler::open(&path, Registry::default()).unwrap();
+            let mut parent = task(
+                parent_id,
+                TaskOwner::Conversation(Uuid::from_u128(9)),
+                "parent",
+                false,
+                4,
+            )
+            .into_task_tool();
+            let mut child = Task::new(
+                Uuid::from_u128(child_id),
+                TaskOwner::Task(parent.id()),
+                cp("initial"),
+                4,
+            )
+            .unwrap()
+            .registered("child".into(), true)
+            .into_task_tool();
+            parent.start().unwrap();
+            child.start().unwrap();
+            scheduler
+                .ts()
+                .save(&[Save::Create(&parent), Save::Create(&child)])
+                .unwrap();
+            drop(scheduler);
+
+            let mut registry = Registry::default();
+            registry.register("parent", false, |_: &Task| panic!("parent replayed"));
+            registry.register("child", true, |_: &Task| panic!("child replayed"));
+            let mut scheduler = Scheduler::open(&path, registry).unwrap();
+            assert!(matches!(
+                scheduler.get(parent.id()).unwrap().unwrap().state(),
+                TaskState::CompletingFailed(_)
+            ));
+            assert_eq!(scheduler.get(child.id()).unwrap(), Some(child.clone()));
+
+            assert!(scheduler.tick(0).unwrap());
+            let marked = scheduler.get(child.id()).unwrap().unwrap();
+            assert!(marked.abort_requested());
+            assert_eq!(marked.state(), &TaskState::Running);
+            assert_eq!(marked.attempt_id(), child.attempt_id());
+        }
     }
 
     #[test]

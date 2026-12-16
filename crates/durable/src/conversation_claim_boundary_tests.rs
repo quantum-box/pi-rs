@@ -746,11 +746,17 @@ async fn exercise_conversation_park_claim_with_late_publication(
         DurableParkCancel, register_conversation_unsafe_durable_tool_with_park_cancel,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let final_abort = case == "nested_claim_actual_selected_final_abort";
-    let case = if final_abort {
-        "nested_claim_actual_selected"
-    } else {
-        case
+    let retry_final_park_receipt = case == "nested_claim_actual_selected_final_abort_busy";
+    let final_abort = retry_final_park_receipt
+        || matches!(
+            case,
+            "nested_claim_actual_selected_final_abort" | "selection_hook_woken_live_final_abort"
+        );
+    let case = match case {
+        "nested_claim_actual_selected_final_abort"
+        | "nested_claim_actual_selected_final_abort_busy" => "nested_claim_actual_selected",
+        "selection_hook_woken_live_final_abort" => "selection_hook_woken_live",
+        _ => case,
     };
     #[derive(Clone)]
     struct Cancel(
@@ -1661,6 +1667,21 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     .unwrap();
             });
         }
+        let receipt_retried = Arc::new(AtomicBool::new(false));
+        if retry_final_park_receipt {
+            let path = path.clone();
+            let receipt_retried = receipt_retried.clone();
+            crate::task_scheduler::on_conversation_receipt_before_commit(root_id, move || {
+                let writer = rusqlite::Connection::open(path).unwrap();
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                // Hold the SQLite writer through the first receipt attempt.
+                // Release it at the second attempt rather than timing the timeout.
+                crate::task_scheduler::on_conversation_receipt_before_commit(root_id, move || {
+                    writer.execute_batch("ROLLBACK").unwrap();
+                    receipt_retried.store(true, Ordering::SeqCst);
+                });
+            });
+        }
         let subjects_before_abort = subject_calls.load(Ordering::SeqCst);
         if case == "nested_claim_parent"
             || case == "nested_claim_actual"
@@ -1857,6 +1878,10 @@ async fn exercise_conversation_park_claim_with_late_publication(
                 );
             }
             if final_abort {
+                assert_eq!(
+                    receipt_retried.load(Ordering::SeqCst),
+                    retry_final_park_receipt
+                );
                 for id in [child_id, root_id] {
                     let task = tasks.load(id).unwrap().unwrap();
                     let (receipt, checks) =
@@ -2110,6 +2135,21 @@ async fn exercise_conversation_park_claim_with_late_publication(
         )
         .unwrap();
         if case == "selection_hook_woken_live" {
+            if final_abort {
+                let entry = store
+                    .get(&crate::task_scheduler::woken_conversation_receipt_key(
+                        root_id,
+                    ))
+                    .unwrap()
+                    .unwrap();
+                let receipt: crate::task_scheduler::WokenConversationCancelReceipt =
+                    serde_json::from_slice(&entry.value).unwrap();
+                assert_eq!(receipt.version, 1);
+                assert_eq!(receipt.result, "callback returned");
+                assert!(receipt.after_result.is_none());
+                assert!(receipt.snapshot_version.is_none());
+                assert!(receipt.nested_subject.is_none());
+            }
             std::fs::write(
                 dir.join("selected-live-result"),
                 format!(
@@ -6627,10 +6667,12 @@ async fn woken_production_callback_and_receipt_survive_process_kill() {
 #[tokio::test]
 async fn woken_live_abort_worker() {
     if std::env::var_os("PI_TEST_WOKEN_LIVE_DIR").is_some() {
-        let case = if std::env::var_os("PI_TEST_SELECTED_WOKEN_LIVE").is_some() {
-            "selection_hook_woken_live"
-        } else {
-            "dispatch_woken_live_abort"
+        let case = match std::env::var_os("PI_TEST_SELECTED_WOKEN_LIVE").as_deref() {
+            Some(mode) if mode == std::ffi::OsStr::new("final") => {
+                "selection_hook_woken_live_final_abort"
+            }
+            Some(_) => "selection_hook_woken_live",
+            None => "dispatch_woken_live_abort",
         };
         exercise_conversation_park_claim(case).await;
     }
@@ -7604,6 +7646,15 @@ async fn selected_woken_after_receipt_kill_reopens_blocked_with_result() {
 
 #[tokio::test]
 async fn selected_woken_live_abort_runs_after_but_stays_blocked() {
+    exercise_selected_woken_live_abort(false).await;
+}
+
+#[tokio::test]
+async fn final_selected_woken_live_abort_skips_after_and_stays_blocked() {
+    exercise_selected_woken_live_abort(true).await;
+}
+
+async fn exercise_selected_woken_live_abort(final_abort: bool) {
     use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
     let status = tokio::task::spawn_blocking({
@@ -7616,7 +7667,10 @@ async fn selected_woken_live_abort_runs_after_but_stays_blocked() {
                     "--nocapture",
                 ])
                 .env("PI_TEST_WOKEN_LIVE_DIR", &dir)
-                .env("PI_TEST_SELECTED_WOKEN_LIVE", "1")
+                .env(
+                    "PI_TEST_SELECTED_WOKEN_LIVE",
+                    if final_abort { "final" } else { "1" },
+                )
                 .env("PI_TEST_CHECKPOINT_PROGRESS", "woken")
                 .env("PI_TEST_CONVERSATION_RECEIPT_KILL_DIR", &dir)
                 .env("PI_CONV_ASYNC_KILL_WAKE", dir.join("wake"))
@@ -7638,12 +7692,10 @@ async fn selected_woken_live_abort_runs_after_but_stays_blocked() {
     assert_eq!(calls, 1);
     assert!(matches!(task.state(), TaskState::Failed(_)));
     let value = std::fs::read_to_string(dir.path().join("selected-live-result")).unwrap();
-    assert!(
-        value.starts_with("1 ")
-            && value.contains("after cancel")
-            && value.contains("reconciliation"),
-        "{value}"
-    );
+    let expected_count = usize::from(!final_abort);
+    assert!(value.starts_with(&format!("{expected_count} ")), "{value}");
+    assert_eq!(value.contains("after cancel"), !final_abort, "{value}");
+    assert!(value.contains("reconciliation"), "{value}");
 }
 
 #[tokio::test]
@@ -7901,6 +7953,11 @@ async fn nested_production_cancel_allows_parent_cancel() {
 #[tokio::test]
 async fn final_selected_park_cancel_skips_after_and_subject() {
     exercise_conversation_park_claim("nested_claim_actual_selected_final_abort").await;
+}
+
+#[tokio::test]
+async fn final_selected_park_cancel_settles_after_receipt_writer_contention() {
+    exercise_conversation_park_claim("nested_claim_actual_selected_final_abort_busy").await;
 }
 
 #[tokio::test]
