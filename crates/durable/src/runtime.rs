@@ -7,6 +7,7 @@ pub use crate::state::{AdmissionError, AdmissionOptions, InputMode, OnAbort};
 /// They must change whenever dispatch or request-ID settlement semantics change.
 pub use crate::summary_store::ProviderIdentity as SummaryProviderIdentity;
 use crate::{
+    extension::BranchSummaryDecision,
     model::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
@@ -3564,14 +3565,61 @@ pub struct SessionMessageEntry {
     pub branch_summary: Option<Box<SessionBranchSummary>>,
 }
 
+/// The previous leaf of a branch summary, or the empty session root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionBranchSummarySource {
+    Entry(Uuid),
+    Root,
+}
+
+impl Serialize for SessionBranchSummarySource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Entry(id) => serializer.collect_str(&id.hyphenated()),
+            Self::Root => serializer.serialize_str("root"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionBranchSummarySource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let source = String::deserialize(deserializer)?;
+        if source == "root" {
+            return Ok(Self::Root);
+        }
+        Uuid::parse_str(&source)
+            .map(Self::Entry)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBranchSummary {
     pub id: Uuid,
-    pub from_id: Uuid,
+    pub from_id: SessionBranchSummarySource,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_extension: bool,
+    #[serde(
+        default,
+        deserialize_with = "SessionBranchSummary::deserialize_details",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub details: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<pi_rs_core::Usage>,
+    /// Cache, reasoning, and cost fields when reported for this summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_metadata: Option<pi_rs_core::ModelMetadata>,
 }
 
 impl SessionBranchSummary {
+    fn deserialize_details<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(Some)
+    }
+
     const PREFIX: &str =
         "The user navigated away from the following branch. Summary of the abandoned branch:\n\n";
 
@@ -3582,6 +3630,12 @@ impl SessionBranchSummary {
     }
 }
 
+/// A generated branch summary and the provider metadata used to project its usage.
+pub struct GeneratedBranchSummary {
+    pub summary: pi_rs_core::TreeSummary,
+    pub model_metadata: pi_rs_core::ModelMetadata,
+}
+
 /// A snapshot of the abandoned entries and the session version they came from.
 /// A host may generate a summary without holding the session's writer gate.
 pub struct SessionBranchSummaryPlan {
@@ -3589,8 +3643,20 @@ pub struct SessionBranchSummaryPlan {
     target: Uuid,
     version: u64,
     leaf: Option<Uuid>,
+    common_ancestor: Option<Uuid>,
     config: Config,
     messages: Vec<SessionMessageEntry>,
+    user_wants_summary: bool,
+    // A selection that stays at the current entry needs no extension decision.
+    extensions: Option<crate::extension::Resolved>,
+    report_owner: std::sync::Weak<OwnedStore>,
+    storage_failed: Arc<AtomicBool>,
+}
+
+struct SessionBranchTransition {
+    version: u64,
+    summary: Option<SessionBranchSummary>,
+    label: Option<String>,
 }
 
 impl SessionBranchSummaryPlan {
@@ -3600,6 +3666,62 @@ impl SessionBranchSummaryPlan {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Evaluate the selected hooks and return their tree decision.
+    pub async fn before_summary(
+        &self,
+        instructions: Option<&str>,
+        replace_instructions: bool,
+        cancel: &CancellationToken,
+    ) -> Result<pi_rs_core::TreeDecision, String> {
+        self.before_summary_with_accounting(instructions, replace_instructions, cancel)
+            .await
+            .map(|result| result.decision)
+    }
+
+    /// Evaluate the selected hooks and retain the winning summary's accounting.
+    pub async fn before_summary_with_accounting(
+        &self,
+        instructions: Option<&str>,
+        replace_instructions: bool,
+        cancel: &CancellationToken,
+    ) -> Result<BranchSummaryDecision, String> {
+        let Some(extensions) = &self.extensions else {
+            return Ok(BranchSummaryDecision::default());
+        };
+        if cancel.is_cancelled() {
+            return Err("Branch summary cancelled".into());
+        }
+        extensions
+            .before_branch_summary(
+                &crate::extension::BranchSummaryRequest {
+                    conversation: self.conversation,
+                    target: self.target,
+                    old_leaf: self.leaf,
+                    common_ancestor: self.common_ancestor,
+                    messages: &self.messages,
+                    instructions,
+                    replace_instructions,
+                },
+                self.user_wants_summary,
+                cancel,
+                |report| {
+                    let owner = self
+                        .report_owner
+                        .upgrade()
+                        .ok_or_else(|| "Branch summary host is closed".to_owned())?;
+                    ExtensionReportBatch {
+                        conversation_id: self.conversation,
+                        operation_id: Uuid::new_v4(),
+                        phase: report.operation.clone(),
+                        reports: vec![report],
+                    }
+                    .record(&owner, &self.storage_failed)
+                    .map_err(|error| error.to_string())
+                },
+            )
+            .await
     }
 }
 
@@ -3771,6 +3893,28 @@ pub struct ExtensionReportBatch {
     pub operation_id: Uuid,
     pub phase: String,
     pub reports: Vec<crate::extension::Report>,
+}
+
+impl ExtensionReportBatch {
+    fn record(&self, owner: &OwnedStore, storage_failed: &AtomicBool) -> Result<(), Error> {
+        let key = format!(
+            "runtime/extension-report/{}/{}/{}",
+            self.conversation_id, self.operation_id, self.phase
+        )
+        .into_bytes();
+        let result = crate::report::index(owner.store(), key, self, false);
+        poison_on_report_storage_error(storage_failed, &result);
+        result
+    }
+}
+
+fn poison_on_report_storage_error<T>(storage_failed: &AtomicBool, result: &Result<T, Error>) {
+    if matches!(
+        result,
+        Err(Error::Storage(_)) | Err(Error::Observer(crate::observer::Error::Store(_)))
+    ) {
+        storage_failed.store(true, Ordering::Release);
+    }
 }
 
 struct RuntimeStreamOutput {
@@ -5150,6 +5294,95 @@ pub(crate) struct PreparedConversationSave {
 pub(crate) struct StagedTaskInput {
     pub(crate) batch: crate::task_store::OwnedBatch,
     pub(crate) start_leases: Vec<durable_store::controls::MutationLease>,
+    pub(crate) image_admission: Option<TaskImageAdmissionGuard>,
+}
+
+pub(crate) struct TaskImageAdmissionGuard {
+    adapter: Arc<dyn crate::model::ProviderAdapter>,
+    model: String,
+    profile: Option<crate::images::ModelImageProfile>,
+    requires_tool_blocks: bool,
+    pub(crate) cancellation: crate::document::TaskImageCancellation,
+    conversation_key: Vec<u8>,
+    adapter_changed: bool,
+}
+
+impl TaskImageAdmissionGuard {
+    fn new(
+        adapter: Arc<dyn crate::model::ProviderAdapter>,
+        state: &Conversation,
+        profile: Option<crate::images::ModelImageProfile>,
+        cancellation: crate::document::TaskImageCancellation,
+    ) -> Self {
+        Self {
+            adapter,
+            model: state.config.model.clone(),
+            profile,
+            requires_tool_blocks: state
+                .content_blocks
+                .keys()
+                .any(|&index| matches!(state.messages.get(index), Some(Message::Tool { .. }))),
+            cancellation,
+            conversation_key: Harness::key(state.id),
+            adapter_changed: false,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
+        self.check_capabilities().map_err(|error| match error {
+            durable_store::Error::CommitCancelled => TaskInputPreparationError::Cancelled,
+            error => error.into(),
+        })
+    }
+
+    // Used under the writer lock as well as during preparation. Only sample
+    // capabilities here. Fitting and provider admission validation run outside SQLite.
+    pub(crate) fn check_capabilities(&mut self) -> Result<(), durable_store::Error> {
+        if self.is_cancelled() {
+            return Err(durable_store::Error::CommitCancelled);
+        }
+        // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
+        self.adapter_changed = self.adapter_changed
+            || self.adapter.image_profile(&self.model) != self.profile
+            || !self.adapter.supports_durable_blocks()
+            || (self.requires_tool_blocks && !self.adapter.supports_durable_tool_blocks());
+        if self.is_cancelled() {
+            return Err(durable_store::Error::CommitCancelled);
+        }
+        if self.adapter_changed {
+            return Err(self.conflict());
+        }
+        Ok(())
+    }
+
+    fn conflict(&self) -> durable_store::Error {
+        durable_store::Error::Conflict {
+            key: self.conversation_key.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum TaskInputPreparationError {
+    Cancelled,
+    Document(crate::document::Error),
+    Rejected(String),
+}
+
+impl From<crate::document::Error> for TaskInputPreparationError {
+    fn from(error: crate::document::Error) -> Self {
+        Self::Document(error)
+    }
+}
+
+impl From<durable_store::Error> for TaskInputPreparationError {
+    fn from(error: durable_store::Error) -> Self {
+        Self::Document(error.into())
+    }
 }
 
 impl std::ops::Deref for StagedTaskInput {
@@ -6057,9 +6290,49 @@ impl crate::session_transaction::SessionTransaction<'_> {
         if adapter.image_profile(&self.state.config.model) != profile
             || !adapter.supports_durable_blocks()
         {
-            return Err(DError::InvalidSessionAdmission(
-                "model image profile changed during admission".into(),
-            ));
+            return Err(
+                self.image_profile_change_error("model image profile changed during admission")
+            );
+        }
+        self.admit_prepared_user_blocks(
+            request_id,
+            options,
+            notify,
+            input_entry,
+            output,
+            notes,
+            profile,
+        )
+    }
+
+    /// Admit already fitted blocks after the caller verifies the model and adapter.
+    /// The stored profile is checked again when this transaction is prepared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_prepared_user_blocks(
+        &mut self,
+        request_id: Option<String>,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
+        output: Vec<serde_json::Value>,
+        notes: Vec<String>,
+        profile: Option<crate::images::ModelImageProfile>,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        use crate::document::Error as DError;
+        if let Some(id) =
+            self.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
+        {
+            let notes = self
+                .state
+                .submissions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.image_notes.clone())
+                .unwrap_or_default();
+            return Ok(crate::images::ImageAdmissionResult {
+                submission_id: id,
+                notes,
+            });
         }
         if output.is_empty()
             || crate::content::UserContent::from_yield(
@@ -6071,6 +6344,14 @@ impl crate::session_transaction::SessionTransaction<'_> {
             return Err(DError::InvalidSessionAdmission(
                 "image admission produced invalid or empty content".into(),
             ));
+        }
+        if self
+            .image_profile_guard
+            .is_some_and(|previous| previous != profile)
+        {
+            return Err(
+                self.image_profile_change_error("model image profile changed between admissions")
+            );
         }
         let prompt_index = self.state.messages.len();
         let id =
@@ -6255,6 +6536,33 @@ fn admit_task_draft(
                 notify.clone(),
             ),
         },
+        crate::document::TaskSubmissionDraft::PreparedInput {
+            blocks,
+            notes,
+            profile,
+            options,
+            entry,
+            ..
+        } => Ok(tx
+            .admit_prepared_user_blocks(
+                request_id.map(str::to_owned),
+                *options,
+                notify.clone(),
+                entry.clone(),
+                blocks.clone(),
+                notes.clone(),
+                *profile,
+            )?
+            .submission_id),
+        crate::document::TaskSubmissionDraft::ExistingInput => {
+            match tx.admission_duplicate(request_id, Some(SubmissionKind::Input))? {
+                Some(existing) => Ok(existing),
+                _ => Err(durable_store::Error::Conflict {
+                    key: Harness::key(tx.state.id),
+                }
+                .into()),
+            }
+        }
         crate::document::TaskSubmissionDraft::Write { kind, data } => tx.submit_write(
             request_id.map(str::to_owned),
             kind.clone(),
@@ -6434,6 +6742,159 @@ fn task_input_admission_error(error: Error) -> crate::document::Error {
 }
 
 impl Harness {
+    fn validate_task_fitted_candidate(
+        &self,
+        state: &Conversation,
+        version: u64,
+        guard: &mut TaskImageAdmissionGuard,
+    ) -> Result<(), TaskInputPreparationError> {
+        if guard.is_cancelled() {
+            return Err(TaskInputPreparationError::Cancelled);
+        }
+        let validation = self.validate_fitted_provider_input(
+            state,
+            guard.adapter.as_ref(),
+            guard.profile,
+            Self::queued_provider_inputs(state),
+        );
+        // Cancellation and adapter changes take precedence over rejection.
+        guard.revalidate()?;
+        match validation {
+            Ok(()) => Ok(()),
+            Err(error @ Error::Model(_)) => {
+                // A rejected candidate never reaches the checked commit. Verify
+                // the conversation version before treating its rejection as final.
+                let current = self.owner.store().get(&guard.conversation_key)?;
+                if guard.is_cancelled() {
+                    return Err(TaskInputPreparationError::Cancelled);
+                }
+                if current.is_none_or(|entry| entry.version != version) {
+                    return Err(guard.conflict().into());
+                }
+                Err(TaskInputPreparationError::Rejected(error.to_string()))
+            }
+            Err(error) => Err(task_input_admission_error(error).into()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_task_fitted_draft(
+        &self,
+        conversation: Uuid,
+        version: u64,
+        snapshot: &[u8],
+        prior: &[crate::document::TaskAdmission],
+        cross_conversation: bool,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &CancellationToken,
+    ) -> Result<crate::document::TaskSubmissionDraft, crate::document::Error> {
+        use crate::document::{Error as DError, TaskSubmissionDraft};
+        let mut state: Conversation = serde_json::from_slice(snapshot)?;
+        if state.id != conversation {
+            return Err(DError::InvalidSessionAdmission(
+                "conversation identity mismatch".into(),
+            ));
+        }
+        validate_task_submissions(
+            self.owner.store(),
+            snapshot,
+            &mut prior.to_vec(),
+            cross_conversation,
+        )
+        .map_err(|error| match error {
+            DError::InvalidSessionAdmission(_) if !prior.is_empty() => {
+                DError::Store(durable_store::Error::Conflict {
+                    key: b"runtime/conversation/".to_vec(),
+                })
+            }
+            other => other,
+        })?;
+        self.hydrate(&mut state)
+            .map_err(task_input_admission_error)?;
+        let supports = self.supports_context_blocks(&state);
+        let mut tx = crate::session_transaction::SessionTransaction::new(
+            self.owner.store(),
+            state,
+            None,
+            true,
+            supports,
+            self.provider_adapter.clone(),
+            self.clock.clone(),
+        )?;
+        tx.task_image_admission = true;
+        for item in prior {
+            tx.table_written = false;
+            admit_task_draft(
+                &mut tx,
+                item.request_id.as_deref(),
+                &item.draft,
+                &item.notify,
+            )?;
+        }
+        tx.table_written = false;
+        if let Some(_id) =
+            tx.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
+        {
+            return Ok(TaskSubmissionDraft::ExistingInput);
+        }
+        let result = tx
+            .submit_fitted_user_blocks_inner(
+                request_id,
+                blocks,
+                admission,
+                options,
+                notify,
+                entry.clone(),
+                cancel,
+            )
+            .await?;
+        let fitted = tx
+            .state
+            .submissions
+            .iter()
+            .find(|item| item.id == result.submission_id)
+            .and_then(|item| item.input_blocks.as_ref())
+            .ok_or_else(|| DError::InvalidSessionAdmission("prepared input is missing".into()))?;
+        let output = fitted.blocks.clone();
+        let profile = tx.image_profile_guard.ok_or_else(|| {
+            DError::InvalidSessionAdmission("prepared image profile is missing".into())
+        })?;
+        let (state, _, _, _, _) = tx.into_parts()?;
+        let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
+            DError::InvalidSessionAdmission("prepared image adapter is missing".into())
+        })?;
+        // The candidate already contains the new blocks and preceding admissions.
+        let mut guard = TaskImageAdmissionGuard::new(
+            adapter.clone(),
+            &state,
+            profile,
+            crate::document::TaskImageCancellation::new(cancel),
+        );
+        self.validate_task_fitted_candidate(&state, version, &mut guard)
+            .map_err(|error| match error {
+                TaskInputPreparationError::Cancelled => DError::InvalidSessionAdmission(
+                    crate::document::IMAGE_ADMISSION_INTERRUPTED.into(),
+                ),
+                TaskInputPreparationError::Rejected(reason) => {
+                    DError::InvalidSessionAdmission(reason)
+                }
+                TaskInputPreparationError::Document(error) => error,
+            })?;
+        Ok(TaskSubmissionDraft::PreparedInput {
+            blocks: output,
+            notes: result.notes,
+            profile,
+            options,
+            entry,
+            cancel: cancel.clone(),
+        })
+    }
+
     pub(crate) fn task_submission_clock(&self) -> i64 {
         (self.clock)()
     }
@@ -6461,7 +6922,7 @@ impl Harness {
     pub(crate) fn prepare_task_input(
         &self,
         intent: &crate::document::TaskInputIntent,
-    ) -> Result<StagedTaskInput, crate::document::Error> {
+    ) -> Result<StagedTaskInput, TaskInputPreparationError> {
         use crate::document::Error as DError;
         // Keep all nested reset proofs obtained while hydrating and preparing
         // this candidate until their checks are attached to its task commit.
@@ -6498,9 +6959,18 @@ impl Harness {
                 }
                 .into());
             }
-            return Err(error);
+            return Err(error.into());
         }
         let supports = self.supports_context_blocks(&state);
+        let has_fitted_input = intent.admissions.iter().any(|item| {
+            matches!(
+                item.draft,
+                crate::document::TaskSubmissionDraft::PreparedInput { .. }
+            )
+        });
+        if has_fitted_input && !supports {
+            return Err(durable_store::Error::Conflict { key }.into());
+        }
         let mut tx = crate::session_transaction::SessionTransaction::new(
             self.owner.store(),
             state,
@@ -6510,6 +6980,7 @@ impl Harness {
             self.provider_adapter.clone(),
             self.clock.clone(),
         )?;
+        tx.task_image_admission = has_fitted_input;
         let mut changed = false;
         let mut reservations = Vec::new();
         for item in &intent.admissions {
@@ -6528,13 +6999,14 @@ impl Harness {
             changed |= tx.table_written;
         }
         tx.table_written = changed;
+        let fitted_profile = tx.image_profile_guard;
         let (state, batch, changed, tasks, children) = tx.into_parts()?;
         if !tasks.is_empty()
             || !children.is_empty()
             || !batch.checks.is_empty()
             || !batch.mutations.is_empty()
         {
-            return Err(DError::InvalidBatch);
+            return Err(DError::InvalidBatch.into());
         }
         if !changed {
             let mut checks = vec![Check {
@@ -6548,13 +7020,31 @@ impl Harness {
                     mutations: vec![],
                 },
                 start_leases: vec![],
+                image_admission: None,
             });
         }
+        // Only a newly admitted fitted input sets the guard. Check the full
+        // candidate now that later drafts have been applied and deduplicated.
+        let image_admission = if let Some(profile) = fitted_profile {
+            let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
+                DError::InvalidSessionAdmission("prepared image adapter is missing".into())
+            })?;
+            let mut guard = TaskImageAdmissionGuard::new(
+                adapter.clone(),
+                &state,
+                profile,
+                intent.image_cancellation(),
+            );
+            self.validate_task_fitted_candidate(&state, version, &mut guard)?;
+            Some(guard)
+        } else {
+            None
+        };
         let prepared = match self.prepare_save(&state, Expected::Version(version)) {
             Ok(prepared) => prepared,
             Err(error) => {
                 check_task_notification_binding(self.owner.store(), intent)?;
-                return Err(task_input_admission_error(error));
+                return Err(task_input_admission_error(error).into());
             }
         };
         let wake_key = task_input_wake_key(intent.conversation);
@@ -6583,7 +7073,7 @@ impl Harness {
                 // prepare_save has already fenced this exact missing binding.
                 mutations.push(Mutation::Put {
                     key: crate::owned_subagent::notification_binding_key(&notify),
-                    value: serde_json::to_vec(&(intent.conversation, id))?,
+                    value: serde_json::to_vec(&(intent.conversation, id)).map_err(DError::from)?,
                 });
             }
         }
@@ -6598,6 +7088,7 @@ impl Harness {
         Ok(StagedTaskInput {
             batch: crate::task_store::OwnedBatch { checks, mutations },
             start_leases: prepared.start_leases,
+            image_admission,
         })
     }
 }
@@ -6616,7 +7107,7 @@ impl Harness {
     /// Subscribe to committed extension batches, including batches from older databases.
     pub fn subscribe_extension_reports(&self) -> Result<crate::report::Subscription<'_>, Error> {
         let result = crate::report::Subscription::open(self.owner.store());
-        self.poison_on_report_storage_error(&result);
+        poison_on_report_storage_error(&self.storage_failed, &result);
         result
     }
 
@@ -6632,17 +7123,8 @@ impl Harness {
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
         let result = crate::report::Dispatcher::start(self.owner.clone(), cursor, poll, listener);
-        self.poison_on_report_storage_error(&result);
+        poison_on_report_storage_error(&self.storage_failed, &result);
         result
-    }
-
-    fn poison_on_report_storage_error<T>(&self, result: &Result<T, Error>) {
-        if matches!(
-            result,
-            Err(Error::Storage(_)) | Err(Error::Observer(crate::observer::Error::Store(_)))
-        ) {
-            self.storage_failed.store(true, Ordering::Release);
-        }
     }
 
     fn record_extension_reports(
@@ -6655,17 +7137,13 @@ impl Harness {
         if reports.is_empty() {
             return Ok(());
         }
-        let key = format!("runtime/extension-report/{conversation_id}/{operation_id}/{phase}")
-            .into_bytes();
-        let batch = ExtensionReportBatch {
+        ExtensionReportBatch {
             conversation_id,
             operation_id,
             phase: phase.into(),
             reports,
-        };
-        let result = crate::report::index(self.owner.store(), key, &batch, false);
-        self.poison_on_report_storage_error(&result);
-        result
+        }
+        .record(&self.owner, &self.storage_failed)
     }
 
     fn compaction_hook_input(
@@ -7139,6 +7617,14 @@ impl Harness {
         }
     }
     fn selected_extensions(&self, c: &Conversation) -> Result<crate::extension::Resolved, Error> {
+        self.resolve_session_extensions(c, true)
+    }
+
+    fn resolve_session_extensions(
+        &self,
+        c: &Conversation,
+        require_all: bool,
+    ) -> Result<crate::extension::Resolved, Error> {
         if c.extensions.iter().any(|name| {
             (name.starts_with(crate::subagent_management::EXTENSION_PREFIX)
                 && name != &crate::subagent_management::extension_name(c.id))
@@ -7154,6 +7640,11 @@ impl Harness {
             .read()
             .map_err(|_| Error::Failed)?
             .snapshot();
+        if !require_all {
+            // History navigation can reopen with a partial registry. Execution
+            // still requires every selected extension.
+            return Ok(snapshot.resolve(Some(&c.extensions)));
+        }
         let available = snapshot.names();
         if let Some(missing) = c
             .extensions
@@ -12611,18 +13102,36 @@ impl Harness {
     /// Move to a recorded entry, or to the parent of a user input and return
     /// that input as a draft. A root user input retains any authenticated
     /// unnumbered predecessor.
+    ///
+    /// If a selected, registered extension has hooks, use
+    /// [Self::plan_session_navigation] with `false`, await
+    /// [SessionBranchSummaryPlan::before_summary_with_accounting], then pass its
+    /// decision to [Self::finish_session_branch_summary_with_accounting] with
+    /// no generated summary. Propagate a hook error or cancellation before
+    /// calling finish.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
         entry_id: Uuid,
     ) -> Result<Option<SessionMessageEntry>, Error> {
-        self.move_session_entry(id, entry_id, true, None)
+        let plan = self.plan_session_navigation(id, entry_id, false)?;
+        self.finish_session_branch_summary(plan, None)
     }
 
     pub fn plan_session_branch_summary(
         &self,
         id: Uuid,
         entry_id: Uuid,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
+        self.plan_session_navigation(id, entry_id, true)
+    }
+
+    /// Capture the navigation and its available hooks, including when skipping a summary.
+    pub fn plan_session_navigation(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+        user_wants_summary: bool,
     ) -> Result<SessionBranchSummaryPlan, Error> {
         use crate::fork::Error::InvalidCursor;
 
@@ -12635,7 +13144,13 @@ impl Harness {
             .map(|node| (node.entry.id(), node))
             .collect();
         let selected = nodes.get(&entry_id).ok_or(InvalidCursor)?;
-        let (mut current, _) = selected.navigation_target();
+        let (new_leaf, _) = selected.navigation_target();
+        let extensions = if tree.leaf_id == Some(entry_id) && new_leaf == tree.leaf_id {
+            None
+        } else {
+            Some(self.resolve_session_extensions(&state, false)?)
+        };
+        let mut current = new_leaf;
         let mut retained_path = HashSet::new();
         while let Some(entry) = current {
             retained_path.insert(entry);
@@ -12658,34 +13173,188 @@ impl Harness {
             target: entry_id,
             version,
             leaf: tree.leaf_id,
+            common_ancestor: current,
+            user_wants_summary,
+            extensions,
             config: state.config,
             messages,
+            report_owner: Arc::downgrade(&self.owner),
+            storage_failed: self.storage_failed.clone(),
         })
     }
 
+    /// Commit a navigation plan without a hook decision when it has no available hooks.
     pub fn finish_session_branch_summary(
         &mut self,
         plan: SessionBranchSummaryPlan,
         summary: Option<String>,
     ) -> Result<Option<SessionMessageEntry>, Error> {
-        let summary = match (plan.leaf, summary, plan.messages.is_empty()) {
-            (Some(from_id), Some(summary), false)
-                if !summary.trim().is_empty() && summary.len() <= 256 * 1024 =>
+        if plan
+            .extensions
+            .as_ref()
+            .is_some_and(crate::extension::Resolved::has_hooks)
+        {
+            return Err(Error::Invalid(
+                "Selected hooks require async navigation. Use plan_session_navigation, \
+                 before_summary_with_accounting, and finish_session_branch_summary_with_accounting"
+                    .into(),
+            ));
+        }
+        self.finish_session_branch_summary_with_decision(plan, summary, Default::default())
+    }
+
+    /// Commit an extension decision and the navigation using the same session version.
+    pub fn finish_session_branch_summary_with_decision(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<String>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let generated = generated.map(|summary| pi_rs_core::TreeSummary {
+            summary,
+            details: None,
+            usage: None,
+        });
+        self.finish_session_branch_summary_with_metadata(plan, generated, decision)
+    }
+
+    /// Finish a model summary and its metadata against the frozen selection.
+    /// A supplied extension summary takes precedence over the model result.
+    pub fn finish_session_branch_summary_with_metadata(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<pi_rs_core::TreeSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let generated = generated.map(|summary| GeneratedBranchSummary {
+            summary,
+            model_metadata: Default::default(),
+        });
+        self.finish_session_branch_summary_with_generation(plan, generated, decision)
+    }
+
+    /// Keep provider accounting metadata with a generated summary.
+    pub fn finish_session_branch_summary_with_generation(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.finish_session_branch_summary_with_accounting(plan, generated, decision.into())
+    }
+
+    /// Commit navigation and the accounting for the selected summary.
+    pub fn finish_session_branch_summary_with_accounting(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        mut generated: Option<GeneratedBranchSummary>,
+        extension: BranchSummaryDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let BranchSummaryDecision {
+            mut decision,
+            usage_metadata,
+        } = extension;
+        // SDK callers can pass summaries directly. Dispose of over-deep details safely
+        // even if cancellation, a stale plan, or summary precedence discards them.
+        let extension_depth = decision
+            .summary
+            .as_mut()
+            .map(crate::extension::check_branch_summary_details_depth);
+        let generated_depth = generated.as_mut().map(|generation| {
+            crate::extension::check_branch_summary_details_depth(&mut generation.summary)
+        });
+        if plan.extensions.is_some() && decision.cancel {
+            return Err(Error::WaitCancelled);
+        }
+        let gate = self.extension_selection_gate.clone();
+        let _selection = gate.lock().map_err(|_| Error::Failed)?;
+        let (state, version) = self.load(plan.conversation)?;
+        if version != plan.version {
+            return Err(Error::Invalid(
+                "Session changed during branch summarization".into(),
+            ));
+        }
+        let Some(extensions) = &plan.extensions else {
+            return Ok(None);
+        };
+        if extensions.registration_evidence()
+            != self
+                .resolve_session_extensions(&state, false)?
+                .registration_evidence()
+        {
+            return Err(Error::Invalid(
+                "Extensions changed during branch summarization".into(),
+            ));
+        }
+
+        let from_extension = plan.user_wants_summary && decision.summary.is_some();
+        let (summary, metadata) = if !plan.user_wants_summary {
+            (None, Default::default())
+        } else if let Some(summary) = decision.summary {
+            (Some(summary), usage_metadata.unwrap_or_default())
+        } else {
+            let needs_model = !plan.messages.is_empty();
+            if generated.is_some() != needs_model {
+                return Err(Error::Invalid("Invalid branch summary".into()));
+            }
+            generated
+                .map(|generation| (Some(generation.summary), generation.model_metadata))
+                .unwrap_or_default()
+        };
+        let summary = match summary {
+            Some(summary)
+                if !summary.summary.trim().is_empty() && summary.summary.len() <= 256 * 1024 =>
             {
+                extension_depth
+                    .or(generated_depth)
+                    .transpose()
+                    .map_err(|error| Error::Invalid(error.into()))?;
+                if serde_json::to_vec(&summary.details)?.len() > 256 * 1024 {
+                    return Err(Error::Invalid(
+                        "Branch summary details are too large".into(),
+                    ));
+                }
+                let usage_metadata = pi_rs_core::ModelMetadata {
+                    cached_input_tokens: metadata.cached_input_tokens,
+                    cache_creation_input_tokens: metadata.cache_creation_input_tokens,
+                    cache_write_1h_tokens: metadata.cache_write_1h_tokens,
+                    reasoning_output_tokens: metadata.reasoning_output_tokens,
+                    cost_usd: metadata.cost_usd,
+                    cost_breakdown: metadata.cost_breakdown,
+                    cost_from_provider: metadata.cost_from_provider,
+                    ..Default::default()
+                };
                 Some(SessionBranchSummary {
                     id: Uuid::new_v4(),
-                    from_id,
-                    summary,
+                    from_id: plan.leaf.map_or(
+                        SessionBranchSummarySource::Root,
+                        SessionBranchSummarySource::Entry,
+                    ),
+                    summary: summary.summary,
+                    from_extension,
+                    details: summary.details,
+                    usage: summary.usage,
+                    usage_metadata: (summary.usage.is_some()
+                        && usage_metadata != Default::default())
+                    .then_some(usage_metadata),
                 })
             }
-            (_, None, true) => None,
-            _ => return Err(Error::Invalid("Invalid branch summary".into())),
+            None => None,
+            Some(_) => return Err(Error::Invalid("Invalid branch summary".into())),
         };
+        let label = decision.label.filter(|value| !value.is_empty());
+        if label.as_ref().is_some_and(|label| label.len() > 4096) {
+            return Err(Error::Invalid("Branch summary label is too large".into()));
+        }
         self.move_session_entry(
             plan.conversation,
             plan.target,
             true,
-            Some((plan.version, summary)),
+            Some(SessionBranchTransition {
+                version: plan.version,
+                summary,
+                label,
+            }),
         )
     }
 
@@ -12751,20 +13420,20 @@ impl Harness {
         id: Uuid,
         entry_id: Uuid,
         reedit_user: bool,
-        summary_plan: Option<(u64, Option<SessionBranchSummary>)>,
+        summary_plan: Option<SessionBranchTransition>,
     ) -> Result<Option<SessionMessageEntry>, Error> {
         use crate::fork::Error::{InvalidCursor, InvalidSnapshot};
 
         let (mut state, version) = self.load(id)?;
         Self::ensure_session_can_checkout(&state)?;
-        let summary = match summary_plan {
-            Some((expected, summary)) if expected == version => summary,
+        let (summary, label) = match summary_plan {
+            Some(plan) if plan.version == version => (plan.summary, plan.label),
             Some(_) => {
                 return Err(Error::Invalid(
                     "Session changed during branch summarization".into(),
                 ));
             }
-            None => None,
+            None => (None, None),
         };
         let tree = self.session_tree(&self.session_entries_start(id)?)?;
         let selected = tree
@@ -12778,11 +13447,28 @@ impl Harness {
             (Some(entry_id), None)
         };
         let draft = draft.cloned();
+        let label_changed = label.is_some();
+        if let Some(label) = label {
+            state.last_session_label = Some(SessionLabelEntry {
+                id: Uuid::new_v4(),
+                target_id: summary.as_ref().map_or(entry_id, |summary| summary.id),
+                label: Some(label),
+                timestamp_ms: (self.clock)(),
+            });
+            state.has_session_labels = true;
+        }
         let legacy_root_checks = match (target, &draft) {
             (None, Some(draft)) => self.load_checkout_legacy_root(&mut state, draft)?,
             _ => None,
         };
         if legacy_root_checks.is_none() && tree.leaf_id == target && summary.is_none() {
+            if label_changed {
+                let merge = self.merge_admissions;
+                self.merge_admissions = false;
+                let result = self.save(&state, Expected::Version(version));
+                self.merge_admissions = merge;
+                result?;
+            }
             return Ok(draft);
         }
         let checks = if let Some(checks) = legacy_root_checks {
@@ -19506,14 +20192,7 @@ impl Harness {
                 &state,
                 adapter.as_ref(),
                 profile,
-                state
-                    .submissions
-                    .iter()
-                    .filter(|queued| {
-                        queued.status == Status::Queued && queued.kind == SubmissionKind::Input
-                    })
-                    .map(|queued| (queued.content.as_str(), queued.input_blocks.as_ref()))
-                    .chain(std::iter::once(("", Some(&input)))),
+                Self::queued_provider_inputs(&state).chain(std::iter::once(("", Some(&input)))),
             )?;
             let sid = Uuid::new_v4();
             let entry_binding =
@@ -19598,6 +20277,18 @@ impl Harness {
                 }
             }
         }
+    }
+
+    fn queued_provider_inputs(
+        state: &Conversation,
+    ) -> impl Iterator<Item = (&str, Option<&crate::transcript::MessageContentBlocks>)> {
+        state
+            .submissions
+            .iter()
+            .filter(|queued| {
+                queued.status == Status::Queued && queued.kind == SubmissionKind::Input
+            })
+            .map(|queued| (queued.content.as_str(), queued.input_blocks.as_ref()))
     }
 
     fn validate_fitted_provider_input<'a>(
@@ -30142,6 +30833,7 @@ impl Scheduler {
     pub fn checkout_session_entry(&mut self, id: Uuid, entry_id: Uuid) -> Result<(), Error> {
         self.harness.checkout_session_entry(id, entry_id)
     }
+    /// See [Harness::navigate_session_entry] for the asynchronous hook flow.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
@@ -30158,12 +30850,66 @@ impl Scheduler {
         self.harness.plan_session_branch_summary(id, entry_id)
     }
 
+    /// Capture the navigation and its available hooks, including when skipping a summary.
+    pub fn plan_session_navigation(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+        user_wants_summary: bool,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
+        self.harness
+            .plan_session_navigation(id, entry_id, user_wants_summary)
+    }
+
     pub fn finish_session_branch_summary(
         &mut self,
         plan: SessionBranchSummaryPlan,
         summary: Option<String>,
     ) -> Result<Option<SessionMessageEntry>, Error> {
         self.harness.finish_session_branch_summary(plan, summary)
+    }
+
+    pub fn finish_session_branch_summary_with_decision(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<String>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_decision(plan, generated, decision)
+    }
+
+    /// Commit the generated summary together with its file details and token counts.
+    pub fn finish_session_branch_summary_with_metadata(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<pi_rs_core::TreeSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_metadata(plan, generated, decision)
+    }
+
+    /// Commit model accounting metadata with the generated summary.
+    pub fn finish_session_branch_summary_with_generation(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_generation(plan, generated, decision)
+    }
+
+    /// Commit navigation and the accounting for the selected summary.
+    pub fn finish_session_branch_summary_with_accounting(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        extension: BranchSummaryDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_accounting(plan, generated, extension)
     }
 
     pub fn active_branch_summaries(
@@ -36748,7 +37494,11 @@ mod scheduler_tests {
         let mut scheduler = Scheduler::open(&path, options(placement_model())).unwrap();
         let target = scheduler.create_conversation(config()).unwrap();
         scheduler.abort(target).unwrap();
-        std::fs::write(path.with_extension("ready"), target.to_string()).unwrap();
+        // The parent kills this process as soon as it sees the marker.
+        // Publish only the complete UUID, including on a slow filesystem.
+        let staging = path.with_extension("pending");
+        std::fs::write(&staging, target.to_string()).unwrap();
+        std::fs::rename(staging, path.with_extension("ready")).unwrap();
         loop {
             std::thread::park();
         }
@@ -42345,7 +43095,9 @@ mod scheduler_tests {
         };
         let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
         let (id, operation) = prepare_manual_placement(&mut h);
-        std::fs::write(format!("{path}.ready"), format!("{id} {operation}")).unwrap();
+        let staging = format!("{path}.ready.tmp");
+        std::fs::write(&staging, format!("{id} {operation}")).unwrap();
+        std::fs::rename(staging, format!("{path}.ready")).unwrap();
         loop {
             std::thread::park();
         }
