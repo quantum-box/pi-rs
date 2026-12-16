@@ -727,16 +727,22 @@ fn collect_package_themes_with_home(
     // rules for directory scans must not hide a named manifest entry.
     for pattern in &patterns {
         let candidate = pattern.strip_prefix('+').unwrap_or(pattern);
-        if pattern.starts_with(['!', '-'])
-            || has_path_glob(candidate)
-            || (!pattern.starts_with('+') && has_extglob(candidate))
-        {
+        // A real file named by the manifest wins over braces, brackets or
+        // extglob punctuation. Pi only expands entries containing * or ?.
+        if pattern.starts_with(['!', '-']) || candidate.contains(['*', '?']) {
             continue;
         }
         let path = root.join(candidate.replace('\\', "/"));
         if path.is_file()
             && path.extension().is_some_and(|ext| ext == "json")
-            && selects(&path, &patterns, true)
+            && select_resource_with_includes(
+                &patterns,
+                |entry| entry == pattern,
+                |filter, exact| {
+                    package_filter::matches_resource(&path, root, filter, exact, true, &home)
+                        .unwrap_or(false)
+                },
+            )
         {
             themes.push(path);
         }
@@ -3879,6 +3885,14 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         assert_eq!(select(&[glob]), std::slice::from_ref(&visible));
         assert_eq!(select(&["**/./*.json"]), std::slice::from_ref(&visible));
         assert!(select(&["~/assets/.*.json", "~/assets/.drafts/*.json"]).is_empty());
+
+        for literal in [".theme@(dark).json", ".theme[dark].json", ".theme{a,b}.json"] {
+            let path = root.join(literal);
+            std::fs::write(&path, "{}").unwrap();
+            assert_eq!(select(&[literal]), [path]);
+            assert!(select(&[literal, &format!("-{literal}")]).is_empty());
+            assert!(select(&["*.json"]).is_empty());
+        }
 
         let file = "./~/assets/.draft.json";
         let dir = "./~/assets/.drafts";
