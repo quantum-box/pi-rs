@@ -2161,17 +2161,18 @@ boundaries. If a server key ends in a segment that matches a property of
 `Object.prototype`, use the complete top-level key, as in
 `tools["mcp__docs__constructor"].lookup()`. To disambiguate, use
 `describeNamespace("docs__v2")` and call the exact tool key it returns.
-Members of a selected namespace stay within its owner. An unresolved flat
-prefix for a pending server can call members named `valueOf` or `toString`
-by their explicit names.
+Members of a selected namespace stay within its owner. A callable pending
+prefix keeps inherited methods such as `valueOf` and `toString` until a
+matching child is visible to the script. Before discovery, use the complete
+tool key, as in `tools["mcp__docs__v2__valueOf"]({})`.
 A visible old member path can include inherited properties such as
 `toString`, `call`, `bind`, or `apply`. A callable tool at the parent path keeps
 its function methods, and a joined member key can still select its child.
 The exact flat tool name calls the owner that published it.
 Awaiting, serializing, or coercing a namespace view does not call its tools.
 Use the exact flat tool name for members named `then` or `toJSON`, such as
-`tools["mcp__docs__v2__then"]({})`. Explicit `toString()` and `valueOf()`
-tool calls remain available on the namespace.
+`tools["mcp__docs__v2__then"]({})`. A pending server with a dedicated namespace
+view supports explicit `toString()` and `valueOf()` tool calls before discovery.
 Exact namespace names take precedence over aliases, including when the selected
 server's connection has already failed. Failed attempts participate in namespace
 lookup only when the server or one of its tools is configured for Code Mode or
