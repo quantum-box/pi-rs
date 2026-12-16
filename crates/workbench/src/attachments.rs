@@ -18,7 +18,7 @@ pub fn expand(
     let mut messages = Vec::new();
     let mut images = Vec::new();
     for argument in arguments {
-        let Some(path) = argument.strip_prefix('@').filter(|path| !path.is_empty()) else {
+        let Some(path) = argument.strip_prefix('@') else {
             messages.push(argument.as_str());
             continue;
         };
@@ -89,6 +89,42 @@ mod tests {
         std::fs::write(directory.path().join("a\"<b>.txt"), "text").unwrap();
         let (text, _) = expand(&["@a\"<b>.txt".into()], directory.path(), false, None).unwrap();
         assert!(text.contains("a\"<b>.txt\">\ntext\n</file>\n"), "{text}");
+    }
+
+    #[test]
+    fn cli_attachments_consume_one_at_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("types", "plain attachment"),
+            ("@types", "literal attachment"),
+        ] {
+            std::fs::create_dir(directory.path().join(name)).unwrap();
+            std::fs::write(directory.path().join(name).join("global.d.ts"), content).unwrap();
+        }
+        let (text, images) = expand(
+            &[
+                "@types/global.d.ts".into(),
+                "@@types/global.d.ts".into(),
+                "describe".into(),
+            ],
+            directory.path(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "<file name=\"{}\">\nplain attachment\n</file>\n<file name=\"{}\">\nliteral attachment\n</file>\ndescribe",
+                directory.path().join("types").join("global.d.ts").display(),
+                directory
+                    .path()
+                    .join("@types")
+                    .join("global.d.ts")
+                    .display(),
+            )
+        );
+        assert!(images.is_empty());
     }
 
     #[test]

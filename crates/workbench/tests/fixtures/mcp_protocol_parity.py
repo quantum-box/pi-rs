@@ -389,7 +389,12 @@ def check_http(cli, root):
         def log_message(self, *_args):
             pass
 
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    class ProtocolServer(http.server.ThreadingHTTPServer):
+        # The CLI connects to every case concurrently. A five-connection listen
+        # backlog can drop valid handshakes before the handler records them.
+        request_queue_size = max(64, len(cases))
+
+    with ProtocolServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

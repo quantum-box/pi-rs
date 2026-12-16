@@ -1417,6 +1417,10 @@ impl Transaction {
             }],
         })
     }
+    pub(crate) fn task_document_acquisitions(&self) -> &[durable_store::TaskDocumentAcquisition] {
+        &self.acquisitions
+    }
+
     /// Explicitly acquire an absent address for a task. Acquisition and any
     /// document write are committed atomically. Existing host documents cannot
     /// be silently converted; ownership is permanent for this address.
@@ -2077,6 +2081,7 @@ enum StagedSignalStatus {
 #[derive(Clone)]
 struct StagedSignals {
     batch: OwnedBatch,
+    nested_tool_subject: Option<pi_rs_core::NestedToolSubject>,
     keys: HashMap<(uuid::Uuid, String, String), StagedSignalStatus>,
     equivalent_self_versions: HashSet<u64>,
     canonical_self_version: Option<u64>,
@@ -2088,6 +2093,7 @@ impl StagedSignals {
                 checks: Vec::new(),
                 mutations: Vec::new(),
             },
+            nested_tool_subject: None,
             keys: HashMap::new(),
             equivalent_self_versions: HashSet::new(),
             canonical_self_version: None,
@@ -2417,6 +2423,7 @@ pub struct TaskDocuments<'a> {
     pub(crate) task_input_conflict: Option<Vec<u8>>,
     image_conflict_cancellation: TaskImageCancellation,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
+    pub(crate) cancel_children_on_completion: bool,
     signals: StagedSignals,
     child_reads: HashMap<uuid::Uuid, Option<crate::task_store::StoredTask>>,
     child_identity_leases: Vec<std::sync::Arc<crate::nested_identity::IdentityLease>>,
@@ -2451,6 +2458,7 @@ pub struct DetachedTaskDocuments {
     pub(crate) task_input_conflict: Option<Vec<u8>>,
     image_conflict_cancellation: TaskImageCancellation,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
+    pub(crate) cancel_children_on_completion: bool,
     signals: StagedSignals,
     child_reads: HashMap<uuid::Uuid, Option<crate::task_store::StoredTask>>,
     child_identity_leases: Vec<std::sync::Arc<crate::nested_identity::IdentityLease>>,
@@ -2578,6 +2586,10 @@ pub(crate) struct PreparedTaskDocuments {
 
 #[allow(dead_code)]
 impl DetachedTaskDocuments {
+    pub(crate) fn take_nested_tool_subject(&mut self) -> Option<pi_rs_core::NestedToolSubject> {
+        self.signals.nested_tool_subject.take()
+    }
+
     /// Prepare only against the same unchanged running attempt. Same-value
     /// reservation rewrites may advance its version, as in the scheduler.
     /// The eventual atomic commit fences the supplied version; re-reading here
@@ -2618,6 +2630,7 @@ impl DetachedTaskDocuments {
             task_input_conflict,
             image_conflict_cancellation,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -2643,6 +2656,7 @@ impl DetachedTaskDocuments {
             task_input_conflict,
             image_conflict_cancellation,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -2696,6 +2710,29 @@ impl DetachedTaskDocuments {
 }
 
 impl<'a> TaskDocuments<'a> {
+    pub(crate) fn read_nested_park_cancel_subject(
+        &mut self,
+        id: uuid::Uuid,
+    ) -> Result<Option<pi_rs_core::NestedToolSubject>, String> {
+        let task = self.get_owned_child(id)?;
+        if !matches!(task.state(), crate::task::TaskState::Cancelled) {
+            return Ok(None);
+        }
+        let child = self.child_reads[&id].as_ref().ok_or("missing child read")?;
+        let boundary = self
+            .store
+            .put_version()
+            .map_err(|error| error.to_string())?;
+        let (receipt, mut checks) =
+            crate::task_scheduler::parked_terminal_receipt_checks(self.store, child)
+                .map_err(|error| error.to_string())?;
+        checks.extend(crate::async_task_tool::unsafe_park_proof::cancel_checks(
+            self.store, &task, boundary,
+        )?);
+        self.signals.batch.checks.extend(checks);
+        Ok(receipt.nested_subject)
+    }
+
     /// Keep the child identity and exact terminal evidence through the parent commit.
     pub(crate) fn read_nested_woken_after(
         &mut self,
@@ -2936,6 +2973,11 @@ impl<'a> TaskDocuments<'a> {
         self.signals.batch.mutations.push(mutation);
         Ok(())
     }
+    pub(crate) fn stage_nested_tool_subject(&mut self, subject: pi_rs_core::NestedToolSubject) {
+        debug_assert!(matches!(self.task.owner(), crate::task::TaskOwner::Task(_)));
+        self.signals.nested_tool_subject = Some(subject);
+    }
+
     pub(crate) fn stage_checkpointable_result_diagnostics(
         &mut self,
         diagnostics: Vec<crate::runtime::ToolDiagnostic>,
@@ -3005,6 +3047,7 @@ impl<'a> TaskDocuments<'a> {
             task_input_conflict: None,
             image_conflict_cancellation: TaskImageCancellation::default(),
             task_input_storage: None,
+            cancel_children_on_completion: false,
             signals: StagedSignals::new(),
             child_reads: HashMap::new(),
             child_identity_leases: Vec::new(),
@@ -3048,6 +3091,7 @@ impl<'a> TaskDocuments<'a> {
             task_input_conflict,
             image_conflict_cancellation,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -3072,6 +3116,7 @@ impl<'a> TaskDocuments<'a> {
             task_input_conflict,
             image_conflict_cancellation,
             task_input_storage,
+            cancel_children_on_completion,
             signals,
             child_reads,
             child_identity_leases,
@@ -3100,6 +3145,7 @@ impl<'a> TaskDocuments<'a> {
             task_input_conflict: None,
             image_conflict_cancellation: TaskImageCancellation::default(),
             task_input_storage: None,
+            cancel_children_on_completion: false,
             signals: StagedSignals::new(),
             child_reads: HashMap::new(),
             child_identity_leases: Vec::new(),
@@ -4129,6 +4175,33 @@ impl<'a> TaskDocuments<'a> {
         Ok(child.task.clone())
     }
 
+    pub(crate) fn settled_children_in_commit_order(
+        &self,
+        children: &[uuid::Uuid],
+    ) -> Result<Vec<uuid::Uuid>, String> {
+        crate::task_store::TaskStore::new(self.store)
+            .settled_children_in_commit_order(&self.task, children)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn admitted_tool_child(
+        &self,
+        key: &str,
+        namespace: Option<&str>,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Option<(uuid::Uuid, Option<i64>)>, String> {
+        crate::keyed_child::admitted_tool_child(
+            self.store,
+            self.task.id(),
+            key,
+            namespace,
+            name,
+            arguments,
+        )
+        .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn code_mode_child_identity(
         &self,
         key: &str,
@@ -4138,12 +4211,12 @@ impl<'a> TaskDocuments<'a> {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn settled_children_in_commit_order(
+    pub(crate) fn child_wait_snapshot(
         &self,
         children: &[uuid::Uuid],
-    ) -> Result<Vec<uuid::Uuid>, String> {
+    ) -> Result<(Vec<uuid::Uuid>, bool), String> {
         crate::task_store::TaskStore::new(self.store)
-            .settled_children_in_commit_order(&self.task, children)
+            .child_wait_snapshot(&self.task, children)
             .map_err(|error| error.to_string())
     }
 
@@ -6189,11 +6262,13 @@ mod detached_task_documents_tests {
             task_input_conflict: docs.task_input_conflict.clone(),
             image_conflict_cancellation: docs.image_conflict_cancellation.clone(),
             task_input_storage: docs.task_input_storage.clone(),
+            cancel_children_on_completion: docs.cancel_children_on_completion,
             signals: StagedSignals {
                 batch: OwnedBatch {
                     checks: docs.signals.batch.checks.clone(),
                     mutations: docs.signals.batch.mutations.clone(),
                 },
+                nested_tool_subject: docs.signals.nested_tool_subject.clone(),
                 keys: docs.signals.keys.clone(),
                 equivalent_self_versions: docs.signals.equivalent_self_versions.clone(),
                 canonical_self_version: docs.signals.canonical_self_version,

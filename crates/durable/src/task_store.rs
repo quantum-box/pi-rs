@@ -33,8 +33,31 @@ fn child_completion_key(id: Uuid) -> Vec<u8> {
     key
 }
 
+fn child_completion_sequence(
+    snapshot: &durable_store::ReadSnapshot<'_>,
+    id: Uuid,
+    legacy_sequence: Option<u64>,
+) -> Result<u64, Error> {
+    let completed_at = match snapshot.get_with_commit(&child_completion_key(id))? {
+        Some((record, record_commit)) => match serde_json::from_slice(&record.value)? {
+            ChildCompletion::ThisCommit => record_commit,
+            ChildCompletion::Legacy(commit) => commit,
+        },
+        None => legacy_sequence,
+    };
+    completed_at.ok_or(Error::MissingChildCompletionCommit)
+}
+
 fn is_submission_settled(token: &SignalToken) -> bool {
     token.name() == SUBMISSION_SETTLED_NAME && token.version() == SUBMISSION_SETTLED_VERSION
+}
+
+pub(crate) fn valid_submission_wait_keys(keys: &[SignalKey]) -> bool {
+    keys.iter().enumerate().all(|(index, key)| {
+        key.signal() == SUBMISSION_SETTLED_NAME
+            && !key.key().is_empty()
+            && !keys[..index].contains(key)
+    })
 }
 
 fn validate_builtin_receipt(signal: &Signal) -> Result<(), Error> {
@@ -401,6 +424,11 @@ pub struct TaskStore<'a> {
     registry_epoch: Option<Uuid>,
 }
 
+pub(crate) enum CodeModeWaitTarget {
+    Task(Uuid),
+    Submission(SignalKey),
+}
+
 impl<'a> TaskStore<'a> {
     pub fn new(store: &'a Store) -> Self {
         Self {
@@ -433,7 +461,39 @@ impl<'a> TaskStore<'a> {
         parent: &Task,
         children: &[Uuid],
     ) -> Result<Vec<Uuid>, Error> {
-        if children.len() > 256 {
+        self.child_wait_snapshot(parent, children)
+            .map(|(ended, _)| ended)
+    }
+
+    /// Capture completion order and whether the parent may release its worker
+    /// in the same snapshot. A child that changes after the snapshot is still
+    /// covered by the scheduler's persistent wait.
+    pub(crate) fn child_wait_snapshot(
+        &self,
+        parent: &Task,
+        children: &[Uuid],
+    ) -> Result<(Vec<Uuid>, bool), Error> {
+        let targets: Vec<_> = children
+            .iter()
+            .copied()
+            .map(CodeModeWaitTarget::Task)
+            .collect();
+        self.code_mode_work_snapshot(parent, &targets)
+            .map(|(positions, may_park)| {
+                (
+                    positions.into_iter().map(|index| children[index]).collect(),
+                    may_park,
+                )
+            })
+    }
+
+    /// Task completions and submission receipts use the same commit ordering.
+    pub(crate) fn code_mode_work_snapshot(
+        &self,
+        parent: &Task,
+        targets: &[CodeModeWaitTarget],
+    ) -> Result<(Vec<usize>, bool), Error> {
+        if targets.len() > 256 {
             return Err(Error::InvalidChild);
         }
         self.store.with_read_snapshot(|snapshot| {
@@ -450,35 +510,78 @@ impl<'a> TaskStore<'a> {
                 return Err(Error::InactiveParentAttempt);
             }
 
-            let mut seen = std::collections::HashSet::with_capacity(children.len());
-            let mut ended = Vec::new();
-            for &id in children {
-                if !seen.insert(id) {
-                    return Err(Error::InvalidChild);
-                }
-                let child_key = key(id);
-                let (entry, sequence) = snapshot
-                    .get_with_commit(&child_key)?
-                    .ok_or(Error::InvalidChild)?;
-                let child = decode(&child_key, entry)?;
-                if child.task.owner() != &crate::task::TaskOwner::Task(parent.id()) {
-                    return Err(Error::InvalidChild);
-                }
-                if child.task.is_terminal() {
-                    let completed_at = match snapshot.get_with_commit(&child_completion_key(id))? {
-                        Some((marker, marker_commit)) => {
-                            match serde_json::from_slice(&marker.value)? {
-                                ChildCompletion::ThisCommit => marker_commit,
-                                ChildCompletion::Legacy(commit) => commit,
-                            }
+            let mut receipts = Vec::new();
+            if targets.iter().any(|target| matches!(target, CodeModeWaitTarget::Submission(_))) {
+                let prefix = signal_task_prefix(parent.id());
+                snapshot.visit_prefixes_bounded(
+                    &[(&prefix, prefix.len() + 16, durable_store::MAX_SCOPED_DOCUMENT_FRAME_BYTES)],
+                    |stored_key, entry| -> Result<(), Error> {
+                        let signal: Signal = serde_json::from_slice(&entry.value)?;
+                        let Some(typed) = signal.typed_key() else { return Ok(()) };
+                        if !targets.iter().any(|target| matches!(target, CodeModeWaitTarget::Submission(key) if key == typed)) {
+                            return Ok(());
                         }
-                        None => sequence,
-                    };
-                    ended.push((completed_at.ok_or(Error::MissingChildCompletionCommit)?, id));
+                        if signal.task_id != parent.id() || stored_key != signal_key(parent.id(), signal.id) {
+                            return Err(Error::InvalidKey);
+                        }
+                        if receipts.iter().any(|(saved, _)| saved == typed) {
+                            return Err(Error::SignalKeyMismatch);
+                        }
+                        validate_builtin_receipt(&signal)?;
+                        let sequence = if signal.expired {
+                            None
+                        } else {
+                            Some(snapshot.get_with_commit(&stored_key)?
+                                .and_then(|(_, sequence)| sequence)
+                                .ok_or(Error::MissingChildCompletionCommit)?)
+                        };
+                        receipts.push((typed.clone(), sequence));
+                        Ok(())
+                    },
+                )?;
+            }
+
+            let mut seen = std::collections::HashSet::with_capacity(targets.len());
+            let mut ended = Vec::new();
+            let mut may_park = !targets.is_empty();
+            for (index, target) in targets.iter().enumerate() {
+                let sequence = match target {
+                    CodeModeWaitTarget::Submission(signal) => {
+                        receipts.iter().find(|(key, _)| key == signal).and_then(|(_, sequence)| *sequence)
+                    }
+                    CodeModeWaitTarget::Task(id) => {
+                        if !seen.insert(id) {
+                            return Err(Error::InvalidChild);
+                        }
+                        let child_key = key(*id);
+                        let (entry, sequence) = snapshot
+                            .get_with_commit(&child_key)?
+                            .ok_or(Error::InvalidChild)?;
+                        let child = decode(&child_key, entry)?;
+                        if child.task.owner() != &crate::task::TaskOwner::Task(parent.id()) {
+                            return Err(Error::InvalidChild);
+                        }
+                        if child.task.is_terminal() {
+                            Some(child_completion_sequence(snapshot, *id, sequence)?)
+                        } else {
+                            // A ready child may depend on this parent releasing its worker.
+                            may_park &= matches!(
+                                child.task.state(),
+                                TaskState::Ready
+                                    | TaskState::Waiting(_)
+                                    | TaskState::Completing(_)
+                                    | TaskState::CompletingFailed(_)
+                            );
+                            None
+                        }
+                    }
+                };
+                if let Some(sequence) = sequence {
+                    ended.push((sequence, index));
                 }
             }
-            ended.sort_by_key(|&(sequence, _)| sequence);
-            Ok(ended.into_iter().map(|(_, id)| id).collect())
+            ended.sort_unstable();
+            Ok((ended.into_iter().map(|(_, index)| index).collect(), may_park))
         })
     }
 
@@ -1545,6 +1648,16 @@ impl<'a> TaskStore<'a> {
         let mut delivered = None;
         let mut ended_children = None;
         let mut registry_wake = None;
+        let mut registry_deadline = None;
+        let mut submission_wake = None;
+        let mut submission_timeout = None;
+        let child_deadline = match condition {
+            WaitFor::TasksAnyUntil { until_millis, .. } => Some(*until_millis),
+            WaitFor::TasksAnyOrRegistry { until_millis, .. }
+            | WaitFor::CodeModeWork { until_millis, .. } => *until_millis,
+            _ => None,
+        };
+        let script_timed_out = child_deadline.is_some_and(|deadline| now_millis >= deadline);
         match condition {
             WaitFor::DeadlineMillis(deadline) => {
                 if now_millis < *deadline {
@@ -1763,7 +1876,78 @@ impl<'a> TaskStore<'a> {
                     return Ok(WakeResult::Pending);
                 }
             }
-            WaitFor::Tasks(ids) | WaitFor::TasksAny(ids) | WaitFor::TasksFailFast(ids) => {
+            WaitFor::Tasks(ids)
+            | WaitFor::TasksAny(ids)
+            | WaitFor::TasksAnyUntil { children: ids, .. }
+            | WaitFor::TasksAnyOrRegistry { children: ids, .. }
+            | WaitFor::CodeModeWork { children: ids, .. }
+            | WaitFor::TasksFailFast(ids) => {
+                let registry = match condition {
+                    WaitFor::TasksAnyOrRegistry {
+                        observed,
+                        registry_until_millis,
+                        ..
+                    } => Some((*observed, *registry_until_millis)),
+                    WaitFor::CodeModeWork { registry, .. } => *registry,
+                    _ => None,
+                };
+                let mixed = matches!(
+                    condition,
+                    WaitFor::TasksAnyOrRegistry { .. } | WaitFor::CodeModeWork { .. }
+                );
+                if let Some((observed, until)) = registry {
+                    registry_deadline = Some(until);
+                    if !script_timed_out {
+                        registry_wake = if now_millis >= until {
+                            Some(crate::task::RegistryWake::Deadline)
+                        } else if self
+                            .registry_epoch
+                            .is_some_and(|current| current != observed)
+                        {
+                            Some(crate::task::RegistryWake::Published)
+                        } else {
+                            None
+                        };
+                    }
+                }
+                if let WaitFor::CodeModeWork {
+                    submissions,
+                    submission_until_millis,
+                    ..
+                } = condition
+                    && !script_timed_out
+                {
+                    submission_timeout =
+                        submission_until_millis.filter(|until| now_millis >= *until);
+                    let revision_key = signal_revision_key(snapshot.task.id());
+                    let revision = self.store.get(&revision_key)?;
+                    checks.push(Check {
+                        key: revision_key,
+                        expected: revision
+                            .map_or(Expected::Missing, |entry| Expected::Version(entry.version)),
+                    });
+                    let mut seen = Vec::new();
+                    for (key, entry) in self.store.list(&signal_task_prefix(snapshot.task.id()))? {
+                        let signal: Signal = serde_json::from_slice(&entry.value)?;
+                        if let Some(typed) =
+                            signal.typed_key().filter(|key| submissions.contains(key))
+                        {
+                            if signal.task_id != snapshot.task.id()
+                                || key != signal_key(snapshot.task.id(), signal.id)
+                            {
+                                return Err(Error::InvalidKey);
+                            }
+                            if seen.contains(typed) {
+                                return Err(Error::SignalKeyMismatch);
+                            }
+                            seen.push(typed.clone());
+                            validate_builtin_receipt(&signal)?;
+                            if !signal.expired && submission_wake.is_none() {
+                                submission_wake = Some(typed.clone());
+                            }
+                        }
+                    }
+                }
                 let mut seen = std::collections::HashSet::new();
                 let mut pending = false;
                 let mut ended = Vec::new();
@@ -1772,7 +1956,9 @@ impl<'a> TaskStore<'a> {
                         return Err(Error::InvalidChild);
                     }
                     let child = self.load(*id)?.ok_or(Error::InvalidChild)?;
-                    if matches!(condition, WaitFor::TasksFailFast(_))
+                    if (child_deadline.is_some()
+                        || mixed
+                        || matches!(condition, WaitFor::TasksFailFast(_)))
                         && child.task.owner() != &TaskOwner::Task(snapshot.task.id())
                     {
                         return Err(Error::InvalidChild);
@@ -1782,19 +1968,33 @@ impl<'a> TaskStore<'a> {
                     } else {
                         ended.push(*id);
                     }
-                    checks.push(Check {
-                        key: key(*id),
-                        expected: Expected::Version(child.version),
-                    });
+                    if !script_timed_out {
+                        checks.push(Check {
+                            key: key(*id),
+                            expected: Expected::Version(child.version),
+                        });
+                    }
                 }
-                if if matches!(condition, WaitFor::TasksAny(_)) {
-                    !ids.is_empty() && ended.is_empty()
-                } else {
-                    pending
-                } {
+                let remains_pending = match condition {
+                    WaitFor::TasksAnyOrRegistry { .. } | WaitFor::CodeModeWork { .. } => {
+                        !script_timed_out
+                            && ended.is_empty()
+                            && registry_wake.is_none()
+                            && submission_wake.is_none()
+                            && submission_timeout.is_none()
+                    }
+                    WaitFor::TasksAnyUntil { .. } => !script_timed_out && ended.is_empty(),
+                    WaitFor::TasksAny(_) => !ids.is_empty() && ended.is_empty(),
+                    _ => pending,
+                };
+                if remains_pending {
                     return Ok(WakeResult::Pending);
                 }
-                ended_children = Some((ids.clone(), ended));
+                ended_children = Some(if script_timed_out {
+                    (Vec::new(), Vec::new())
+                } else {
+                    (ids.clone(), ended)
+                });
             }
         }
         if !commit {
@@ -1807,10 +2007,31 @@ impl<'a> TaskStore<'a> {
         }
         .map_err(Error::Transition)?;
         if let Some((on, ended)) = ended_children {
-            next.set_child_wake(on, ended);
+            if !script_timed_out
+                && (registry_deadline.is_some()
+                    || submission_wake.is_some()
+                    || submission_timeout.is_some())
+            {
+                next.set_mixed_child_wake(on, ended);
+            } else {
+                next.set_child_wake(on, ended);
+            }
+        }
+        if let Some(deadline) = child_deadline {
+            next.set_child_wait_deadline(deadline);
+        }
+        if let Some(deadline) = registry_deadline {
+            next.set_registry_wait_deadline(deadline);
         }
         if let Some(wake) = registry_wake {
             next.set_registry_wake(wake);
+        }
+        if let Some(until) = submission_timeout {
+            next.set_typed_wake(crate::task::TypedWake::SubmissionDeadline(until));
+        } else if let Some(key) = submission_wake {
+            // The receipt is a durable observation, so waking does not consume
+            // it or replace the commit sequence used for Code Mode ordering.
+            next.set_typed_wake(crate::task::TypedWake::Submission(key));
         }
         if let WaitFor::TypedSleep { signals, .. } = condition {
             let wake = match &delivered {
@@ -1847,7 +2068,7 @@ impl<'a> TaskStore<'a> {
     /// this CAS may execute. Reload before any subsequent update.
     pub fn reserve(&self, snapshot: &StoredTask) -> Result<(), Error> {
         let mut next = snapshot.clone();
-        let checks = self.refresh_child_wake(&mut next.task)?;
+        let checks = self.refresh_child_wake(&mut next.task, crate::runtime::wall_time_millis())?;
         next.task.start().map_err(Error::Transition)?;
         let mut batch = self.prepare_save(&[Save::Update(&next)])?;
         batch.checks.extend(checks);
@@ -1857,10 +2078,27 @@ impl<'a> TaskStore<'a> {
 
     /// Refresh child wake information immediately before reservation; the
     /// returned checks must commit with the task's Running transition.
-    pub(crate) fn refresh_child_wake(&self, task: &mut Task) -> Result<Vec<Check>, Error> {
+    pub(crate) fn refresh_child_wake(
+        &self,
+        task: &mut Task,
+        now_millis: i64,
+    ) -> Result<Vec<Check>, Error> {
+        // Recovery reuses the wake frozen by the first reservation.
         let Some(ids) = task.wake_children().map(<[Uuid]>::to_vec) else {
             return Ok(Vec::new());
         };
+        if task.child_wait_timed_out()
+            || task
+                .child_wait_deadline()
+                .is_some_and(|until| now_millis >= until)
+        {
+            task.refresh_ended_children(Vec::new());
+            return Ok(Vec::new());
+        }
+        let registry_deadline = task.registry_wait_deadline();
+        if registry_deadline.is_some_and(|until| now_millis >= until) {
+            task.set_registry_wake(crate::task::RegistryWake::Deadline);
+        }
         let mut seen = std::collections::HashSet::new();
         let mut checks = Vec::with_capacity(ids.len());
         let mut ended = Vec::new();
@@ -1877,7 +2115,11 @@ impl<'a> TaskStore<'a> {
                 expected: Expected::Version(child.version),
             });
         }
-        task.refresh_ended_children(ended);
+        if registry_deadline.is_some() || task.code_mode_submission_woke() {
+            task.refresh_mixed_child_wake(ended);
+        } else {
+            task.refresh_ended_children(ended);
+        }
         Ok(checks)
     }
 
@@ -2591,6 +2833,104 @@ mod tests {
             tasks.settled_children_in_commit_order(&parent, &ids),
             Err(Error::InactiveParentAttempt)
         ));
+    }
+
+    #[test]
+    fn code_mode_submission_wake_preserves_receipt_and_mixed_commit_order() {
+        let store = Store::memory().unwrap();
+        let tasks = TaskStore::new(&store);
+        let mut parent = task(1, 3);
+        parent.start_attempt(Uuid::new_v4()).unwrap();
+        tasks.save(&[Save::Create(&parent)]).unwrap();
+        let child = Task::new(
+            Uuid::from_u128(2),
+            TaskOwner::Task(parent.id()),
+            parent.checkpoint().clone(),
+            3,
+        )
+        .unwrap();
+        tasks.save(&[Save::Create(&child)]).unwrap();
+        let token = crate::runtime::submission_settled_signal();
+        let signal_key = token.key("foreground").unwrap();
+        let signal = Signal::new_typed(
+            Uuid::new_v4(),
+            parent.id(),
+            &token,
+            "foreground",
+            json!({"id": Uuid::new_v4(), "conversationId": Uuid::new_v4(),
+                "type": "input", "status": "done", "answer": "foreground first"}),
+        )
+        .unwrap();
+        tasks
+            .update(&tasks.load(parent.id()).unwrap().unwrap(), |task| {
+                task.wait(WaitFor::CodeModeWork {
+                    children: vec![child.id()],
+                    submissions: vec![signal_key.clone()],
+                    submission_until_millis: None,
+                    registry: None,
+                    until_millis: Some(i64::MAX),
+                })
+            })
+            .unwrap();
+        let parked = tasks.load(parent.id()).unwrap().unwrap();
+        assert!(matches!(
+            tasks.poll_wait(&parked, 100).unwrap(),
+            WakeResult::Pending
+        ));
+        tasks.send_signal(&signal).unwrap();
+        let storage_key = super::signal_key(parent.id(), signal.id);
+        let original_version = store.get(&storage_key).unwrap().unwrap().version;
+        assert!(matches!(
+            tasks.poll_wait(&parked, 101).unwrap(),
+            WakeResult::Woken { .. }
+        ));
+
+        let mut ready = tasks.load(parent.id()).unwrap().unwrap();
+        let checks = tasks.refresh_child_wake(&mut ready.task, 102).unwrap();
+        ready.task.start_attempt(Uuid::new_v4()).unwrap();
+        let mut batch = tasks.prepare_save(&[Save::Update(&ready)]).unwrap();
+        batch.checks.extend(checks);
+        store.commit(&batch.checks, &batch.mutations).unwrap();
+        let resumed = ready.task;
+        assert!(!resumed.child_wait_timed_out());
+        assert!(resumed.ended_children().is_none());
+        assert!(resumed.code_mode_submission_woke());
+        assert_eq!(
+            store.get(&storage_key).unwrap().unwrap().version,
+            original_version
+        );
+
+        tasks
+            .reserve(&tasks.load(child.id()).unwrap().unwrap())
+            .unwrap();
+        tasks
+            .update(&tasks.load(child.id()).unwrap().unwrap(), |child| {
+                child.succeed(json!("task second"))
+            })
+            .unwrap();
+        let late_key = token.key("later-foreground").unwrap();
+        let late = Signal::new_typed(
+            Uuid::new_v4(),
+            parent.id(),
+            &token,
+            "later-foreground",
+            json!({"id": Uuid::new_v4(), "conversationId": Uuid::new_v4(),
+                "type": "input", "status": "done", "answer": "foreground last"}),
+        )
+        .unwrap();
+        tasks.send_signal(&late).unwrap();
+        let completed_child = tasks.load(child.id()).unwrap().unwrap();
+        tasks.save(&[Save::Update(&completed_child)]).unwrap();
+        let targets = [
+            CodeModeWaitTarget::Task(child.id()),
+            CodeModeWaitTarget::Submission(signal_key.clone()),
+            CodeModeWaitTarget::Submission(signal_key),
+            CodeModeWaitTarget::Submission(late_key),
+        ];
+        assert_eq!(
+            tasks.code_mode_work_snapshot(&resumed, &targets).unwrap().0,
+            [1, 2, 0, 3]
+        );
     }
 
     #[test]
@@ -3930,7 +4270,7 @@ mod tests {
         ts.poll_wait(&waiting, 0).unwrap();
         let ready = ts.load(parent.id()).unwrap().unwrap();
         let mut next = ready.clone();
-        let checks = ts.refresh_child_wake(&mut next.task).unwrap();
+        let checks = ts.refresh_child_wake(&mut next.task, 0).unwrap();
         next.task.start().unwrap();
         let mut batch = ts.prepare_save(&[Save::Update(&next)]).unwrap();
         batch.checks.extend(checks);

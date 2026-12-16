@@ -467,7 +467,7 @@ struct Connection {
     config: ServerConfig,
     workspace: PathBuf,
     provider_token: Option<TokenResolver>,
-    http_options: Option<HttpOptionsWithProxyHosts>,
+    clients: HttpClients,
     closed: AtomicBool,
     page_outputs: PageOutputs,
 }
@@ -490,12 +490,12 @@ impl Connection {
             return Err(Error::Config("MCP connection is closed".into()));
         }
         if service.is_closed() || service.peer().is_transport_closed() {
-            let replacement = McpExtension::connect_with_proxy_hosts(
+            let replacement = McpExtension::connect_with_http_clients(
                 &self.name,
                 &self.config,
                 &self.workspace,
                 self.provider_token.clone(),
-                self.http_options.clone(),
+                self.clients.clone(),
             )
             .await?;
             if replacement.connection.identity() != self.identity()
@@ -522,12 +522,12 @@ impl Connection {
                 "MCP connection changed during reauthorization".into(),
             ));
         }
-        let replacement = McpExtension::connect_with_proxy_hosts(
+        let replacement = McpExtension::connect_with_http_clients(
             &self.name,
             &self.config,
             &self.workspace,
             None,
-            self.http_options.clone(),
+            self.clients.clone(),
         )
         .await?;
         let identity = replacement.connection.identity();
@@ -625,6 +625,54 @@ impl std::ops::Deref for HttpOptionsWithProxyHosts {
     }
 }
 
+/// Transport role for a host-supplied MCP HTTP client builder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum HttpClientKind {
+    /// The MCP server itself, including connections restored after sign-in.
+    Resource,
+    /// OAuth operations for which the protocol permits checked redirects.
+    OAuthWithRedirects,
+    /// OAuth operations that must not follow redirects, including token requests.
+    OAuthNoRedirect,
+}
+
+/// Constructs a fresh builder each time a transport is created or reconnected.
+pub type HttpClientFactory =
+    Arc<dyn Fn(HttpClientKind) -> reqwest_mcp::ClientBuilder + Send + Sync>;
+
+/// Per-connection HTTP customization for trusted embedding hosts.
+///
+/// Use the factory for transport defaults such as a user agent or extra root
+/// certificates. Do not attach credentials or per-host DNS overrides to these
+/// builders. Discovery can contact origins other than the configured server.
+/// Supply proxies and their host names in [HttpClients::options], never in
+/// the factory. A builder does not expose its proxy host names to the OAuth
+/// resolver. With no options, the resolver uses the environment proxy names.
+/// MCP applies its redirect, timeout, OAuth resolver and explicit proxy settings
+/// after invoking the factory. Without a factory it uses the standard builder.
+#[derive(Clone, Default)]
+pub struct HttpClients {
+    pub options: Option<HttpOptionsWithProxyHosts>,
+    pub factory: Option<HttpClientFactory>,
+}
+
+impl HttpClients {
+    pub(crate) fn from_options(options: Option<&HttpOptionsWithProxyHosts>) -> Self {
+        Self {
+            options: options.cloned(),
+            factory: None,
+        }
+    }
+
+    pub(crate) fn builder(&self, kind: HttpClientKind) -> reqwest_mcp::ClientBuilder {
+        match &self.factory {
+            Some(factory) => factory(kind),
+            None => reqwest_mcp::Client::builder(),
+        }
+    }
+}
+
 impl McpExtension {
     pub async fn connect(name: &str, config: &ServerConfig, workspace: &Path) -> Result<Self> {
         Self::connect_with_provider_token(name, config, workspace, None).await
@@ -666,8 +714,29 @@ impl McpExtension {
         provider_token: Option<TokenResolver>,
         http_options: Option<HttpOptionsWithProxyHosts>,
     ) -> Result<Self> {
-        Self::connect_with_owned_stdio(name, config, workspace, provider_token, http_options, None)
-            .await
+        Self::connect_with_http_clients(
+            name,
+            config,
+            workspace,
+            provider_token,
+            HttpClients {
+                options: http_options,
+                factory: None,
+            },
+        )
+        .await
+    }
+
+    /// Connect with host HTTP builders for both the resource and OAuth.
+    /// The same factory is retained for reconnects and scope upgrades.
+    pub async fn connect_with_http_clients(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &Path,
+        provider_token: Option<TokenResolver>,
+        clients: HttpClients,
+    ) -> Result<Self> {
+        Self::connect_inner(name, config, workspace, provider_token, clients, None).await
     }
 
     #[doc(hidden)]
@@ -677,6 +746,28 @@ impl McpExtension {
         workspace: &Path,
         provider_token: Option<TokenResolver>,
         http_options: Option<HttpOptionsWithProxyHosts>,
+        owned_stdio: Option<&Children>,
+    ) -> Result<Self> {
+        Self::connect_inner(
+            name,
+            config,
+            workspace,
+            provider_token,
+            HttpClients {
+                options: http_options,
+                factory: None,
+            },
+            owned_stdio,
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &Path,
+        provider_token: Option<TokenResolver>,
+        clients: HttpClients,
         owned_stdio: Option<&Children>,
     ) -> Result<Self> {
         if name.is_empty()
@@ -821,13 +912,14 @@ impl McpExtension {
             // Keep the actual status so only HTTP 400 can select discovery.
             let status = Arc::new(AtomicU16::new(0));
             let observer = Arc::clone(&status);
-            let client = reqwest_mcp::Client::builder()
+            let client = clients
+                .builder(HttpClientKind::Resource)
                 .observe_post_status(move |status| {
                     observer.store(status.as_u16(), Ordering::Relaxed)
                 })
                 .redirect(reqwest_mcp::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10));
-            let client = if let Some(options) = &http_options {
+            let client = if let Some(options) = &clients.options {
                 let mut client = client.no_proxy();
                 for proxy in &options.proxies {
                     client = client.proxy(proxy.clone());
@@ -853,13 +945,9 @@ impl McpExtension {
                             "MCP OAuth cannot be combined with an Authorization header".into(),
                         ));
                     }
-                    let (client, generation) = crate::mcp_auth::client_with_http_options(
-                        name,
-                        url,
-                        client,
-                        http_options.as_ref(),
-                    )
-                    .await?;
+                    let (client, generation) =
+                        crate::mcp_auth::client_with_http_clients(name, url, client, &clients)
+                            .await?;
                     identity.update(generation.as_bytes());
                     oauth_generation =
                         Some(Uuid::parse_str(&generation).map_err(|_| {
@@ -937,7 +1025,7 @@ impl McpExtension {
             config: config.clone(),
             workspace: workspace.to_owned(),
             provider_token,
-            http_options,
+            clients,
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
@@ -2026,7 +2114,7 @@ impl McpTool {
             url,
             previous,
             scopes,
-            connection.http_options.as_ref(),
+            &connection.clients,
             |_| {},
         )
         .await?;
@@ -2888,7 +2976,7 @@ for line in sys.stdin:
                 config: serde_json::from_value(json!({"command":"fixture"})).unwrap(),
                 workspace: PathBuf::new(),
                 provider_token: None,
-                http_options: None,
+                clients: HttpClients::default(),
                 closed: AtomicBool::new(false),
                 page_outputs: std::sync::Mutex::new(VecDeque::new()),
             }),
@@ -3524,7 +3612,7 @@ for line in sys.stdin:
             config,
             workspace: dir.path().to_owned(),
             provider_token: None,
-            http_options: None,
+            clients: HttpClients::default(),
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
@@ -3618,6 +3706,15 @@ for line in sys.stdin:
     }
     #[tokio::test]
     async fn http_proxy_is_preserved_when_transport_reconnects() {
+        check_http_reconnect(false).await;
+    }
+
+    #[tokio::test]
+    async fn host_http_builder_is_preserved_when_transport_reconnects() {
+        check_http_reconnect(true).await;
+    }
+
+    async fn check_http_reconnect(custom: bool) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = reqwest_mcp::Proxy::all(format!(
@@ -3664,6 +3761,7 @@ for line in sys.stdin:
                     if socket.read_line(&mut first).await.is_err() {
                         return;
                     }
+                    let mut custom_agent = false;
                     loop {
                         let mut line = String::new();
                         if socket.read_line(&mut line).await.is_err()
@@ -3672,6 +3770,9 @@ for line in sys.stdin:
                         {
                             break;
                         }
+                        custom_agent |= line
+                            .trim()
+                            .eq_ignore_ascii_case("user-agent: fixture-resource");
                         assert!(
                             !line
                                 .to_ascii_lowercase()
@@ -3689,6 +3790,7 @@ for line in sys.stdin:
                     }
                     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
                     let response = if request["method"] == "initialize" {
+                        assert_eq!(custom_agent, custom);
                         assert!(first.starts_with("POST /mcp "));
                         count.fetch_add(1, Ordering::SeqCst);
                         Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":request["params"]["protocolVersion"],"capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}).to_string())
@@ -3708,17 +3810,33 @@ for line in sys.stdin:
         let config: ServerConfig =
             serde_json::from_value(json!({"url":"http://127.0.0.1:1/mcp","oauth":false})).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let extension = McpExtension::connect_with_http_options(
-            "fixture",
-            &config,
-            root.path(),
-            None,
-            Some(HttpOptions {
-                proxies: vec![proxy],
-                idle_timeout: None,
-            }),
-        )
-        .await
+        let options = HttpOptions {
+            proxies: vec![proxy],
+            idle_timeout: None,
+        };
+        let extension = if custom {
+            let clients = HttpClients {
+                options: Some(HttpOptionsWithProxyHosts {
+                    http: options,
+                    proxy_hosts: vec![],
+                }),
+                factory: Some(Arc::new(|kind| {
+                    assert_eq!(kind, HttpClientKind::Resource);
+                    reqwest_mcp::Client::builder().user_agent("fixture-resource")
+                })),
+            };
+            McpExtension::connect_with_http_clients("fixture", &config, root.path(), None, clients)
+                .await
+        } else {
+            McpExtension::connect_with_http_options(
+                "fixture",
+                &config,
+                root.path(),
+                None,
+                Some(options),
+            )
+            .await
+        }
         .unwrap();
         assert!(extension.remote_tool_names().is_empty());
         assert!(!extension.offers_resources());

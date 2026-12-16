@@ -44,6 +44,9 @@ pub(super) mod package_config;
 #[path = "package_diagnostic.rs"]
 mod package_diagnostic;
 
+#[path = "package_update_notice.rs"]
+pub(crate) mod package_update_notice;
+
 #[derive(Clone, Subcommand)]
 pub enum PackageCommand {
     Install {
@@ -1005,6 +1008,10 @@ fn configured_packages(args: &Cli) -> Result<Vec<(Declaration, bool)>> {
 }
 
 fn declarations(args: &Cli) -> Result<Vec<Declaration>> {
+    declarations_with_extensions(args, &args.extensions)
+}
+
+fn declarations_with_extensions(args: &Cli, extensions: &[String]) -> Result<Vec<Declaration>> {
     let mut result = BTreeMap::new();
     let mut global = BTreeMap::new();
     let mut order = BTreeMap::new();
@@ -1069,8 +1076,7 @@ fn declarations(args: &Cli) -> Result<Vec<Declaration>> {
             }
         }
     }
-    for (position, entry) in args
-        .extensions
+    for (position, entry) in extensions
         .iter()
         .enumerate()
         .filter(|(_, entry)| is_package_source(entry, &args.workspace))
@@ -1113,13 +1119,22 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
         .filter(|entry| entry.transient)
         .map(|entry| source_identity(&entry.source))
         .collect();
-    configured_resource_declarations(args, args.trusted, &transient_identities)
+    let cached = index()?;
+    let available = |source: &str| {
+        cached
+            .get(&key(source))
+            .and_then(|value| serde_json::from_value::<Installed>(value.clone()).ok())
+            .and_then(revalidate_cached_package)
+            .is_some()
+    };
+    configured_resource_declarations(args, args.trusted, &transient_identities, available)
 }
 
 fn configured_resource_declarations(
     args: &Cli,
     trusted: bool,
     transient_identities: &BTreeSet<String>,
+    available: impl Fn(&str) -> bool,
 ) -> Result<Vec<Declaration>> {
     let agent = config::agent_dir();
     let project = args.workspace.join(".pi");
@@ -1160,7 +1175,6 @@ fn configured_resource_declarations(
     } else {
         Vec::new()
     };
-    let cached = index()?;
     let mut plan: Vec<Declaration> = Vec::new();
     let mut projects_by_identity = BTreeMap::new();
     for mut entry in projects {
@@ -1169,15 +1183,10 @@ fn configured_resource_declarations(
             let first = users
                 .iter()
                 .find(|user| source_identity(&user.source) == identity);
-            let available = users.iter().find(|user| {
-                source_identity(&user.source) == identity
-                    && cached
-                        .get(&key(&user.source))
-                        .and_then(|value| serde_json::from_value::<Installed>(value.clone()).ok())
-                        .and_then(revalidate_cached_package)
-                        .is_some()
+            let installed = users.iter().find(|user| {
+                source_identity(&user.source) == identity && available(&user.source)
             });
-            if let Some(user) = available.or(first) {
+            if let Some(user) = installed.or(first) {
                 entry.source = user.source.clone();
             }
         }
@@ -1997,6 +2006,33 @@ fn scaffold(path: &Path, dev_path: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_update_notice_keeps_configured_source_shadowed_by_transient_pin() {
+        use clap::Parser;
+        let source = "git:https://example.invalid/team/repo.git";
+        let mut args = Cli::parse_from(["pi"]);
+        args.trusted = false;
+        args.extensions.push(format!("{source}#v1"));
+        args.settings = serde_json::from_value(json!({
+            "value": {},
+            "resource_layers": [[config::agent_dir(), {"packages": [source]}]],
+            "diagnostics": [],
+            "live_auto_retry": null,
+            "live_auto_compaction": null
+        })).unwrap();
+
+        let launch = declarations(&args).unwrap();
+        assert_eq!(launch.len(), 1);
+        assert!(launch[0].transient);
+        assert_eq!(launch[0].source, args.extensions[0]);
+        let updates =
+            configured_resource_declarations(&args, args.trusted, &BTreeSet::new(), |_| false)
+                .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].source, source);
+        assert!(!updates[0].transient);
+    }
 
     #[test]
     fn worker_package_discovery_keeps_recovered_scope_after_disk_repair() {
