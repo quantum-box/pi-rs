@@ -121,11 +121,20 @@ pub(crate) fn validate_inline_tool_images(data: &Value) -> Result<()> {
 // At publication the leading text still has its original provenance. Native
 // blocks can follow the envelope when a hook appended them. Preserve rich
 // envelope text in storage when readers can project it on demand.
-pub(crate) fn expand_bound_tool_images(blocks: &mut Vec<Value>, is_structured: Option<bool>) {
+pub(crate) fn expand_bound_tool_images(
+    blocks: &mut Vec<Value>,
+    is_structured: Option<bool>,
+    supports_image: impl Fn(&str) -> bool,
+) {
     if is_structured == Some(true)
         && let Some(text) = leading_plain_text(blocks)
         && let Some(projected) = pi_rs_core::project_tool_output_images(text, is_structured)
         && (!projected.retained_envelope || blocks.iter().any(|block| block["type"] == "image"))
+        && projected
+            .blocks
+            .iter()
+            .filter(|block| block["type"] == "image")
+            .all(|block| block["mimeType"].as_str().is_some_and(&supports_image))
     {
         blocks.splice(..1, projected.blocks);
     }
