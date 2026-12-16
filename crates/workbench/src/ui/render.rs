@@ -402,6 +402,7 @@ pub enum ToolPart {
     },
     EditExecution {
         diff_sha256: String,
+        display_diff_sha256: String,
         equivalent_patch_sha256: Option<String>,
     },
     EditPatch(String),

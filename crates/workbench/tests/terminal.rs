@@ -16824,6 +16824,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
         edit_preview_preserves_eof_and_rewritten_patches_in_both_modes,
         large_edit_keeps_both_sides_before_and_after_execution_in_both_modes,
+        short_fullscreen_preview_shows_the_change_after_a_shared_prefix,
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
         oversized_edit_preview_shows_both_sides_in_short_fullscreen,
@@ -17337,31 +17338,18 @@ fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
     }
 }
 
-fn large_edit_keeps_both_sides_before_and_after_execution_in_both_modes() {
-    use serde_json::json;
+fn gated_edit_preview_command(
+    root: &std::path::Path,
+    endpoint: &str,
+    release: &std::path::Path,
+) -> Command {
     use std::os::unix::fs::PermissionsExt;
 
-    let old = format!(
-        "old {} OLD-MARKER {}",
-        "x".repeat(30 * 1024),
-        "y".repeat(30 * 1024)
-    );
-    let original = format!("{old}\n");
-    for mode in ["regular", "fullscreen"] {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("large.txt");
-        let release = root.path().join("release-preview-ack");
-        std::fs::write(&path, &original).unwrap();
-        let (endpoint, server) = edit_preview_model(
-            vec![json!({"path":"large.txt","oldText":old,"newText":"new-long-line"})],
-            1,
-        );
-        // Route the real worker through a proxy that holds only the frame acknowledgement.
-        let proxy = root.path().join("edit-preview-worker.py");
-        std::fs::write(
-            &proxy,
-            root.path(),
-            r#"#!/usr/bin/env python3
+    // Route the real worker through a proxy that holds only the frame acknowledgement.
+    let proxy = root.join("edit-preview-worker.py");
+    std::fs::write(
+        &proxy,
+        r#"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 
 source = sys.stdin.buffer
@@ -17388,58 +17376,145 @@ with subprocess.Popen([os.environ["PI_RS_TEST_PREVIEW_WORKER"], *sys.argv[1:]],
     worker.stdin.close()
     sys.exit(worker.wait())
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut command = terminal_fixture_command(root.path(), "success");
-        configure_edit_preview_command(&mut command, root.path(), &endpoint);
-        command
-            .env("PI_RS_TEST_TERMINAL_WORKER", proxy)
-            .env("PI_RS_TEST_PREVIEW_WORKER", env!("CARGO_BIN_EXE_pi"))
-            .env("PI_RS_TEST_PREVIEW_ACK_RELEASE", &release)
-            .args(["--tui-mode", mode, "--no-session"]);
-        // Leave room for the whole 50 KiB excerpt in both terminal modes.
-        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 480, 140);
-        output_until(&mut master, |text| text.contains("Ctrl+O"));
-        master.write_all(b"replace the large line\r").unwrap();
+    )
+    .unwrap();
+    std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = terminal_fixture_command(root, "success");
+    configure_edit_preview_command(&mut command, root, endpoint);
+    command
+        .env("PI_RS_TEST_TERMINAL_WORKER", proxy)
+        .env("PI_RS_TEST_PREVIEW_WORKER", env!("CARGO_BIN_EXE_pi"))
+        .env("PI_RS_TEST_PREVIEW_ACK_RELEASE", release);
+    command
+}
 
-        let has_one_diff = |text: &str| {
-            text.matches("-1 old").count() == 1
-                && text.contains("OLD-MARKER")
-                && text.matches("+1 new-long-line").count() == 1
-                && text.contains("[Output truncated at 50 KiB]")
-        };
-        let mut output = Vec::new();
-        wait_for_synchronized_frame(
-            &mut master,
-            &mut output,
-            "large numbered diff before dispatch",
-            |frame| has_one_diff(&completion_terminal_text(frame)),
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{mode}");
-        std::fs::write(&release, "").unwrap();
-
-        let settled_diff = |frame: &str| {
-            let plain = completion_terminal_text(frame);
-            assert!(!plain.contains("Edit preview omitted"), "{mode}");
-            plain.contains("Edit fixture finished") && has_one_diff(&plain)
-        };
-        wait_for_synchronized_frame(
-            &mut master,
-            &mut output,
-            "large numbered diff after execution",
-            settled_diff,
-        );
-        master.write_all(b"\x0f").unwrap();
-        wait_for_synchronized_frame(
-            &mut master,
-            &mut output,
-            "large numbered diff after expansion",
-            |frame| frame.contains("Tool output: expanded") && settled_diff(frame),
-        );
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "new-long-line\n");
-        server.join().unwrap();
+fn large_edit_keeps_both_sides_before_and_after_execution_in_both_modes() {
+    let long = format!(
+        "long-line {} LONG-MARKER {}",
+        "x".repeat(30 * 1024),
+        "y".repeat(30 * 1024)
+    );
+    let short = "short-line";
+    for mode in ["regular", "fullscreen"] {
+        assert_large_edit_keeps_both_sides(mode, &long, short);
+        assert_large_edit_keeps_both_sides(mode, short, &long);
     }
+}
+
+fn assert_large_edit_keeps_both_sides(mode: &str, old: &str, new: &str) {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.txt");
+    let release = root.path().join("release-preview-ack");
+    let original = format!("{old}\n");
+    let updated = format!("{new}\n");
+    std::fs::write(&path, &original).unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"large.txt","oldText":old,"newText":new})],
+        1,
+    );
+    let mut command = gated_edit_preview_command(root.path(), &endpoint, &release);
+    command.args(["--tui-mode", mode, "--no-session"]);
+    // Leave room for the whole 50 KiB excerpt in both terminal modes.
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 480, 140);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"replace the large line\r").unwrap();
+
+    let removed = format!("-1 {}", old.split(' ').next().unwrap());
+    let added = format!("+1 {}", new.split(' ').next().unwrap());
+    let has_one_diff = |text: &str| {
+        text.matches(removed.as_str()).count() == 1
+            && text.matches(added.as_str()).count() == 1
+            && text.contains("LONG-MARKER")
+            && text.matches("[Output truncated at 50 KiB]").count() == 1
+            && !text.contains("@@ -")
+    };
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "large numbered diff before dispatch",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            !plain.contains("Edit fixture finished") && has_one_diff(&plain)
+        },
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{mode}");
+    std::fs::write(&release, "").unwrap();
+
+    let settled_diff = |frame: &str| {
+        let plain = completion_terminal_text(frame);
+        assert!(!plain.contains("Edit preview omitted"), "{mode}");
+        plain.contains("Edit fixture finished") && has_one_diff(&plain)
+    };
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "large numbered diff after execution",
+        settled_diff,
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), updated, "{mode}");
+    master.write_all(b"\x0f").unwrap();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "large numbered diff after expansion",
+        |frame| frame.contains("Tool output: expanded") && settled_diff(frame),
+    );
+    server.join().unwrap();
+}
+
+fn short_fullscreen_preview_shows_the_change_after_a_shared_prefix() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sample.txt");
+    let release = root.path().join("release-preview-ack");
+    let prefix = "猫".repeat(4096);
+    let original = format!("{prefix}変更前\n");
+    let updated = format!("{prefix}変更後\n");
+    std::fs::write(&path, &original).unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":"変更前","newText":"変更後"})],
+        1,
+    );
+    let mut command = gated_edit_preview_command(root.path(), &endpoint, &release);
+    command.args(["--tui-mode", "fullscreen", "--no-session"]);
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 80, 7);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("pi v"))
+    });
+    master.write_all(b"edit the end of the line\r").unwrap();
+
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "both changed endings before dispatch",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("-1 … ")
+                && plain.contains("+1 … ")
+                && plain.contains("変更前")
+                && plain.contains("変更後")
+                && !plain.contains("Edit fixture finished")
+        },
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    std::fs::write(&release, "").unwrap();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "shared-prefix edit finished",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            assert!(!plain.contains("Edit preview omitted"), "{plain}");
+            plain.contains("Edit fixture finished")
+        },
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
+    server.join().unwrap();
 }
 
 fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {

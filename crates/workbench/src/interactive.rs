@@ -4767,12 +4767,17 @@ impl View {
             let execution = parts.iter().find_map(|part| match part {
                 ToolPart::EditExecution {
                     diff_sha256,
+                    display_diff_sha256,
                     equivalent_patch_sha256,
-                } => Some((diff_sha256.as_str(), equivalent_patch_sha256.as_deref())),
+                } => Some((
+                    diff_sha256.as_str(),
+                    display_diff_sha256.as_str(),
+                    equivalent_patch_sha256.as_deref(),
+                )),
                 _ => None,
             });
             let keep_matching_preview = diff.is_none()
-                && execution.is_some_and(|(executed, _)| {
+                && execution.is_some_and(|(executed, _, _)| {
                     parts.iter().any(|part| {
                         matches!(part, ToolPart::EditPreview {
                             diff_sha256: Some(preview),
@@ -4787,11 +4792,11 @@ impl View {
                 .and_then(|details| details["patch"].as_str())
                 .filter(|patch| !patch.is_empty())
                 .filter(|patch| {
-                    !execution.is_some_and(|(executed, equivalent_patch)| {
+                    !execution.is_some_and(|(_, displayed, equivalent_patch)| {
                         equivalent_patch.is_some_and(|verified| {
                             (keep_matching_preview
                                 || diff.is_some_and(|diff| {
-                                    format!("{:x}", Sha256::digest(diff)) == executed
+                                    format!("{:x}", Sha256::digest(diff)) == displayed
                                 }))
                                 && format!("{:x}", Sha256::digest(patch.as_bytes())) == verified
                         })
@@ -5078,6 +5083,10 @@ render_call_id: None,
                     parts.retain(|part| !matches!(part, ToolPart::EditExecution { .. }));
                     parts.push(ToolPart::EditExecution {
                         diff_sha256: digest.to_owned(),
+                        display_diff_sha256: value["displayDiffSha256"]
+                            .as_str()
+                            .unwrap_or(digest)
+                            .to_owned(),
                         equivalent_patch_sha256: value["equivalentPatchSha256"]
                             .as_str()
                             .map(str::to_owned),
@@ -20131,7 +20140,12 @@ exit {exit}
         let numbered = "-1 old\n+1 updated";
         let built_in_digest = format!("{:x}", Sha256::digest(built_in.as_bytes()));
         let numbered_digest = format!("{:x}", Sha256::digest(numbered.as_bytes()));
+        let clipped = "-1 old\n ...\n+1 updated\n[Output truncated at 50 KiB]";
+        let clipped_patch = "@@ -1 +1 @@\n-old\n[Output truncated at 50 KiB]";
+        let clipped_patch_digest = format!("{:x}", Sha256::digest(clipped_patch));
+        let clipped_digest = format!("{:x}", Sha256::digest(clipped));
         let equivalent = Some(built_in_digest.as_str());
+        let equivalent_clipped = Some(clipped_patch_digest.as_str());
         let matching = Some(numbered_digest.as_str());
         for (preview_digest, final_diff, patch_digest, patch, keep_preview, keep_patch) in [
             (matching, None, equivalent, built_in, true, false),
@@ -20143,8 +20157,44 @@ exit {exit}
             (None, Some(numbered), equivalent, built_in, false, false),
             (matching, Some(numbered), equivalent, rewritten, false, true),
             (matching, Some(numbered), None, newline, false, true),
-            (matching, Some("+1 hook-diff"), equivalent, built_in, false, true),
+            (
+                matching,
+                Some("+1 hook-diff"),
+                equivalent,
+                built_in,
+                false,
+                true,
+            ),
+            (
+                None,
+                Some(clipped),
+                equivalent_clipped,
+                clipped_patch,
+                false,
+                false,
+            ),
+            (
+                None,
+                Some(clipped),
+                equivalent_clipped,
+                rewritten,
+                false,
+                true,
+            ),
+            (
+                None,
+                Some("+1 hook-diff"),
+                equivalent_clipped,
+                clipped_patch,
+                false,
+                true,
+            ),
         ] {
+            let display_digest = if patch_digest == equivalent_clipped {
+                &clipped_digest
+            } else {
+                &numbered_digest
+            };
             let mut view = View::default();
             view.receive(
                 &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
@@ -20158,7 +20208,7 @@ exit {exit}
             }));
             view.receive(&json!({
                 "type":"internal_edit_execution_diff","operationId":"op","diffSha256":numbered_digest,
-                "equivalentPatchSha256":patch_digest,
+                "displayDiffSha256":display_digest,"equivalentPatchSha256":patch_digest,
             }));
             let mut details = json!({"patch":patch});
             if let Some(diff) = final_diff {

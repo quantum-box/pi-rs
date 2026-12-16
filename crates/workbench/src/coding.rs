@@ -96,7 +96,7 @@ impl UserShellExecution {
     }
 }
 
-type EditDiffObserver = fn(uuid::Uuid, &str, Option<&str>);
+type EditDiffObserver = fn(uuid::Uuid, &str, &str, Option<&str>);
 
 pub struct CodingTools {
     root: PathBuf,
@@ -239,7 +239,7 @@ impl CodingTools {
 
     /// Observe the numbered diff and any equivalent patch digests before result hooks.
     #[doc(hidden)]
-    pub fn with_edit_diff_observer(mut self, observer: fn(uuid::Uuid, &str, Option<&str>)) -> Self {
+    pub fn with_edit_diff_observer(mut self, observer: EditDiffObserver) -> Self {
         self.edit_diff_observer = Some(observer);
         self
     }
@@ -1890,7 +1890,7 @@ impl Tool for RemoteEditTool {
                     }
                 }
                 tokio::task::spawn_blocking(move || {
-                    edit_success(&display, &original, &output, count, |_, _| {})
+                    edit_success(&display, &original, &output, count, |_, _, _| {})
                 })
                 .await
                 .map_err(|error| Error::Config(error.to_string()))
@@ -1917,17 +1917,18 @@ fn edit_success(
     original: &str,
     output: &str,
     count: usize,
-    observe_diff: impl FnOnce(&str, &str),
+    observe_diff: impl FnOnce(&str, &str, &str),
 ) -> Outcome {
     let (original, edited) = crate::text_edit::normalized_diff_inputs(original, output);
     let diff = crate::text_edit::EditDiff::new(&original, &edited);
     let first_changed_line = diff.first_changed_line();
-    let display = diff.numbered_diff();
+    let full_diff = diff.numbered_diff();
+    let display = bounded_numbered_edit_diff(&full_diff);
     let patch = diff.unified_patch(display_path);
-    observe_diff(&display, &patch);
+    observe_diff(&full_diff, &display, &patch);
     Outcome::SucceededWithDetails {
         output: format!("Successfully replaced {count} block(s) in {display_path}."),
-        details: json!({"diff":bounded_numbered_edit_diff(display),"patch":bounded(patch),"firstChangedLine":first_changed_line}),
+        details: json!({"diff":display,"patch":bounded(patch),"firstChangedLine":first_changed_line}),
     }
 }
 
@@ -1947,7 +1948,8 @@ pub fn preview_local_edit(
     root: &Path,
     args: &Value,
 ) -> Option<std::result::Result<String, String>> {
-    local_edit_preview_diff(root, args).map(|result| result.map(bounded_numbered_edit_diff))
+    local_edit_preview_diff(root, args)
+        .map(|result| result.map(|diff| bounded_numbered_edit_diff(&diff)))
 }
 
 #[doc(hidden)]
@@ -1965,7 +1967,7 @@ pub fn preview_local_edit_with_digest(
     local_edit_preview_diff(root, args).map(|result| {
         result.map(|diff| LocalEditPreview {
             diff_sha256: edit_diff_sha256(&diff),
-            text: bounded_numbered_edit_diff(diff),
+            text: bounded_numbered_edit_diff(&diff),
         })
     })
 }
@@ -3700,27 +3702,30 @@ impl CodingTool {
         let _guard = cancellation.clone().drop_guard();
         let result = tokio::task::spawn_blocking(move || {
             let mut digests = None;
-            let outcome = tool.edit_cancellable(&args, &cancellation, |diff, patch| {
-                if observer.is_some() && !diff.is_empty() {
-                    // The numbered preview drops EOF newline markers and may be clipped.
-                    // Only a complete preview can stand in for the built-in patch.
-                    let equivalent_patch = (diff.len() <= MAX_OUTPUT_BYTES
-                        && patch.len() <= MAX_OUTPUT_BYTES
-                        && !patch
-                            .lines()
-                            .any(|line| line == r"\ No newline at end of file"))
-                    .then(|| edit_diff_sha256(patch));
-                    digests = Some((edit_diff_sha256(diff), equivalent_patch));
-                }
-            })?;
+            let outcome =
+                tool.edit_cancellable(&args, &cancellation, |full_diff, display, patch| {
+                    if observer.is_some() && !full_diff.is_empty() {
+                        let equivalent_patch = redundant_edit_patch_digest(
+                            args["path"].as_str().unwrap_or_default(),
+                            full_diff,
+                            display,
+                            patch,
+                        );
+                        digests = Some((
+                            edit_diff_sha256(full_diff),
+                            edit_diff_sha256(display),
+                            equivalent_patch,
+                        ));
+                    }
+                })?;
             Ok((outcome, digests))
         })
         .await
         .unwrap_or_else(|error| Err(Error::Config(error.to_string())));
         match result {
             Ok((outcome, digests)) => {
-                if let (Some(observe), Some((diff, patch))) = (observer, digests) {
-                    observe(operation, &diff, patch.as_deref());
+                if let (Some(observe), Some((full_diff, display, patch))) = (observer, digests) {
+                    observe(operation, &full_diff, &display, patch.as_deref());
                 }
                 outcome
             }
@@ -3731,14 +3736,14 @@ impl CodingTool {
 
     #[cfg(test)]
     fn edit(&self, args: &Value) -> Result<Outcome> {
-        self.edit_cancellable(args, &pi_rs::CancellationToken::new(), |_, _| {})
+        self.edit_cancellable(args, &pi_rs::CancellationToken::new(), |_, _, _| {})
     }
 
     fn edit_cancellable(
         &self,
         args: &Value,
         cancellation: &pi_rs::CancellationToken,
-        observe_diff: impl FnOnce(&str, &str),
+        observe_diff: impl FnOnce(&str, &str, &str),
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
         let display_path = string(args, "path")?;
@@ -4811,9 +4816,40 @@ fn bounded(mut output: String) -> String {
     output
 }
 
-fn bounded_numbered_edit_diff(diff: String) -> String {
+fn redundant_edit_patch_digest(
+    path: &str,
+    full_diff: &str,
+    display: &str,
+    patch: &str,
+) -> Option<String> {
+    // The numbered view cannot represent a missing final newline.
+    if patch.contains("\n\\ No newline at end of file\n") {
+        return None;
+    }
+    if patch.len() <= MAX_OUTPUT_BYTES {
+        return (full_diff == display).then(|| edit_diff_sha256(patch));
+    }
+
+    // The bounded patch contains only a prefix of the original changed rows.
+    // Require that prefix in the numbered excerpt, including line numbers,
+    // and hash the exact patch (with notice) that result hooks receive.
+    let prefix = output_prefix(patch, MAX_OUTPUT_BYTES);
+    let headers = format!("--- {path}\n+++ {path}");
+    let body = prefix.strip_prefix(headers.as_str())?;
+    let is_change = |line: &&str| line.starts_with(['-', '+']);
+    let count = body.lines().filter(is_change).count();
+    let mut visible = display.lines().filter(is_change);
+    full_diff
+        .lines()
+        .filter(is_change)
+        .take(count)
+        .all(|row| visible.next() == Some(row))
+        .then(|| edit_diff_sha256(&format!("{prefix}{OUTPUT_TRUNCATED}")))
+}
+
+fn bounded_numbered_edit_diff(diff: &str) -> String {
     if diff.len() <= MAX_OUTPUT_BYTES {
-        return diff;
+        return diff.to_owned();
     }
     let change_start = |marker, prefixed| {
         if diff.starts_with(marker) {
@@ -4824,7 +4860,7 @@ fn bounded_numbered_edit_diff(diff: String) -> String {
     };
     let mut starts = [change_start('-', "\n-"), change_start('+', "\n+")];
     starts.sort_unstable();
-    let cutoff = output_prefix(&diff, MAX_OUTPUT_BYTES).len();
+    let cutoff = output_prefix(diff, MAX_OUTPUT_BYTES).len();
     match starts {
         [Some(first), Some(second)] if second >= cutoff => {
             // Keep the first row of each kind even if one side alone fills the output budget.
@@ -4848,7 +4884,7 @@ fn bounded_numbered_edit_diff(diff: String) -> String {
             let tail = output_prefix(&diff[first..], MAX_OUTPUT_BYTES - gap.len());
             format!("{gap}{tail}{OUTPUT_TRUNCATED}")
         }
-        _ => bounded(diff),
+        _ => format!("{}{OUTPUT_TRUNCATED}", &diff[..cutoff]),
     }
 }
 
@@ -8049,7 +8085,7 @@ mod tests {
         for (first, second) in [('-', '+'), ('+', '-')] {
             for (first_text, second_text) in [(long.as_str(), "short"), ("short", long.as_str())] {
                 let diff = format!("{first}1 {first_text}\n{second}1 {second_text}");
-                let preview = bounded_numbered_edit_diff(diff);
+                let preview = bounded_numbered_edit_diff(&diff);
                 let body = preview.strip_suffix(OUTPUT_TRUNCATED).unwrap();
                 assert!(body.starts_with(&format!("{first}1 ")));
                 assert!(body.contains(&format!("\n{second}1 ")));
@@ -8065,10 +8101,50 @@ mod tests {
         }
 
         let diff = format!(" 1 {}\n+2 added", "context".repeat(MAX_OUTPUT_BYTES));
-        let preview = bounded_numbered_edit_diff(diff);
+        let preview = bounded_numbered_edit_diff(&diff);
         assert!(preview.contains("\n+2 added"));
         assert!(preview.ends_with(OUTPUT_TRUNCATED));
         assert!(preview.len() <= MAX_OUTPUT_BYTES + OUTPUT_TRUNCATED.len());
+    }
+
+    #[test]
+    fn redundant_truncated_edit_patch_requires_its_changed_rows_in_the_excerpt() {
+        let path = "sample.txt";
+        let long = format!("new{}\n", "x".repeat(60 * 1024));
+        for (old, new) in [("old\n", long.as_str()), (long.as_str(), "old\n")] {
+            let diff = crate::text_edit::EditDiff::new(old, new);
+            let full_diff = diff.numbered_diff();
+            let display = bounded_numbered_edit_diff(&full_diff);
+            let patch = diff.unified_patch(path);
+            let shown_patch = bounded(patch.clone());
+            assert!(shown_patch.ends_with(OUTPUT_TRUNCATED));
+            assert_eq!(
+                redundant_edit_patch_digest(path, &full_diff, &display, &patch),
+                Some(edit_diff_sha256(&shown_patch)),
+            );
+        }
+
+        let common = "a".repeat(30 * 1024);
+        let old = format!("{common}old\n");
+        let new = format!("{common}new{}\n", "b".repeat(30 * 1024));
+        let diff = crate::text_edit::EditDiff::new(&old, &new);
+        let full_diff = diff.numbered_diff();
+        let display = bounded_numbered_edit_diff(&full_diff);
+        let patch = diff.unified_patch(path);
+        assert!(output_prefix(&patch, MAX_OUTPUT_BYTES).contains(format!("-{old}").trim_end()));
+        assert_eq!(
+            redundant_edit_patch_digest(path, &full_diff, &display, &patch),
+            None
+        );
+
+        let diff = crate::text_edit::EditDiff::new("old", &long);
+        let full_diff = diff.numbered_diff();
+        let display = bounded_numbered_edit_diff(&full_diff);
+        let patch = diff.unified_patch(path);
+        assert_eq!(
+            redundant_edit_patch_digest(path, &full_diff, &display, &patch),
+            None
+        );
     }
 
     #[test]
@@ -8076,7 +8152,7 @@ mod tests {
         let common = "猫".repeat(10_240);
         let suffix = "犬".repeat(10_240);
         let diff = format!("- 1 {common}前{suffix}\n+ 1 {common}後{suffix}");
-        let preview = bounded_numbered_edit_diff(diff);
+        let preview = bounded_numbered_edit_diff(&diff);
         let body = preview.strip_suffix(OUTPUT_TRUNCATED).unwrap();
         let rows: Vec<_> = body.lines().collect();
         assert_eq!(rows.len(), 3);

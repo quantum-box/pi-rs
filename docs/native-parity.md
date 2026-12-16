@@ -4067,8 +4067,10 @@ acknowledgement. With the transcript in focus, a one- or two-row fullscreen
 frame reserves its rows for input and leaves the edit waiting for a larger
 frame, timeout, or cancellation.
 If the diff exceeds the space beneath its heading, the live frame shows a
-numbered excerpt including both additions and deletions when present. The
-preview and execution result share the 50 KiB numbered diff limit and retain
+numbered excerpt including both additions and deletions when present. If
+wrapping would hide the first changed text of a replacement, the excerpt
+preserves the line numbers and shows the change within the available columns.
+The preview and execution result share the 50 KiB numbered diff limit and retain
 both kinds of changes when present. When one side uses less of the byte budget,
 the other side can use the remainder. If two clipped change rows share a long
 prefix that would hide their first difference, the excerpt starts near that
@@ -4083,11 +4085,11 @@ drawing do not consume the parent script's deadline. Upstream Pi shows nested
 calls in their parent's row. The standard rows use a numbered diff supplied by a
 successful result. If a hook removes the diff, the rows retain a preview only
 when its full numbered diff matches execution before hooks for the same
-operation. A complete, verified numbered diff from either source can stand in
-for the unchanged built-in patch when the patch has no end-of-file newline
-markers. The standard rows retain the patch alongside the numbered rows when
-equivalence cannot be verified, including when a hook rewrites the patch or the
-patch contains newline markers. Structured results with details and text
+operation. A verified numbered diff can stand in for the unchanged built-in
+patch when the patch has no end-of-file newline markers. This also applies to
+a byte-limited patch when the numbered excerpt includes all the changed rows
+that survived in the patch. The standard rows retain a patch with additional
+changes or newline markers and any patch rewritten by a result hook. Structured results with details and text
 results with structured content show their result content alongside the
 numbered diff. Use Ctrl+O to expand result text and retained patch lines
 hidden by the ordinary tool output limit.
@@ -4137,8 +4139,10 @@ while the fixture holds the tool calls, then verifies that both a standalone
 edit and a short-deadline Codemode edit finish with the picker open.
 A worker protocol check holds the frame acknowledgement to verify that the
 file has not changed and that cancellation prevents mutation. A PTY fixture
-holds the same acknowledgement to check the long-line excerpt before mutation,
-then checks that it remains visible after execution and after expanding output.
+holds the same acknowledgement to check long additions and long deletions
+before mutation, after execution, and after expanding output in both terminal
+modes. A short fullscreen fixture checks that both changed endings of a line
+with a long shared prefix appear before mutation.
 
 ### Terminal input and redraw checkpoint
 
