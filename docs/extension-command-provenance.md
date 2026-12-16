@@ -22,7 +22,8 @@ The `source` identifies the winning settings declaration, `scope` is `user` or
 display. The SDK catalog follows the registry installed at reload acceptance.
 When an enabled package and an explicit `-e` path resolve to the same executable,
 RPC retains the package declaration's source and scope and loads it once in its
-CLI position.
+CLI position. A top-level extension selected through settings or discovery
+keeps its own source and scope when it takes precedence over a package match.
 
 The RPC catalog uses Pi-style `builtin:<id>` and `<inline:<id>>` synthetic paths
 for built-in and inline extensions. Inline sources use temporary scope and

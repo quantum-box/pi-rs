@@ -34,6 +34,8 @@ pub struct Resources {
     pub packages: super::packages::PackageResources,
     pub extensions: Vec<PathBuf>,
     pub(super) extension_command_origins: BTreeMap<PathBuf, pi_rs::ExtensionPackageOrigin>,
+    pub(super) top_level_extension_origins:
+        BTreeMap<PathBuf, super::resource_paths::TopLevelExtensionOrigin>,
     pub themes: Vec<PathBuf>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,14 +326,17 @@ impl Resources {
             .collect();
         let package_origins = &resources.packages.extension_command_origins;
         let selected_origins = &mut resources.extension_command_origins;
+        let top_level_origins = &mut resources.top_level_extension_origins;
         resources.extensions = resource_paths::resolve_with_package_selection(
             args,
             Kind::Extension,
             &resources.packages.extensions,
             &explicit_extensions,
             &mut resources.warnings,
-            |load_path, package_path| {
-                if let Some(origin) = package_origins.get(package_path) {
+            |load_path, package_path, top_level| {
+                if let Some(origin) = top_level {
+                    top_level_origins.insert(load_path.to_owned(), origin);
+                } else if let Some(origin) = package_origins.get(package_path) {
                     selected_origins
                         .entry(load_path.to_owned())
                         .or_insert_with(|| origin.clone());

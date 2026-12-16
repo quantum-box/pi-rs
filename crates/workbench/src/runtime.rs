@@ -297,15 +297,28 @@ impl Runtime {
         };
         let mut commands = Vec::new();
         for command in self.registry.registered_commands() {
-            let source =
-                if let Some(info) = self.registry.command_source_info(&command.extension_id) {
-                    json!(info)
-                } else {
-                    match command.source_path.as_deref() {
-                        Some(path) => source_info(path, &self.resources.packages.extensions),
-                        None => synthetic_command_source(&command),
-                    }
-                };
+            let source = if let Some(info) =
+                self.registry.command_source_info(&command.extension_id)
+            {
+                json!(info)
+            } else {
+                match command.source_path.as_deref() {
+                    Some(path) => self
+                        .resources
+                        .top_level_extension_origins
+                        .get(path)
+                        .map(|origin| {
+                            json!({
+                                "path": path,
+                                "source": origin.source,
+                                "scope": origin.scope,
+                                "origin": "top-level",
+                            })
+                        })
+                        .unwrap_or_else(|| source_info(path, &self.resources.packages.extensions)),
+                    None => synthetic_command_source(&command),
+                }
+            };
             let mut entry =
                 json!({"name":command.invocation_name,"source":"extension","sourceInfo":source});
             if let Some(description) = command.description {

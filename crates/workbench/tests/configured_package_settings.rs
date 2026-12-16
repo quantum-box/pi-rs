@@ -575,6 +575,37 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
     );
     same_file.finish().await;
 
+    // The project symlink targets the package executable outside the workspace.
+    let second_executable = second.join("extensions/native-addon");
+    symlink(&second_executable, workspace.join("project-addon")).unwrap();
+    fs::write(
+        project.join("settings.json"),
+        json!({
+            "packages": project_packages,
+            "extensions": ["../project-addon", "../path-only"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let project_info = json!({
+        "path": second_executable,
+        "source": "local",
+        "scope": "project",
+        "origin": "top-level",
+    });
+    let cli_extensions = [path_only.as_path(), cli_package_executable.as_path()];
+    for (extensions, expected) in [
+        (&[][..], [&project_info, &path_only_info]),
+        (&cli_extensions[..], [&path_only_info, &second_info]),
+    ] {
+        let mut rpc = Rpc::start(&workspace, &agent, extensions);
+        assert_rpc_commands(
+            rpc.request("get_commands", "project-symlink").await,
+            expected,
+        );
+        rpc.finish().await;
+    }
+
     assert_eq!(
         current.snapshot.extension_candidates,
         [second.join("extensions/native-addon")]

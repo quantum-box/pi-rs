@@ -6234,6 +6234,7 @@ mod tests {
         .unwrap();
         let extension = ExecutableExtension {
             description,
+            package_origin: None,
             endpoint: Endpoint {
                 path: PathBuf::from("nonexistent-pre-summary-executable"),
                 flags: None,

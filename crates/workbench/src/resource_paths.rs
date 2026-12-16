@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use pi_rs::{Error, Result, trim_ecmascript_whitespace};
+use pi_rs::{Error, ExtensionPackageScope, Result, trim_ecmascript_whitespace};
 use pi_rs_workbench::package_filter::{
     join_filter_home, normalize_filter_path as normalize_resource_path,
 };
@@ -165,6 +165,13 @@ pub fn builtin_enabled(args: &Cli, name: &str) -> Result<bool> {
     }
     Ok(enabled)
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct TopLevelExtensionOrigin {
+    pub source: &'static str,
+    pub scope: ExtensionPackageScope,
+}
+
 pub(super) fn resolve(
     args: &Cli,
     kind: Kind,
@@ -172,7 +179,7 @@ pub(super) fn resolve(
     explicit: &[ExplicitPath],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
-    resolve_with_package_selection(args, kind, packaged, explicit, warnings, |_, _| {})
+    resolve_with_package_selection(args, kind, packaged, explicit, warnings, |_, _, _| {})
 }
 
 pub(super) fn resolve_with_package_selection(
@@ -181,7 +188,7 @@ pub(super) fn resolve_with_package_selection(
     packaged: &[PathBuf],
     explicit: &[ExplicitPath],
     warnings: &mut Vec<String>,
-    selected_package: impl FnMut(&Path, &Path),
+    mut selected_package: impl FnMut(&Path, &Path, Option<TopLevelExtensionOrigin>),
 ) -> Result<Vec<PathBuf>> {
     let workspace = args.workspace.canonicalize()?;
     let mut paths = Vec::new();
@@ -257,6 +264,9 @@ pub(super) fn resolve_with_package_selection(
     } else {
         Vec::new()
     };
+    let explicit_count = paths.len();
+    // The entries correspond to positions after the explicit paths.
+    let mut top_level_extensions = Vec::new();
     let mut layers = args.settings.resource_layers(kind.key())?;
     let project = workspace.join(".pi");
     let project = project.canonicalize().unwrap_or(project);
@@ -336,6 +346,21 @@ pub(super) fn resolve_with_package_selection(
             configured.retain(|path| packages::selected(path, &base, &patterns));
         }
         append(&mut paths, configured);
+        let extension_scope =
+            (kind == Kind::Extension && !packaged.is_empty()).then_some(if layer_index == 0 {
+                ExtensionPackageScope::User
+            } else {
+                ExtensionPackageScope::Project
+            });
+        if let Some(scope) = extension_scope {
+            top_level_extensions.resize(
+                paths.len() - explicit_count,
+                TopLevelExtensionOrigin {
+                    source: "local",
+                    scope,
+                },
+            );
+        }
         let mut roots = vec![(base.join(kind.key()), base.clone())];
         if kind == Kind::Skill {
             if layer_index == 0 {
@@ -374,8 +399,18 @@ pub(super) fn resolve_with_package_selection(
             });
             append(&mut paths, discovered);
         }
+        if let Some(scope) = extension_scope {
+            top_level_extensions.resize(
+                paths.len() - explicit_count,
+                TopLevelExtensionOrigin {
+                    source: "auto",
+                    scope,
+                },
+            );
+        }
     }
-    // Report the package match even if the same file already has a load position.
+    // An explicit path keeps its load position and can use the package declaration.
+    // A matched top-level resource keeps the metadata from its settings layer.
     append_with_selection(
         &mut paths,
         packaged
@@ -384,7 +419,13 @@ pub(super) fn resolve_with_package_selection(
                 path.is_file() && (kind != Kind::Theme || !seen_themes.contains(&path_key(path)))
             })
             .cloned(),
-        selected_package,
+        |index, load_path, package_path| {
+            let top_level = index
+                .checked_sub(explicit_count)
+                .and_then(|index| top_level_extensions.get(index))
+                .copied();
+            selected_package(load_path, package_path, top_level);
+        },
     );
     append(&mut paths, additional_prompts);
     Ok(paths)
@@ -478,20 +519,20 @@ fn auto_resources(root: &Path, kind: Kind, warnings: &mut Vec<String>) -> Result
     Ok(files)
 }
 fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
-    append_with_selection(paths, additions, |_, _| {});
+    append_with_selection(paths, additions, |_, _, _| {});
 }
 
 fn append_with_selection(
     paths: &mut Vec<PathBuf>,
     additions: impl IntoIterator<Item = PathBuf>,
-    mut selected: impl FnMut(&Path, &Path),
+    mut selected: impl FnMut(usize, &Path, &Path),
 ) {
     for path in additions {
         let key = path_key(&path);
-        if let Some(existing) = paths.iter().find(|existing| path_key(existing) == key) {
-            selected(existing, &path);
+        if let Some(index) = paths.iter().position(|existing| path_key(existing) == key) {
+            selected(index, &paths[index], &path);
         } else {
-            selected(&path, &path);
+            selected(paths.len(), &path, &path);
             paths.push(path);
         }
     }
