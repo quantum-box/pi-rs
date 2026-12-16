@@ -2150,13 +2150,19 @@ name. This rule applies while discovering the server and in later scripts
 after its catalog is registered. For a server whose name contains `__`, select
 the exact server key first. Both `tools["mcp__docs__v2__items"]["_lookup__item__status"]`
 and `tools["mcp__docs__v2__items"]._lookup.item.status` resolve the same old
-member before and after registration. Selecting the exact server key fixes
-the owner for pending calls, arrivals visible at script startup, and registered
-tools. Paths that overlap another server or its tool namespaces stay within
-the selected owner. Once an old name is visible, its path can include inherited
-properties such as `toString`, `call`, `bind`, or `apply`. A callable tool at the
-parent path keeps its function methods, and a joined member key can still
-select its child. The exact flat tool name calls the owner that published it.
+member before and after registration when the server namespace is selected.
+If the exact server key is also a partial path under a shorter pending server,
+it uses flat resolution when both servers were pending at startup and the
+startup catalog had no server declaration at or below that key. For example,
+`tools.mcp__docs__v2.update()` compares both pending owners when `docs` and
+`docs__v2` overlap and the tool key has yet to be published to the script.
+Members appended to a flat prefix keep using flat lookup across embedded
+boundaries. To disambiguate, use `describeNamespace("docs__v2")` and call the
+exact tool key it returns. Members of a selected namespace stay within its
+owner. A visible old member path can include inherited properties such as
+`toString`, `call`, `bind`, or `apply`. A callable tool at the parent path keeps
+its function methods, and a joined member key can still select its child.
+The exact flat tool name calls the owner that published it.
 Awaiting, serializing, or coercing a namespace view does not call its tools.
 Use the exact flat tool name for members named `then` or `toJSON`, such as
 `tools["mcp__docs__v2__then"]({})`. Explicit `toString()` and `valueOf()`
