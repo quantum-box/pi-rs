@@ -2600,18 +2600,6 @@ fn foreground_line(text: &str, color: &'static str) -> TranscriptLine {
     }
 }
 
-fn foreground_tool_image_blocks(content: &str) -> Option<(Vec<Value>, &str)> {
-    let (mut outcome, note) = pi_rs::tool_output_envelope(content)?;
-    let blocks = outcome.pointer_mut("/data/content")?.take();
-    let Value::Array(blocks) = blocks else {
-        return None;
-    };
-    blocks
-        .iter()
-        .any(|block| block["type"] == "image")
-        .then_some((blocks, note))
-}
-
 fn foreground_image_line(
     block: &Value,
     previous: &[ForegroundImage],
@@ -2682,19 +2670,22 @@ fn foreground_content_lines(
     let mut lines = Vec::new();
     let blocks = message["contentBlocks"].as_array();
     let content = message["content"].as_str().unwrap_or_default();
-    let structured_text = match blocks {
-        Some(blocks) if color == "toolOutput" && message["is_structured"] != false => blocks
-            .first()
-            .filter(|block| block["type"] == "text")
-            .and_then(|block| block["text"].as_str()),
-        None if color == "toolOutput" && message["is_structured"] != false => Some(content),
-        _ => None,
+    let is_structured = message["is_structured"].as_bool();
+    let projection = if color != "toolOutput" {
+        None
+    } else if let Some(blocks) = blocks {
+        pi_rs::project_bound_tool_output_images(blocks, is_structured)
+    } else {
+        pi_rs::project_tool_output_images(content, is_structured)
     };
-    if let Some((images_and_text, diagnostics)) =
-        structured_text.and_then(foreground_tool_image_blocks)
-    {
-        foreground_block_lines(&images_and_text, color, previous_images, images, &mut lines);
-        foreground_text_lines(diagnostics, color, &mut lines);
+    if let Some(projected) = projection {
+        foreground_block_lines(
+            &projected.blocks,
+            color,
+            previous_images,
+            images,
+            &mut lines,
+        );
         if let Some(blocks) = blocks {
             foreground_block_lines(&blocks[1..], color, previous_images, images, &mut lines);
         }
@@ -7328,6 +7319,60 @@ for line in sys.stdin:
                 }
             }
         }
+    }
+
+    #[test]
+    fn foreground_saved_images_keep_quotes_references_and_warnings() {
+        let png = foreground_test_png();
+        let quote = pi_rs::Outcome::Structured {
+            data: json!({"content":[{"type":"image","mimeType":"image/png","data":png}]}),
+            attachments: vec![],
+        }
+        .tool_content();
+        let warning = "[warn] saved tool result";
+        let mut images = Vec::new();
+        let native = json!({"messages":[
+            {"role":"tool","content":"","is_structured":true,"contentBlocks":[
+                {"type":"text","text":quote},
+                {"type":"image","data":png,"mimeType":"image/png"},
+                {"type":"text","text":warning}
+            ]}
+        ]});
+        let lines = foreground_transcript(&native, &mut images);
+        assert_eq!(images.len(), 1);
+        assert!(matches!(
+            lines.as_slice(),
+            [_, TranscriptLine::Text { text: caption, .. }, TranscriptLine::Image { .. },
+                TranscriptLine::Text { text: note, .. }] if caption == &quote && note == warning
+        ));
+
+        let mut envelope: Value = serde_json::from_str(&quote).unwrap();
+        envelope["attachments"] = json!([{"id":"asset","media_type":"image/png"}]);
+        envelope["data"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"image","id":"asset","mimeType":"image/png"}));
+        let wrapped = |envelope: &Value| {
+            json!({"messages":[
+                {"role":"tool","content":format!("{envelope}\r\n{warning}"),"is_structured":true}
+            ]})
+        };
+        let lines = foreground_transcript(&wrapped(&envelope), &mut images);
+        assert_eq!(images.len(), 1);
+        assert!(matches!(
+            lines.as_slice(),
+            [_, TranscriptLine::Text { text: residual, .. }, TranscriptLine::Image { .. },
+                TranscriptLine::Text { text: note, .. }]
+                if residual.contains("asset") && !residual.contains(png.as_str()) && note == warning
+        ));
+        envelope["data"]["content"][0]["data"] = json!("!");
+        let lines = foreground_transcript(&wrapped(&envelope), &mut images);
+        assert!(images.is_empty());
+        assert!(matches!(
+            lines.as_slice(),
+            [_, TranscriptLine::Text { text: residual, .. }, TranscriptLine::Text { text: note, .. }]
+                if residual == &envelope.to_string() && note == warning
+        ));
     }
 
     #[test]

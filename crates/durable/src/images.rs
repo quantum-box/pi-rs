@@ -119,8 +119,13 @@ pub fn builtin_model_image_profile(adapter_id: &str, model: &str) -> Option<Mode
     } else {
         model
     };
-    let catalog: Value =
-        serde_json::from_str(include_str!("../assets/model-image-profiles.json")).ok()?;
+    // Fitted task admission loads the catalog before settlement takes the writer lock.
+    static CATALOG: std::sync::OnceLock<Option<Value>> = std::sync::OnceLock::new();
+    let catalog = CATALOG
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../assets/model-image-profiles.json")).ok()
+        })
+        .as_ref()?;
     let descriptor = catalog
         .get(provider)?
         .as_array()?
@@ -737,8 +742,20 @@ pub fn project_nonvision_request(
         project_blocks(&mut binding.blocks, USER_IMAGE_OMITTED);
     }
     for (&index, binding) in tool_blocks {
-        if let Some(pi_rs_core::Message::Tool { is_structured, .. }) = request.messages.get(index) {
-            crate::tool_projection::expand_bound_tool_images(&mut binding.blocks, *is_structured);
+        if let Some(pi_rs_core::Message::Tool { is_structured, .. }) =
+            request.messages.get_mut(index)
+        {
+            if *is_structured == Some(true)
+                && let Some(projected) =
+                    pi_rs_core::project_bound_tool_output_images(&binding.blocks, *is_structured)
+            {
+                binding.blocks.splice(..1, projected.blocks);
+            }
+            if binding.blocks.iter().any(|block| block["type"] == "image") {
+                // Omission turns a block binding into display text. Keep any
+                // envelope-shaped captions literal when the adapter reads it.
+                *is_structured = Some(false);
+            }
         }
         project_blocks(&mut binding.blocks, TOOL_IMAGE_OMITTED);
     }
@@ -756,59 +773,18 @@ pub fn project_nonvision_request(
                 content,
                 is_structured,
                 ..
-            } if *is_structured != Some(false) => {
-                let envelope = pi_rs_core::tool_output_envelope(content);
-                if let Some(mut blocks) = envelope.as_ref().and_then(|(outcome, note)| {
-                    crate::tool_projection::ordered_image_blocks(outcome, note)
-                }) {
-                    project_blocks(&mut blocks, TOOL_IMAGE_OMITTED);
-                    *content = blocks
+            } => {
+                if let Some(mut projected) =
+                    pi_rs_core::project_tool_output_images(content, *is_structured)
+                {
+                    project_blocks(&mut projected.blocks, TOOL_IMAGE_OMITTED);
+                    *content = projected
+                        .blocks
                         .iter()
                         .filter_map(|block| block["text"].as_str())
                         .collect::<Vec<_>>()
                         .join("\n");
                     *is_structured = Some(false);
-                    continue;
-                }
-                if is_structured.is_none() && envelope.is_none() {
-                    continue;
-                }
-                // A structured result can contain other data or attachments.
-                // Keep that envelope and replace only the images core would extract.
-                if let Ok(mut value) = serde_json::from_str::<Value>(content)
-                    && let Some(items) = value
-                        .get_mut("data")
-                        .and_then(|v| v.get_mut("content"))
-                        .and_then(Value::as_array_mut)
-                {
-                    let mut previous = false;
-                    let mut changed = false;
-                    let mut out = Vec::with_capacity(items.len());
-                    for block in std::mem::take(items) {
-                        let extracted = block["type"] == "image"
-                            && block["data"]
-                                .as_str()
-                                .is_some_and(|s| s.len() <= 8 * 1024 * 1024)
-                            && matches!(
-                                block["mimeType"].as_str(),
-                                Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
-                            );
-                        if extracted {
-                            changed = true;
-                            if !previous {
-                                out.push(json!({"type":"text", "text": TOOL_IMAGE_OMITTED}));
-                            }
-                            previous = true;
-                        } else {
-                            previous =
-                                block["type"] == "text" && block["text"] == TOOL_IMAGE_OMITTED;
-                            out.push(block);
-                        }
-                    }
-                    *items = out;
-                    if changed {
-                        *content = value.to_string();
-                    }
                 }
             }
             _ => {}

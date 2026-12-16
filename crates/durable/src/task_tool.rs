@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// The handler receives the prepared tool arguments as its task input.
 pub struct TaskTool {
     spec: ToolSpec,
+    script_tool_namespace: Option<String>,
+    script_tool_original_name: Option<String>,
     kind: String,
     replay_safe: bool,
     definition_version: u32,
@@ -101,6 +103,8 @@ impl TaskTool {
     ) -> Self {
         Self {
             spec,
+            script_tool_namespace: None,
+            script_tool_original_name: None,
             kind: kind.into(),
             replay_safe,
             definition_version,
@@ -112,6 +116,12 @@ impl TaskTool {
             conversation_registration: None,
         }
     }
+    pub(crate) fn with_script_discovery(mut self, tool: &dyn Tool) -> Self {
+        self.script_tool_namespace = tool.script_tool_namespace();
+        self.script_tool_original_name = tool.script_tool_original_name();
+        self
+    }
+
     pub(crate) fn with_direct_binding(mut self, binding: Value) -> Self {
         self.direct_binding = Some(binding);
         self
@@ -403,6 +413,14 @@ impl Identity {
 }
 #[async_trait::async_trait]
 impl Tool for TaskTool {
+    fn script_tool_namespace(&self) -> Option<String> {
+        self.script_tool_namespace.clone()
+    }
+
+    fn script_tool_original_name(&self) -> Option<String> {
+        self.script_tool_original_name.clone()
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }

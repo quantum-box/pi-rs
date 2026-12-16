@@ -506,6 +506,15 @@ impl Harness {
         child: Uuid,
         limit: std::num::NonZeroUsize,
     ) -> Result<crate::runtime::ConversationView, Error> {
+        self.require_foreground_subagent(parent, child)?;
+        self.view(child, limit)
+    }
+
+    pub(crate) fn require_foreground_subagent(
+        &self,
+        parent: Uuid,
+        child: Uuid,
+    ) -> Result<(), Error> {
         let store = self.subagent_store()?;
         let edge = ownership_edge::EdgeStore::new(store)
             .get(child)
@@ -516,7 +525,7 @@ impl Harness {
         if !is_foreground_tool_child(&task_store::TaskStore::new(store), &owner, &edge)? {
             return Err(Error::NotFound);
         }
-        self.view(child, limit)
+        Ok(())
     }
 
     /// Scan at most `scan_budget` (1..=256) ownership edges for one task.

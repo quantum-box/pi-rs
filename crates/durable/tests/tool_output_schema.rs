@@ -389,6 +389,7 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
 struct ReplaceResult {
     output: String,
     structured_output: Option<Value>,
+    attachments: Option<Vec<pi_rs_core::AttachmentRef>>,
 }
 
 #[async_trait::async_trait]
@@ -403,6 +404,9 @@ impl Hook for ReplaceResult {
         replacement.output.clone_from(&self.output);
         if let Some(data) = &self.structured_output {
             replacement.structured_output = Some(data.clone());
+        }
+        if let Some(attachments) = &self.attachments {
+            replacement.attachments.clone_from(attachments);
         }
         Ok((replacement != *result).then_some(replacement))
     }
@@ -627,6 +631,7 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
         let mut hooks: Vec<Arc<dyn Hook>> = vec![Arc::new(ReplaceResult {
             output: output.clone(),
             structured_output: new_data,
+            attachments: None,
         })];
         for &follow_up in follow_ups {
             hooks.push(Arc::new(follow_up));
@@ -726,8 +731,28 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
 #[tokio::test]
 async fn checkpointable_string_replacement_validates_schema_after_resume() {
     let data = image_shaped_data();
-    let output = format!("{}\r\nnote", image_shaped_outcome().tool_content());
-    for (mode, schema_valid, structured) in [(2, true, true), (2, false, false), (9, true, false)] {
+    let cases = [
+        (2, true, true, false),
+        (2, true, true, true),
+        (2, false, false, false),
+        (9, true, false, false),
+    ];
+    for (mode, schema_valid, structured, with_attachment) in cases {
+        let attachments = if with_attachment {
+            vec![pi_rs_core::AttachmentRef {
+                id: "saved-asset".into(),
+                media_type: "image/png".into(),
+            }]
+        } else {
+            vec![]
+        };
+        let note = "[warn] saved tool result";
+        let envelope = Outcome::Structured {
+            data: data.clone(),
+            attachments: attachments.clone(),
+        }
+        .tool_content();
+        let output = format!("{envelope}\r\n{note}");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let model = model("job");
@@ -739,6 +764,7 @@ async fn checkpointable_string_replacement_validates_schema_after_resume() {
             hooks: vec![Arc::new(ReplaceResult {
                 output: output.clone(),
                 structured_output: Some(data.clone()),
+                attachments: with_attachment.then(|| attachments.clone()),
             })],
             ..Default::default()
         };
@@ -869,6 +895,19 @@ async fn checkpointable_string_replacement_validates_schema_after_resume() {
                 content
                     .contains("structured output missing or does not match the configured schema")
             );
+        }
+        if with_attachment {
+            use pi_rs_durable::tool_projection::{Block, inline_blocks};
+
+            assert_eq!(result.attachments, attachments);
+            let blocks = inline_blocks(content, is_structured);
+            assert!(matches!(
+                blocks.as_slice(),
+                [Block::Text(residual), Block::Image { image, .. }, Block::Text(warning)]
+                    if residual.contains("saved-asset")
+                        && image.data.as_str() == data["content"][0]["data"].as_str().unwrap()
+                        && warning == note
+            ));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
