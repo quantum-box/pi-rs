@@ -3391,7 +3391,10 @@ Native positive globs use the original spelling as a pattern. During glob
 expansion a pattern component matches directory names even when a directory
 exists with the pattern's literal spelling. An expanded home directory is a
 literal prefix. Explicit CLI skill globs use the literal-prefix precedence
-described below. CLI prompt globs resolve `..` in their literal directory prefix before following symlinks.
+described below. Explicit CLI prompt globs resolve `..` lexically in their
+literal directory prefix, including through missing directories and before
+following symlinks. A glob component without a literal directory match stays
+in the pattern.
 CLI resource paths resolve from the working directory and expand home-relative
 paths such as `~//path` from the home directory. Skills, prompt templates and
 themes use the same scoped discovery. Explicit CLI paths take precedence,
@@ -4121,8 +4124,9 @@ line endings, unchanged lines and failure atomicity through real tool calls.
 
 ### Resource glob checkpoint
 
-Explicit skill, prompt, theme and executable-extension paths accept glob and
-brace patterns. Matching directories contribute their supported resources.
+Pi-rs extends Pi's explicit CLI resource paths with glob and brace patterns
+for skills, prompts, themes and executable extensions. Matching directories
+contribute their supported resources.
 Configured positive patterns expand from their settings directory and coexist
 with exact paths and exclusion overrides. Configured theme paths resolve dot
 components before following symlinks. Overrides match the resulting alias path,

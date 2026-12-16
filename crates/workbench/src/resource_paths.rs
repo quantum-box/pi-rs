@@ -839,11 +839,8 @@ fn split_glob_path<'a>(
             }
         }
         if lexical_parents && component == Component::ParentDir {
-            // Only cancel directories reached through the literal prefix.
-            // Resolve the parent before the walker can follow a symlink.
-            if !root.is_dir() {
-                break suffix;
-            }
+            // Resolve the literal prefix lexically, even if the directory
+            // is missing or is a symlink. Unresolved patterns end the prefix above.
             root.pop();
             if first_pattern
                 .as_ref()
@@ -1520,6 +1517,42 @@ mod glob_tests {
 
         std::fs::remove_file(skill).unwrap();
         let error = resolve(&args, Kind::Skill, &[], &input, &mut warnings).unwrap_err();
+        assert!(error.to_string().contains("matched no files"), "{error}");
+    }
+
+    #[test]
+    fn explicit_prompt_glob_resolves_missing_literal_parent() {
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        let review = workspace.join("review-a.md");
+        std::fs::write(&review, "workspace prompt").unwrap();
+
+        let mut args = Cli::try_parse_from(["pi", "--no-prompt-templates"]).unwrap();
+        args.workspace = workspace;
+        let mut warnings = Vec::new();
+        let paths = resolve(
+            &args,
+            Kind::Prompt,
+            &[],
+            &[ExplicitPath::Cli("missing/../review*.md".into())],
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(paths, [review]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let error = resolve(
+            &args,
+            Kind::Prompt,
+            &[],
+            &[ExplicitPath::Cli(
+                "missing/../no-match-*/../review*.md".into(),
+            )],
+            &mut warnings,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("matched no files"), "{error}");
     }
 
