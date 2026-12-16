@@ -1951,7 +1951,6 @@ impl Cli {
                     .map(|model| (catalog.provider.id().to_owned(), model.clone()))
             })
             .collect();
-        self.resolve_model_scope(patterns, &catalogs);
 
         let missing_retired_default = !degraded
             && configured_model
@@ -2025,6 +2024,11 @@ impl Cli {
             || (fallback.provider.clone(), fallback.model.clone()),
             |model| (provider, model),
         );
+        let use_configured_model = unverified_default
+            || (degraded
+                && verified_model.is_some()
+                && self.explicit_endpoint_for(&provider).is_some());
+        self.resolve_model_scope(patterns, &catalogs);
         let mut choices = self
             .model_scope
             .iter()
@@ -2033,11 +2037,7 @@ impl Cli {
             choices
                 .clone()
                 .find(|choice| !self.connection_explicit || choice.provider == provider)
-        } else if unverified_default
-            || (degraded
-                && verified_model.is_some()
-                && self.explicit_endpoint_for(&provider).is_some())
-        {
+        } else if use_configured_model {
             None
         } else {
             choices

@@ -3330,7 +3330,7 @@ mod tests {
         let theme = Theme::system();
         let mut picker = Picker::select_models(vec![], Default::default(), "scop".into())
             .with_model_picker_scope(
-                vec!["ollama/scoped-only".into()],
+                Some(vec!["ollama/scoped-only".into()]),
                 "ollama/scoped-only".into(),
             );
         picker.input(keys::parse("left").unwrap(), &keys);
@@ -4587,7 +4587,7 @@ mod tests {
             .map(str::to_owned)
             .to_vec();
         let mut picker = Picker::select_models(catalog, Default::default(), "chat".into())
-            .with_model_picker_scope(vec!["ollama/chat-b".into()], "ollama/chat-b".into());
+            .with_model_picker_scope(Some(vec!["ollama/chat-b".into()]), "ollama/chat-b".into());
         let theme = Theme::system();
 
         picker.input(keys::parse("left").unwrap(), &keys);
