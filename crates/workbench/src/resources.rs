@@ -918,9 +918,9 @@ mod tests {
         let skill_a = root.join("first").join("SKILL.md");
         let skill_b = root.join("second").join("SKILL.md");
         let skill_c = root.join("third").join("SKILL.md");
-        let prompt_a = root.join("first/greet.md");
-        let prompt_b = root.join("second/greet.md");
-        let prompt_c = root.join("third/greet.md");
+        let prompt_a = root.join("first").join("greet.md");
+        let prompt_b = root.join("second").join("greet.md");
+        let prompt_c = root.join("third").join("greet.md");
         for path in [
             &skill_a, &skill_b, &skill_c, &prompt_a, &prompt_b, &prompt_c,
         ] {
@@ -957,7 +957,7 @@ mod tests {
             skill_a.to_string_lossy().into_owned(),
             skill_b.to_string_lossy().into_owned(),
         ];
-        args.prompt_template = vec![prompt_a.clone(), prompt_b.clone()];
+        args.prompt_template = vec![root.join("first/greet.md"), root.join("second/greet.md")];
         let resources = Resources::load(&args).unwrap();
         let skill_warning = format!(
             "Duplicate skill shared at {}; using {}",
@@ -1753,13 +1753,24 @@ mod tests {
             Resources::load(&args).unwrap().prompts["valid"].body,
             "available"
         );
+        let parent_globs = [PathBuf::from("missing/../*.md")];
+        #[cfg(windows)]
+        let parent_globs = parent_globs.into_iter().chain([
+            PathBuf::from(format!(r"{}\missing\..\*.md", workspace.display())),
+            PathBuf::from(format!("{}/missing/../*.md", workspace.display())),
+        ]);
+        for pattern in parent_globs {
+            args.prompt_template = vec![pattern.clone()];
+            let resources =
+                Resources::load(&args).unwrap_or_else(|error| panic!("{pattern:?}: {error}"));
+            assert_eq!(resources.prompts["valid"].body, "available", "{pattern:?}");
+        }
         for pattern in [
             "no-match-*.md",
             "no-match-*/../valid.md",
             "no-match-*/../.",
             "[ab]/../valid.md",
             "{a,b}/../.",
-            "missing/../*.md",
         ] {
             args.prompt_template = vec![pattern.into()];
             assert!(

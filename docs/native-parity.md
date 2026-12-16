@@ -3389,12 +3389,14 @@ extension directories, and configured files or directories resolve from their
 own settings directory. Settings entries are trimmed before literal lookup.
 A configured skill path that exists after lexical resolution takes precedence
 over glob expansion, including when a missing component with brackets is
-removed by a parent segment.
-Native positive globs use the original spelling as a pattern. During glob
+removed by a parent segment. CLI and configured skill globs expand the
+pattern that remains after resolving parent segments.
+Native positive globs preserve the input spelling for pattern matching. During
 expansion a pattern component matches directory names even when a directory
 exists with the pattern's literal spelling. Glob expansion treats an expanded
-home directory as a literal prefix. CLI resource paths also use that prefix
-when checking whether a glob remains after resolving parent segments.
+home directory as a literal prefix. If a path climbs above that directory,
+the remaining home components are still literal. On Windows, resource paths
+also accept absolute paths with a verbatim prefix.
 Explicit CLI skill globs use the literal-prefix precedence described below.
 Explicit CLI prompt globs resolve `..` lexically before
 following symlinks. Resolution can pass through missing literal directories
@@ -10100,10 +10102,10 @@ An explicit CLI skill path that exists after lexical resolution takes precedence
 over glob expansion, even if a canceled component with glob metacharacters
 is missing. When the resolved CLI skill path still contains a pattern,
 pi-rs expands it after resolving parent segments, before following symlinks.
-If all patterns disappear and the resolved path is missing, the original
-unmatched glob still produces a diagnostic. Glob expansion treats the
-working-directory prefix as literal. Existing leading directories take
-precedence. If they yield no skills, an explicit CLI skill glob expands the
+If a parent segment removes an unresolved pattern and the resolved path is
+missing, the original unmatched glob still produces a diagnostic. Glob expansion
+treats the working-directory prefix as literal. Existing leading directories
+take precedence. If they yield no skills, an explicit CLI skill glob expands the
 innermost patterned directory first and keeps the longest matching prefix.
 
 ### Google Generative AI constrained tools

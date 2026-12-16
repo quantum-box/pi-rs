@@ -1700,6 +1700,8 @@ fn configured_skills_load_existing_paths_after_resolving_parents() {
         (root.path(), "settings-skill"),
         (home.as_path(), "home-skill"),
         (root.path(), "glob-skill"),
+        (root.path(), "surviving-skill"),
+        (home.as_path(), "home-surviving-skill"),
     ] {
         let directory = base.join(name);
         std::fs::create_dir_all(&directory).unwrap();
@@ -1716,6 +1718,8 @@ fn configured_skills_load_existing_paths_after_resolving_parents() {
                 "absent[1]/../settings-skill/SKILL.md",
                 "~//absent[1]/../home-skill/SKILL.md",
                 "glob-*/SKILL.md",
+                "absent[1]/../surviving-*/SKILL.md",
+                "~//absent[1]/../home-surviving-*/SKILL.md",
             ]
         })
         .to_string(),
@@ -1752,6 +1756,8 @@ fn configured_skills_load_existing_paths_after_resolving_parents() {
         "skill:settings-skill",
         "skill:home-skill",
         "skill:glob-skill",
+        "skill:surviving-skill",
+        "skill:home-surviving-skill",
     ] {
         assert!(
             commands.iter().any(|command| command["name"] == name),
@@ -1761,15 +1767,26 @@ fn configured_skills_load_existing_paths_after_resolving_parents() {
 }
 
 #[test]
-fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separators() {
+fn home_relative_resources_preserve_literal_home_components() {
     let root = tempfile::tempdir().unwrap();
     let home_parent = root.path().join("home[12]");
     let home = home_parent.join("profile[34]");
     std::fs::create_dir_all(home.join("literal[1]")).unwrap();
     let missing = [
-        home.join("missing-template.md"),
-        home_parent.join("missing-parent-template.md"),
+        (home.join("missing-template.md"), "prompt template"),
+        (
+            home_parent.join("missing-parent-template.md"),
+            "prompt template",
+        ),
+        (home_parent.join("missing-skill.md"), "skill"),
     ];
+    let skill = home_parent.join("leaving-home");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: leaving-home\ndescription: Skill fixture\n---\n",
+    )
+    .unwrap();
     let mut home_with_separator = home.as_os_str().to_owned();
     home_with_separator.push(std::path::MAIN_SEPARATOR_STR);
     let prompts = [
@@ -1835,6 +1852,10 @@ fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separator
                 "~/literal[1]/../missing-template.md",
                 "--prompt-template",
                 "~/literal[1]/../../missing-parent-template.md",
+                "--skill",
+                "~/literal[1]/../../missing-skill.md",
+                "--skill",
+                "~//../leaving-*/SKILL.md",
             ]);
         }
 
@@ -1854,8 +1875,8 @@ fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separator
         assert!(output.status.success(), "{configured}: {output:?}");
         if !configured {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            for path in &missing {
-                let warning = format!("{}: prompt template path does not exist", path.display());
+            for (path, kind) in &missing {
+                let warning = format!("{}: {kind} path does not exist", path.display());
                 assert!(
                     stderr.lines().any(|line| line.ends_with(&warning)),
                     "Missing warning for {}: {stderr}",
@@ -1880,6 +1901,14 @@ fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separator
             commands.iter().all(|command| command["name"] != "valid"),
             "{configured}: {reply}"
         );
+        if !configured {
+            assert!(
+                commands
+                    .iter()
+                    .any(|command| command["name"] == "skill:leaving-home"),
+                "{reply}"
+            );
+        }
     }
 }
 

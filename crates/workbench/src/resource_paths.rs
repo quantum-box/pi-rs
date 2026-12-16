@@ -1,5 +1,4 @@
 //! Resource discovery keeps user and trusted-project paths in their own scopes.
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -70,33 +69,28 @@ pub(super) fn project_protection_roots(
                 continue;
             }
             let input = configured_input(project, entry).ok()?;
-            // A literal can appear or disappear between checking a project
-            // and loading resources. Check it and the native glob's root.
-            if let Some(pattern) = input.pattern {
-                let mut patterns = vec![pattern];
+            // A literal can appear or disappear before resources are loaded.
+            if let Some((_, pattern)) = input.pattern {
+                let mut patterns = Vec::new();
                 if matches!(kind, Kind::Skill | Kind::Theme) {
-                    // Loading can normalize a glob once patterned directories
-                    // exist. Protect both spellings when that can happen.
-                    let normalized = normalize_resource_path(&patterns[0]);
-                    if kind == Kind::Skill && !parent_removes_pattern(&patterns[0], |_| true) {
-                        patterns[0] = normalized;
-                    } else if normalized != patterns[0]
-                        && (kind == Kind::Skill || path_has_pattern(project, &normalized))
-                    {
+                    let normalized = pattern.normalized();
+                    if normalized.has_pattern() {
                         patterns.push(normalized);
                     }
                 }
+                if kind != Kind::Skill {
+                    patterns.push(pattern);
+                }
                 for pattern in patterns {
-                    let prefix = glob_root(&pattern);
-                    if prefix != pattern && !roots.contains(&prefix) {
-                        roots.push(prefix);
-                    }
-                    if !roots.contains(&pattern) {
-                        roots.push(pattern);
+                    let (prefix, _, _) = split_glob_path(&pattern, false, false);
+                    for path in [prefix, pattern.path] {
+                        if !roots.contains(&path) {
+                            roots.push(path);
+                        }
                     }
                 }
             }
-            let literal = normalize_resource_path(&input.literal_spelling);
+            let literal = input.literal;
             if !roots.contains(&literal) {
                 roots.push(literal);
             }
@@ -120,36 +114,6 @@ fn executable(path: &Path) -> bool {
 fn has_pattern(value: &str) -> bool {
     value.contains(['*', '?', '[', '{'])
 }
-fn parent_removes_pattern(path: &Path, mut is_glob: impl FnMut(&Path) -> bool) -> bool {
-    use std::path::Component;
-
-    let mut components = path.components();
-    let mut parents = 0;
-    loop {
-        let prefix = components.as_path();
-        match components.next_back() {
-            Some(Component::ParentDir) => parents += 1,
-            Some(Component::Normal(name)) if parents > 0 => {
-                parents -= 1;
-                if has_pattern(&name.to_string_lossy()) && is_glob(prefix) {
-                    return true;
-                }
-            }
-            Some(_) => {}
-            None => return false,
-        }
-    }
-}
-
-fn parent_removes_unresolved_pattern(base: &Path, path: &Path) -> bool {
-    let based_here = path.starts_with(base);
-    // Earlier parent segments may cancel missing directories before reaching
-    // a literal directory whose name contains metacharacters.
-    parent_removes_pattern(path, |prefix| {
-        (!based_here || !base.starts_with(prefix)) && !normalize_resource_path(prefix).is_dir()
-    })
-}
-
 pub fn skill_path(args: &Cli, value: &str) -> Option<PathBuf> {
     let workspace = args
         .workspace
@@ -211,13 +175,15 @@ pub(super) fn resolve(
     let workspace = args.workspace.canonicalize()?;
     let mut paths = Vec::new();
     for input in explicit {
-        let (path, allow_glob) = match input {
+        let selected = match input {
             ExplicitPath::Cli(value) => {
-                let (path, allow_glob) = cli_path(&workspace, value, kind)?;
-                if kind == Kind::Skill && !is_skill_path(args, &value.to_string_lossy(), &path) {
+                let selected = cli_input(&workspace, value)?.select(Origin::Cli, kind);
+                if kind == Kind::Skill
+                    && !is_skill_path(args, &value.to_string_lossy(), selected.path())
+                {
                     continue;
                 }
-                (path, allow_glob)
+                selected
             }
             ExplicitPath::Resolved(path) => {
                 let path = absolute_path(&workspace, path);
@@ -228,11 +194,13 @@ pub(super) fn resolve(
                 } else {
                     path
                 };
-                (path, false)
+                SelectedPath::Literal(path)
             }
         };
+        let path = selected.path();
+        let allow_glob = matches!(&selected, SelectedPath::Glob(_));
         if kind == Kind::Skill && !allow_glob {
-            let normalized = normalize_resource_path(&path);
+            let normalized = normalize_resource_path(path);
             if !normalized.exists() {
                 warnings.push(format!(
                     "{}: skill path does not exist",
@@ -250,18 +218,16 @@ pub(super) fn resolve(
             }
             continue;
         }
-        if !allow_glob && !skill_file_is_markdown(kind, &path, warnings) {
+        if !allow_glob && !skill_file_is_markdown(kind, path, warnings) {
             continue;
         }
         if kind == Kind::Prompt && !allow_glob && path.is_dir() {
-            append(&mut paths, vec![path]);
+            append(&mut paths, vec![path.to_owned()]);
             continue;
         }
-        let mut found = match input {
-            ExplicitPath::Cli(value) if allow_glob => {
-                expand_glob(&glob_base(&workspace, value), &path, kind, true, warnings)?
-            }
-            _ => collect(&path, kind, true, warnings)?,
+        let mut found = match selected {
+            SelectedPath::Glob(pattern) => expand_glob(&pattern, kind, Origin::Cli, warnings)?,
+            SelectedPath::Literal(path) => collect(&path, kind, true, warnings)?,
         };
         if kind == Kind::Theme {
             for path in &mut found {
@@ -313,28 +279,20 @@ pub(super) fn resolve(
             .iter()
             .filter(|entry| !entry.starts_with(['+', '-', '!']))
         {
-            let input = configured_input(&base, entry)?;
-            let literal = normalize_resource_path(&input.literal_spelling);
-            let (path, allow_glob) = match kind {
-                Kind::Skill if input.pattern.is_some() && literal.exists() => (literal, false),
-                Kind::Theme => input.select_theme(&base, literal),
-                _ => input.select(&base, literal, kind),
+            let selected = configured_input(&base, entry)?.select(Origin::Settings, kind);
+            let path = selected.path();
+            let found = match &selected {
+                SelectedPath::Glob(pattern) => {
+                    expand_glob(pattern, kind, Origin::Settings, warnings)?
+                }
+                SelectedPath::Literal(path) => {
+                    if !skill_file_is_markdown(kind, path, warnings) {
+                        continue;
+                    }
+                    collect(path, kind, false, warnings)?
+                }
             };
-            if !allow_glob && !skill_file_is_markdown(kind, &path, warnings) {
-                continue;
-            }
-            let found = if allow_glob {
-                expand_glob(
-                    &glob_base(&base, Path::new(entry)),
-                    &path,
-                    kind,
-                    false,
-                    warnings,
-                )?
-            } else {
-                collect(&path, kind, false, warnings)?
-            };
-            if found.is_empty() && (allow_glob || !path.exists()) {
+            if found.is_empty() && (matches!(&selected, SelectedPath::Glob(_)) || !path.exists()) {
                 warnings.push(format!("Resource {} was not found", path.display()));
             }
             if kind == Kind::Theme {
@@ -519,118 +477,209 @@ fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
 pub(super) fn path_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
-// Pi treats resource names literally. Only file tools search alternate
-// spellings. Native positive globs retain the original input as a fallback.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Cli,
+    Settings,
+}
+
+enum SelectedPath {
+    Literal(PathBuf),
+    Glob(PathPattern),
+}
+
+impl SelectedPath {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Literal(path) => path,
+            Self::Glob(pattern) => &pattern.path,
+        }
+    }
+}
+
+struct PathPattern {
+    base: PathBuf,
+    path: PathBuf,
+}
+
+impl PathPattern {
+    fn new(base: &Path, path: PathBuf) -> Self {
+        let base = if path.starts_with(base) {
+            base.to_owned()
+        } else {
+            PathBuf::new()
+        };
+        Self { base, path }
+    }
+
+    fn user_path(&self) -> &Path {
+        self.path
+            .strip_prefix(&self.base)
+            .expect("literal glob base")
+    }
+
+    fn has_pattern(&self) -> bool {
+        path_contains_pattern(self.user_path())
+    }
+
+    fn normalized(&self) -> Self {
+        use std::path::Component;
+
+        // Parents from the user path can shorten the literal base. Keep its
+        // remaining components literal, even when they contain glob syntax.
+        let mut base = self.base.clone();
+        if !base.as_os_str().is_empty() {
+            for _ in normalize_resource_path(self.user_path())
+                .components()
+                .take_while(|part| *part == Component::ParentDir)
+            {
+                if matches!(base.components().next_back(), Some(Component::Normal(_))) {
+                    base.pop();
+                }
+            }
+        }
+        Self::new(&base, normalize_resource_path(&self.path))
+    }
+
+    fn removes_unresolved_pattern(&self) -> bool {
+        use std::path::Component;
+
+        let mut components = self.path.components();
+        let mut parents = 0;
+        loop {
+            let prefix = components.as_path();
+            if self.base.starts_with(prefix) {
+                return false;
+            }
+            match components.next_back() {
+                Some(Component::ParentDir) => parents += 1,
+                Some(Component::Normal(name)) if parents > 0 => {
+                    parents -= 1;
+                    if has_pattern(&name.to_string_lossy())
+                        && !normalize_resource_path(prefix).is_dir()
+                    {
+                        return true;
+                    }
+                }
+                Some(_) => {}
+                None => return false,
+            }
+        }
+    }
+}
+
 struct InputPaths {
-    literal_spelling: PathBuf,
-    pattern: Option<PathBuf>,
+    literal: PathBuf,
+    // The first spelling determines literal precedence. Native expansion uses
+    // the second so settings whitespace can still be part of a glob.
+    pattern: Option<(PathPattern, PathPattern)>,
 }
 
 impl InputPaths {
-    fn select(self, base: &Path, literal: PathBuf, kind: Kind) -> (PathBuf, bool) {
-        if let Some(pattern) = self.pattern {
-            let spelling = &self.literal_spelling;
-            if parent_removes_unresolved_pattern(base, spelling) {
-                return (pattern, true);
-            }
-            // Strip the literal base before resolving parents. If the path
-            // climbs out of that base, the retained base components stay literal.
-            let relative = spelling.strip_prefix(base).unwrap_or(spelling);
-            if path_contains_pattern(&normalize_resource_path(relative)) && !literal.exists() {
-                // Native globs retain their original whitespace, so the
-                // pattern can have different literal prefixes.
-                let pattern = if kind == Kind::Skill
-                    && (&pattern == spelling || !parent_removes_unresolved_pattern(base, &pattern))
-                {
-                    normalize_resource_path(&pattern)
-                } else {
-                    pattern
-                };
-                return (pattern, true);
-            }
-        }
-        (literal, false)
-    }
+    fn select(self, origin: Origin, kind: Kind) -> SelectedPath {
+        let literal = self.literal;
+        let Some((trimmed, pattern)) = self.pattern else {
+            return SelectedPath::Literal(literal);
+        };
 
-    fn select_theme(self, base: &Path, literal: PathBuf) -> (PathBuf, bool) {
-        let Some(pattern) = self.pattern else {
-            return (literal, false);
-        };
-        let relative = pattern.strip_prefix(base).unwrap_or(&pattern);
-        let glob = relative.to_string_lossy().contains(['*', '?'])
-            || (path_has_pattern(base, &literal) && !literal.exists());
-        // Configured themes resolve parent segments before following symlinks.
-        // To expand a glob, patterned prefixes must resolve to directories.
-        if unresolved_pattern_before_parent(&self.literal_spelling, glob) {
-            return (pattern, true);
+        if kind == Kind::Skill {
+            if literal.exists() {
+                return SelectedPath::Literal(literal);
+            }
+            let normalized = pattern.normalized();
+            if normalized.has_pattern() {
+                return SelectedPath::Glob(normalized);
+            }
+            if origin == Origin::Settings {
+                return SelectedPath::Literal(literal);
+            }
         }
-        if literal.exists() {
-            return (literal, false);
+
+        if origin == Origin::Settings && kind == Kind::Theme {
+            let wildcard = pattern.user_path().components().any(|part| {
+                matches!(part, std::path::Component::Normal(name) if name.to_string_lossy().contains(['*', '?']))
+            });
+            let glob = wildcard || (trimmed.normalized().has_pattern() && !literal.exists());
+            // Themes resolve parent segments before following symlinks when
+            // the original pattern can be visited as a literal prefix.
+            if unresolved_pattern_before_parent(&trimmed, glob) {
+                return SelectedPath::Glob(pattern);
+            }
+            if literal.exists() {
+                return SelectedPath::Literal(literal);
+            }
+            let pattern = if unresolved_pattern_before_parent(&pattern, true) {
+                pattern
+            } else {
+                pattern.normalized()
+            };
+            return if pattern.has_pattern() {
+                SelectedPath::Glob(pattern)
+            } else {
+                SelectedPath::Literal(literal)
+            };
         }
-        let pattern = if unresolved_pattern_before_parent(&pattern, true) {
-            pattern
+
+        if origin == Origin::Cli && kind == Kind::Extension && literal.is_dir() {
+            return SelectedPath::Literal(literal);
+        }
+        if trimmed.removes_unresolved_pattern()
+            || (!literal.exists() && trimmed.normalized().has_pattern())
+        {
+            SelectedPath::Glob(pattern)
         } else {
-            normalize_resource_path(&pattern)
-        };
-        if path_has_pattern(base, &pattern) {
-            (pattern, true)
-        } else {
-            (literal, false)
+            SelectedPath::Literal(literal)
         }
     }
 }
 
 fn configured_input(base: &Path, entry: &str) -> Result<InputPaths> {
     let trimmed = trim_ecmascript_whitespace(entry);
-    Ok(InputPaths {
-        literal_spelling: local_path_spelling(base, Path::new(trimmed))?,
-        pattern: (!trimmed.starts_with("file://") && has_pattern(entry))
-            .then(|| absolute(base, entry))
-            .filter(|path| path_has_pattern(base, path)),
-    })
+    let literal = resolve_literal_path(base, Path::new(trimmed))?;
+    let pattern = (!trimmed.starts_with("file://"))
+        .then(|| input_pattern(base, trimmed, entry))
+        .flatten();
+    Ok(InputPaths { literal, pattern })
 }
 
-pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(PathBuf, bool)> {
+fn cli_input(workspace: &Path, value: &Path) -> Result<InputPaths> {
     let workspace = std::path::absolute(workspace)?;
-    let path = local_path_spelling(&workspace, value)?;
     // The CLI resolves first, including decoding file URLs. The loader trims
     // the resulting absolute path, so leading characters in a relative name
     // are already inside the path.
-    let resolved = normalize_resource_path(&path);
+    let resolved = resolve_literal_path(&workspace, value)?;
     let literal = match resolved.to_str() {
         Some(text) => normalize_resource_path(Path::new(trim_ecmascript_whitespace(text))),
         None => resolved,
     };
-    let Some(text) = value.to_str() else {
-        return Ok((literal, false));
-    };
-    if text.starts_with("file://") || !has_pattern(text) {
-        return Ok((literal, false));
+    let pattern = value
+        .to_str()
+        .filter(|text| !text.starts_with("file://"))
+        .and_then(|text| {
+            let trimmed = text.trim_end_matches(super::resources::is_prompt_space);
+            input_pattern(&workspace, trimmed, text)
+        });
+    Ok(InputPaths { literal, pattern })
+}
+
+fn input_pattern(base: &Path, trimmed: &str, written: &str) -> Option<(PathPattern, PathPattern)> {
+    if !has_pattern(written) {
+        return None;
     }
-    let base = glob_base(&workspace, value);
-    if !path_has_pattern(&base, &path) {
-        return Ok((literal, false));
-    }
-    // Existing skill paths and extension package directories take precedence
-    // over native glob expansion after lexical resolution.
-    if (kind == Kind::Skill && literal.exists()) || (kind == Kind::Extension && literal.is_dir()) {
-        return Ok((literal, false));
-    }
-    // CLI skills resolve parent segments before native expansion. A glob
-    // that survives this step still has to match, even if an earlier
-    // component looked like a pattern or a symlink.
-    if kind == Kind::Skill {
-        let normalized = normalize_resource_path(&path);
-        if path_has_pattern(&base, &normalized) {
-            return Ok((normalized, true));
-        }
-    }
-    let trimmed = text.trim_end_matches(super::resources::is_prompt_space);
-    let input = InputPaths {
-        literal_spelling: absolute(&workspace, trimmed),
-        pattern: Some(path),
-    };
-    Ok(input.select(&base, literal, kind))
+    let pattern = absolute_pattern(base, written);
+    pattern
+        .has_pattern()
+        .then(|| (absolute_pattern(base, trimmed), pattern))
+}
+
+pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(PathBuf, bool)> {
+    Ok(
+        match cli_input(workspace, value)?.select(Origin::Cli, kind) {
+            SelectedPath::Literal(path) => (path, false),
+            SelectedPath::Glob(pattern) => (pattern.path, true),
+        },
+    )
 }
 
 pub(super) fn resolve_literal_path(base: &Path, value: &Path) -> Result<PathBuf> {
@@ -642,10 +691,6 @@ fn local_path_spelling(base: &Path, value: &Path) -> Result<PathBuf> {
         return pi_rs_file_url::to_file_path(url).map_err(Error::Config);
     }
     Ok(absolute_path(base, value))
-}
-
-fn path_has_pattern(base: &Path, path: &Path) -> bool {
-    path_contains_pattern(path.strip_prefix(base).unwrap_or(path))
 }
 
 fn path_contains_pattern(path: &Path) -> bool {
@@ -661,33 +706,34 @@ fn absolute_path(base: &Path, path: &Path) -> PathBuf {
     }
 }
 fn absolute(base: &Path, value: &str) -> PathBuf {
+    absolute_pattern(base, value).path
+}
+
+fn absolute_pattern(base: &Path, value: &str) -> PathPattern {
     #[cfg(windows)]
-    let windows_path = pi_rs_workbench::windows_shell_path(value);
+    let windows_path = pi_rs_workbench::windows_shell_path(value).replace('/', "\\");
     #[cfg(windows)]
     let value = windows_path.as_str();
     let home_relative = if value == "~" {
         Some("")
     } else if cfg!(windows) {
-        value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\"))
+        value.strip_prefix("~\\")
     } else {
         value.strip_prefix("~/")
     };
-    // Preserve parent segments for the native glob fallback. Direct paths
-    // normalize this spelling with the same rules as package filters.
-    let expanded_home = home_relative.and_then(|relative| {
-        packages::filter_home_dir().map(|home| join_filter_home(&home, relative))
-    });
-    let path = expanded_home.as_deref().unwrap_or_else(|| Path::new(value));
-    if path.is_absolute() {
-        path.to_owned()
-    } else {
-        join_resource_path(base, path)
+    if let Some(relative) = home_relative
+        && let Some(home) = packages::filter_home_dir()
+    {
+        let home = normalize_resource_path(&join_resource_path(base, &home));
+        return PathPattern::new(&home, join_filter_home(&home, relative));
     }
+    PathPattern::new(base, join_resource_path(base, Path::new(value)))
 }
-fn unresolved_pattern_before_parent(path: &Path, glob: bool) -> bool {
+
+fn unresolved_pattern_before_parent(pattern: &PathPattern, glob: bool) -> bool {
     use std::path::Component;
 
-    let mut components = path.components();
+    let mut components = pattern.path.components();
     if components
         .rfind(|part| *part == Component::ParentDir)
         .is_none()
@@ -696,7 +742,11 @@ fn unresolved_pattern_before_parent(path: &Path, glob: bool) -> bool {
     }
     // Resolve explicit names lexically, before following symlinks. A
     // wildcard search can only descend through an actual directory.
-    components.as_path().ancestors().any(|prefix| {
+    components
+        .as_path()
+        .ancestors()
+        .take_while(|prefix| !pattern.base.starts_with(prefix))
+        .any(|prefix| {
         if !prefix
             .file_name()
             .is_some_and(|name| has_pattern(&name.to_string_lossy()))
@@ -716,8 +766,13 @@ fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
     // `PathBuf::push` normalizes `..` on Windows verbatim bases. Keep glob
     // components intact until the pattern has been expanded.
     if cfg!(windows)
-        && path.components().any(|component| matches!(component, std::path::Component::ParentDir))
-        && path.components().any(|component| matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy())))
+        && !matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+        )
+        && path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
     {
         let mut joined = base.as_os_str().to_os_string();
         joined.push(std::path::MAIN_SEPARATOR_STR);
@@ -733,33 +788,25 @@ fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
     }
     base.join(path)
 }
-fn glob_base<'a>(base: &'a Path, input: &Path) -> Cow<'a, Path> {
-    // A directory supplied by home expansion is part of the base, even
-    // when its name contains glob metacharacters.
-    if input.starts_with("~") {
-        Cow::Owned(normalize_resource_path(&absolute(base, "~")))
-    } else {
-        Cow::Borrowed(base)
-    }
-}
 
 fn expand_glob(
-    base: &Path,
-    path: &Path,
+    pattern: &PathPattern,
     kind: Kind,
-    explicit: bool,
+    origin: Origin,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
+    let path = &pattern.path;
+    let explicit = origin == Origin::Cli;
     let lexical_parents = explicit && kind == Kind::Prompt;
     let prefer_literal_dirs = explicit && kind == Kind::Skill;
     let (root, suffix, resolved_prefix) =
-        split_glob_path(base, path, lexical_parents, prefer_literal_dirs);
+        split_glob_path(pattern, lexical_parents, prefer_literal_dirs);
     // Try the longest literal prefix first. A directory name may contain
     // the opening part of a brace glob that continues in another component.
     // Only the complete pattern can give a definitive syntax error.
     let alternatives = root
         .ancestors()
-        .take_while(|dir| prefer_literal_dirs && !base.starts_with(dir))
+        .take_while(|dir| prefer_literal_dirs && !pattern.base.starts_with(dir))
         .filter_map(|dir| {
             let name = dir.file_name()?;
             let parent = dir.parent()?;
@@ -831,16 +878,15 @@ fn resource_matcher(
         .map_err(|error| Error::Config(format!("invalid resource pattern {spelling:?}: {error}")))
 }
 
-fn split_glob_path<'a>(
-    base: &Path,
-    path: &'a Path,
+fn split_glob_path(
+    pattern: &PathPattern,
     lexical_parents: bool,
     prefer_literal_dirs: bool,
-) -> (PathBuf, &'a Path, Option<PathBuf>) {
+) -> (PathBuf, &Path, Option<PathBuf>) {
     use std::path::Component;
 
-    let mut root = PathBuf::new();
-    let mut components = path.components();
+    let mut root = pattern.base.clone();
+    let mut components = pattern.user_path().components();
     let mut first_pattern = None;
     let remainder = loop {
         let suffix = components.as_path();
@@ -854,22 +900,22 @@ fn split_glob_path<'a>(
             }
             if has_pattern(&name.to_string_lossy()) {
                 let directory = root.join(name);
-                if !base.starts_with(&directory) {
-                    if !(lexical_parents || prefer_literal_dirs) || !directory.is_dir() {
-                        break suffix;
-                    }
-                    if lexical_parents && first_pattern.is_none() {
-                        // If this directory survives "..", walk from its parent
-                        // so this component can match as a glob.
-                        first_pattern = Some(root.clone());
-                    }
+                if !(lexical_parents || prefer_literal_dirs) || !directory.is_dir() {
+                    break suffix;
+                }
+                if lexical_parents && first_pattern.is_none() {
+                    // If this directory survives "..", walk from its parent
+                    // so this component can match as a glob.
+                    first_pattern = Some(root.clone());
                 }
             }
         }
         if lexical_parents && component == Component::ParentDir {
             // Resolve the literal prefix lexically, even if the directory
             // is missing or is a symlink. Unresolved patterns end the prefix above.
-            root.pop();
+            if matches!(root.components().next_back(), Some(Component::Normal(_))) {
+                root.pop();
+            }
             if first_pattern.as_ref() == Some(&root) {
                 first_pattern = None;
             }
@@ -885,15 +931,6 @@ fn split_glob_path<'a>(
     } else {
         (root, remainder, None)
     }
-}
-
-#[cfg(unix)]
-fn glob_root(path: &Path) -> PathBuf {
-    path.components()
-        .take_while(|component| {
-            !matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
-        })
-        .collect()
 }
 
 fn collect(
@@ -1189,8 +1226,6 @@ mod glob_tests {
                 project.join("extensions"),
                 project.join("notes"),
                 project.join("skills"),
-                project.to_owned(),
-                project.join("literal[1]/../../demo*/SKILL.md"),
                 PathBuf::from("/workspace"),
                 PathBuf::from("/workspace/demo*/SKILL.md"),
                 project.join("prompts"),
@@ -1199,6 +1234,7 @@ mod glob_tests {
                 PathBuf::from("/outside/with-trailing-space "),
                 PathBuf::from("/outside/review notes[1].md"),
                 PathBuf::from("/scope\u{a0}name/review.md"),
+                project.to_owned(),
                 project.join("custom[1]/review.md "),
                 project.join("custom[1]/review.md"),
                 project.join("themes"),
@@ -1726,36 +1762,32 @@ mod glob_tests {
         }
         let mut warnings = Vec::new();
         let files = expand_glob(
-            root.path(),
-            &root.path().join("{a,b}/*.md"),
+            &absolute_pattern(root.path(), "{a,b}/*.md"),
             Kind::Prompt,
-            true,
+            Origin::Cli,
             &mut warnings,
         )
         .unwrap();
         assert_eq!(files.len(), 2);
         let files = expand_glob(
-            root.path(),
-            &root.path().join("a/*"),
+            &absolute_pattern(root.path(), "a/*"),
             Kind::Prompt,
-            true,
+            Origin::Cli,
             &mut warnings,
         )
         .unwrap();
         assert_eq!(files.len(), 2);
         assert!(files.iter().any(|path| path.ends_with("deep.md")));
         let input = configured_input(root.path(), "[literal].md").unwrap();
-        let literal = normalize_resource_path(&input.literal_spelling);
-        assert_eq!(
-            input.select(root.path(), literal, Kind::Prompt),
-            (root.path().join("[literal].md"), false)
-        );
+        assert!(matches!(
+            input.select(Origin::Settings, Kind::Prompt),
+            SelectedPath::Literal(path) if path == root.path().join("[literal].md")
+        ));
         assert!(
             expand_glob(
-                root.path(),
-                &root.path().join("missing/*.md"),
+                &absolute_pattern(root.path(), "missing/*.md"),
                 Kind::Prompt,
-                true,
+                Origin::Cli,
                 &mut warnings
             )
             .is_err()
@@ -1765,6 +1797,26 @@ mod glob_tests {
 
 #[cfg(all(test, windows))]
 mod windows_path_tests {
+    #[test]
+    fn absolute_verbatim_globs_match_after_resolving_literal_parents() {
+        use super::{absolute_pattern, resource_matcher, split_glob_path};
+        use std::path::Path;
+
+        for prefix in [r"\\?\C:\", r"\\?\UNC\server\share\"] {
+            let directory = format!(r"{prefix}home[12]\profile[34]");
+            let spelling = format!(r"{directory}\missing\..\review*.md");
+            let pattern = absolute_pattern(Path::new(&directory), &spelling);
+            let (root, suffix, resolved_prefix) = split_glob_path(&pattern, true, false);
+            assert_eq!(root, Path::new(&directory));
+            let matcher =
+                resource_matcher(&root, suffix, &pattern.path, resolved_prefix.as_deref()).unwrap();
+            let expected = format!("{prefix}home[12]/profile[34]/review-a.md");
+            let decoy = format!("{prefix}home1/profile3/review-a.md");
+            assert!(matcher.is_match(expected.replace('\\', "/")), "{spelling}");
+            assert!(!matcher.is_match(decoy.replace('\\', "/")), "{spelling}");
+        }
+    }
+
     #[test]
     fn verbatim_workspace_join_preserves_glob_before_parent() {
         let base = std::path::Path::new(r"\\?\C:\workspace");
