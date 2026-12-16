@@ -255,6 +255,29 @@ fn shift_source_range(source: &mut Range<usize>, edit: &Range<usize>, delta: isi
     }
 }
 
+// This marker belongs to the current edit, never to a history or undo snapshot.
+struct FileCompletionTrigger {
+    start: usize,
+    before: String,
+    inserted: String,
+    trailing_space: bool,
+}
+
+pub(crate) fn completion_separator(ch: char) -> bool {
+    ch == '\u{feff}'
+        || (ch != '\u{85}' && ch.is_whitespace())
+        || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
+}
+
+pub(crate) fn completion_quotes(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut escaped = false;
+    text.char_indices().filter_map(move |(index, ch)| {
+        let quote = !escaped && ch == '"';
+        escaped = !cfg!(windows) && !escaped && ch == '\\';
+        quote.then_some(index)
+    })
+}
+
 #[derive(Default)]
 pub struct Editor {
     // Byte ranges of the current text withdrawn from the source session.
@@ -273,6 +296,7 @@ pub struct Editor {
     jump_forward: Option<bool>,
     tracked_ranges: std::collections::BTreeMap<TrackedRange, Range<usize>>,
     next_tracked_range: u64,
+    file_completion_trigger: Option<FileCompletionTrigger>,
 }
 enum InputMode {
     Text,
@@ -314,6 +338,7 @@ impl Editor {
 
     /// Set a single-line input's value and end the current typing, kill or yank.
     pub(super) fn set_value(&mut self, text: String) {
+        self.forget_file_completion_trigger();
         if text == self.text {
             self.end_edit();
             self.cursor = self.text.len();
@@ -323,6 +348,7 @@ impl Editor {
     }
 
     pub fn replace(&mut self, text: String) {
+        self.forget_file_completion_trigger();
         self.remember();
         self.session_bound.clear();
         self.text = text;
@@ -479,15 +505,34 @@ impl Editor {
         Some(mapped)
     }
 
-    /// Project the original editor markers onto a completion's forwarded text.
-    /// The safe display region does not include any hidden pasted data.
-    pub(crate) fn completion_display<'a>(
+    fn completion_projection<'a>(
         &'a self,
         text: &'a str,
         cursor: usize,
-    ) -> Option<(Cow<'a, str>, usize, Range<usize>)> {
+    ) -> Option<DraftDisplay<'a>> {
+        if !text.is_char_boundary(cursor) {
+            return None;
+        }
         let display = if text == self.text {
             self.display()
+        } else if let Some(trigger) = self.removed_file_trigger()
+            && text
+                .strip_prefix(&self.text[..trigger])
+                .and_then(|rest| rest.strip_prefix('@'))
+                == Some(&self.text[trigger..])
+        {
+            // The restored trigger fixes the paste offsets independently of the forwarded caret.
+            DraftDisplay::project(
+                text,
+                self.visible_pastes().map(|paste| {
+                    // The restored trigger is outside every visible paste.
+                    let shift = usize::from(trigger <= paste.source.start);
+                    (
+                        paste.source.start + shift..paste.source.end + shift,
+                        paste.marker.as_str(),
+                    )
+                }),
+            )
         } else {
             let pastes: Vec<_> = self.visible_pastes().collect();
             let mapped = self.remap_pastes(text, &pastes)?;
@@ -506,6 +551,36 @@ impl Editor {
         {
             return None;
         }
+        Some(display)
+    }
+
+    /// Use the forwarded caret with the editor's projected paste boundaries.
+    pub(crate) fn completion_editor(&self, text: &str, cursor: usize) -> Option<Self> {
+        let display = self.completion_projection(text, cursor)?;
+        let collapsed = display
+            .ranges
+            .into_iter()
+            .map(|(source, marker)| CollapsedPaste {
+                source,
+                marker: display.text[marker].to_owned(),
+            })
+            .collect();
+        Some(Self {
+            text: text.to_owned(),
+            cursor,
+            collapsed,
+            ..Self::default()
+        })
+    }
+
+    /// Project the original editor markers onto the completion draft.
+    /// The safe display region does not include any hidden pasted data.
+    pub(crate) fn completion_display<'a>(
+        &'a self,
+        text: &'a str,
+        cursor: usize,
+    ) -> Option<(Cow<'a, str>, usize, Range<usize>)> {
+        let display = self.completion_projection(text, cursor)?;
         let cursor = display.display_offset(cursor);
         let split = display
             .ranges
@@ -520,17 +595,88 @@ impl Editor {
         Some((display.text, cursor, start..end))
     }
 
-    pub fn completion_prefix(&self) -> Option<(usize, &str)> {
-        let boundary = self
-            .collapsed
+    fn completion_boundary(&self) -> usize {
+        self.collapsed
             .iter()
             .rev()
             .find(|paste| paste.source.end <= self.cursor)
-            .map_or(0, |paste| paste.source.end);
-        if boundary > 0 && boundary == self.cursor {
+            .map_or(0, |paste| paste.source.end)
+    }
+
+    pub fn completion_prefix(&self) -> Option<(usize, &str)> {
+        let paste_end = self.completion_boundary();
+        if paste_end > 0 && paste_end == self.cursor {
             return None;
         }
-        Some((boundary, &self.text[boundary..self.cursor]))
+        let visible = &self.text[paste_end..self.cursor];
+        let line_start = paste_end + visible.rfind('\n').map_or(0, |index| index + 1);
+        Some((line_start, &self.text[line_start..self.cursor]))
+    }
+
+    /// A completion span can begin after a paste marker on the same visible line.
+    pub(crate) fn completion_starts_at_line(&self, start: usize) -> bool {
+        start == 0 || start > self.completion_boundary()
+    }
+
+    fn file_completion_token(&self) -> Option<(&FileCompletionTrigger, &str)> {
+        let trigger = self.file_completion_trigger.as_ref()?;
+        // The collapsed paste separates the cursor from a token on its left,
+        // even if the underlying pasted text contains no token separators.
+        if trigger.start < self.completion_boundary() {
+            return None;
+        }
+        let before_cursor = self.text.get(..self.cursor)?;
+        let line_start = before_cursor.rfind('\n').map_or(0, |index| index + 1);
+        if before_cursor.get(line_start..trigger.start)? != trigger.before {
+            return None;
+        }
+        let token = before_cursor.get(trigger.start..)?;
+        token
+            .starts_with(trigger.inserted.as_str())
+            .then_some((trigger, token))
+    }
+
+    pub(crate) fn removed_file_trigger(&self) -> Option<usize> {
+        let (trigger, token) = self.file_completion_token()?;
+        let in_token = match token.strip_prefix('"') {
+            Some(rest) => completion_quotes(rest).next().is_none(),
+            None => !token.chars().any(completion_separator),
+        };
+        in_token.then_some(trigger.start)
+    }
+
+    pub(crate) fn remember_file_completion_trigger(
+        &mut self,
+        start: usize,
+        inserted_end: usize,
+        trailing_space: bool,
+    ) {
+        let line_start = self.text[..start].rfind('\n').map_or(0, |index| index + 1);
+        self.file_completion_trigger = Some(FileCompletionTrigger {
+            start,
+            before: self.text[line_start..start].to_owned(),
+            inserted: self.text[start..inserted_end].to_owned(),
+            trailing_space,
+        });
+    }
+
+    pub(crate) fn forget_file_completion_trigger(&mut self) {
+        self.file_completion_trigger = None;
+    }
+
+    pub(crate) fn retain_file_completion_trigger(&mut self) {
+        // The inserted space is not part of the token. Keep the marker there so a
+        // backspace immediately after accepting a file can return to completion.
+        if self.removed_file_trigger().is_none()
+            && !self
+                .file_completion_token()
+                .is_some_and(|(trigger, token)| {
+                    trigger.trailing_space
+                        && token.strip_suffix(' ') == Some(trigger.inserted.as_str())
+                })
+        {
+            self.forget_file_completion_trigger();
+        }
     }
 
     pub fn visible_neighbors(&self) -> (Option<char>, Option<char>) {
@@ -845,6 +991,7 @@ impl Editor {
     }
 
     pub fn take(&mut self) -> String {
+        self.forget_file_completion_trigger();
         self.remember();
         self.cursor = 0;
         self.collapsed.clear();
@@ -1088,6 +1235,7 @@ impl Editor {
             "tui.editor.undo" => {
                 if let Some(snapshot) = self.undo.pop_back() {
                     self.session_bound = snapshot.session_bound;
+                    self.forget_file_completion_trigger();
                     self.text = snapshot.text;
                     self.cursor = snapshot.cursor;
                     self.collapsed = snapshot.collapsed;
@@ -1158,6 +1306,17 @@ mod tests {
             assert!(!editor.action(""));
             editor.type_character(character);
         }
+    }
+
+    #[test]
+    fn setting_the_same_input_value_forgets_the_file_trigger() {
+        let mut editor = Editor::default();
+        editor.replace("src/".into());
+        editor.remember_file_completion_trigger(0, editor.text.len(), false);
+        assert!(editor.removed_file_trigger().is_some());
+        editor.set_value("src/".into());
+        assert_eq!(editor.text, "src/");
+        assert!(editor.removed_file_trigger().is_none());
     }
 
     #[test]
