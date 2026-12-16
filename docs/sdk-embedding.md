@@ -95,12 +95,13 @@ let prepared = prepare_configured_packages(
     &tool_permissions,
     approve_installed_resource_reads,
 ).await?;
-let mut replacement = factory.load_with_prepared_package_resource_provenance(
+let mut replacement = factory.load_with_prepared_package_command_origins(
     &direct_grants,
     &theme_directories,
     &approved_extension_grants,
     &prepared,
     home.as_deref(),
+    (user_settings, approved_project_settings),
 )?;
 ```
 
@@ -111,17 +112,20 @@ The replacement contains a package snapshot and ordered loaded-file records.
 The records identify the winning direct or approved extension grant, or the
 prepared package root that supplied the file. Exact host and extension files
 precede package files, which precede resource directory scans.
-Use `replacement.0.extension_candidates` when selecting the executables the
-host will separately authorize for its registry.
+Select the executables the host will separately authorize from
+`replacement.snapshot.extension_candidates`. Put those paths in the host's
+`NativeExtensionLoader` and compose the registry with
+`loader.load_with_package_origins(&replacement.extension_command_origins).await`.
 
-Prepare the registry update from `replacement.0.resources.reload_update`.
+Prepare the registry update from `replacement.snapshot.resources.reload_update`.
 Under the host's session lock, check that the current session identity and
 settings revision match the ones used to prepare the replacement. Pass the
-whole pair as the host state to
+whole snapshot as the host state to
 `session.reload_with_host_state(&update, &mut current, &mut replacement)`.
 At acceptance the session swaps the snapshot and its records together.
-Refresh the UI from the installed pair even if lifecycle completion returns
-an error after acceptance.
+Use `session.registered_commands_with_source_info()` for the command picker
+and refresh the UI from the installed snapshot even if lifecycle completion
+returns an error after acceptance.
 
 ## Classifier calls
 

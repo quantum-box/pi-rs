@@ -261,3 +261,262 @@ async fn approved_local_install_uses_the_configured_spelling_for_absolute_filter
     );
     assert_eq!(provenance.prompts[0].path, actual.join("prompts/kept.md"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    use pi_rs_extensions::{NativeExtensionLoader, NativeExtensionSource};
+    use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackageApproval, PackageSettingsLayer, plan_configured_packages,
+        prepare_configured_packages,
+    };
+    use serde_json::{Value, json};
+
+    struct UnusedModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for UnusedModel {
+        async fn stream(&self, _: pi_rs::ModelRequest) -> pi_rs::Result<pi_rs::ModelStream> {
+            unreachable!("command inventory does not use a model")
+        }
+    }
+
+    fn executable(path: &Path, id: &str) {
+        let description = json!({
+            "version": 1,
+            "response": {"Ok": {
+                "id": id, "dependencies": [], "commands": ["inspect-package-origin"], "tools": []
+            }}
+        });
+        fs::write(
+            path,
+            format!("#!/bin/sh\nIFS= read -r request\nprintf '%s\\n' '{description}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn rpc_catalog(workspace: &Path, agent: &Path, path_only: &Path) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(workspace)
+            .env("PI_RS_HOME", agent)
+            .args([
+                "--trust",
+                "--offline",
+                "--no-mcp",
+                "--no-session",
+                "--mode",
+                "rpc",
+                "-e",
+            ])
+            .arg(path_only)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"id":"commands","type":"get_commands"})
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["id"] == "commands")
+            .unwrap();
+        assert_eq!(response["success"], true, "{response}");
+        response["data"]["commands"].clone()
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let project = workspace.join(".pi");
+    let agent = root.join("agent");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir(&agent).unwrap();
+    let make_generation = |name| {
+        let directory = root.join(name);
+        fs::create_dir_all(directory.join("extensions")).unwrap();
+        fs::write(
+            directory.join("pi-package.json"),
+            r#"{"pi":{"extensions":["extensions/native-addon"]}}"#,
+        )
+        .unwrap();
+        executable(&directory.join("extensions/native-addon"), "package-addon");
+        directory
+    };
+    let first = make_generation("first");
+    let second = make_generation("second");
+    let alias = workspace.join("current");
+    symlink(&first, &alias).unwrap();
+    let path_only = workspace.join("path-only");
+    executable(&path_only, "path-only");
+
+    let user_source = alias.to_str().unwrap();
+    let project_source = "../current";
+    let user_packages = [
+        json!(user_source),
+        json!({"source": user_source, "extensions": []}),
+    ];
+    let project_packages = [
+        json!(user_source),
+        json!({
+            "source": project_source,
+            "autoload": false,
+            "extensions": [format!("+{}", first.join("extensions/native-addon").display())]
+        }),
+    ];
+    fs::write(
+        agent.join("settings.json"),
+        json!({"packages": user_packages}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        project.join("settings.json"),
+        json!({"packages": project_packages}).to_string(),
+    )
+    .unwrap();
+    let user_settings = PackageSettingsLayer {
+        base: &agent,
+        packages: &user_packages,
+    };
+    let project_settings = PackageSettingsLayer {
+        base: &project,
+        packages: &project_packages,
+    };
+    let plan = plan_configured_packages(
+        user_settings,
+        Some(project_settings),
+        None,
+        &[],
+        &[ConfiguredPackageApproval {
+            scope: PackageSettingsScope::User,
+            configured_source: user_source.into(),
+            source: PackageSource::Local(alias.clone()),
+        }],
+    )
+    .unwrap();
+    assert_eq!(plan.slots.len(), 3);
+    assert_eq!(plan.slots[0].index, 1);
+    assert!(plan.excluded.is_empty());
+
+    let stage = async |cache: &Path| {
+        fs::create_dir(cache).unwrap();
+        let prepared = prepare_configured_packages(
+            &plan,
+            cache,
+            &PackageInstallPermissions::default(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        let snapshot = ResourceFactory::default()
+            .load_with_prepared_package_command_origins(
+                &ResourceReadGrants::default(),
+                &[],
+                &[],
+                &prepared,
+                None,
+                (user_settings, Some(project_settings)),
+            )
+            .unwrap();
+        assert_eq!(snapshot.snapshot.extension_candidates.len(), 1);
+        let source = |path| NativeExtensionSource::Executable {
+            path,
+            flags: Default::default(),
+        };
+        let loader = NativeExtensionLoader {
+            sources: vec![
+                source(path_only.clone()),
+                source(snapshot.snapshot.extension_candidates[0].clone()),
+            ],
+            ..Default::default()
+        };
+        let registry = loader
+            .load_with_package_origins(&snapshot.extension_command_origins)
+            .await
+            .unwrap();
+        (snapshot, registry)
+    };
+
+    let (mut current, registry) = stage(&root.join("cache-first")).await;
+    let mut session = pi_rs::SessionBuilder::new(Arc::new(UnusedModel), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+    let assert_commands = |session: &pi_rs::AgentSession, root: &Path, source: &str, scope| {
+        let commands = session.registered_commands_with_source_info();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            commands[0].command.invocation_name,
+            "inspect-package-origin:1"
+        );
+        assert!(commands[0].source_info.is_none());
+        assert_eq!(
+            commands[1].command.invocation_name,
+            "inspect-package-origin:2"
+        );
+        let path = root.join("extensions/native-addon");
+        assert_eq!(commands[1].command.source_path.as_deref(), path.to_str());
+        let info = serde_json::to_value(&commands[1]).unwrap()["sourceInfo"].clone();
+        assert_eq!(
+            info,
+            json!({"path":path, "source":source, "scope":scope, "origin":"package"})
+        );
+
+        let catalog = rpc_catalog(&workspace, &agent, &path_only);
+        let find = |name: &str| {
+            catalog
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(find("inspect-package-origin:2")["sourceInfo"], info);
+        assert_eq!(
+            find("inspect-package-origin:1")["sourceInfo"],
+            json!({"path":path_only, "source":"local", "scope":"project", "origin":"top-level"})
+        );
+    };
+    assert_commands(&session, &first, project_source, "project");
+
+    fs::remove_file(&alias).unwrap();
+    symlink(&second, &alias).unwrap();
+    let (mut replacement, registry) = stage(&root.join("cache-second")).await;
+    let update = replacement
+        .snapshot
+        .resources
+        .reload_update(registry, "fixture", &workspace, None)
+        .unwrap();
+    session
+        .reload_with_host_state(&update, &mut current, &mut replacement)
+        .await
+        .unwrap();
+    assert_commands(&session, &second, user_source, "user");
+    assert_eq!(
+        current.snapshot.extension_candidates,
+        [second.join("extensions/native-addon")]
+    );
+    assert_eq!(
+        replacement.snapshot.extension_candidates,
+        [first.join("extensions/native-addon")]
+    );
+    session.close().await.unwrap();
+}

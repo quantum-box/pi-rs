@@ -3,8 +3,8 @@ use pi_rs_workbench::package_filter::{
     self, ResourceLocation, normalize_filter_home, normalize_filter_path,
 };
 use pi_rs_workbench::package_install::cli::{
-    self as package_install, InstallSource, PreparedPackage, Runner, display_source,
-    is_git_commit_prefix, key, resolve_git_commit,
+    self as package_install, InstallSource, PreparedPackage, Runner, display_configured_source,
+    display_source, is_git_commit_prefix, key, resolve_git_commit,
 };
 #[cfg(test)]
 use pi_rs_workbench::package_install::cli::{
@@ -36,7 +36,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use clap::Subcommand;
-use pi_rs::{Error, Result, trim_ecmascript_whitespace};
+use pi_rs::{
+    Error, ExtensionPackageOrigin, ExtensionPackageScope, Result, trim_ecmascript_whitespace,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -82,6 +84,8 @@ pub struct PackageResources {
     pub extensions: Vec<PathBuf>,
     #[serde(skip)]
     pub extension_packages: Vec<(Vec<PathBuf>, ExtensionPackage)>,
+    #[serde(skip)]
+    pub(super) extension_command_origins: BTreeMap<PathBuf, ExtensionPackageOrigin>,
     #[serde(default)]
     pub skills: Vec<PathBuf>,
     #[serde(default)]
@@ -393,6 +397,7 @@ fn resolve_package_resources(
     let installed = index()?;
     let mut extensions = ResourceSelections::default();
     let mut extension_packages = Vec::new();
+    let mut extension_command_origins = BTreeMap::new();
     let mut skills = ResourceSelections::default();
     let mut prompts = ResourceSelections::default();
     let mut themes = ResourceSelections::default();
@@ -408,17 +413,26 @@ fn resolve_package_resources(
         };
         let Some(package) = package else { continue };
         let local = !remote(&declaration.source);
+        let command_origin = source_field(&declaration.value)
+            .filter(|_| !declaration.transient)
+            .map(|source| ExtensionPackageOrigin {
+                source: display_configured_source(source),
+                scope: if declaration.scope_order == 0 {
+                    ExtensionPackageScope::Project
+                } else {
+                    ExtensionPackageScope::User
+                },
+            });
         // Single-file native sources retain their existing handling; Pi loads
         // such files directly and does not apply directory package filters.
         if local && Path::new(&declaration.source).is_file() {
             let identity = source_identity(&declaration.source);
-            extensions.insert(
-                Path::new(&declaration.source),
-                true,
-                &identity,
-                &package.root,
-                true,
-            );
+            let path = Path::new(&declaration.source);
+            if extensions.insert(path, true, &identity, &package.root, true)
+                && let Some(origin) = command_origin
+            {
+                extension_command_origins.insert(path.to_owned(), origin);
+            }
             continue;
         }
         let pi_package = local_startup_manifest(&package.root).is_ok_and(|(_, upstream)| upstream);
@@ -492,6 +506,9 @@ fn resolve_package_resources(
                 );
                 if inserted && enabled && name == "extensions" {
                     selected_executables.push(path.clone());
+                    if let Some(origin) = &command_origin {
+                        extension_command_origins.insert(path.clone(), origin.clone());
+                    }
                 }
             }
         }
@@ -517,6 +534,7 @@ fn resolve_package_resources(
     Ok(PackageResources {
         extensions: extensions.enabled(),
         extension_packages,
+        extension_command_origins,
         skills: skills.enabled(),
         prompts: prompts.enabled(),
         themes: themes.enabled(),

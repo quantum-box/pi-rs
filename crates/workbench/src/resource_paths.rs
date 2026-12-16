@@ -172,6 +172,17 @@ pub(super) fn resolve(
     explicit: &[ExplicitPath],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
+    resolve_with_package_selection(args, kind, packaged, explicit, warnings, |_| {})
+}
+
+pub(super) fn resolve_with_package_selection(
+    args: &Cli,
+    kind: Kind,
+    packaged: &[PathBuf],
+    explicit: &[ExplicitPath],
+    warnings: &mut Vec<String>,
+    mut selected_package: impl FnMut(&Path),
+) -> Result<Vec<PathBuf>> {
     let workspace = args.workspace.canonicalize()?;
     let mut paths = Vec::new();
     for input in explicit {
@@ -364,6 +375,7 @@ pub(super) fn resolve(
             append(&mut paths, discovered);
         }
     }
+    let first_package = paths.len();
     append(
         &mut paths,
         packaged
@@ -374,6 +386,9 @@ pub(super) fn resolve(
             .cloned()
             .collect(),
     );
+    for path in &paths[first_package..] {
+        selected_package(path);
+    }
     append(&mut paths, additional_prompts);
     Ok(paths)
 }

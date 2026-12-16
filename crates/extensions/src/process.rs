@@ -10,12 +10,12 @@ use pi_rs_core::{
     BeforeAgentStartEvent, BeforeAgentStartPromptChanges, BeforeAgentStartPromptOptions,
     BeforeAgentStartPromptResult, BeforeAgentStartResult, CacheWarmingAction, CacheWarmingDecision,
     CancellationToken, Compaction, CustomMessage, Decision, Error, Extension, ExtensionFlag,
-    ExtensionFlagValue, ExtensionResult, ExtensionState, InputAction, InputEvent, LifecycleEvent,
-    Message, ModelRequest, Outcome, RenderedExtensionRows, RequestPurpose, Result, Tool,
-    ToolContext, ToolExecution, ToolHost, ToolRenderContext, ToolRenderShell, ToolRendererMatch,
-    ToolRendererOverride, ToolRendererOverrideCallback, ToolRendererOverrideMode,
-    ToolRendererOverrideSection, ToolRenderers, ToolReply, ToolSectionRenderer, ToolSpec,
-    TreeDecision, TreePreparation,
+    ExtensionFlagValue, ExtensionPackageOrigin, ExtensionResult, ExtensionState, InputAction,
+    InputEvent, LifecycleEvent, Message, ModelRequest, Outcome, RenderedExtensionRows,
+    RequestPurpose, Result, Tool, ToolContext, ToolExecution, ToolHost, ToolRenderContext,
+    ToolRenderShell, ToolRendererMatch, ToolRendererOverride, ToolRendererOverrideCallback,
+    ToolRendererOverrideMode, ToolRendererOverrideSection, ToolRenderers, ToolReply,
+    ToolSectionRenderer, ToolSpec, TreeDecision, TreePreparation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -921,6 +921,7 @@ impl From<DecisionValue> for Decision {
 pub struct ExecutableExtension {
     endpoint: Endpoint,
     description: Description,
+    package_origin: Option<ExtensionPackageOrigin>,
 }
 impl ExecutableExtension {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -984,6 +985,7 @@ impl ExecutableExtension {
         let mut extension = Self {
             endpoint,
             description,
+            package_origin: None,
         };
         extension.endpoint.pi_lifecycle_fields = extension.description.pi_lifecycle_fields;
         extension.endpoint.compaction_overflow_reason_v1 =
@@ -997,6 +999,11 @@ impl ExecutableExtension {
         extension.endpoint.tool_host_calls = extension.description.host_calls;
         extension.apply_flags(&mut BTreeMap::new())?;
         Ok(extension)
+    }
+
+    /// Attach the host's selected package declaration to this executable.
+    pub fn set_package_origin(&mut self, origin: ExtensionPackageOrigin) {
+        self.package_origin = Some(origin);
     }
 
     /// Apply the values owned by this executable, leaving other flags for the host.
@@ -1218,6 +1225,9 @@ impl Extension for ExecutableExtension {
     }
     fn command_source(&self) -> Option<&Path> {
         Some(&self.endpoint.path)
+    }
+    fn command_package_origin(&self) -> Option<&ExtensionPackageOrigin> {
+        self.package_origin.as_ref()
     }
     fn cli_flags(&self) -> Vec<ExtensionFlag> {
         self.description.flags.clone()
