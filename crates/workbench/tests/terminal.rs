@@ -2701,7 +2701,7 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
             home.join("keybindings.json"),
-            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"]}"#,
+            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"],"app.message.followUp":"alt+enter"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2715,6 +2715,9 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::write(&companion, r#"#!/usr/bin/env python3
 import json, sys
 session = '00000000-0000-0000-0000-000000000001'
+child = '00000000-0000-0000-0000-000000000002'
+image = dict(type='image', mimeType='image/png',
+             data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
 pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
            {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
 for line in sys.stdin:
@@ -2726,13 +2729,34 @@ for line in sys.stdin:
         data = dict(messages=[])
     elif command == 'durable_get_pending_inputs':
         data = dict(sessionId=session, total=len(pending), inputs=pending)
+    elif command == 'list_foreground_subagents':
+        data = dict(sessionId=session, conversationIds=[child])
+    elif command == 'get_foreground_subagent':
+        assert request['conversationId'] == child
+        data = dict(conversationId=child, isRunning=False,
+                    messages=[dict(role='user', content='CHILD-TRANSCRIPT')])
+    elif command == 'prompt':
+        if pending:
+            assert request['message'] == '/mcp-other' and request['images'] == [], request
+            answer = 'EDITED-PROMPT-RECEIVED'
+        else:
+            expected = '/mcp-other reconnect FIRST-QUEUED\n\nSECOND-QUEUED\n\nLATER-DRAFT'
+            assert request['message'] == expected and request['images'] == [image], request
+            answer = 'EDITED-ATTACHMENT-RECEIVED'
+        data = {}
     elif command == 'clear_queue':
         assert request['includeContent'] and pending
-        data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
+        data = dict(inputs=[
+            dict(inputMode='steer', content=[dict(type='text', text='FIRST-QUEUED')]),
+            dict(inputMode='followUp', content=[dict(type='text', text='SECOND-QUEUED'), image]),
+        ])
         pending = []
     else:
         raise AssertionError(command)
     print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
+    if command == 'prompt':
+        message = dict(role='assistant', content=[dict(type='text', text=answer)])
+        print(json.dumps(dict(type='message_end', message=message)), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = Command::new(binary);
@@ -2752,6 +2776,26 @@ for line in sys.stdin:
                     && frame.contains("Ctrl+Q to edit all queued messages")
             })
         });
+        master.write_all(b"/agents\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Subagent 00000000"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("CHILD-TRANSCRIPT"))
+        });
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Steering: FIRST-QUEUED"))
+        });
+
+        master.write_all(b"/mcp\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("MCP management is unavailable in Durable mode.")
+        });
+        master.write_all(b"-other\r").unwrap();
+        output_until(&mut master, |text| text.contains("EDITED-PROMPT-RECEIVED"));
+
         master.write_all(b"LATER-DRAFT").unwrap();
         output_until(&mut master, |text| {
             completed_frame(text, |frame| frame.contains("LATER-DRAFT"))
@@ -2774,6 +2818,21 @@ for line in sys.stdin:
                     && !frame.contains("Steering:")
                     && !frame.contains("edit all queued messages")
             })
+        });
+
+        // Ctrl+PageUp, then Ctrl+A to prepend the command to the restored draft.
+        master.write_all(b"\x1b[5;5~\x01/mcp reconnect ").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                completion_terminal_text(frame).contains("/mcp reconnect FIRST-QUEUED")
+            })
+        });
+        // Place the caret after /mcp, try Alt+Enter, then edit and submit with Enter.
+        master
+            .write_all(b"\x01\x06\x06\x06\x06\x1b\r-other\r")
+            .unwrap();
+        output_until(&mut master, |text| {
+            text.contains("EDITED-ATTACHMENT-RECEIVED")
         });
     }
 }
