@@ -4288,17 +4288,18 @@ impl Store {
         }
         // Recheck time after assembling writes, while still holding the write lock.
         // A failure drops the transaction and rolls back every mutation.
+        // Scan the batch before the final cancellation check. After it
+        // succeeds, the only remaining check before COMMIT is one clock read.
+        let first_deadline = checks.iter().filter_map(|check| match check.expected {
+            Expected::VersionBefore(_, deadline)
+            | Expected::MissingBefore(deadline)
+            | Expected::MissingUnchangedSinceBefore(_, deadline) => Some((deadline, &check.key)),
+            _ => None,
+        }).min_by_key(|(deadline, _)| *deadline);
         let check_deadlines = || {
-            for check in checks {
-                if let Expected::VersionBefore(_, deadline)
-                | Expected::MissingBefore(deadline)
-                | Expected::MissingUnchangedSinceBefore(_, deadline) = check.expected
-                {
-                    if Instant::now() >= deadline {
-                        return Err(Error::Conflict {
-                            key: check.key.clone(),
-                        });
-                    }
+            if let Some((deadline, key)) = first_deadline {
+                if Instant::now() >= deadline {
+                    return Err(Error::Conflict { key: key.clone() });
                 }
             }
             Ok(())
@@ -4513,11 +4514,14 @@ mod document_history_tests {
             }
             Ok(())
         };
+        // The earliest deadline need not be the first or last check.
+        let later = deadline + Duration::from_secs(60);
         let result = store.commit_task_documents_with_validation(
-            &[Check {
-                key: key.clone(),
-                expected: Expected::MissingBefore(deadline),
-            }],
+            &[
+                Check { key: b"guarded/earlier".to_vec(), expected: Expected::MissingBefore(later) },
+                Check { key: key.clone(), expected: Expected::MissingBefore(deadline) },
+                Check { key: b"guarded/later".to_vec(), expected: Expected::MissingBefore(later) },
+            ],
             &[Mutation::Put {
                 key: key.clone(),
                 value: b"value".to_vec(),
