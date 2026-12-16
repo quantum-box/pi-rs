@@ -4886,7 +4886,7 @@ mod live_model_tests {
                 (target): {"contextWindow": 32000, "maxTokens": 4096}
             })))
             .unwrap();
-        let run = LiveModelRun::new(&worker, false, Uuid::new_v4());
+        let run = LiveModelRun::new(&worker, false, Uuid::new_v4(), None);
         let run_id = run.id;
         let active = Mutex::new(ControlState {
             live_model: Some(run),
