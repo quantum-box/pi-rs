@@ -6867,7 +6867,8 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(deferred["type"], "durable_defer_compaction_input");
         let follow_up = &deferred["submissionId"];
-        view.editor.replace("unsent draft".into());
+        let unsent_draft = "未送信の下書き\n\"quoted\"";
+        view.editor.replace(unsent_draft.into());
         for event in [
             json!({
                 "type":"response","command":"durable_defer_compaction_input","id":follow_up,
@@ -6890,7 +6891,7 @@ for line in sys.stdin:
         assert!(conversation.awaiting_history);
         assert!(conversation.busy());
         assert!(conversation.deferred_drafts.is_empty());
-        assert_eq!(view.editor.text, "unsent draft");
+        assert_eq!(view.editor.text, unsent_draft);
         assert_eq!(
             view.durable_retry.and_then(|retry| retry.attempts),
             Some((2, 3))
@@ -6907,10 +6908,25 @@ for line in sys.stdin:
             panic!("expected one generation abort, got {requests:?}");
         };
         let withdrawal = entry_id(&request["id"]).unwrap();
+        assert!(!withdrawal.is_nil());
+        let pending_follow_up = json!({
+            "type": "prompt",
+            "id": Uuid::nil(),
+            "message": unsent_draft,
+            "images": [],
+            "streamingBehavior": "followUp"
+        });
+        // Count the encoded bytes of the current draft, including the RPC newline.
+        let draft_bytes = serde_json::to_vec(&pending_follow_up).unwrap().len() + 1;
         assert_eq!(
             *request,
-            json!({"type":"abort","restoreQueue":true,
-            "recoverParkedDeferred":1,"id":withdrawal})
+            json!({
+                "type": "abort",
+                "restoreQueue": true,
+                "recoverParkedDeferred": 1,
+                "id": withdrawal,
+                "draftRequestSize": {"bytes": draft_bytes, "hasText": true, "hasImages": false}
+            })
         );
 
         for event in [
@@ -6927,7 +6943,8 @@ for line in sys.stdin:
         ] {
             conversation.event(&mut view, &mut args, event);
         }
-        assert_eq!(view.editor.text, "parked follow-up\n\nunsent draft");
+        let restored_draft = format!("parked follow-up\n\n{unsent_draft}");
+        assert_eq!(view.editor.text, restored_draft);
         assert!(!conversation.busy());
         assert_eq!(view.durable_retry, None);
 
@@ -6939,7 +6956,7 @@ for line in sys.stdin:
                 "data":{"messages":[prompt],"durableUserEventWatermark":1}
             }),
         );
-        assert_eq!(view.editor.text, "parked follow-up\n\nunsent draft");
+        assert_eq!(view.editor.text, restored_draft);
         assert!(conversation.deferred_drafts.is_empty());
         assert!(!conversation.busy());
         assert_eq!(view.durable_retry, None);

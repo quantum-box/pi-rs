@@ -1228,7 +1228,8 @@ async fn respond(
                     if settled.is_ok() {
                         // The terminal events have already been published. A navigation
                         // request can arrive before the next polling tick.
-                        after_abort = Some(state.has_runnable_input() || compaction.is_some());
+                        after_abort =
+                            Some(state.has_runnable_input() || retries.compaction.is_some());
                     }
                     settled.and_then(|_| {
                         if request["restoreQueue"] == true {
