@@ -17538,7 +17538,12 @@ mod tests {
                 let mut state = std::mem::MaybeUninit::<libc::termios>::uninit();
                 assert_eq!(unsafe { libc::tcgetattr(0, state.as_mut_ptr()) }, 0);
                 let state = unsafe { state.assume_init() };
-                (state.c_iflag, state.c_oflag, state.c_lflag, state.c_cc)
+                // As in the suspend tests, compare persistent modes. macOS
+                // can set PENDIN when it returns to canonical input.
+                let flags = state.c_lflag;
+                #[cfg(target_os = "macos")]
+                let flags = flags & !libc::PENDIN;
+                (state.c_iflag, state.c_oflag, flags, state.c_cc, state.c_cflag)
             };
             let original = modes();
             assert_ne!(original.2 & libc::ECHO, 0);
