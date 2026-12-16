@@ -561,6 +561,17 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
 #[cfg(unix)]
 #[test]
 fn shutdown_queued_at_startup_starts_input_grace_when_mode_reaches_gated_hook() {
+    shutdown_queued_at_startup_with_input_blocking_mode(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_queued_at_startup_preserves_input_then_mode_when_hook_completes() {
+    shutdown_queued_at_startup_with_input_blocking_mode(true);
+}
+
+#[cfg(unix)]
+fn shutdown_queued_at_startup_with_input_blocking_mode(release_hook: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut rpc = start_input_gated_rpc(root, true);
@@ -577,7 +588,7 @@ fn shutdown_queued_at_startup_starts_input_grace_when_mode_reaches_gated_hook() 
     std::fs::write(root.join("start-release"), "").unwrap();
     assert_eq!(rpc.response("state")["success"], true);
     wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
-    assert_input_and_mode_drain(rpc, root, shutdown_started, false, false);
+    assert_input_and_mode_drain(rpc, root, shutdown_started, release_hook, false);
 }
 
 #[cfg(unix)]
