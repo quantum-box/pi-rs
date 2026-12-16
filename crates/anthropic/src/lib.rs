@@ -133,6 +133,7 @@ pub struct Anthropic {
     provider: Arc<str>,
     replay_scope: Arc<str>,
     headers: HeaderMap,
+    user_agent: Option<HeaderValue>,
     catalog: Arc<RwLock<BTreeMap<String, CatalogEntry>>>,
     probe_context: bool,
     thinking_level: Option<String>,
@@ -281,6 +282,7 @@ impl Anthropic {
             provider: Arc::from("anthropic"),
             replay_scope,
             headers: HeaderMap::new(),
+            user_agent: pi_rs_core::ClientIdentity::default().native_user_agent()?,
             catalog: Default::default(),
             probe_context: true,
             thinking_level: None,
@@ -518,6 +520,12 @@ impl Anthropic {
             secrets.push(token.to_owned());
         }
         pi_rs_core::prepare_provider_headers(headers, &secrets).await
+    }
+
+    /// Set the fallback User-Agent for model requests with no explicit User-Agent.
+    pub fn with_client_identity(mut self, identity: &pi_rs_core::ClientIdentity) -> Result<Self> {
+        self.user_agent = identity.native_user_agent()?;
+        Ok(self)
     }
 
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
@@ -2752,6 +2760,13 @@ impl Anthropic {
             .filter(|_| !self.disable_message_thread_continuation)
             .and_then(|key| thread::Attempt::begin(key, &body));
         let mut request = self.client.post(self.endpoint.clone());
+        if !self.oauth
+            && self.auth.0 != reqwest::header::USER_AGENT
+            && !self.headers.contains_key(reqwest::header::USER_AGENT)
+            && let Some(user_agent) = &self.user_agent
+        {
+            request = request.header(reqwest::header::USER_AGENT, user_agent.clone());
+        }
         if self.auth.0 == "cf-aig-authorization"
             || copilot.is_some()
             || matches!(self.provider.as_ref(), "opencode" | "opencode-go")

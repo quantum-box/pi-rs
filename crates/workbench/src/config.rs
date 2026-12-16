@@ -2659,7 +2659,7 @@ mod tests {
                 &args,
                 Kind::Prompt,
                 &[],
-                std::slice::from_ref(&explicit),
+                &[resource_paths::ExplicitPath::Resolved(explicit.clone())],
                 &mut warnings
             )
             .unwrap(),
@@ -2840,7 +2840,7 @@ mod tests {
             &args,
             Kind::Prompt,
             &[],
-            std::slice::from_ref(&explicit),
+            &[resource_paths::ExplicitPath::Resolved(explicit.clone())],
             &mut warnings,
         )
         .unwrap();
@@ -2937,7 +2937,10 @@ mod tests {
             &args,
             super::super::resource_paths::Kind::Prompt,
             &[],
-            &[link.clone(), dir.path().join("template.md")],
+            &[
+                super::super::resource_paths::ExplicitPath::Resolved(link.clone()),
+                super::super::resource_paths::ExplicitPath::Resolved(dir.path().join("template.md")),
+            ],
             &mut warnings,
         )
         .unwrap();
