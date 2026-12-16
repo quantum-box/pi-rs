@@ -2262,20 +2262,31 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     }
 
     fn published_script_tools(&self, current: &Registry) -> Vec<pi_rs::PublishedScriptTool> {
+        self.published_script_loadout(current)
+            .tools
+            .into_values()
+            .collect()
+    }
+
+    fn published_script_loadout(&self, current: &Registry) -> pi_rs::PublishedScriptLoadout {
         if !current.tool_resolves_pending_namespaces("codemode") {
-            return Vec::new();
+            return Default::default();
         }
         let declarations = self.declared_configs(current);
         let catalog = self.snapshot();
         if !catalog.has_newer_startup_catalog(current) {
-            return Vec::new();
+            return Default::default();
         }
         let servers = catalog.script_servers(&declarations);
         let Ok(selection) = self.script_tool_selection(servers.clone().map(Arc::as_ref)) else {
-            return Vec::new();
+            return Default::default();
         };
 
-        let mut published = Vec::new();
+        let filters_requests = self.builtin_tool_search
+            && current
+                .registered_tool("tool_search")
+                .is_some_and(|tool| tool.extension_id == "tool-search");
+        let mut published = pi_rs::PublishedScriptLoadout::default();
         for server in servers {
             let extension: Arc<dyn Extension> = server.clone();
             if server.startup_namespace().is_none()
@@ -2283,8 +2294,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
             {
                 continue;
             }
-            let deferred: std::collections::BTreeSet<_> = server
-                .deferred_tools()
+            let searchable: std::collections::BTreeSet<_> = mcp_search_tools(&selection, server)
                 .into_iter()
                 .map(|tool| tool.name)
                 .collect();
@@ -2294,16 +2304,21 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
                     continue;
                 }
                 let model_declarable = tool.is_model_declarable();
-                // An allowlist without MCP entries also defers direct MCP tools.
+                let deferred = searchable.contains(&spec.name);
                 let model_selected = model_declarable
-                    && selection.declares_mcp()
                     && selection.includes(&spec.name)
-                    && !deferred.contains(&spec.name);
-                published.push(pi_rs::PublishedScriptTool {
-                    spec,
-                    model_declarable,
-                    model_selected,
-                });
+                    && (filters_requests || !deferred);
+                if self.builtin_tool_search && deferred {
+                    published.searchable.push(spec.name.clone());
+                }
+                published.tools.insert(
+                    spec.name.clone(),
+                    pi_rs::PublishedScriptTool {
+                        spec,
+                        model_declarable,
+                        model_selected,
+                    },
+                );
             }
         }
         published
@@ -3832,6 +3847,26 @@ fn report_mcp_demotions(
     }
 }
 
+fn mcp_search_tools(
+    selection: &super::tool_selection::Selection,
+    server: &McpExtension,
+) -> Vec<pi_rs::ToolSpec> {
+    let tools = if selection.declares_mcp() {
+        server.deferred_tools()
+    } else {
+        server
+            .tools()
+            .into_iter()
+            .filter(|tool| tool.is_model_declarable())
+            .map(|tool| tool.spec())
+            .collect()
+    };
+    tools
+        .into_iter()
+        .filter(|tool| selection.includes(&tool.name))
+        .collect()
+}
+
 fn tool_discovery(
     args: &Cli,
     registry: &Registry,
@@ -3853,19 +3888,8 @@ fn tool_discovery(
     let documents: Vec<_> = mcp_connections
         .iter()
         .flat_map(|connection| {
-            let tools = if selection.declares_mcp() {
-                connection.deferred_tools()
-            } else {
-                connection
-                    .tools()
-                    .into_iter()
-                    .filter(|tool| tool.is_model_declarable())
-                    .map(|tool| tool.spec())
-                    .collect()
-            };
-            tools
+            mcp_search_tools(&selection, connection)
                 .into_iter()
-                .filter(|tool| selection.includes(&tool.name))
                 .map(|tool| pi_rs_extensions::tool_search::SearchDocument {
                     tool,
                     namespace: format!("{} {}", connection.server_name, connection.description),

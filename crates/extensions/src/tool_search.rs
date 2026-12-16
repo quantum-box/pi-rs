@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use pi_rs_core::{
-    Extension, ExtensionResult, ExtensionState, Outcome, RequestPurpose, Tool, ToolContext,
-    ToolExecution, ToolSpec,
+    Extension, ExtensionResult, ExtensionState, Outcome, PublishedScriptLoadout, RequestPurpose,
+    Tool, ToolContext, ToolExecution, ToolSpec,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -119,26 +119,31 @@ impl Extension for ToolSearch {
         tools: &mut Vec<ToolSpec>,
         previous: Option<&ExtensionState>,
     ) -> ExtensionResult<()> {
-        let loaded = state(previous)?.loaded;
-        tools.retain(|tool| {
-            loaded.contains(&tool.name)
-                || !self
-                    .catalog
-                    .documents
-                    .iter()
-                    .any(|document| document.tool.name == tool.name)
-        });
-        for document in self
+        project_declarations(
+            tools,
+            previous,
+            self.catalog.documents.iter().map(|doc| &doc.tool),
+        )
+    }
+
+    fn update_tool_declarations_with_publications(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        previous: Option<&ExtensionState>,
+        _: Option<&BTreeSet<String>>,
+        published: &PublishedScriptLoadout,
+    ) -> ExtensionResult<()> {
+        let existing = self
             .catalog
             .documents
             .iter()
-            .filter(|document| loaded.contains(&document.tool.name))
-        {
-            if !tools.iter().any(|tool| tool.name == document.tool.name) {
-                tools.push(document.tool.clone());
-            }
-        }
-        Ok(())
+            .map(|doc| &doc.tool)
+            .filter(|spec| !published.tools.contains_key(&spec.name));
+        let arrivals = published
+            .searchable
+            .iter()
+            .filter_map(|name| published.tools.get(name).map(|tool| &tool.spec));
+        project_declarations(tools, previous, existing.chain(arrivals))
     }
 
     fn after_tool(
@@ -169,6 +174,24 @@ impl Extension for ToolSearch {
         }))
     }
 }
+
+fn project_declarations<'a>(
+    tools: &mut Vec<ToolSpec>,
+    previous: Option<&ExtensionState>,
+    documents: impl Iterator<Item = &'a ToolSpec> + Clone,
+) -> ExtensionResult<()> {
+    let loaded = state(previous)?.loaded;
+    tools.retain(|tool| {
+        loaded.contains(&tool.name) || !documents.clone().any(|spec| spec.name == tool.name)
+    });
+    for spec in documents.filter(|spec| loaded.contains(&spec.name)) {
+        if !tools.iter().any(|tool| tool.name == spec.name) {
+            tools.push(spec.clone());
+        }
+    }
+    Ok(())
+}
+
 struct SearchTool(Arc<SearchCatalog>);
 #[async_trait::async_trait]
 impl Tool for SearchTool {
@@ -493,6 +516,40 @@ mod tests {
             namespace: "Desktop operations".into(),
         }
     }
+
+    #[test]
+    fn published_candidate_replaces_stale_search_document_in_projection() {
+        let name = "mcp__ledger__read";
+        let search = ToolSearch::new(vec![document(name, "Old tool")]);
+        let latest = document(name, "Current tool").tool;
+        let published = PublishedScriptLoadout {
+            tools: BTreeMap::from([(
+                name.to_owned(),
+                pi_rs_core::PublishedScriptTool {
+                    spec: latest.clone(),
+                    model_declarable: true,
+                    model_selected: true,
+                },
+            )]),
+            searchable: vec![name.to_owned()],
+        };
+        let restored = ExtensionState {
+            version: 1,
+            data: json!({"loaded": [name]}),
+        };
+        // An earlier projection can hide the base declaration before search runs.
+        let mut tools = Vec::new();
+        search
+            .update_tool_declarations_with_publications(
+                &mut tools,
+                Some(&restored),
+                None,
+                &published,
+            )
+            .unwrap();
+        assert_eq!(tools, [latest]);
+    }
+
     #[test]
     fn indexes_referenced_schema_fields_once_and_skips_unreachable_definitions() {
         let mut tool = document("mcp__ledger__read", "Read ledger");

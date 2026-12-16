@@ -1774,22 +1774,38 @@ async fn codemode_excludes_failed_direct_only_startups_from_namespace_candidates
 
 #[tokio::test]
 async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
-    verify_same_reply_mcp_discovery(false, Some(false)).await;
-    verify_same_reply_mcp_discovery(false, Some(true)).await;
+    verify_same_reply_mcp_discovery(false, Some(false), None).await;
+    verify_same_reply_mcp_discovery(false, Some(true), None).await;
 }
 
 #[tokio::test]
 async fn codemode_only_keeps_mcp_tools_script_only_after_same_reply_search() {
-    verify_same_reply_mcp_discovery(true, Some(true)).await;
-    verify_same_reply_mcp_discovery(true, Some(false)).await;
+    verify_same_reply_mcp_discovery(true, Some(true), None).await;
+    verify_same_reply_mcp_discovery(true, Some(false), None).await;
 }
 
 #[tokio::test]
 async fn codemode_advises_after_same_reply_api_without_tool_search() {
-    verify_same_reply_mcp_discovery(false, None).await;
+    verify_same_reply_mcp_discovery(false, None, None).await;
 }
 
-async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>) {
+#[tokio::test]
+async fn codemode_advice_after_same_reply_api_uses_restored_tool_search_state() {
+    for (only, search_first, tools) in [
+        (false, true, "+codemode,+tool_search"),
+        (false, true, "codemode,tool_search,mcp__docs__shared"),
+        (true, true, "codemode,tool_search"),
+        (true, false, "+codemode,+tool_search"),
+    ] {
+        verify_same_reply_mcp_discovery(only, Some(search_first), Some(tools)).await;
+    }
+}
+
+async fn verify_same_reply_mcp_discovery(
+    only: bool,
+    search_first: Option<bool>,
+    restored_tools: Option<&str>,
+) {
     use pi_rs::{
         Message, ModelEvent, ModelRequest, ModelStream, RegistryRefresher as _, SessionBuilder,
         ToolCall,
@@ -1802,9 +1818,17 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
     const EXCLUDED: &str = "mcp__docs__v2__search";
     const UNAVAILABLE: &str = "Tool did not start: tool is not registered or advertised";
 
+    fn script_advice(name: &str) -> String {
+        format!(
+            "Tool did not start: Tool {name} is not available as a direct tool call: call it from a codemode script, as `await tools.{name}(args)`"
+        )
+    }
+
     struct FixtureModel {
         release: Mutex<Option<oneshot::Sender<()>>>,
         use_tool_search: bool,
+        restored: bool,
+        allows_unloaded: bool,
         script_only: bool,
     }
     #[async_trait::async_trait]
@@ -1847,11 +1871,15 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
                         text("docs published");
                     "#}),
                 ));
-                if self.use_tool_search {
+                if self.use_tool_search && !self.restored {
                     calls.push(call("load", "tool_search", json!({"query":"shared"})));
                     calls.push(call("repeat", "tool_search", json!({"query":"shared"})));
                 }
                 calls.push(call("guessed", REMOTE, json!({})));
+                if self.restored {
+                    calls.push(call("guessed-unloaded", DIRECT, json!({})));
+                    calls.push(call("guessed-excluded", EXCLUDED, json!({})));
+                }
                 if !self.use_tool_search {
                     calls.push(call("guessed-direct", DIRECT, json!({})));
                     calls.push(call("guessed-excluded", EXCLUDED, json!({})));
@@ -1869,7 +1897,7 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
             } else {
                 let (script, is_error) = result("script").unwrap();
                 assert!(!is_error && script.contains("docs published"), "{script}");
-                if self.use_tool_search {
+                if self.use_tool_search && !self.restored {
                     for (id, expected) in [("load", json!([REMOTE])), ("repeat", json!([]))] {
                         let (output, is_error) = result(id).unwrap();
                         assert!(!is_error, "{output}");
@@ -1877,10 +1905,19 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
                         assert_eq!(output["data"]["loaded"], expected);
                     }
                 }
+                if self.restored {
+                    let expected = if self.allows_unloaded {
+                        script_advice(DIRECT)
+                    } else {
+                        UNAVAILABLE.to_owned()
+                    };
+                    assert_eq!(result("guessed-unloaded"), Some((expected.as_str(), true)));
+                    assert_eq!(result("guessed-excluded"), Some((UNAVAILABLE, true)));
+                    assert!(!declares(DIRECT));
+                    assert!(!declares(EXCLUDED));
+                }
                 if self.script_only {
-                    let expected = format!(
-                        "Tool did not start: Tool {REMOTE} is not available as a direct tool call: call it from a codemode script, as `await tools.{REMOTE}(args)`"
-                    );
+                    let expected = script_advice(REMOTE);
                     assert_eq!(result("guessed"), Some((expected.as_str(), true)));
                     assert!(!declares(REMOTE));
                     if self.use_tool_search {
@@ -1899,11 +1936,7 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
                         vec![]
                     }
                 } else {
-                    let (output, is_error) = result("guessed").unwrap();
-                    assert!(
-                        is_error && output.contains("not registered or advertised"),
-                        "{output}"
-                    );
+                    assert_eq!(result("guessed"), Some((UNAVAILABLE, true)));
                     assert!(declares(REMOTE));
                     vec![call("actual", REMOTE, json!({}))]
                 }
@@ -1920,7 +1953,9 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
     let workspace = tempfile::tempdir().unwrap();
     let use_tool_search = search_first.is_some();
     let mut options = vec!["pi", "--offline", "--no-trust", "--tools"];
-    if use_tool_search {
+    if let Some(tools) = restored_tools {
+        options.extend([tools, "--exclude-tools", EXCLUDED]);
+    } else if use_tool_search {
         options.push("+codemode,+tool_search");
     } else {
         options.extend(["+codemode", "--exclude-tools", EXCLUDED]);
@@ -1929,7 +1964,7 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
     args.workspace = workspace.path().into();
 
     let mut config = json!({"url":url, "oauth":false, "exposure":"codemode"});
-    if !use_tool_search {
+    if !use_tool_search || restored_tools == Some("codemode,tool_search") {
         config["toolExposure"] = json!({"docs":"direct"});
     }
     let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(config).unwrap();
@@ -1979,17 +2014,46 @@ async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>)
         registry.register(codemode).unwrap();
     }
     let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
+    // The first model call releases discovery. Simulate an exhausted startup
+    // budget so a direct override cannot make that call wait on its own gate.
+    catalog.wait_for_model(Duration::ZERO).await;
     registry.set_refresher(catalog.clone());
     let model = Arc::new(FixtureModel {
         release: Mutex::new(Some(release)),
         use_tool_search,
+        restored: restored_tools.is_some(),
+        allows_unloaded: restored_tools.is_none_or(|tools| !tools.contains("mcp__")),
         script_only: !use_tool_search || (only && search_first == Some(true)),
     });
-    let mut session = SessionBuilder::new(model, "fixture")
+    let builder = SessionBuilder::new(model, "fixture")
         .registry(registry.clone())
-        .system_prompt(system_prompt)
-        .in_memory()
-        .unwrap();
+        .system_prompt(system_prompt);
+    let mut session = if restored_tools.is_some() {
+        let journal = pi_rs::Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        let mut records = journal.records().to_vec();
+        let mut saved = records.last().unwrap().clone();
+        saved.parent = Some(saved.id);
+        saved.id += 1;
+        saved.event = pi_rs::Event::ExtensionStates {
+            states: [(
+                "tool-search".into(),
+                pi_rs::ExtensionState {
+                    version: 1,
+                    data: json!({"loaded": [REMOTE, EXCLUDED]}),
+                },
+            )]
+            .into(),
+        };
+        records.push(saved);
+        let path = workspace.path().join("restored.jsonl");
+        pi_rs::Session::from_records(records)
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        builder.open(&path).unwrap()
+    } else {
+        builder.in_memory().unwrap()
+    };
     let result =
         tokio::time::timeout(Duration::from_secs(8), session.prompt("Find the tool")).await;
     let has_pending = !catalog.startups.lock().unwrap().pending.is_empty();

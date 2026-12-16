@@ -2833,6 +2833,18 @@ pub trait Extension: Send + Sync {
         self.update_tool_declarations(tools, state)
     }
 
+    /// Project declarations for diagnostics when tools can arrive after the request.
+    /// The default runs the same projection as a diagnostic without arrivals.
+    fn update_tool_declarations_with_publications(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        state: Option<&ExtensionState>,
+        request_inputs: Option<&BTreeSet<String>>,
+        _published: &PublishedScriptLoadout,
+    ) -> ExtensionResult<()> {
+        self.update_tool_declarations_with_request_inputs(tools, state, request_inputs)
+    }
+
     /// Opt in to transforming the complete message list after context hooks.
     fn handles_context_with_system(&self) -> bool {
         false
@@ -3148,6 +3160,15 @@ pub struct PublishedScriptTool {
     pub model_selected: bool,
 }
 
+/// Published tools and the subset eligible for the tool-search declaration projection.
+#[derive(Default)]
+pub struct PublishedScriptLoadout {
+    /// Published tools keyed by their registered name.
+    pub tools: BTreeMap<String, PublishedScriptTool>,
+    /// Published names in tool-search catalog order.
+    pub searchable: Vec<String>,
+}
+
 /// Refresh runtime tool definitions at model-request boundaries.
 #[async_trait::async_trait]
 pub trait RegistryRefresher: Send + Sync {
@@ -3165,6 +3186,18 @@ pub trait RegistryRefresher: Send + Sync {
     /// This must not wait for a connection, publish pending tools, or change the registry.
     fn published_script_tools(&self, _current: &Registry) -> Vec<PublishedScriptTool> {
         Vec::new()
+    }
+
+    /// Read the diagnostic loadout from one publication snapshot without refreshing.
+    fn published_script_loadout(&self, current: &Registry) -> PublishedScriptLoadout {
+        PublishedScriptLoadout {
+            tools: self
+                .published_script_tools(current)
+                .into_iter()
+                .map(|tool| (tool.spec.name.clone(), tool))
+                .collect(),
+            searchable: Vec::new(),
+        }
     }
 
     /// Published names removed by live MCP selection, including from older request snapshots.
@@ -4943,32 +4976,39 @@ impl Registry {
         }
 
         let tools = self.tool_snapshot();
-        let published: BTreeMap<_, _> = self
+        let mut published = self
             .refresher()
-            .into_iter()
-            .flat_map(|refresher| refresher.published_script_tools(self))
-            .filter(|tool| {
-                !tools.contains_key(&tool.spec.name) && !withdrawn.contains(&tool.spec.name)
-            })
-            .map(|tool| (tool.spec.name.clone(), tool))
-            .collect();
+            .map_or_else(PublishedScriptLoadout::default, |refresher| {
+                refresher.published_script_loadout(self)
+            });
+        published
+            .tools
+            .retain(|name, _| !tools.contains_key(name) && !withdrawn.contains(name));
+        published
+            .searchable
+            .retain(|name| published.tools.contains_key(name));
         let mut projected: Vec<_> = tools
             .iter()
             .filter(|(name, tool)| !withdrawn.contains(*name) && self.tool_is_active(name, tool))
             .map(|(_, tool)| tool.spec.clone())
             .chain(
                 published
+                    .tools
                     .values()
                     .filter(|tool| tool.model_selected)
                     .map(|tool| tool.spec.clone()),
             )
             .collect();
+        if !published.tools.is_empty() {
+            projected.sort_by(|left, right| left.name.cmp(&right.name));
+        }
         for extension in &self.extensions {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                extension.update_tool_declarations_with_request_inputs(
+                extension.update_tool_declarations_with_publications(
                     &mut projected,
                     states.get(extension.id()),
                     request_tool_inputs.get(extension.id()),
+                    &published,
                 )
             }));
             match result {
@@ -5000,18 +5040,19 @@ impl Registry {
                     .get(name)
                     .is_some_and(|tool| tool.tool.is_model_declarable())
                     || published
+                        .tools
                         .get(name)
                         .is_some_and(|tool| tool.model_declarable)
             })
             .collect();
         let live_callable;
-        let callable = if withdrawn.is_empty() && published.is_empty() {
+        let callable = if withdrawn.is_empty() && published.tools.is_empty() {
             callable
         } else {
             live_callable = callable
                 .iter()
                 .filter(|tool| !withdrawn.contains(&tool.name))
-                .chain(published.values().map(|tool| &tool.spec))
+                .chain(published.tools.values().map(|tool| &tool.spec))
                 .cloned()
                 .collect::<Vec<_>>();
             live_callable.as_slice()

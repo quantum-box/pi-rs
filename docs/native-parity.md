@@ -3455,7 +3455,8 @@ a `direct_call_error` extension error and continues to the next advisor. The
 usual unavailable result is used if no advisor answers. When search refreshes
 the MCP catalog during a reply, both declarations and the callable tool list use
 the refreshed catalog. If a script publishes a namespace, its callable tools
-also inform later diagnostics in the same reply, even without a
+also inform later diagnostics in the same reply. The tool search projection
+uses its saved load state with the newly published candidates, even before a
 `tool_search` call. Both lists omit MCP tools withdrawn during the reply. An
 undeclared call to a withdrawn tool receives the standard unavailable result.
 Codemode leaves tools in the effective declaration set to other advisors or
