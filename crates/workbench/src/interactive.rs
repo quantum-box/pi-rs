@@ -4789,6 +4789,22 @@ impl View {
                     })
                 });
             let diff = diff.filter(|diff| !diff.is_empty());
+            let authorized_path = parts.iter().find_map(|part| match part {
+                ToolPart::AuthorizedEdit { path, .. } => Some(path.as_str()),
+                _ => None,
+            });
+            let recorded_args = diff
+                .filter(|_| authorized_path.is_none())
+                .and_then(|_| pi_rs::parse_tool_arguments(arguments).ok());
+            let recorded_path = recorded_args.as_ref().and_then(|args| {
+                args.get("path")
+                    .or_else(|| args.get("file_path"))
+                    .and_then(Value::as_str)
+            });
+            let completion = diff.and_then(|_| edit_completion_status(outcome));
+            let patch_path = authorized_path
+                .or(completion.map(|(path, _)| path))
+                .or(recorded_path);
             let patch = edit_details
                 .and_then(|details| details["patch"].as_str())
                 .filter(|patch| !patch.is_empty())
@@ -4802,17 +4818,10 @@ impl View {
                                 && format!("{:x}", Sha256::digest(patch.as_bytes())) == verified
                         })
                     } else {
-                        diff.is_some_and(|diff| {
-                            pi_rs::parse_tool_arguments(arguments).is_ok_and(|args| {
-                                args.get("path")
-                                    .or_else(|| args.get("file_path"))
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|path| {
-                                        pi_rs_workbench::coding::recorded_edit_patch_is_redundant(
-                                            path, diff, patch,
-                                        )
-                                    })
-                            })
+                        diff.zip(patch_path).is_some_and(|(diff, path)| {
+                            pi_rs_workbench::coding::recorded_edit_patch_is_redundant(
+                                path, diff, patch,
+                            )
                         })
                     };
                     !redundant
@@ -4855,14 +4864,11 @@ impl View {
             *output = match structured_blocks {
                 Some(blocks) => display_tool_blocks(blocks, omit_result_text),
                 None if name != "edit" => display_tool_result(outcome),
-                // The numbered rows replace the ordinary edit status. Structured
-                // results can carry additional content alongside their diff.
-                None if diff.is_some()
-                    && matches!(
-                        outcome,
-                        pi_rs::Outcome::SucceededWithDetails { .. }
-                            | pi_rs::Outcome::TextResult { .. }
-                    ) =>
+                // Keep extension output and a completion status that identifies
+                // a different file from the heading in reopened history.
+                None if completion.is_some_and(|(path, only_status)| {
+                    only_status && authorized_path.or(recorded_path) == Some(path)
+                }) =>
                 {
                     String::new()
                 }
@@ -6793,6 +6799,30 @@ fn edit_result_details(outcome: &pi_rs::Outcome) -> Option<&Value> {
         | pi_rs::Outcome::TextResultWithStructuredContent { details, .. } => details.as_ref(),
         _ => None,
     }
+}
+
+fn edit_completion_status(outcome: &pi_rs::Outcome) -> Option<(&str, bool)> {
+    let output = match outcome {
+        pi_rs::Outcome::SucceededWithDetails { output, .. }
+        | pi_rs::Outcome::TextResult {
+            output,
+            is_error: false,
+            ..
+        } => output,
+        _ => return None,
+    };
+    let status = output.lines().next()?;
+    let (count, path) = status
+        .strip_prefix("Successfully replaced ")?
+        .strip_suffix('.')?
+        .split_once(" block(s) in ")?;
+    if path.is_empty()
+        || !matches!(count.as_bytes().first(), Some(b'1'..=b'9'))
+        || !count.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((path, status == output.as_str()))
 }
 
 fn tool_result_patch(outcome: &pi_rs::Outcome) -> Option<(&str, &str)> {
@@ -20247,7 +20277,7 @@ exit {exit}
                 panic!("expected edit entry");
             };
             assert_eq!(numbered_diff.as_deref(), final_diff);
-            assert_eq!(output, if final_diff.is_some() { "" } else { "committed" });
+            assert_eq!(output, "committed");
             let lines = view.lines[0].render(
                 &Theme::system(),
                 80,
@@ -20278,17 +20308,56 @@ exit {exit}
 
         let args = Cli::parse_from(["pi", "--offline"]);
         let header = "--- sample.txt\n+++ sample.txt\n@@ -1,1 +1,1 @@";
+        let redirected_header = "--- actual.txt\n+++ actual.txt\n@@ -1,1 +1,1 @@";
+        let status = "Successfully replaced 1 block(s) in sample.txt.";
+        let redirected_status = "Successfully replaced 1 block(s) in actual.txt.";
+        let with_note = format!("{status}\nUser output from the result hook.");
+        let redirected_with_note =
+            format!("{redirected_status}\nUser output from the result hook.");
         let numbered = "-1 old\n+1 new";
-        for (patch, retained) in [
-            (format!("{header}\n-old\n+new\n"), None),
+        for (output, patch, retained, expected_output) in [
+            (status, format!("{header}\n-old\n+new\n"), None, ""),
             (
+                "User output from the result hook.",
                 format!("{header}\n-old\n[Output truncated at 50 KiB]"),
                 None,
+                "User output from the result hook.",
             ),
-            (format!("{header}\n-old\n+hook\n"), Some("+1 hook")),
             (
+                redirected_status,
+                format!("{redirected_header}\n-old\n+new\n"),
+                None,
+                redirected_status,
+            ),
+            (
+                with_note.as_str(),
+                format!("{header}\n-old\n+new\n"),
+                None,
+                with_note.as_str(),
+            ),
+            (
+                redirected_with_note.as_str(),
+                format!("{redirected_header}\n-old\n+new\n"),
+                None,
+                redirected_with_note.as_str(),
+            ),
+            (
+                redirected_status,
+                format!("{header}\n-old\n+new\n"),
+                Some("+++ sample.txt"),
+                redirected_status,
+            ),
+            (
+                status,
+                format!("{header}\n-old\n+hook\n"),
+                Some("+1 hook"),
+                "",
+            ),
+            (
+                status,
                 format!("{header}\n-old\n+new\n\\ No newline at end of file\n"),
                 Some("\\ No newline at end of file"),
+                "",
             ),
         ] {
             let initial = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
@@ -20316,7 +20385,7 @@ exit {exit}
                 Event::ToolFinished {
                     operation_id,
                     outcome: Outcome::SucceededWithDetails {
-                        output: "committed".into(),
+                        output: output.into(),
                         details: json!({"diff":numbered,"patch":patch,"firstChangedLine":1}),
                     },
                     states: Default::default(),
@@ -20340,6 +20409,7 @@ exit {exit}
                 .iter()
                 .find(|entry| matches!(entry, Entry::Tool { name, .. } if name == "edit"))
                 .unwrap();
+            assert!(matches!(edit, Entry::Tool { output, .. } if output == expected_output));
             for expanded in [false, true] {
                 let visible: String = edit
                     .render(&Theme::system(), 80, expanded, true, Default::default())
@@ -20347,6 +20417,9 @@ exit {exit}
                     .flat_map(|line| line.spans.into_iter().map(|span| span.text))
                     .collect();
                 assert!(visible.contains("+1 new"), "{visible}");
+                for line in expected_output.lines() {
+                    assert!(visible.contains(line), "{visible}");
+                }
                 if let Some(retained) = retained {
                     assert!(visible.contains(retained), "{visible}");
                 } else {
@@ -20580,7 +20653,7 @@ exit {exit}
             view.receive(&json!({"type":"record","record":{"event":{"type":"tool_finished","operation_id":id,"outcome":{"status":"text_result","detail":{"output":"exact", "details":{"diff":"diff output"}, "is_error":is_error}}}}}));
         }
         assert!(
-            matches!(&view.lines[0], Entry::Tool { failed: false, finished: true, output, numbered_diff: Some(diff), .. } if output.is_empty() && diff == "diff output")
+            matches!(&view.lines[0], Entry::Tool { failed: false, finished: true, output, numbered_diff: Some(diff), .. } if output == "exact" && diff == "diff output")
         );
         assert!(
             matches!(&view.lines[1], Entry::Tool { failed: true, finished: true, output, numbered_diff: None, .. } if output == "exact")

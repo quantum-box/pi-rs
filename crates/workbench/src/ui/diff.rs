@@ -147,14 +147,20 @@ pub(super) fn render_numbered_preview(
     }
     let gap = || Line::themed("...", theme, "toolDiffContext");
     if height >= 2
-        && let (Some((old, _)), Some((new, _))) = (removed, added)
+        && let (Some((old, old_start)), Some((new, new_start))) = (removed, added)
         && new > old
         && (rows[old..new].iter().all(|row| row.kind == Kind::Removed)
             || (new == old + 2
                 && rows[old + 1].kind == Kind::Text
                 && rows[old + 1].text == " ..."
                 && rows[old].prefix(1)[1..].trim() == rows[new].prefix(1)[1..].trim()))
-        && let Some(focused) = focus_wrapped_replacement(&rows[old], &rows[new], width)
+        && let Some(focused) = focus_wrapped_replacement(
+            [
+                (&rows[old], &lines[old_start]),
+                (&rows[new], &lines[new_start]),
+            ],
+            width,
+        )
     {
         let mut excerpt = render_rows(&focused, 1, theme, width, wrap_words, |_, _| {});
         if height > 2 {
@@ -200,10 +206,8 @@ pub(super) fn render_numbered_preview(
     excerpt
 }
 
-fn focus_wrapped_replacement(old: &Row, new: &Row, width: usize) -> Option<[Row; 2]> {
-    let marker = "… ";
-    let gutter = text_width(&old.prefix(1)).max(text_width(&new.prefix(1)));
-    let available = width.checked_sub(gutter + text_width(marker))?;
+fn focus_wrapped_replacement(sides: [(&Row, &Line); 2], width: usize) -> Option<[Row; 2]> {
+    let [(old, _), (new, _)] = sides;
     let shared = old
         .text
         .graphemes(true)
@@ -214,17 +218,44 @@ fn focus_wrapped_replacement(old: &Row, new: &Row, width: usize) -> Option<[Row;
     if shared == old.text.len() && shared == new.text.len() {
         return None;
     }
+    // A word can wrap as a unit even when its first changed grapheme would
+    // fit beside the gutter. Check the rows that the excerpt would show.
+    let shows_change = |(row, first_line): (&Row, &Line)| {
+        let change_end = row.text[shared..]
+            .graphemes(true)
+            .next()
+            .map_or(shared, |glyph| shared + glyph.len());
+        if change_end == 0 {
+            return true;
+        }
+        let visible: String = first_line
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        visible
+            .strip_prefix(row.prefix(1).as_str())
+            .is_some_and(|text| text.starts_with(&row.text[..change_end]))
+    };
+    if sides.into_iter().all(shows_change) {
+        return None;
+    }
+
     let change_width = [&old.text[shared..], &new.text[shared..]]
         .into_iter()
         .filter_map(|suffix| suffix.graphemes(true).next())
         .map(grapheme_width)
         .max()
         .unwrap_or(0);
-    if gutter + text_width(&old.text[..shared]) + change_width <= width {
-        return None;
-    }
-
     // Leave enough cells for the differing grapheme on both sides.
+    let gutter = text_width(&old.prefix(1)).max(text_width(&new.prefix(1)));
+    let available = width.checked_sub(gutter)?;
+    let marker = if available >= change_width + text_width("… ") {
+        "… "
+    } else {
+        ""
+    };
+    let available = available - text_width(marker);
     let context_width = (available.checked_sub(change_width)? / 3).min(12);
     let mut cells = 0;
     let mut start = shared;
@@ -431,6 +462,35 @@ mod tests {
             assert_eq!(
                 fitting.iter().map(text).collect::<Vec<_>>(),
                 full.iter().map(text).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_numbered_preview_shows_changes_in_unbroken_words() {
+        let theme = Theme::system();
+        let prefix = "x".repeat(20);
+        let suffix = "x".repeat(100);
+        for (between, after) in [("", ""), ("-2 second-before\n", "\n+2 second-after")] {
+            let diff = format!("-1 {prefix}A{suffix}\n{between}+1 {prefix}B{suffix}{after}");
+            let text = |row: &Line| -> String {
+                row.spans.iter().map(|span| span.text.as_str()).collect()
+            };
+            let full = render_numbered(&diff, &theme, 77);
+            assert_eq!(text(&full[0]), "-1");
+            assert!(full.iter().any(|row| text(row) == "+1"));
+
+            let preview = render_numbered_preview(&diff, &theme, 77, 2);
+            assert_eq!(preview.len(), 2);
+            let old = text(&preview[0]);
+            let new = text(&preview[1]);
+            assert!(old.starts_with("-1 ") && old.contains('A'), "{old}");
+            assert!(new.starts_with("+1 ") && new.contains('B'), "{new}");
+
+            let narrow = render_numbered_preview(&diff, &theme, 4, 2);
+            assert_eq!(
+                narrow.iter().map(text).collect::<Vec<_>>(),
+                ["-1 A", "+1 B"]
             );
         }
     }
