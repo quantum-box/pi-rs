@@ -7108,6 +7108,7 @@ fn spawn_image_terminal(
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .env("PI_IMAGE_PROTOCOL", "iterm2")
+            .env("VISUAL", "./image-editor")
             .args([
                 "--offline",
                 "--no-trust",
@@ -7300,6 +7301,54 @@ exit 1
     )
     .unwrap();
     master.write_all(b"/reload\r").unwrap();
+}
+
+fn external_editor_replays_saved_images_once_on_the_main_screen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (protocol, image, other) in [
+        ("iterm2", ITERM_IMAGE, KITTY_IMAGE),
+        ("kitty", KITTY_IMAGE, ITERM_IMAGE),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let editor = root.path().join("image-editor");
+        std::fs::write(&editor, "#!/bin/sh\nprintf 'IMAGE_EDITOR_RUNNING\\n'\n").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut master, _slave, _process, _) =
+            spawn_image_terminal(root.path(), "fullscreen", protocol, true);
+        output_until(&mut master, |text| {
+            text.contains(image)
+                && text.contains(IMAGE_TRANSCRIPT)
+                && text.contains("Enter to send")
+        });
+        master.write_all(b"draft-before-image-editor").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("draft-before-image-editor")
+        });
+        for _ in 0..2 {
+            master.write_all(&[7]).unwrap();
+            output_until(&mut master, |text| {
+                let Some((_, main)) = text.split_once("\x1b[?1049l") else {
+                    return false;
+                };
+                let Some((history, editor)) = main.split_once("IMAGE_EDITOR_RUNNING") else {
+                    return false;
+                };
+                assert_eq!(history.matches("\x1b[3J").count(), 1, "{protocol}");
+                assert_eq!(history.matches(IMAGE_TRANSCRIPT).count(), 1, "{protocol}");
+                assert_eq!(history.matches(image).count(), 1, "{protocol}");
+                assert!(!history.contains(other), "{protocol}");
+                assert!(!history.contains("draft-before-image-editor"), "{protocol}");
+                editor
+                    .split_once("\x1b[?1049h")
+                    .is_some_and(|(_, restored)| {
+                        restored.contains(image)
+                            && restored.contains(IMAGE_TRANSCRIPT)
+                            && restored.contains("draft-before-image-editor")
+                    })
+            });
+        }
+    }
 }
 
 fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
@@ -16477,18 +16526,26 @@ fn external_editor_replays_the_fullscreen_transcript_once_per_launch() {
         let release = root.path().join("release-editor");
         let session = root.path().join("session.jsonl");
         let messages: Vec<_> = (0..24).map(|index| format!("history-{index:02}")).collect();
+        // Leave more replay output than the PTY can buffer so the test can
+        // stop draining after the purge, before the editor can start.
+        let replay_filler = "\n\nOutput from replay fixture.".repeat(32);
         let events = std::iter::once(pi_rs::Event::Created {
             session_id: uuid::Uuid::new_v4(),
         })
         .chain(messages.iter().enumerate().map(|(index, message)| {
+            let filler = if mode == "fullscreen" && index + 1 < messages.len() {
+                replay_filler.as_str()
+            } else {
+                ""
+            };
             if index % 2 == 0 {
                 pi_rs::Event::User {
-                    content: message.as_str().into(),
+                    content: format!("{message}{filler}").into(),
                     input_id: None,
                 }
             } else {
                 pi_rs::Event::Assistant {
-                    content: format!("**{message}**").into(),
+                    content: format!("**{message}**{filler}").into(),
                     invocations: vec![],
                     request_id: None,
                     usage: None,
@@ -16564,48 +16621,149 @@ exit 1
             });
         }
         set_fixture_intro_seen(&command).unwrap();
-        let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 8, 38);
-        output_until(&mut master, |text| text.contains("history-23"));
+        let (mut master, slave, _process) = spawn_child_pty_with_size(&mut command, 12, 76);
+        let tty_modes = || {
+            let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+            assert_eq!(
+                unsafe { libc::tcgetattr(slave.as_raw_fd(), modes.as_mut_ptr()) },
+                0
+            );
+            unsafe { modes.assume_init() }
+        };
+        let assert_full_history = |text: &str| {
+            let plain = strip_sgr(text);
+            assert!(
+                history_marker
+                    .find_iter(&plain)
+                    .map(|matched| matched.as_str())
+                    .eq(messages.iter().map(String::as_str)),
+                "unexpected transcript markers: {:?}",
+                history_marker.find_iter(&plain).collect::<Vec<_>>()
+            );
+        };
+        let assert_regular_update = |text: &str| {
+            if let Some((_, restored)) = text.rsplit_once("\x1b[3J") {
+                assert_full_history(restored);
+            } else {
+                // Without a purge the existing transcript is still in scrollback.
+                assert!(!history_marker.is_match(&strip_sgr(text)), "{text:?}");
+            }
+        };
+
+        output_until(&mut master, |text| {
+            if !text.contains("history-23") {
+                return false;
+            }
+            if mode == "regular" {
+                let initial = text.rsplit("\x1b[3J").next().unwrap();
+                assert_full_history(initial);
+            }
+            true
+        });
         master.write_all(b"ORIGINAL_DRAFT").unwrap();
         output_until(&mut master, |text| text.contains("ORIGINAL_DRAFT"));
 
-        for action in ["save", "cancel"] {
+        for action in ["save", "cancel", "missing"] {
+            if action == "missing" {
+                std::fs::remove_file(&editor).unwrap();
+            }
             master.write_all(&[7]).unwrap();
-            output_until(&mut master, |text| {
-                let Some((handoff, _)) = text.split_once("EDITOR_READY") else {
-                    return false;
-                };
-                let Some((_, main_screen)) = handoff.split_once("\x1b[?1049l") else {
-                    assert_eq!(mode, "regular", "{handoff:?}");
-                    assert!(!handoff.contains("\x1b[3J"), "{handoff:?}");
-                    return true;
-                };
-                assert_eq!(mode, "fullscreen", "{handoff:?}");
-                assert_eq!(main_screen.matches("\x1b[3J").count(), 1, "{main_screen:?}");
-                assert!(main_screen.contains("\x1b[48;2;"), "{main_screen:?}");
-                let plain = strip_sgr(main_screen);
-                assert_eq!(
-                    history_marker
-                        .find_iter(&plain)
-                        .map(|matched| matched.as_str())
-                        .collect::<Vec<_>>(),
-                    messages.iter().map(String::as_str).collect::<Vec<_>>(),
+            let mut output = Vec::new();
+
+            if mode == "fullscreen" && action == "save" {
+                read_terminal_output_until(
+                    &mut master,
+                    Duration::from_secs(10),
+                    "main-screen scrollback purge",
+                    &mut output,
+                    |output| String::from_utf8_lossy(output).contains("\x1b[3J"),
+                    String::new,
                 );
-                assert!(!plain.contains("_DRAFT"), "{plain:?}");
-                true
-            });
-            // Publish the release atomically so the editor cannot read an empty file.
-            let ready = root.path().join("ready");
-            std::fs::write(&ready, action).unwrap();
-            std::fs::rename(ready, &release).unwrap();
-            output_until(&mut master, |text| {
-                if mode == "fullscreen" && !text.contains("\x1b[?1049h") {
-                    return false;
+                let modes = tty_modes();
+                assert_eq!(modes.c_lflag & (libc::ECHO | libc::ICANON), 0);
+                assert_eq!(modes.c_oflag & libc::OPOST, 0);
+                master.write_all(b"PRIVATE_TYPEAHEAD\r").unwrap();
+            }
+
+            if action != "missing" {
+                read_terminal_output_until(
+                    &mut master,
+                    Duration::from_secs(10),
+                    "external editor ready",
+                    &mut output,
+                    |output| String::from_utf8_lossy(output).contains("EDITOR_READY"),
+                    String::new,
+                );
+                let output = String::from_utf8_lossy(&output);
+                let (handoff, _) = output.split_once("EDITOR_READY").unwrap();
+                if mode == "fullscreen" {
+                    let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+                    assert_eq!(main_screen.matches("\x1b[3J").count(), 1);
+                    assert!(main_screen.contains("\x1b[48;2;"));
+                    assert!(main_screen.contains("\r\n"));
+                    assert!(!main_screen.contains("\r\r\n"));
+                    assert!(!main_screen.contains("_DRAFT"));
+                    assert!(!main_screen.contains("PRIVATE_TYPEAHEAD"));
+                    assert_full_history(main_screen);
+                } else {
+                    assert!(!handoff.contains("\x1b[?1049l"));
+                    assert!(!handoff.contains("\x1b[3J"));
+                    assert_regular_update(handoff);
                 }
-                assert!(!text.contains("DISCARDED_DRAFT"), "{text:?}");
-                text.contains("EDITED_DRAFT")
+
+                let modes = tty_modes();
+                assert_eq!(
+                    modes.c_lflag & (libc::ECHO | libc::ICANON),
+                    libc::ECHO | libc::ICANON
+                );
+                assert_ne!(modes.c_oflag & libc::OPOST, 0);
+                if mode == "fullscreen" && action == "save" {
+                    // The fixture editor does not read stdin. Discard the probe
+                    // before Pi regains stdin and treats it as prompt input.
+                    assert_eq!(
+                        unsafe { libc::tcflush(slave.as_raw_fd(), libc::TCIFLUSH) },
+                        0
+                    );
+                }
+                // Publish the release atomically so the editor cannot read an empty file.
+                let ready = root.path().join("ready");
+                std::fs::write(&ready, action).unwrap();
+                std::fs::rename(ready, &release).unwrap();
+            }
+
+            output_until(&mut master, |text| {
+                let resumed = if mode == "fullscreen" {
+                    let Some((handoff, resumed)) = text.split_once("\x1b[?1049h") else {
+                        return false;
+                    };
+                    if action == "missing" {
+                        let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+                        assert_eq!(main_screen.matches("\x1b[3J").count(), 1);
+                        assert_full_history(main_screen);
+                    }
+                    resumed
+                } else {
+                    text
+                };
+                completed_frame(resumed, |frame| {
+                    if !frame.contains("EDITED_DRAFT")
+                        || (action == "missing" && !frame.contains("Failed to launch"))
+                    {
+                        return false;
+                    }
+                    assert!(!frame.contains("DISCARDED_DRAFT"), "{frame:?}");
+                    if mode == "regular" {
+                        assert_regular_update(frame);
+                    }
+                    true
+                })
             });
         }
+        assert_eq!(tty_modes().c_lflag & (libc::ECHO | libc::ICANON), 0);
+        master.write_all(b"-AFTER-FAILURE").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("EDITED_DRAFT-AFTER-FAILURE")
+        });
     }
 }
 
@@ -18330,6 +18488,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes,
         terminal_image_protocol_switch_preserves_regular_scrollback_without_images,
         terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload,
+        external_editor_replays_saved_images_once_on_the_main_screen,
         terminal_image_exit_replay_uses_settings_from_an_interrupted_reload,
         terminal_image_interrupt_during_reload_keeps_regular_transcript,
         initial_appearance_report_keeps_late_color_replies,

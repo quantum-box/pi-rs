@@ -10498,8 +10498,9 @@ command splitting remains supported. In fullscreen, opening an external editor
 replaces the main terminal screen and scrollback with the themed conversation
 before launching the editor, using all history retained by the TUI. Each launch
 replaces the previous copy. Drafts, dialog fields, and widgets stay out of
-scrollback. Returning to Pi restores fullscreen, including after cancellation
-or a launch failure.
+scrollback. The terminal keeps input echo disabled until the replay finishes
+and restores the prior terminal settings before launch. Returning to Pi
+restores fullscreen, including after cancellation or a launch failure.
 Multiline extension editor dialogs and local multiline editors use the same
 external-editor action and configured keybinding. Editor failures remain
 visible in the dialog without submitting or losing its draft. Escape cancels
