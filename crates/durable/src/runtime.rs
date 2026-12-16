@@ -7268,7 +7268,7 @@ impl Harness {
         let message_id = Uuid::new_v4();
         metadata.content_block_id = Some(message_id);
         let position = c.messages.len();
-        append_tool(c, calls, index, String::new(), None)?;
+        append_tool(c, calls, index, String::new(), is_structured)?;
         c.content_blocks.insert(
             position,
             crate::transcript::MessageContentBlocks {
@@ -7341,6 +7341,7 @@ impl Harness {
         // structured value violates the currently configured schema.
         let schema = c.tool_filters.output_schemas.get(&call.name);
         let mut structured_projection = None;
+        let mut output_type_known = host_generated;
         if !host_generated {
             let checkpoint = task.checkpoint();
             let evidence = if checkpoint.phase == "replay-safe-async-after" {
@@ -7358,6 +7359,7 @@ impl Harness {
             } else {
                 None
             };
+            output_type_known = evidence.is_some();
             if let Some(crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome)) =
                 evidence
                 && let Outcome::Structured { data, .. }
@@ -7434,19 +7436,31 @@ impl Harness {
         let simple = result.output.len() == 1
             && result.output[0].as_object().is_some_and(|o| o.len() == 2)
             && result.output[0]["type"] == "text";
+        let is_structured = result
+            .output
+            .first()
+            .filter(|block| block["type"] == "text")
+            .and_then(|block| block["text"].as_str())
+            .zip(structured_projection.as_deref())
+            .is_some_and(|(text, projection)| {
+                text.strip_prefix(projection)
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
+            });
         if simple && !self.status_aware(c) {
             let text = result.output[0]["text"]
                 .as_str()
                 .ok_or_else(|| Error::Invalid("invalid result text".into()))?
                 .to_owned();
-            let is_structured = structured_projection.as_ref().is_some_and(|projection| {
-                text.strip_prefix(projection.as_str())
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
-            });
             append_tool(c, calls, index, text, Some(is_structured))?;
         } else {
             let position = c.messages.len();
-            append_tool(c, calls, index, String::new(), None)?;
+            append_tool(
+                c,
+                calls,
+                index,
+                String::new(),
+                output_type_known.then_some(is_structured),
+            )?;
             let message_id = Uuid::new_v4();
             metadata.content_block_id = Some(message_id);
             c.content_blocks.insert(
@@ -19832,18 +19846,22 @@ impl Harness {
         {
             return Err(Error::Invalid("foreground authority has expired".into()));
         }
-        if submissions.is_empty() || !state.accepts_deferred_compaction_inputs(operation) {
-            prepare_draft(None)?;
-            return Ok((Vec::new(), None));
-        }
         self.owner.store().with_read_snapshot(|snapshot| {
             let index_key = deferred_index_key(state.id, operation);
-            let Some(entry) = snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)? else {
-                prepare_draft(None)?;
-                return Ok((Vec::new(), None));
-            };
-            let mut index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
-            if !index.matches_foreground(state, authority, operation) {
+            let entry =
+                if !submissions.is_empty() && state.accepts_deferred_compaction_inputs(operation) {
+                    snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?
+                } else {
+                    None
+                };
+            let index = entry
+                .as_ref()
+                .map(|entry| serde_json::from_slice::<DeferredCompactionIndex>(&entry.value))
+                .transpose()?;
+            if index
+                .as_ref()
+                .is_some_and(|index| !index.matches_foreground(state, authority, operation))
+            {
                 return Err(Error::Invalid(
                     "invalid foreground compaction inventory".into(),
                 ));
@@ -19852,7 +19870,10 @@ impl Harness {
             let mut withdrawn = Vec::new();
             let mut checks = Vec::new();
             let mut mutations = Vec::new();
-            let mut fitted_bytes = index.fitted_bytes.unwrap_or(0);
+            let mut fitted_bytes = index
+                .as_ref()
+                .and_then(|index| index.fitted_bytes)
+                .unwrap_or(0);
             let mut draft = withdrawal_id.map(|withdrawal_id| DeferredWithdrawalDraft {
                 conversation_id: state.id,
                 operation_id: operation,
@@ -19861,10 +19882,14 @@ impl Harness {
                 ordinary_submission_ids: Vec::new(),
             });
             let mut draft_bytes = 0;
-            for &id in index.ids.iter().filter(|id| submissions.contains(*id)) {
-                if index.withdrawal_grants.get(&id) != Some(&authority.grant_id) {
-                    continue;
-                }
+            let selected = index.iter().flat_map(|index| {
+                index.ids.iter().copied().filter_map(move |id| {
+                    (submissions.contains(&id)
+                        && index.withdrawal_grants.get(&id) == Some(&authority.grant_id))
+                    .then_some((index, id))
+                })
+            });
+            for (index, id) in selected {
                 let key = deferred_compaction_key(id);
                 let receipt = snapshot
                     .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
@@ -19920,16 +19945,22 @@ impl Harness {
                     value: WITHDRAWN_DEFERRED_RECEIPT.to_vec(),
                 });
             }
-            if withdrawn.is_empty() {
-                prepare_draft(None)?;
-                return Ok((withdrawn, None));
-            }
+            // The compaction may have settled since the client requested withdrawal.
+            // Save any ordinary inputs withdrawn by this commit even if none of
+            // the requested deferred receipts can still be withdrawn.
             prepare_draft(draft.as_mut())?;
-            if let Some(draft) = draft {
+            if let Some(draft) = draft.filter(|draft| {
+                !draft.inputs.is_empty() || !draft.ordinary_submission_ids.is_empty()
+            }) {
+                if !state.manual_compactions.iter().any(|record| {
+                    record.id == operation && record.status.has_deferred_fence()
+                }) {
+                    return Err(Error::Invalid("unknown deferred compaction operation".into()));
+                }
                 let key = deferred_withdrawal_draft_key(state.id);
                 if snapshot.key_version(&key)?.is_some() {
                     return Err(Error::Invalid(
-                        "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more deferred inputs.".into(),
+                        "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more inputs.".into(),
                     ));
                 }
                 let value = serde_json::to_vec(&draft)?;
@@ -19942,27 +19973,32 @@ impl Harness {
                 });
                 mutations.push(Mutation::Put { key, value });
             }
-            index.ids.retain(|id| !withdrawn.contains(id));
-            for id in &withdrawn {
-                index.withdrawal_grants.remove(id);
-            }
-            checks.push(Check {
-                key: index_key.clone(),
-                expected: Expected::Version(entry.version),
-            });
-            mutations.push(if index.ids.is_empty() {
-                Mutation::Delete { key: index_key }
-            } else {
-                index.fitted_bytes = (fitted_bytes != 0).then_some(fitted_bytes);
-                Mutation::Put {
-                    key: index_key,
-                    value: serde_json::to_vec(&index)?,
+            if let (Some(entry), Some(mut index)) = (entry, index)
+                && !withdrawn.is_empty()
+            {
+                index.ids.retain(|id| !withdrawn.contains(id));
+                for id in &withdrawn {
+                    index.withdrawal_grants.remove(id);
                 }
+                checks.push(Check {
+                    key: index_key.clone(),
+                    expected: Expected::Version(entry.version),
+                });
+                mutations.push(if index.ids.is_empty() {
+                    Mutation::Delete { key: index_key }
+                } else {
+                    index.fitted_bytes = (fitted_bytes != 0).then_some(fitted_bytes);
+                    Mutation::Put {
+                        key: index_key,
+                        value: serde_json::to_vec(&index)?,
+                    }
+                });
+            }
+            let batch = (!mutations.is_empty()).then_some(crate::task_store::OwnedBatch {
+                checks,
+                mutations,
             });
-            Ok((
-                withdrawn,
-                Some(crate::task_store::OwnedBatch { checks, mutations }),
-            ))
+            Ok((withdrawn, batch))
         })
     }
 
@@ -28085,7 +28121,7 @@ impl Harness {
                         append_tool(&mut c, &calls, index, content, is_structured)?;
                     } else {
                         let position = c.messages.len();
-                        append_tool(&mut c, &calls, index, String::new(), None)?;
+                        append_tool(&mut c, &calls, index, String::new(), is_structured)?;
                         let message_id = Uuid::new_v4();
                         if let Some(metadata) = c
                             .tool_results

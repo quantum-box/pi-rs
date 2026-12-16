@@ -4528,19 +4528,24 @@ whose withdrawal the companion confirms for the current connection. With
 deferred inputs enabled, queue editing requires a companion that advertises
 protection for activated deferred inputs. After a reconnect, companions that
 preview deferred inputs show those pending inputs as read-only. The current
-companion preserves activated deferred inputs when clearing the queue. The
-TUI and companion reject a mixed withdrawal if its combined draft would exceed
-the 4 MiB RPC request limit, preserving the queue and editor draft. When an
-older client omits the draft size, the companion checks the inputs it would save.
+companion preserves activated deferred inputs when clearing the queue or when
+restoring ordinary queued input after Esc. With deferred inputs enabled,
+the TUI restores the ordinary queue on Esc only if the companion advertises
+`durableAbortRestorePreservesActivated: 1`. Esc still interrupts the run on
+older companions and leaves queued input in the conversation.
+The TUI and companion reject a mixed withdrawal if its combined draft would
+exceed the 4 MiB RPC request limit, preserving the queue and editor draft. When
+an older client omits the draft size, the companion checks the inputs it would save.
 `/recover-deferred` is a TUI command when launched with
 `--resume-deferred-compaction-inputs`.
 When both sides support withdrawal recovery, the opted-in TUI requests that the
 companion save one unconfirmed withdrawal per conversation, up to 16 MiB, in
-the same database transaction as the withdrawal. If the reply is interrupted,
-`/recover-withdrawn` restores the withdrawn ordinary queue entries and the
-original deferred text and images to the editor in that conversation. If a
-previously saved draft exceeds the RPC limit, `/recover-withdrawn next` restores
-one input that fits. If even one legacy input exceeds the current request limit,
+the same database transaction as the withdrawal. A scoped request still saves
+withdrawn ordinary inputs if the compaction settles before the request arrives.
+If the reply is interrupted, `/recover-withdrawn` restores the withdrawn
+ordinary queue entries and the original deferred text and images to the editor
+in that conversation. If a saved draft exceeds the RPC limit,
+`/recover-withdrawn next` restores one input that fits. If even one legacy input exceeds the current request limit,
 an empty editor can open it for editing. Shorten the text to fit. When the text
 field is empty, Backspace (or the configured backward-delete key) removes the
 last attached image. After sending or clearing the draft, run the command again
