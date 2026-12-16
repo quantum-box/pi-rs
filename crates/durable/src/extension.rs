@@ -220,13 +220,9 @@ impl Memo for DurableMemo {
 }
 
 tokio::task_local! {
-    // Scope this to the context of the runtime callback. A hook can invoke a
-    // separate chain with its own context without disabling that chain's bridge.
-    static LEGACY_RESULT_CONTEXT: usize;
-}
-
-fn context_address(context: &Context<'_>) -> usize {
-    std::ptr::from_ref(context) as usize
+    // The borrowed call and hook whose legacy pass has already run. Each
+    // block chain sets its own scope, even when it reuses the call and context.
+    static SKIP_LEGACY_BRIDGE: Option<(usize, usize)>;
 }
 
 /// Committed data and durable task-scoped memo access supplied by the host.
@@ -577,8 +573,12 @@ pub trait Hook: Send + Sync {
         _nested: bool,
         ctx: &Context<'_>,
     ) -> Result<Option<ToolBlockResult>, String> {
-        if LEGACY_RESULT_CONTEXT
-            .try_with(|address| *address == context_address(ctx))
+        let callback = (
+            std::ptr::from_ref(call) as usize,
+            std::ptr::from_ref(self).cast::<()>() as usize,
+        );
+        if SKIP_LEGACY_BRIDGE
+            .try_with(|suppressed| *suppressed == Some(callback))
             .unwrap_or(false)
             || result.output.len() != 1
         {
@@ -819,7 +819,7 @@ pub(crate) struct OrderedToolResult {
     pub result: ToolBlockResult,
     pub leading: LeadingToolOutput,
     pub output_replaced: bool,
-    blocks_changed: bool,
+    pub blocks_changed: bool,
     pub metadata_replaced: bool,
     pub derived: Vec<crate::runtime::ToolDiagnostic>,
     pub reports: Vec<Report>,
@@ -847,16 +847,19 @@ impl OrderedToolResult {
         self.result = next;
     }
 
-    pub(crate) fn validate_runtime_block_limits(&self) -> Result<(), String> {
-        if self.blocks_changed {
-            check_runtime_result_metadata(&self.result)?;
-            if serde_json::to_vec(&self.result.output)
-                .map_err(|error| error.to_string())?
-                .len()
-                > 8 * 1024 * 1024
-            {
-                return Err("block-aware tool result exceeds limits".into());
-            }
+    pub(crate) fn validate_runtime_block_content_limits(&self) -> Result<(), String> {
+        if self.blocks_changed
+            && (!runtime_diagnostics_within_limits(&self.result.diagnostics)
+                || serde_json::to_vec(&self.result.diagnostics)
+                    .map_err(|error| error.to_string())?
+                    .len()
+                    > 65_536
+                || serde_json::to_vec(&self.result.output)
+                    .map_err(|error| error.to_string())?
+                    .len()
+                    > 8 * 1024 * 1024)
+        {
+            return Err("block-aware tool result exceeds limits".into());
         }
         Ok(())
     }
@@ -941,12 +944,165 @@ fn runtime_block_metadata_replacement_is_explicit_and_bounded_to_known_channels(
     }
 }
 
+#[cfg(test)]
+mod legacy_block_bridge_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct UnusedMemo;
+
+    #[async_trait]
+    impl Memo for UnusedMemo {
+        async fn get(&self, _: &str) -> Result<Option<Value>, String> {
+            unreachable!()
+        }
+
+        async fn get_or_insert(&self, _: &str, _: Value) -> Result<Value, String> {
+            unreachable!()
+        }
+    }
+
+    struct Legacy(&'static str);
+
+    #[async_trait]
+    impl Hook for Legacy {
+        async fn after_tool(
+            &self,
+            call: &ToolCall,
+            result: &Value,
+            _: &Context<'_>,
+        ) -> Result<Option<Value>, String> {
+            tokio::task::yield_now().await;
+            Ok(Some(json!(format!(
+                "{} {}:{}",
+                result.as_str().unwrap(),
+                self.0,
+                call.name
+            ))))
+        }
+    }
+
+    struct Delegating {
+        this: std::sync::Weak<Self>,
+    }
+
+    #[async_trait]
+    impl Hook for Delegating {
+        async fn after_tool(
+            &self,
+            call: &ToolCall,
+            result: &Value,
+            ctx: &Context<'_>,
+        ) -> Result<Option<Value>, String> {
+            Legacy("outer").after_tool(call, result, ctx).await
+        }
+
+        fn supports_runtime_tool_blocks(&self) -> bool {
+            true
+        }
+
+        async fn after_tool_blocks_with_provenance(
+            &self,
+            call: &ToolCall,
+            result: &ToolBlockResult,
+            nested: bool,
+            ctx: &Context<'_>,
+        ) -> Result<Option<(ToolBlockResult, OutputProvenance)>, String> {
+            let mut registry = Registry::default();
+            registry
+                .install(Extension {
+                    name: "inner".into(),
+                    hooks: vec![self.this.upgrade().unwrap()],
+                    ..Default::default()
+                })
+                .unwrap();
+            let inner = registry.snapshot().resolve(None);
+            let (inner, reports) = inner
+                .after_tool_blocks(call, result.clone(), nested, ctx)
+                .await?;
+            assert!(reports.is_empty());
+            assert!(
+                self.after_tool_blocks(call, &inner, nested, ctx)
+                    .await?
+                    .is_none()
+            );
+            let direct = Legacy("direct")
+                .after_tool_blocks(call, &inner, nested, ctx)
+                .await?
+                .expect("another hook keeps its bridge");
+
+            let other_call = ToolCall {
+                name: "other".into(),
+                arguments: call.arguments.clone(),
+            };
+            Ok(self
+                .after_tool_blocks(&other_call, &direct, nested, ctx)
+                .await?
+                .map(|result| (result, OutputProvenance::Infer)))
+        }
+    }
+
+    #[tokio::test]
+    async fn default_bridge_is_scoped_to_the_runtime_call_and_chain() {
+        let hook = Arc::new_cyclic(|this| Delegating { this: this.clone() });
+        let mut registry = Registry::default();
+        registry
+            .install(Extension {
+                name: "outer".into(),
+                hooks: vec![hook],
+                ..Default::default()
+            })
+            .unwrap();
+        let outer = registry.snapshot().resolve(None);
+        let ctx = Context {
+            snapshot: &Value::Null,
+            memo: &UnusedMemo,
+        };
+
+        let outer = &outer;
+        let ctx = &ctx;
+        let apply = |name: &'static str| async move {
+            let call = ToolCall {
+                name: name.into(),
+                arguments: json!({}),
+            };
+            let (output, reports) = outer.after_tool(&call, json!("base"), ctx).await;
+            assert!(reports.is_empty());
+            let result = ToolBlockResult {
+                output: vec![json!({"type":"text", "text":output})],
+                diagnostics: vec![],
+                extra: [("isError".into(), Value::Bool(false))]
+                    .into_iter()
+                    .collect(),
+            };
+            let result = outer
+                .runtime_after_conversation_tool(&call, result, ctx, None, &[])
+                .await
+                .unwrap();
+            assert!(result.reports.is_empty());
+            let expected = format!("base outer:{name} outer:{name} direct:{name} outer:other");
+            assert_eq!(
+                result.result.output,
+                [json!({"type":"text", "text":expected})],
+            );
+        };
+        tokio::join!(apply("first"), apply("second"));
+    }
+}
+
+fn runtime_diagnostics_within_limits(diagnostics: &[crate::runtime::ToolDiagnostic]) -> bool {
+    diagnostics.len() <= 32
+        && diagnostics.iter().all(|diagnostic| {
+            diagnostic.message.len() <= 4096
+                && diagnostic
+                    .code
+                    .as_ref()
+                    .is_none_or(|code| code.len() <= 256)
+        })
+}
+
 fn check_runtime_result_metadata(candidate: &ToolBlockResult) -> Result<(), String> {
-    if candidate.diagnostics.len() > 32
-        || candidate
-            .diagnostics
-            .iter()
-            .any(|d| d.message.len() > 4096 || d.code.as_ref().is_some_and(|code| code.len() > 256))
+    if !runtime_diagnostics_within_limits(&candidate.diagnostics)
         || serde_json::to_vec(&(
             candidate.extra.get("details"),
             candidate.extra.get("structuredOutput"),
@@ -1914,7 +2070,7 @@ impl Resolved {
     }
     /// Run ordered block-aware hooks. The caller must durably persist the returned
     /// result before exposing it to a model. Harness uses its own opt-in chain
-    /// after its legacy and structured result hooks.
+    /// for conversation tools.
     pub async fn after_tool_blocks(
         &self,
         call: &ToolCall,
@@ -1928,7 +2084,12 @@ impl Resolved {
         let mut reports = vec![];
         for e in &self.extensions {
             for h in &e.hooks {
-                match protect(async { h.after_tool_blocks(call, &result, nested, ctx).await }).await
+                match protect(async {
+                    SKIP_LEGACY_BRIDGE
+                        .scope(None, h.after_tool_blocks(call, &result, nested, ctx))
+                        .await
+                })
+                .await
                 {
                     Ok(Some(value)) if value.valid() => result = value,
                     Ok(Some(_)) => reports.push(failure(
@@ -2174,22 +2335,17 @@ impl Resolved {
                         hook.after_tool_blocks_with_provenance(call, visible, nested, ctx)
                             .await
                     };
-                    let returned = if runtime {
-                        LEGACY_RESULT_CONTEXT
-                            .scope(context_address(ctx), callback)
-                            .await
-                    } else {
-                        callback.await
-                    };
-                    let Some((mut candidate, provenance)) = returned? else {
+                    let suppressed = runtime.then(|| {
+                        (
+                            std::ptr::from_ref(call) as usize,
+                            Arc::as_ptr(hook).cast::<()>() as usize,
+                        )
+                    });
+                    let Some((mut candidate, provenance)) =
+                        SKIP_LEGACY_BRIDGE.scope(suppressed, callback).await?
+                    else {
                         return Ok(None);
                     };
-                    if strip_structured {
-                        candidate.extra.remove("structuredOutput");
-                    }
-                    let metadata_changed = BLOCK_METADATA_CHANNELS
-                        .iter()
-                        .any(|key| candidate.extra.get(*key) != visible.extra.get(*key));
                     if runtime {
                         if !candidate.valid() {
                             return Err("invalid tool output blocks".into());
@@ -2206,21 +2362,33 @@ impl Resolved {
                                 &chain.derived,
                             );
                         }
+                        if BLOCK_METADATA_CHANNELS
+                            .iter()
+                            .any(|key| candidate.extra.get(*key) != visible.extra.get(*key))
+                        {
+                            // Bound the metadata returned by the callback before restoring
+                            // the private fields that it could not see.
+                            check_runtime_result_metadata(&candidate)?;
+                        }
                     }
-                    if hidden.is_some() && !metadata_changed {
+                    if hidden.is_some() {
                         for key in BLOCK_METADATA_CHANNELS {
-                            if let Some(value) = current.extra.get(key) {
+                            if candidate.extra.get(key) == visible.extra.get(key)
+                                && let Some(value) = current.extra.get(key)
+                            {
                                 candidate.extra.insert(key.into(), value.clone());
                             }
                         }
                     }
-                    if runtime {
-                        if metadata_changed {
-                            check_runtime_result_metadata(&candidate)?;
-                        }
-                    } else {
+                    if strip_structured {
+                        candidate.extra.remove("structuredOutput");
+                    }
+                    if !runtime {
                         validate(&candidate)?;
                     }
+                    let metadata_changed = BLOCK_METADATA_CHANNELS
+                        .iter()
+                        .any(|key| candidate.extra.get(*key) != current.extra.get(*key));
                     Ok(Some((candidate, provenance, metadata_changed)))
                 })
                 .await;
@@ -2258,7 +2426,11 @@ impl Resolved {
             for hook in &extension.hooks {
                 match protect(async {
                     if hook.supports_runtime_tool_blocks() {
-                        hook.after_tool_blocks_with_provenance(call, &result, nested, ctx)
+                        SKIP_LEGACY_BRIDGE
+                            .scope(
+                                None,
+                                hook.after_tool_blocks_with_provenance(call, &result, nested, ctx),
+                            )
                             .await
                     } else {
                         Ok(None)
