@@ -27828,6 +27828,7 @@ impl Harness {
                     let mut explicit_diagnostics = Vec::new();
                     let mut gate_diagnostics = Vec::new();
                     let mut host_notice = None;
+                    let mut structured_metadata_changed = false;
                     if let Some(mut metadata) = metadata {
                         (derived, explicit_diagnostics) =
                             diagnostic_origins(&c, operation_id, &metadata.diagnostics);
@@ -27903,6 +27904,9 @@ impl Harness {
                             reports,
                         )?;
                         if result_changed {
+                            structured_metadata_changed = value.structured_output
+                                != metadata.structured_output
+                                || value.attachments != metadata.attachments;
                             retained_output_unchanged &= !explicitly_replaced;
                             if explicitly_replaced {
                                 derived.clear();
@@ -28052,11 +28056,34 @@ impl Harness {
                     } else {
                         Some(false)
                     };
+                    let mut block_is_structured = is_structured;
                     if let Some(metadata) = c
                         .tool_results
                         .iter_mut()
                         .find(|metadata| metadata.operation_id == operation_id)
                     {
+                        // A hook may supply a new structured projection. Require
+                        // matching metadata before interpreting replacement text.
+                        if structured_metadata_changed
+                            && !retained_output_unchanged
+                            && bounded.is_none()
+                            && !metadata.redacted
+                            && !metadata.metadata_truncated
+                            && let Some(data) = &metadata.structured_output
+                            && let Some(block) = block_result.output.first()
+                            && block["type"] == "text"
+                            && let Some(text) = block["text"].as_str()
+                        {
+                            let envelope = serde_json::json!({
+                                "data": data,
+                                "attachments": metadata.attachments,
+                            })
+                            .to_string();
+                            block_is_structured =
+                                Some(text.strip_prefix(envelope.as_str()).is_some_and(|suffix| {
+                                    suffix.is_empty() || suffix.starts_with('\n')
+                                }));
+                        }
                         if retained_output_unchanged
                             && let Some(diagnostic) = truncation.or(interrupted_truncation)
                         {
@@ -28111,7 +28138,7 @@ impl Harness {
                         append_tool(&mut c, &calls, index, content, is_structured)?;
                     } else {
                         let position = c.messages.len();
-                        append_tool(&mut c, &calls, index, String::new(), is_structured)?;
+                        append_tool(&mut c, &calls, index, String::new(), block_is_structured)?;
                         let message_id = Uuid::new_v4();
                         if let Some(metadata) = c
                             .tool_results
