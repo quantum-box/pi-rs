@@ -9274,8 +9274,15 @@ impl Harness {
                 _ => Some(TranscriptChange::Replace(state.messages.clone())),
             }
         };
-        let legacy_entry_migration =
-            create && old.is_some() && !state.pending_input_entry_ids.is_empty();
+        let new_blocks: Vec<_> = state
+            .content_blocks
+            .range(if reset_proven { 0 } else { old_len }..)
+            .filter(|_| !block_compaction && checkout.is_none())
+            .map(|(&index, binding)| (index, binding.clone()))
+            .collect();
+        let legacy_entry_migration = create
+            && old.is_some()
+            && (!state.pending_input_entry_ids.is_empty() || !new_blocks.is_empty());
         if legacy_entry_migration
             && (checkout.is_some()
                 || !state.messages.starts_with(&old.unwrap().messages)
@@ -9339,8 +9346,8 @@ impl Harness {
                     &previous.allowed_tools, &previous.model_tools, &previous.tool_filters, &previous.tool_results, &previous.occurrence_epoch_proven, &previous.resets, &previous.application_writes, &previous.tool_states,
                 ))), (Ok(a), Ok(b)) if a == b)
         }).map(|previous| previous.messages.len());
-        // Inline legacy messages predate this commit; their original identities and
-        // state cannot be reconstructed. Keep the migration batch unannotated.
+        // Keep the inline predecessor unnumbered and append new occurrences with
+        // IDs when the commit needs to bind blocks or input metadata.
         let change = change.map(|change| {
             let change = if legacy_entry_migration {
                 TranscriptChange::Append(state.messages[old_len..].to_vec())
@@ -9385,12 +9392,6 @@ impl Harness {
             }
         });
         let mut change = change;
-        let new_blocks: Vec<_> = state
-            .content_blocks
-            .range(if reset_proven { 0 } else { old_len }..)
-            .filter(|_| !block_compaction && checkout.is_none())
-            .map(|(&index, binding)| (index, binding.clone()))
-            .collect();
         if !new_blocks.is_empty() {
             let (ids, offset) = match change.as_mut() {
                 Some(
@@ -46692,6 +46693,76 @@ mod scheduler_tests {
                 converted_from: None,
             }))
         }
+    }
+
+    #[tokio::test]
+    async fn first_image_without_input_metadata_migrates_inline_context() {
+        use serde_json::json;
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = Arc::new(AutoBlockModel {
+            window: None,
+            summaries: Default::default(),
+        });
+        let adapter = Arc::new(AutoBlockAdapter {
+            calls: AtomicUsize::new(0),
+            overflow: false,
+            requests: Default::default(),
+        });
+        let mut h = Harness::open_paused(&path, auto_options(model.clone())).unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        install_inline_legacy_root(&h, id, "legacy context");
+
+        let admission = crate::images::UserImageAdmission::new(Arc::new(ProjectionImageProcessor));
+        let blocks = vec![json!({"type":"image","data":"aGk=","mimeType":"image/png"})];
+        let cancel = CancellationToken::new();
+        let result = h
+            .submit_fitted_user_blocks(id, None, blocks.clone(), &admission, &cancel)
+            .await
+            .unwrap();
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, auto_options(model)).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        let state = h.conversation(id).unwrap();
+        let legacy = Message::User {
+            content: "legacy context".into(),
+        };
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0], legacy);
+        let submission = state
+            .submissions
+            .iter()
+            .find(|submission| submission.id == result.submission_id)
+            .unwrap();
+        let binding = submission.input_blocks.as_ref().unwrap();
+        assert_eq!(binding.blocks, blocks);
+        assert_eq!(state.content_blocks.get(&1), Some(binding));
+
+        let limit = NonZeroUsize::new(16).unwrap();
+        let history = h
+            .session_messages(&h.session_messages_start(id).unwrap(), limit)
+            .unwrap();
+        let [entry] = history.entries.as_slice() else {
+            panic!("only the new image input should be numbered");
+        };
+        assert_eq!(entry.history.id, binding.message_id);
+        assert_eq!(entry.blocks.as_ref(), Some(&blocks));
+        assert!(entry.input_entry.is_none());
+
+        h.resume_conversation(id, &cancel).await.unwrap();
+        let draft = h
+            .navigate_session_entry(id, entry.history.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&draft, entry);
+        let state = h.conversation(id).unwrap();
+        assert_eq!(state.messages, [legacy]);
+        assert!(state.content_blocks.is_empty());
     }
 
     #[tokio::test]
