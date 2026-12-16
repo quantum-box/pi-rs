@@ -2668,11 +2668,13 @@ are skipped instead of falling back to cached resources.
 Positive package prompt and theme path globs resolve parents in their literal
 prefix before matching. On Windows, a path rooted without its own volume uses
 the package's drive or share. Theme matching expands home-relative paths and
-file URLs. On Windows it recognizes Git Bash/MSYS, Cygwin, and WSL drive
-spellings before detecting volume-relative paths. Theme glob scans stay
-inside the package and honor its ignore rules. Prompt path globs retain
-bounded traversal, and a parent after an unresolved glob component does not
-widen the search.
+file URLs. A positive theme glob starting with `~/` uses a literal `~` directory
+at the package root when present and expands against the home directory
+otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
+Cygwin, and WSL drive spellings before detecting volume-relative paths.
+Theme glob scans stay inside the package and honor its ignore rules.
+Prompt path globs retain bounded traversal, and a parent after an unresolved
+glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination
 of its process group (or Windows job) while the direct child is still owned. The
 host retains the child identity until inherited output pipes close, including when

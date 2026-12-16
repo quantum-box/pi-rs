@@ -679,7 +679,7 @@ fn collect_package_themes_with_home(
     let explicit = ["extensions", "skills", "prompts", "themes"]
         .iter()
         .any(|name| pi.get(name).is_some());
-    let patterns = pi
+    let mut patterns = pi
         .get("themes")
         .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
         .transpose()?
@@ -693,6 +693,20 @@ fn collect_package_themes_with_home(
     validate_patterns(&patterns)?;
     if patterns.is_empty() {
         return Ok(Vec::new());
+    }
+    // Keep positive globs for a literal tilde directory relative through filter matching.
+    if root
+        .join("~")
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        for pattern in &mut patterns {
+            if (pattern.starts_with("~/") || (cfg!(windows) && pattern.starts_with("~\\")))
+                && (has_path_glob(pattern) || has_extglob(pattern))
+            {
+                pattern.insert_str(0, "./");
+            }
+        }
     }
     let selects = |path: &Path, patterns: &[String]| {
         select_resource_with(patterns, |pattern, exact| {
@@ -3739,11 +3753,11 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         let exclude = "!~/package/assets/missing/../review*.json";
         let force_include = "+~/package/assets/review-a.json";
         let force_exclude = "-assets/review-a.json";
-        assert_eq!(select(&[include]), [theme.clone()]);
+        assert_eq!(select(&[include]), std::slice::from_ref(&theme));
         #[cfg(windows)]
         assert_eq!(
             select(&[r"~\package\assets\missing\..\review*.json"]),
-            [theme.clone()]
+            std::slice::from_ref(&theme)
         );
         assert!(select(&[include, exclude]).is_empty());
         assert_eq!(select(&[include, exclude, force_include]), [theme]);
@@ -3755,6 +3769,38 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         ] {
             assert!(select(&[outside]).is_empty(), "{outside}");
         }
+    }
+
+    #[test]
+    fn package_theme_globs_prefer_the_literal_tilde_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(directory.path()).unwrap();
+        let root = home.join("package");
+        let literal = root.join("~/package/assets");
+        std::fs::create_dir_all(&literal).unwrap();
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let theme = literal.join("review-literal.json");
+        std::fs::write(&theme, "{}").unwrap();
+        std::fs::write(root.join("assets/review-home.json"), "{}").unwrap();
+        std::fs::write(literal.join("review-ignored.json"), "{}").unwrap();
+        std::fs::write(root.join(".ignore"), "review-ignored.json\n").unwrap();
+        let select = |patterns: &[&str]| {
+            collect_package_themes_with_home(&root, &json!({"themes": patterns}), || {
+                Some(home.clone())
+            })
+            .unwrap()
+        };
+
+        let include = "~/package/assets/missing/../review*.json";
+        assert_eq!(select(&[include]), std::slice::from_ref(&theme));
+        assert_eq!(select(&["~/package/assets/review*.json"]), std::slice::from_ref(&theme));
+        #[cfg(windows)]
+        assert_eq!(
+            select(&[r"~\package\assets\missing\..\review*.json"]),
+            std::slice::from_ref(&theme)
+        );
+        assert!(select(&["~/package/assets/review-home*.json"]).is_empty());
+        assert!(select(&[include, "!./~/package/assets/review*.json"]).is_empty());
     }
 
     #[test]
