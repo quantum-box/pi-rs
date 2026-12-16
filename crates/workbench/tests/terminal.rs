@@ -14933,7 +14933,11 @@ request = json.load(sys.stdin)
 if request['type'] == 'describe':
     result = {'id':'slow-transition', 'dependencies':[], 'commands':[], 'tools':[], 'session_transition_hook':True}
 elif request['type'] == 'before_session_transition':
-    with open(os.path.join(os.environ['PI_RS_HOME'], 'transition-started'), 'w') as f: f.write(str(os.getpid()))
+    # The PTY driver reads the PID as soon as the marker exists.
+    marker = os.path.join(os.environ['PI_RS_HOME'], 'transition-started')
+    with open(marker + '.tmp', 'w') as f:
+        f.write(str(os.getpid()))
+    os.replace(marker + '.tmp', marker)
     time.sleep(30)
     result = False
 else:
