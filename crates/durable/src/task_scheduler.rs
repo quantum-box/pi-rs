@@ -19536,12 +19536,9 @@ impl Scheduler {
                 return Err(Error::Busy);
             }
             prepared.writer_busy = false;
-            if matches!(
-                result,
-                Err(crate::document::Error::Store(StoreError::Storage(
-                    rusqlite::Error::UnwindingPanic
-                )))
-            ) && let Some(guard) = &prepared.image_admission
+            if let Err(crate::document::Error::Store(error)) = &result
+                && error.is_callback_panic()
+                && let Some(guard) = &prepared.image_admission
             {
                 prepared.commit_uncertain = false;
                 return self.finish_failure_settlement(
