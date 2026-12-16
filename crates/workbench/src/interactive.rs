@@ -4280,15 +4280,12 @@ impl View {
         &mut self,
         worker: &mut Option<Worker>,
         args: &Cli,
-        kind: &str,
+        kind: pi_rs::InputKind,
         input: &str,
     ) {
-        match Worker::control_with_image_model(
-            worker,
-            args,
-            self.accepted_model(args),
-            json!({"type":kind,"content":input,"images":self.draft_images}),
-        ) {
+        let mut message = self.draft_message(input);
+        message.input.kind = kind;
+        match Worker::queue_streaming_input(worker, args, self.accepted_model(args), message) {
             Ok(()) => self.draft_images.clear(),
             Err(error) => {
                 // Undo taking the draft so a failed send also restores the caret and paste ranges.
@@ -10458,9 +10455,9 @@ async fn run_terminal(
                             view.append("Wait for the current operation before changing provider authentication");
                         } else if worker.as_ref().is_some_and(|active| active.busy) {
                             let kind = if action == "app.message.followUp" {
-                                "followup"
+                                pi_rs::InputKind::FollowUp
                             } else {
-                                "steer"
+                                pi_rs::InputKind::Steer
                             };
                             view.send_streaming_input(&mut worker, &args, kind, &input);
                         } else if input.starts_with('/') && is_busy(&worker) {
@@ -11179,7 +11176,7 @@ fn model_selector_picker(
     let current = view.model_choice(args);
     let current = format!("{}/{}", current.provider.id(), current.model);
     let mut picker = Picker::select_models(models, presentation, query.into())
-        .with_model_picker_scope(scoped_models, current);
+        .with_model_picker_scope((!args.model_scope.is_empty()).then_some(scoped_models), current);
     let has_match = super::model_selection::qualified_model(query, &args.model_profiles)
         .is_none_or(|(provider, _)| {
             // Keep qualified queries working across providers when the active scope has no match.
@@ -19780,6 +19777,69 @@ exit {exit}
     }
 
     #[test]
+    fn openrouter_picker_refresh_keeps_an_empty_scope_until_tab() {
+        use super::*;
+        use clap::Parser;
+
+        let scoped = "openai/gpt-5.6-sol";
+        let outside = "openai/gpt-6.2-sol";
+        let mut args = Cli::parse_from(["pi", "--offline", "--provider", "openrouter"]);
+        let profiles = args.model_profiles.clone();
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(scoped): {}, (outside): {}})))
+            .unwrap();
+        args.provider = profiles.provider("openrouter").unwrap();
+        args.model = scoped.into();
+        args.model_scope = vec![super::super::model_selection::ScopedChoice {
+            provider: args.provider.clone(),
+            model: scoped.into(),
+            thinking: None,
+        }];
+
+        let scoped_row = format!("openrouter/{scoped}");
+        let outside_row = format!("openrouter/{outside}");
+        let mut view = View {
+            available_models: vec![scoped_row.clone(), outside_row.clone()],
+            ..Default::default()
+        };
+        view.open_cached_model_picker(
+            &args,
+            &ModelListIntent::Select {
+                query: String::new(),
+            },
+        );
+
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        let tab = keys.first_binding("tui.input.tab").unwrap();
+        let picker = view.picker.as_mut().unwrap();
+        picker.paste("sol");
+        picker.input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &keys);
+        let cursor = picker.input_cursor(80, 10).unwrap();
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == scoped_row));
+
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(outside): {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+
+        let picker = view.picker.as_mut().unwrap();
+        assert_eq!(picker.input_cursor(80, 10), Some(cursor));
+        assert!(picker.selected().is_none());
+        assert!(matches!(picker.input(enter, &keys), Input::Continue));
+        assert!(picker.selected().is_none());
+        assert_eq!(args.model, scoped);
+
+        picker.input(tab, &keys);
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::Select(Selection::Model(id)) if id == outside_row
+        ));
+        picker.input(tab, &keys);
+        assert!(matches!(picker.input(enter, &keys), Input::Continue));
+    }
+
+    #[test]
     fn scoped_model_refresh_preserves_search_selection_and_session_toggles() {
         use super::*;
         use clap::Parser;
@@ -23683,10 +23743,14 @@ exit {exit}
         for (session, kind, error) in [
             (
                 args.session.clone(),
-                "steer",
+                pi_rs::InputKind::Steer,
                 "cannot redirect controls for an active session",
             ),
-            (active_session, "followup", "agent input is closed"),
+            (
+                active_session,
+                pi_rs::InputKind::FollowUp,
+                "agent input is closed",
+            ),
         ] {
             args.session = session;
             view.editor.replace("keep this draft".into());
@@ -23699,6 +23763,59 @@ exit {exit}
             assert!(
                 matches!(view.lines.last(), Some(super::Entry::Notice(text)) if text.contains(error))
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_input_checks_the_serialized_size_before_sending() {
+        use clap::Parser;
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        const LIMIT: usize = 8 * 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        args.session = root.path().join("session.jsonl");
+        args.model = "fixture-without-image-resize".into();
+        let mut child = Command::new("true").spawn().unwrap();
+        assert!(child.wait().unwrap().success());
+        let (_sender, events) = mpsc::channel();
+        let mut active = crate::process::tests::test_worker(&args, child, events);
+        active.busy = true;
+        let mut worker = Some(active);
+        let image = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "aW1hZ2U=".into(),
+        };
+
+        for (kind, attachments) in [
+            (pi_rs::InputKind::Steer, Vec::new()),
+            (pi_rs::InputKind::FollowUp, vec![image]),
+        ] {
+            let mut view = super::View::default();
+            view.draft_images.clone_from(&attachments);
+            let mut message = view.draft_message("");
+            message.input.kind = kind;
+            let overhead = serde_json::to_vec(&message).unwrap().len();
+
+            for (extra, expected) in [
+                (0, "agent input is closed"),
+                (1, "queued input exceeds size limit"),
+            ] {
+                view.editor.replace("x".repeat(LIMIT - overhead + extra));
+                view.editor.cursor = 4;
+                let input = view.editor.take();
+                view.send_streaming_input(&mut worker, &args, kind, &input);
+                assert!(view.editor.text == input, "draft changed for {kind:?}");
+                assert_eq!(view.editor.cursor, 4);
+                assert_eq!(view.draft_images, attachments);
+                assert!(
+                    matches!(view.lines.last(), Some(super::Entry::Notice(text)) if text.contains(expected)),
+                    "expected {expected} for {kind:?} at {} bytes",
+                    LIMIT + extra,
+                );
+            }
         }
     }
 

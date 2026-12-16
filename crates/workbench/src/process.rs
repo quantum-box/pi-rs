@@ -1,6 +1,8 @@
 //! Shared subprocess transport for terminal and RPC frontends.
 use super::Cli;
-use pi_rs::{Error, Result, Session, SessionShutdownReason, SessionStartReason};
+use pi_rs::{
+    Error, InputKind, QueuedMessage, Result, Session, SessionShutdownReason, SessionStartReason,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -706,17 +708,37 @@ impl Worker {
             Ok(())
         }
     }
-    pub(super) fn control(slot: &mut Option<Self>, args: &Cli, request: Value) -> Result<()> {
-        Self::control_with_image_model(slot, args, args, request)
+    pub(super) fn control(slot: &mut Option<Self>, args: &Cli, mut request: Value) -> Result<()> {
+        prepare_images(args, &mut request)?;
+        Self::send_control(slot, args, request)
     }
 
-    pub(super) fn control_with_image_model(
+    pub(super) fn queue_streaming_input(
         slot: &mut Option<Self>,
         args: &Cli,
         image_model: &Cli,
-        mut request: Value,
+        mut message: QueuedMessage,
     ) -> Result<()> {
-        prepare_images(image_model, &mut request)?;
+        if let Some(profile) = image_model.model_image_resize() {
+            message.images = message
+                .images
+                .into_iter()
+                .map(|image| pi_rs_workbench::image_profile::normalize_content(image, profile))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        message.validate()?;
+        let kind = match message.input.kind {
+            InputKind::Steer => "steer",
+            InputKind::FollowUp => "followup",
+        };
+        Self::send_control(
+            slot,
+            args,
+            json!({"type":kind,"content":message.input.content,"images":message.images}),
+        )
+    }
+
+    fn send_control(slot: &mut Option<Self>, args: &Cli, request: Value) -> Result<()> {
         if slot
             .as_ref()
             .is_none_or(|worker| !worker.matches_control(args))

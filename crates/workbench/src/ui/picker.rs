@@ -557,8 +557,12 @@ impl Picker {
         }
     }
 
-    pub(crate) fn with_model_picker_scope(mut self, models: Vec<String>, current: String) -> Self {
-        if !models.is_empty() {
+    pub(crate) fn with_model_picker_scope(
+        mut self,
+        models: Option<Vec<String>>,
+        current: String,
+    ) -> Self {
+        if let Some(models) = models {
             self.model_picker_scope = Some(ModelPickerScope {
                 alternate_items: model_items(models),
                 current_model: current,

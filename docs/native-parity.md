@@ -3680,11 +3680,12 @@ any cached catalog. An OpenRouter search with cached matches opens while
 discovery runs. A provider-qualified OpenRouter search without cached matches
 waits for a pending account catalog refresh before falling back to a custom
 ID. Refresh preserves the current query, caret, visible scope and selected
-model when it is still visible. In `/scoped-models`, catalog updates preserve
-the search, caret, highlighted model when it remains visible, and session-only
-toggles for models still available. Ctrl+P cycles through scoped models that
-are still available in the refreshed OpenRouter catalog, even if the scope
-picker was never opened.
+model when it is still visible. If the refreshed scope has no matches, Enter
+leaves the picker open and Tab switches to the all-model list. In
+`/scoped-models`, catalog updates preserve the search, caret, highlighted model
+when it remains visible, and session-only toggles for models still available.
+Ctrl+P cycles through scoped models that are still available in the refreshed
+OpenRouter catalog, even if the scope picker was never opened.
 In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
@@ -8100,9 +8101,11 @@ window, output limit and prices override the bundled values. Local model
 definitions and explicit overrides retain their usual precedence. When a model
 is selected during a reply, the terminal worker applies the same account
 catalog snapshot as the parent. A refresh that completes during a reply still
-allows steering and follow-up input in the active session. If the terminal
-cannot send the input to that worker, the draft and its attachments stay in the
-editor. Image and decision models use their existing operation catalogs.
+allows steering and follow-up input in the active session. Before sending,
+the terminal checks the queued message against the 8 MiB serialized size limit,
+including any resized attachments. The draft and its original attachments stay
+in the editor if validation or sending fails. Image and decision models use
+their existing operation catalogs.
 
 The built-in OpenRouter provider accepts its standard and documented
 [US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
