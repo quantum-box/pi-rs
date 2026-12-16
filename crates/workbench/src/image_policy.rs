@@ -273,10 +273,17 @@ impl Model for WorkbenchModel {
             inner.effective_tools(),
         )
         .map_err(|error| pi_rs::Error::Config(error.to_string()))?;
+        // Workbench rewrites tool results and images in place. Only reuse the
+        // original indices if the provider kept the projected message list.
+        let preserves_message_positions = inner.reservation_request().messages == filtered.messages;
         Ok(Some(Box::new(PreparedWorkbenchToolDispatch {
             inner,
-            owner: self.clone(),
+            owner: Self {
+                client,
+                ..self.clone()
+            },
             snapshot,
+            preserves_message_positions,
         })))
     }
 
@@ -569,6 +576,7 @@ struct PreparedWorkbenchToolDispatch {
     inner: Box<dyn pi_rs::PreparedToolDispatch>,
     owner: WorkbenchModel,
     snapshot: pi_rs::ToolDecisionSnapshot,
+    preserves_message_positions: bool,
 }
 
 #[async_trait::async_trait]
@@ -587,6 +595,17 @@ impl pi_rs::PreparedToolDispatch for PreparedWorkbenchToolDispatch {
 
     fn reservation_request(&self) -> &ModelRequest {
         self.inner.reservation_request()
+    }
+
+    fn reservation_preserves_message_positions(&self) -> bool {
+        self.preserves_message_positions
+    }
+
+    fn estimate_reservation_tokens(&self, _: &dyn Model, indices: Option<&[usize]>) -> u64 {
+        // The reservation already contains projected messages. Use the provider
+        // estimator without running Workbench's MCP and image policies again.
+        self.inner
+            .estimate_reservation_tokens(&self.owner.client, indices)
     }
 
     async fn dispatch(self: Box<Self>) -> Result<pi_rs::DetailedModelStream> {
@@ -1067,14 +1086,26 @@ mod tests {
     #[tokio::test]
     async fn measured_context_budget_projects_reused_mcp_reader_call_ids() {
         use pi_rs::{
-            Extension, Limits, Outcome, SessionBuilder, Tool, ToolCall, ToolContext, ToolSpec,
-            Usage,
+            ContextChange, ContextRequest, DetailedModelEvent, DetailedModelStream,
+            EffectiveToolDeclaration, Extension, ExtensionResult, ExtensionState, Limits, Outcome,
+            PreparedToolDispatch, SessionBuilder, StrictToolPolicy, Tool, ToolCall, ToolConstraint,
+            ToolContext, ToolDeclaration, ToolDecisionSnapshot, ToolDispatchContext, ToolSpec, Usage,
         };
         use std::sync::Arc;
 
         const READER: &str = "mcp__docs__read_resource";
 
-        struct Reader;
+        struct Reader {
+            constrained: bool,
+            transform_after_results: Option<usize>,
+        }
+
+        fn tool_results(request: &ModelRequest) -> impl Iterator<Item = &Message> {
+            request
+                .messages
+                .iter()
+                .filter(|message| matches!(message, Message::Tool { .. }))
+        }
 
         impl Extension for Reader {
             fn id(&self) -> &str {
@@ -1082,7 +1113,27 @@ mod tests {
             }
 
             fn tools(&self) -> Vec<Arc<dyn Tool>> {
-                vec![Arc::new(Self)]
+                vec![Arc::new(Self {
+                    constrained: self.constrained,
+                    transform_after_results: None,
+                })]
+            }
+
+            fn context(
+                &self,
+                request: &mut ContextRequest<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<ContextChange> {
+                if self.transform_after_results != Some(tool_results(request).count()) {
+                    return Ok(ContextChange::Unchanged);
+                }
+                request.insert_user(
+                    request.messages.len(),
+                    Message::User {
+                        content: "Injected context".into(),
+                    },
+                )?;
+                Ok(ContextChange::Changed)
             }
         }
 
@@ -1098,6 +1149,12 @@ mod tests {
                         "required":["uri"]
                     }),
                 }
+            }
+
+            fn constrained_sampling(&self) -> Option<ToolConstraint> {
+                self.constrained.then_some(ToolConstraint::JsonSchema {
+                    strict: StrictToolPolicy::Require,
+                })
             }
 
             fn is_mcp_resource_reader(&self) -> bool {
@@ -1118,7 +1175,82 @@ mod tests {
             }
         }
 
-        struct MeasuredModel(WorkbenchModel);
+        fn response(request: &ModelRequest, second_input_tokens: u64) -> Vec<ModelEvent> {
+            let results = tool_results(request).count();
+            let mut events = Vec::new();
+            let calls = match results {
+                0 | 1 => vec![ToolCall {
+                    id: "read".into(),
+                    name: READER.into(),
+                    arguments: json!({"uri": ["mock://small", "mock://large"][results]})
+                        .to_string(),
+                }],
+                2 => {
+                    events.push(ModelEvent::Text("done".into()));
+                    vec![]
+                }
+                _ => panic!("unexpected number of tool results"),
+            };
+            events.push(ModelEvent::Complete {
+                calls,
+                usage: Some(Usage {
+                    input_tokens: if results == 1 { second_input_tokens } else { 100 },
+                    output_tokens: 20,
+                }),
+            });
+            events
+        }
+
+        // Keep Workbench's real preparation, reservation and estimators. Replace
+        // only provider dispatch with in-memory model events.
+        struct FixtureDispatch<'a> {
+            inner: Box<dyn PreparedToolDispatch + 'a>,
+            second_input_tokens: u64,
+        }
+
+        #[async_trait::async_trait]
+        impl PreparedToolDispatch for FixtureDispatch<'_> {
+            fn effective_tools(&self) -> &[EffectiveToolDeclaration] {
+                self.inner.effective_tools()
+            }
+
+            fn decision_snapshot(&self) -> &ToolDecisionSnapshot {
+                self.inner.decision_snapshot()
+            }
+
+            fn dispatch_request(&self) -> &ModelRequest {
+                self.inner.dispatch_request()
+            }
+
+            fn reservation_request(&self) -> &ModelRequest {
+                self.inner.reservation_request()
+            }
+
+            fn reservation_preserves_message_positions(&self) -> bool {
+                self.inner.reservation_preserves_message_positions()
+            }
+
+            fn estimate_reservation_tokens(
+                &self,
+                model: &dyn Model,
+                indices: Option<&[usize]>,
+            ) -> u64 {
+                self.inner.estimate_reservation_tokens(model, indices)
+            }
+
+            async fn dispatch(self: Box<Self>) -> Result<DetailedModelStream> {
+                let events = response(self.dispatch_request(), self.second_input_tokens);
+                Ok(Box::pin(futures_util::stream::iter(events.into_iter().map(
+                    |event| Ok(DetailedModelEvent::from(EnrichedModelEvent::Legacy(event))),
+                ))))
+            }
+        }
+
+        struct MeasuredModel {
+            workbench: WorkbenchModel,
+            constrained: bool,
+            second_input_tokens: u64,
+        }
 
         #[async_trait::async_trait]
         impl Model for MeasuredModel {
@@ -1127,20 +1259,17 @@ mod tests {
             }
 
             fn estimate_request_tokens(&self, request: &ModelRequest) -> u64 {
-                assert!(
-                    request
-                        .messages
-                        .iter()
-                        .filter(|message| matches!(message, Message::Tool { .. }))
-                        .count()
-                        < 2,
-                    "the second reader result should use the measured context budget"
-                );
-                self.0.estimate_request_tokens(request)
+                if !self.constrained {
+                    assert!(
+                        tool_results(request).count() < 2,
+                        "the second reader result should use the measured context budget"
+                    );
+                }
+                self.workbench.estimate_request_tokens(request)
             }
 
             fn estimate_message_tokens(&self, request: &ModelRequest, message: &Message) -> u64 {
-                self.0.estimate_message_tokens(request, message)
+                self.workbench.estimate_message_tokens(request, message)
             }
 
             fn estimate_selected_message_tokens(
@@ -1148,67 +1277,103 @@ mod tests {
                 request: &ModelRequest,
                 indices: &[usize],
             ) -> u64 {
-                self.0.estimate_selected_message_tokens(request, indices)
+                self.workbench.estimate_selected_message_tokens(request, indices)
+            }
+
+            async fn prepare_tool_dispatch<'a>(
+                &'a self,
+                request: &ModelRequest,
+                declarations: &[ToolDeclaration],
+                context: &ToolDispatchContext,
+            ) -> Result<Option<Box<dyn PreparedToolDispatch + 'a>>> {
+                let inner = self
+                    .workbench
+                    .prepare_tool_dispatch(request, declarations, context)
+                    .await?
+                    .expect("prepared Google dispatch");
+                for result in tool_results(inner.reservation_request()) {
+                    let Message::Tool { content, .. } = result else {
+                        unreachable!();
+                    };
+                    let output: Value = serde_json::from_str(content).unwrap();
+                    assert_eq!(output["data"]["content"][0]["type"], "image");
+                }
+                Ok(Some(Box::new(FixtureDispatch {
+                    inner,
+                    second_input_tokens: self.second_input_tokens,
+                })))
             }
 
             async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
-                let results = request
-                    .messages
-                    .iter()
-                    .filter(|message| matches!(message, Message::Tool { .. }))
-                    .count();
-                let mut events = Vec::new();
-                let calls = match results {
-                    0 | 1 => vec![ToolCall {
-                        id: "read".into(),
-                        name: READER.into(),
-                        arguments: json!({"uri": ["mock://small", "mock://large"][results]})
-                            .to_string(),
-                    }],
-                    2 => {
-                        events.push(Ok(ModelEvent::Text("done".into())));
-                        vec![]
-                    }
-                    _ => panic!("unexpected number of tool results"),
-                };
-                events.push(Ok(ModelEvent::Complete {
-                    calls,
-                    usage: Some(Usage {
-                        input_tokens: 100 + 1_200 * results as u64,
-                        output_tokens: 20,
-                    }),
-                }));
-                Ok(Box::pin(futures_util::stream::iter(events)))
+                assert!(
+                    !self.constrained,
+                    "constrained tools require prepared dispatch"
+                );
+                Ok(Box::pin(futures_util::stream::iter(
+                    response(&request, self.second_input_tokens)
+                        .into_iter()
+                        .map(Ok),
+                )))
             }
         }
 
-        let model = MeasuredModel(WorkbenchModel {
-            mcp_catalog: None,
-            prompt_models: None,
-            strict_policy: None,
-            client: Client::Google(
-                pi_rs::google::Google::new("https://fixture.invalid", "key").unwrap(),
-            ),
-            block_images: false,
-            supports_images: Some(true),
-            session_affinity: &[],
-            price: None,
-        });
-        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
-            .extension(Arc::new(Reader))
-            .unwrap()
-            .limits(Limits {
-                context_window: Some(8_192),
-                ..Limits::default()
-            })
-            .in_memory()
-            .unwrap();
-        session
-            .controls()
-            .set_auto_compaction_enabled(false)
-            .unwrap();
+        // Once the second call has reported usage, only its image result is
+        // additional. Counting both images or the raw blob would reject 4,800.
+        // Dropping either the measured usage or the trailing image would admit 5,000.
+        for (constrained, transform_after_results, second_input_tokens, fits) in [
+            (false, None, 1_300, true),
+            (true, None, 4_800, true),
+            (true, None, 5_000, false),
+            (true, Some(2), 5_000, true),
+            (true, Some(1), 5_000, true),
+        ] {
+            let model = MeasuredModel {
+                workbench: WorkbenchModel {
+                    mcp_catalog: None,
+                    prompt_models: None,
+                    strict_policy: None,
+                    client: Client::Google(
+                        pi_rs::google::Google::new("https://fixture.invalid", "key")
+                            .unwrap()
+                            .with_strict_tool_support(Some(true)),
+                    ),
+                    block_images: false,
+                    supports_images: Some(true),
+                    session_affinity: &[],
+                    price: None,
+                },
+                constrained,
+                second_input_tokens,
+            };
+            let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+                .extension(Arc::new(Reader {
+                    constrained,
+                    transform_after_results,
+                }))
+                .unwrap()
+                .limits(Limits {
+                    context_window: Some(8_192),
+                    output_tokens_per_request: 2_048,
+                    ..Limits::default()
+                })
+                .in_memory()
+                .unwrap();
+            session
+                .controls()
+                .set_auto_compaction_enabled(false)
+                .unwrap();
 
-        assert_eq!(session.prompt("Read both images").await.unwrap(), "done");
+            let result = session.prompt("Read both images").await;
+            if fits {
+                assert_eq!(result.unwrap(), "done");
+            } else {
+                assert!(
+                    matches!(result, Err(pi_rs::Error::Model(ref message))
+                        if message.contains("automatic compaction is disabled")),
+                    "expected the measured usage plus the trailing image to exceed the window: {result:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

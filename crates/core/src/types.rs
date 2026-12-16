@@ -1452,6 +1452,24 @@ pub trait PreparedToolDispatch: Send {
     fn dispatch_request(&self) -> &ModelRequest;
     /// Request with the tool schemas actually sent, for budget estimation.
     fn reservation_request(&self) -> &ModelRequest;
+
+    /// Whether every reservation message still corresponds to the message at the
+    /// same index in the request passed to prepare_tool_dispatch.
+    #[doc(hidden)]
+    fn reservation_preserves_message_positions(&self) -> bool {
+        false
+    }
+
+    /// Estimate the complete reservation, or only the given reservation message indices.
+    #[doc(hidden)]
+    fn estimate_reservation_tokens(&self, model: &dyn Model, indices: Option<&[usize]>) -> u64 {
+        let request = self.reservation_request();
+        match indices {
+            Some(indices) => model.estimate_selected_message_tokens(request, indices),
+            None => model.estimate_request_tokens(request),
+        }
+    }
+
     async fn dispatch(self: Box<Self>) -> Result<DetailedModelStream>;
 }
 
