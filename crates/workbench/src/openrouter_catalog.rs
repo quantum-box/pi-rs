@@ -257,8 +257,20 @@ impl Update {
     }
 
     fn save(&self, path: &Path) -> Result<bool> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        self.save_with(path, config::write_json)
+    }
+
+    fn save_with(
+        &self,
+        path: &Path,
+        write: impl FnOnce(&Path, &Value) -> Result<()>,
+    ) -> Result<bool> {
+        // Hold the same lock as login through publication. A new login must
+        // start its refresh from the cache committed by the previous holder.
+        let auth = super::auth_lock::acquire(&path.with_file_name("auth.json"))?;
+        let keys = model_auth::Keys::parse(&config::read_auth_object_locked(&auth)?);
+        if keys.openrouter_revision() != self.key_revision {
+            return Ok(false);
         }
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -270,12 +282,6 @@ impl Update {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
-        // The caller's in-memory revision alone does not notice a successful
-        // login in another process while the HTTP request was in flight.
-        let auth = path.with_file_name("auth.json");
-        if model_auth::Keys::load_path(&auth)?.openrouter_revision() != self.key_revision {
-            return Ok(false);
         }
         let current = read_cache(path)?;
         if current
@@ -292,7 +298,8 @@ impl Update {
         if serde_json::to_vec_pretty(&self.document)?.len() >= MAX_BYTES {
             return Err(Error::Config("OpenRouter model list is too large".into()));
         }
-        config::write_json(path, &self.document)?;
+        auth.check()?;
+        write(path, &self.document)?;
         Ok(true)
     }
 
@@ -663,6 +670,59 @@ mod tests {
         };
         assert!(current.save(&path).unwrap());
         assert!(!stale.save(&path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn login_and_catalog_publication_share_the_auth_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = dir.path().join("auth.json");
+        let path = dir.path().join("openrouter-models.json");
+        let account = |key: &str| json!({"openrouter":{"type":"api_key","key":key}});
+        let previous = account("fixture-previous");
+        let current = account("fixture-current");
+        config::write_json(&auth, &previous).unwrap();
+        let url = models_url("https://example.com/v1/chat/completions").unwrap();
+        let stale = Update {
+            profile_revision: String::new(),
+            key_revision: model_auth::Keys::parse(&previous).openrouter_revision(),
+            previous: None,
+            session_only: false,
+            document: json!({
+                "version": 1, "route": route(&url), "models": {"openai/gpt-5.6-sol": {}}
+            }),
+        };
+        let replace_login = || {
+            config::update_object(&auth, |entries| {
+                entries.insert("openrouter".into(), current["openrouter"].clone());
+                Ok(())
+            })
+        };
+
+        let published = stale
+            .save_with(&path, |path, document| {
+                // A writer in a Tokio context tries the shared lock without waiting.
+                assert!(replace_login().is_err());
+                config::write_json(path, document)
+            })
+            .unwrap();
+        assert!(published);
+
+        replace_login().unwrap();
+        let bytes = read_cache(&path).unwrap().unwrap();
+        let fresh = Update {
+            key_revision: model_auth::Keys::parse(&current).openrouter_revision(),
+            previous: fingerprint(Some(&bytes)),
+            document: json!({
+                "version": 1, "route": route(&url), "models": {"openai/gpt-6.2-sol": {}}
+            }),
+            ..stale.clone()
+        };
+        assert!(fresh.save(&path).unwrap());
+        assert!(!stale.save(&path).unwrap());
+        assert_eq!(
+            saved(&read_cache(&path).unwrap().unwrap(), &url),
+            Some(json!({"openai/gpt-6.2-sol": {}}))
+        );
     }
 
     #[test]

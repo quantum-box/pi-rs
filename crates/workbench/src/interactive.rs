@@ -809,6 +809,7 @@ enum ModelListIntent {
     Cycle { reverse: bool },
     Scope,
     ThinkingSettings,
+    Refresh,
 }
 
 impl ModelListIntent {
@@ -2022,17 +2023,17 @@ impl View {
         }
         self.adopt_openrouter_catalog(args);
         // A discovery started with an account catalog cannot recover the relay's
-        // ordinary rows. Start fresh with the restored profiles and keep the picker.
-        self.model_list
-            .as_ref()
-            .map(|discovery| discovery.intent.clone())
-            .or_else(|| match self.picker.as_ref()?.title.as_str() {
-                "Select model" => Some(ModelListIntent::Select {
+        // ordinary rows. Refresh them in place or in the background.
+        Some(self.model_list.as_ref().map_or_else(
+            || match self.picker.as_ref().map(|picker| picker.title.as_str()) {
+                Some("Select model") => ModelListIntent::Select {
                     query: String::new(),
-                }),
-                "Model Configuration" => Some(ModelListIntent::Scope),
-                _ => None,
-            })
+                },
+                Some("Model Configuration") => ModelListIntent::Scope,
+                _ => ModelListIntent::Refresh,
+            },
+            |discovery| discovery.intent.clone(),
+        ))
     }
 
     fn adopt_openrouter_catalog(&mut self, args: &mut Cli) {
@@ -2164,14 +2165,18 @@ impl View {
         }
     }
 
+    fn update_available_models(&mut self, args: &mut Cli, models: Vec<String>) {
+        self.available_models = models;
+        self.refresh_catalog_picker(args, None);
+    }
+
     fn accept_discovered_picker_models(
         &mut self,
         args: &mut Cli,
         worker: Option<&mut Worker>,
         models: Vec<String>,
     ) -> Result<()> {
-        self.available_models = models;
-        self.refresh_catalog_picker(args, None);
+        self.update_available_models(args, models);
         // Discovery can resolve an untouched command to an exact model.
         if let Some(ModelListIntent::Select { query }) = &self.idle_model_picker
             && !query.is_empty()
@@ -8443,6 +8448,7 @@ async fn run_terminal(
                             picker.show_feedback(Err(error.to_string()));
                         }
                     } else if models.is_empty()
+                        && !matches!(&intent, ModelListIntent::Refresh)
                         && !matches!(&intent, ModelListIntent::Select { query }
                             if args.has_model_scope()
                                 || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
@@ -8458,6 +8464,9 @@ async fn run_terminal(
                         }
                     } else {
                         match intent {
+                            ModelListIntent::Refresh => {
+                                view.update_available_models(&mut args, models);
+                            }
                             ModelListIntent::ThinkingSettings => {
                                 let state =
                                     view.thinking_settings.as_mut().expect("thinking settings");
@@ -12213,9 +12222,9 @@ fn model_scope_patterns(args: &Cli) -> Vec<String> {
 
 fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
     let patterns = model_scope_patterns(args);
-    let result = if picker.model_scope_all_enabled()
-        || (patterns.is_empty() && !picker.model_scope_cleared())
-    {
+    // A refresh can make saved patterns cover the whole current catalog.
+    // The session patterns record whether the scope is still restricted.
+    let result = if patterns.is_empty() && !picker.model_scope_cleared() {
         args.settings.remove_user_at(path, "enabledModels")
     } else {
         args.settings
@@ -12235,7 +12244,10 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
     let Some((catalog, enabled)) = picker.model_scope() else {
         return;
     };
-    if enabled.is_empty() || picker.model_scope_all_enabled() {
+    if enabled.is_empty()
+        || (picker.model_scope_all_enabled()
+            && args.model_scope.iter().all(|choice| choice.thinking.is_none()))
+    {
         args.model_scope_patterns.clear();
         args.model_scope.clear();
         return;
@@ -20520,6 +20532,62 @@ exit {exit}
     }
 
     #[test]
+    fn startup_openrouter_fallback_restores_relay_scope_without_a_picker() {
+        use super::*;
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let relay = "openrouter/fixture/relay-only";
+        crate::config::write_json(&settings, &json!({"enabledModels": [relay]})).unwrap();
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--provider", "openrouter"]);
+        args.workspace = dir.path().into();
+        args.session = dir.path().join("session.jsonl");
+        args.settings =
+            crate::config::Settings::load_from_paths(dir.path(), false, &settings).unwrap();
+        let current = "openai/gpt-6.2-sol";
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"baseUrl": "http://127.0.0.1:1/v1", "apiKey": "fixture"}}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(current): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = current.into();
+        args.discovered_models = vec![("openrouter".into(), current.into())];
+        let startup = super::super::model_selection::Catalog::static_models(
+            &args,
+            args.provider.clone(),
+            vec![current.into()],
+        );
+        args.resolve_model_scope(args.settings.strings("enabledModels"), &[startup]);
+        assert!(args.has_model_scope());
+        assert!(args.model_scope.is_empty());
+
+        let mut view = View::default();
+        // Apply the same profile transition as a startup /models/user 404.
+        let was_filtered = args.model_profiles.has_openrouter_catalog();
+        args.model_profiles = args.model_profiles.with_openrouter_catalog(None).unwrap();
+        assert!(matches!(
+            view.reconcile_openrouter_refresh(&mut args, was_filtered),
+            Some(ModelListIntent::Refresh)
+        ));
+        assert!(args.model_scope.is_empty());
+
+        view.update_available_models(
+            &mut args,
+            vec![format!("openrouter/{current}"), relay.into()],
+        );
+        assert!(view.picker.is_none());
+        assert_eq!(args.model, current);
+        assert_eq!(args.model_scope[0].qualified(), relay);
+        cycle_model(&mut args, &mut view, &mut None, false).unwrap();
+        assert_eq!(args.model, "fixture/relay-only");
+    }
+
+    #[test]
     fn openrouter_picker_refresh_preserves_the_edited_search_selection_and_scope() {
         use super::*;
         use clap::Parser;
@@ -21046,6 +21114,68 @@ exit {exit}
             view.picker.as_ref().unwrap().model_scope().unwrap().1,
             [retained]
         );
+    }
+
+    #[test]
+    fn saving_a_scope_that_covers_the_refreshed_catalog_preserves_patterns_and_thinking() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let patterns = [
+            "openrouter/openai/gpt-5.6-*:low",
+            "openrouter/openai/gpt-6.2-sol",
+        ];
+        crate::config::write_json(
+            &path,
+            &json!({"enabledModels": patterns, "quietStartup": true}),
+        )
+        .unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let low = "openrouter/openai/gpt-5.6-sol";
+        let normal = "openrouter/openai/gpt-6.2-sol";
+        let outside = "openrouter/openai/gpt-5.5";
+        let mut view = View {
+            available_models: [low, normal, outside].map(str::to_owned).to_vec(),
+            ..Default::default()
+        };
+        let catalogs =
+            crate::model_selection::catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(args.settings.strings("enabledModels"), &catalogs);
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+        view.update_available_models(&mut args, vec![low.into(), normal.into()]);
+
+        let picker = view.picker.as_mut().unwrap();
+        assert!(picker.model_scope_all_enabled());
+        let keys = Keys::default();
+        let save = keys.first_binding("app.models.save").unwrap();
+        assert!(matches!(
+            picker.input(save, &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, picker, &path);
+        let read = crate::config::read_object(&path).unwrap();
+        assert_eq!(read["enabledModels"], json!(patterns));
+        assert_eq!(read["quietStartup"], true);
+        assert_eq!(args.model_scope[0].thinking.as_deref(), Some("low"));
+
+        let enable_all = keys.first_binding("app.models.enableAll").unwrap();
+        assert!(matches!(
+            picker.input(enable_all, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+        save_model_scope(&mut args, picker, &path);
+        assert_eq!(args.settings.strings("enabledModels"), patterns);
+
+        let added = "openrouter/openai/gpt-5.6-fixture";
+        view.update_available_models(&mut args, vec![low.into(), normal.into(), added.into()]);
+        assert!(args.model_scope.iter().any(|choice| {
+            choice.qualified() == added && choice.thinking.as_deref() == Some("low")
+        }));
     }
 
     #[test]

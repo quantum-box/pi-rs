@@ -3688,10 +3688,12 @@ the current scope patterns again, so newly available matches join the scope.
 A scope with zero available matches stays active. The scope picker displays
 unavailable entries with strikethrough and an `[unavailable]` label. Enter removes
 the highlighted unavailable entry from the session scope. Ctrl+S saves the
-remaining patterns and IDs. Enabling every model clears the scope restriction
-when the selection consists of exactly the available catalog. Saving that
-selection removes the user-level `enabledModels` setting. A bulk action with
-no search matches leaves the scope intact. Ctrl+P cycles through scoped models
+remaining patterns and IDs, including thinking suffixes, even if they cover
+every model in the current snapshot. Enabling every model clears the scope
+restriction when the selection consists of exactly the available catalog
+and carries no model-specific thinking levels. Saving that selection removes
+the user-level `enabledModels` setting. A bulk action with no search
+matches leaves the scope intact. Ctrl+P cycles through scoped models
 that are still available in the refreshed OpenRouter catalog, even if the
 scope picker was never opened.
 In a short terminal the search field,
@@ -8185,9 +8187,9 @@ for chat completions and messages. A key explicitly bound to a single endpoint
 remains bound there. Interactive catalog refreshes use the command-line key
 when its OpenRouter chat endpoint resolves to the same `/models/user` URL,
 including the region and base path. Those results stay in the session. If the
-URL differs, the session skips the refresh. A shared cache refresh compares
-the OpenRouter login against the saved entry before publishing. Signing out
-of another provider leaves that comparison unchanged.
+URL differs, the session skips the refresh. A shared cache refresh holds the
+auth lock from the OpenRouter login comparison through publication. Signing
+out of another provider leaves that comparison unchanged.
 
 The native workbench starts from its pinned model snapshot. It does not download
 a newer pi.dev catalog during refresh. The agent directory's
@@ -8198,10 +8200,12 @@ interactive startup refreshes it before selecting a model. RPC, print mode,
 `--list-models` and offline startup reuse this snapshot. A changed key takes
 effect at the next refresh. The snapshot applies only to its catalog URL.
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
-can still supply models through ordinary `/models` discovery. A picker that
-was using a filtered account catalog restarts ordinary discovery when that
-filter is removed. Other failures leave the previous list available. A
-cancelled picker cannot publish its own pending refresh.
+can still supply models through ordinary `/models` discovery. Removing a
+previously applied account filter restarts ordinary discovery in the
+interactive session, including at startup with the pickers closed. The
+result restores matching relay-only IDs to the active model scope. Other
+failures leave the previous list available. A cancelled picker cannot publish
+its own pending refresh.
 
 [Pi account catalog](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/ai/src/providers/openrouter-user-models.ts)
 · [Pi refresh behavior](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/coding-agent/docs/providers.md#openrouter)
