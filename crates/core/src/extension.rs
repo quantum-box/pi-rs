@@ -1910,6 +1910,19 @@ pub trait Extension: Send + Sync {
             .map_err(CommandCallbackFailure::Callback)
     }
 
+    /// Invoke an active RPC command with its run's cancellation signal.
+    /// The default synchronous callback can finish after cancellation.
+    #[doc(hidden)]
+    fn command_effects_classified_with_cancellation(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        _cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<ExtensionCommandEffects, CommandCallbackFailure> {
+        self.command_effects_classified(name, arguments, previous)
+    }
+
     /// Opt in to publishing tools from the session-start callback host.
     fn supports_tool_registration_on_start(&self) -> bool {
         false
@@ -2454,6 +2467,15 @@ pub trait Extension: Send + Sync {
         Ok(None)
     }
 
+    #[doc(hidden)]
+    fn migrate_with_cancellation(
+        &self,
+        previous: Option<&ExtensionState>,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<ExtensionState>> {
+        self.migrate(previous)
+    }
+
     fn context(
         &self,
         _request: &mut ContextRequest<'_>,
@@ -2794,6 +2816,17 @@ pub trait RegistryRefresher: Send + Sync {
     }
 }
 
+/// Host presentation invoked only after a tool has passed authorization.
+#[async_trait::async_trait]
+pub trait AuthorizedToolPreview: Send + Sync {
+    async fn preview(&self, owner: &str, name: &str, args: &Value, context: &ToolContext);
+
+    /// Hosts can use a lighter presentation for calls within a parent's execution deadline.
+    async fn preview_nested(&self, owner: &str, name: &str, args: &Value, context: &ToolContext) {
+        self.preview(owner, name, args, context).await;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
@@ -2810,6 +2843,7 @@ pub struct Registry {
     pub(crate) mcp_servers: Arc<crate::mcp_registration::McpRuntime>,
     omit_mcp_declarations: bool,
     pub(crate) publish_tool_attempts: bool,
+    pub(crate) authorized_tool_preview: Option<Arc<dyn AuthorizedToolPreview>>,
     branch_models: Arc<RwLock<BranchModels>>,
     pub(crate) virtual_models: crate::virtual_model::VirtualModels,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
@@ -2818,6 +2852,11 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Install optional host presentation after tool authorization.
+    pub fn set_authorized_tool_preview(&mut self, preview: Arc<dyn AuthorizedToolPreview>) {
+        self.authorized_tool_preview = Some(preview);
+    }
+
     /// Install the host-authorized classifier service for SDK calls and native extensions.
     pub fn set_classifier(&mut self, classifier: Arc<dyn crate::Classifier>) {
         self.classifier = Some(classifier);
@@ -2841,6 +2880,7 @@ impl Registry {
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
+        self.authorized_tool_preview = current.authorized_tool_preview.clone();
         self.omit_mcp_declarations |= current.omit_mcp_declarations;
         if self.omit_mcp_declarations {
             self.mcp_servers = Default::default();
@@ -4088,17 +4128,17 @@ impl Registry {
         }
     }
 
-    pub(crate) fn resolve_extension_command<'a>(
+    #[doc(hidden)]
+    pub fn resolve_extension_command<'a>(
         &self,
         input: &'a str,
     ) -> Option<(RegisteredCommand, &'a str)> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let name = name.strip_prefix('/')?;
+        let (name, arguments) = crate::split_extension_command(input)?;
         let command = self
             .registered_commands()
             .into_iter()
             .find(|command| command.invocation_name == name)?;
-        Some((command, arguments.trim_start()))
+        Some((command, arguments))
     }
 
     /// Whether the host needs to process active user input commands off its input reader.
@@ -4121,20 +4161,51 @@ impl Registry {
         let Some((command, arguments)) = self.resolve_extension_command(input) else {
             return Ok(None);
         };
-        let Some(extension) = self.extensions.iter().find(|extension| {
-            extension.id() == command.extension_id
-                && extension.command_accepts_active_input(&command.name)
-        }) else {
+        self.dispatch_active_input_command(&command, arguments, states, false, None)
+            .map_err(crate::CommandDispatchError::into_error)
+    }
+
+    fn active_input_extension(&self, command: &RegisteredCommand) -> Option<&dyn Extension> {
+        self.extensions
+            .iter()
+            .find(|extension| {
+                extension.id() == command.extension_id
+                    && extension.command_accepts_active_input(&command.name)
+            })
+            .map(AsRef::as_ref)
+    }
+
+    #[doc(hidden)]
+    pub fn command_accepts_active_input(&self, command: &RegisteredCommand) -> bool {
+        self.active_input_extension(command).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_active_input_command(
+        &self,
+        command: &RegisteredCommand,
+        arguments: &str,
+        states: &ExtensionStates,
+        rpc: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<Option<Vec<InputEvent>>, crate::CommandDispatchError> {
+        let Some(extension) = self.active_input_extension(command) else {
             return Ok(None);
         };
-        let effects = hook(
-            extension.as_ref(),
-            extension.command_effects(&command.name, arguments, states.get(&command.extension_id)),
+        let effects = crate::agent::command_effects_for_host(
+            extension,
+            &command.name,
+            arguments,
+            states.get(&command.extension_id),
+            rpc,
+            None,
+            cancellation,
         )?;
         if effects.state.is_some() {
             return Err(Error::Config(
                 "active input commands cannot update extension state".into(),
-            ));
+            )
+            .into());
         }
         effects
             .actions
@@ -4147,6 +4218,7 @@ impl Registry {
             })
             .collect::<crate::Result<_>>()
             .map(Some)
+            .map_err(Into::into)
     }
 
     /// Resolve command collisions in extension registration order, as Pi does.
@@ -4437,6 +4509,7 @@ impl Registry {
             mcp_servers: Arc::new(self.mcp_servers.copy_registrations()),
             omit_mcp_declarations: self.omit_mcp_declarations,
             publish_tool_attempts: self.publish_tool_attempts,
+            authorized_tool_preview: self.authorized_tool_preview.clone(),
             branch_models: self.branch_models.clone(),
             virtual_models: self.virtual_models.clone(),
             branch_reservations: self.branch_reservations.clone(),

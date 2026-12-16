@@ -1626,6 +1626,7 @@ impl Picker {
             ],
             background: selected.then(|| theme.color("selectedBg")),
             image: None,
+            edit_preview_frame: None,
         }
     }
 
@@ -2011,6 +2012,7 @@ impl Picker {
                     spans,
                     background: selected.then(|| theme.color("selectedBg")),
                     image: None,
+                    edit_preview_frame: None,
                 });
                 continue;
             }
@@ -2055,6 +2057,7 @@ impl Picker {
                     ],
                     background: selected.then(|| theme.color("selectedBg")),
                     image: None,
+                    edit_preview_frame: None,
                 });
                 continue;
             }
@@ -2095,6 +2098,7 @@ impl Picker {
                     spans,
                     background: selected.then(|| theme.color("selectedBg")),
                     image: None,
+                    edit_preview_frame: None,
                 });
                 continue;
             }
@@ -3018,6 +3022,7 @@ fn render_model_row(
         spans,
         background: selected.then(|| theme.color("selectedBg")),
         image: None,
+        edit_preview_frame: None,
     }
 }
 

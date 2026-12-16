@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use pi_rs::JSON_DIAGNOSTIC_RETRY_LIMIT;
@@ -11,6 +11,9 @@ use pi_rs::{Error, Result, Session, json_syntax_diagnostic};
 use serde_json::{Value, json};
 
 use super::{Cli, interactive, process::Worker, sessions};
+
+const CLEAR_STOPPED: &str = "worker stopped before processing clear_queue";
+const SHUTDOWN_INPUT_GRACE: Duration = Duration::from_secs(5);
 
 struct PreparedTransition {
     next: Cli,
@@ -68,6 +71,8 @@ pub(super) fn run(
     let (sender, receiver) = mpsc::channel();
     let accepted = std::sync::Arc::new(AtomicUsize::new(0));
     let input_count = accepted.clone();
+    let input_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_eof = input_eof.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
@@ -79,7 +84,10 @@ pub(super) fn run(
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    reader_eof.store(true, Ordering::Release);
+                    break;
+                }
                 Err(error) => {
                     let _ = sender.send(Err(error));
                     break;
@@ -92,7 +100,7 @@ pub(super) fn run(
     let mut pending_bash: Option<Value> = None;
     let mut pending_compact: Option<Value> = None;
     let mut pending_queries: Vec<Value> = Vec::new();
-    let mut pending_inputs: Vec<Value> = Vec::new();
+    let mut pending_inputs = Vec::<PendingInput>::new();
     let mut pending_modes: Vec<PendingMode> = Vec::new();
     // Subscribe before an extension can append entries, even if the first
     // command will be a read that normally never starts a worker.
@@ -101,6 +109,8 @@ pub(super) fn run(
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
     let mut pending_shutdown = None;
+    let mut shutdown_deadline = None;
+    let mut eof_clear_timed_out = false;
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
     let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
@@ -133,8 +143,11 @@ pub(super) fn run(
                 if matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
+                    shutdown_deadline = None;
                     if request["type"] == "shutdown" {
-                        break 'run Some(request);
+                        shutdown_waiting = true;
+                        pending_shutdown = Some(request);
+                        continue 'run;
                     }
                     response(&request, Ok(None))?;
                     continue 'run;
@@ -257,7 +270,7 @@ pub(super) fn run(
                     continue;
                 }
                 acknowledge(&mut pending_queries, &event);
-                acknowledge(&mut pending_inputs, &event);
+                acknowledge_input(&mut pending_inputs, &mut event, eof_clear_timed_out);
                 match event["type"].as_str() {
                     Some("agent_preparing") => live_prompt = true,
                     Some("agent_settled") => live_prompt = false,
@@ -320,7 +333,7 @@ pub(super) fn run(
                         continue;
                     }
                     acknowledge(&mut pending_queries, &event);
-                    acknowledge(&mut pending_inputs, &event);
+                    acknowledge_input(&mut pending_inputs, &mut event, eof_clear_timed_out);
                     forward_event(
                         event,
                         &mut finished.busy,
@@ -373,13 +386,13 @@ pub(super) fn run(
                         )),
                     )?;
                 }
-                for request in pending_inputs.drain(..) {
-                    response(
-                        &request,
-                        Err(Error::Config(
-                            "input worker exited before acknowledging the request".into(),
-                        )),
-                    )?;
+                for pending in pending_inputs.drain(..) {
+                    let message = if eof_clear_timed_out && pending.clears_after_read {
+                        CLEAR_STOPPED
+                    } else {
+                        "input worker exited before acknowledging the request"
+                    };
+                    response(&pending.request, Err(Error::Config(message.into())))?;
                 }
                 if let Some(request) = pending_compact.take() {
                     finished.busy = false;
@@ -392,8 +405,11 @@ pub(super) fn run(
                     emit(manual_compaction_end(&event, false))?;
                     emit(event)?;
                 }
+                for event in stream.flush_rpc_initial_messages() {
+                    emit(event)?;
+                }
                 if finished.busy && stream.rpc_agent_active() {
-                    for event in stream.settle(false, status.success()) {
+                    for event in stream.settle_rpc_operation(&args, false, status.success(), None) {
                         emit(event)?;
                     }
                     emit(json!({"type":"agent_settled","aborted":stream.aborted()}))?;
@@ -418,11 +434,38 @@ pub(super) fn run(
         let draining = startup_drain
             .as_ref()
             .filter(|drain| drain.contains(received));
-        if draining.is_none()
-            && pending_aborts.is_empty()
-            && let Some(request) = pending_shutdown.take()
-        {
-            break Some(request);
+        let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
+        let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
+        let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
+        let clear_pending = pending_inputs
+            .iter()
+            .any(|pending| pending.request["type"] == "clear_queue")
+            || deferred.iter().any(|request| request["type"] == "clear_queue");
+        // Wait until every stdin line has been routed before starting EOF grace.
+        let eof_waiting_for_clear = clear_pending
+            && input_eof.load(Ordering::Acquire)
+            && received == accepted.load(Ordering::Acquire);
+        if draining.is_none() && pending_aborts.is_empty() {
+            if let Some(active) = &mut worker {
+                let shutting_down = pending_shutdown.is_some();
+                if shutting_down || eof_waiting_for_clear {
+                    shutdown_deadline.get_or_insert_with(|| {
+                        let _ = active.send(json!({"type":"stop_prompt_preparation"}));
+                        Instant::now() + SHUTDOWN_INPUT_GRACE
+                    });
+                }
+                if (shutting_down && pending_inputs.is_empty())
+                    || ((shutting_down || eof_waiting_for_clear || input_pending_before_mode)
+                        && shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline))
+                {
+                    // Use the exit drain for replies and committed shutdown entries.
+                    eof_clear_timed_out |= eof_waiting_for_clear;
+                    active.stop();
+                    continue;
+                }
+            } else if pending_shutdown.is_some() {
+                break pending_shutdown.take();
+            }
         }
         // Keep a following session change from replacing the discovery worker.
         if !pending_queries.is_empty() {
@@ -439,18 +482,42 @@ pub(super) fn run(
         {
             deferred.push_front(pending_thinking.take().expect("pending thinking").request);
         }
-        let from_deferred = draining.is_none()
+        let can_dispatch_deferred = draining.is_none()
             && transition.is_none()
             && pending_start.is_none()
             && pending_thinking.is_none()
-            && !pending_modes.iter().any(|pending| !pending.applied)
-            && (pending_modes.is_empty()
-                || !deferred
-                    .front()
-                    .is_some_and(|request| mode_waits_for_settings(request, &worker)))
-            && !deferred.is_empty();
+            && !clear_with_reads_pending;
+        let read_prefix = if can_dispatch_deferred && mode_application_pending {
+            let mut thinking_levels_are_local = None;
+            deferred
+                .iter()
+                .take_while(|request| match request["type"].as_str() {
+                    Some("get_commands") => true,
+                    Some("get_available_thinking_levels") => {
+                        *thinking_levels_are_local.get_or_insert_with(|| {
+                            super::thinking::available_without_discovery(&mut args.clone()).is_some()
+                        })
+                    }
+                    Some(name) => snapshot_command(name),
+                    None => false,
+                })
+                .count()
+        } else {
+            0
+        };
+        let deferred_clear = read_prefix > 0
+            && deferred
+                .get(read_prefix)
+                .is_some_and(|request| request["type"] == "clear_queue");
+        let from_deferred = can_dispatch_deferred
+            && (deferred_clear
+                || deferred.front().is_some_and(|request| {
+                    !mode_blocks_dispatch(request, mode_application_pending)
+                        && (pending_modes.is_empty() || !mode_waits_for_settings(request, &worker))
+                }));
         let request = if from_deferred {
-            deferred.pop_front().expect("deferred request")
+            let index = if deferred_clear { read_prefix } else { 0 };
+            deferred.remove(index).expect("deferred request")
         } else {
             let line = match receiver.recv_timeout(Duration::from_millis(20)) {
                 Ok(line) => {
@@ -460,16 +527,34 @@ pub(super) fn run(
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
+                        && !clear_pending
                         && transition.is_none()
                         && pending_start.is_none()
                         && deferred.is_empty()
                         && pending_modes.is_empty()
                         && pending_thinking.is_none()
-                        && pending_aborts.is_empty() =>
+                        && pending_aborts.is_empty()
+                        && pending_shutdown.is_none() =>
                 {
+                    if let Some(active) = &mut worker {
+                        // Even an idle worker can commit usage in session_shutdown.
+                        // Rejoin the normal exit path to forward its final events.
+                        active.stop();
+                        continue;
+                    }
                     break None;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // A mode behind an input hook can keep the normal EOF
+                    // drain from reaching the worker stop path.
+                    if input_pending_before_mode {
+                        shutdown_deadline.get_or_insert_with(|| {
+                            if let Some(active) = &mut worker {
+                                let _ = active.send(json!({"type":"stop_prompt_preparation"}));
+                            }
+                            Instant::now() + SHUTDOWN_INPUT_GRACE
+                        });
+                    }
                     // Do not drop accepted model-list requests when a batch client
                     // closes stdin before discovery finishes.
                     std::thread::sleep(Duration::from_millis(20));
@@ -513,14 +598,58 @@ pub(super) fn run(
         if pending_start.is_some() {
             cancel_startup_operations(&request, &mut deferred, response)?;
         }
+        // Registered commands can bypass input hooks and outstanding queue
+        // controls. Ordinary prompts, including slash text, still obey the FIFO.
+        let startup_blocked = pending_start
+            .as_ref()
+            .is_some_and(|start| start.blocks(&request));
+        let active_command = if transition.is_none()
+            && !startup_blocked
+            && request["type"] == "prompt"
+            && let (Some(message), Some(active)) = (request["message"].as_str(), &mut worker)
+        {
+            match active.active_extension_command(message) {
+                Ok(run) => run,
+                Err(error) => {
+                    response(&request, Err(error))?;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         if transition.is_none()
-            && (pending_start
-                .as_ref()
-                .is_some_and(|start| start.blocks(&request))
+            && !startup_blocked
+            && request["type"] == "prompt"
+            && active_command.is_none()
+            && pending_compact.is_some()
+            && worker.as_ref().is_some_and(|active| {
+                let (operation, phase) = active.rpc_phase();
+                phase == 0 || is_compaction_operation(&pending_compact, Some(operation))
+            })
+        {
+            response(
+                &request,
+                Err(Error::Config(
+                    "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
+                        .into(),
+                )),
+            )?;
+            continue;
+        }
+        // Reserve the clear with its preceding synchronous reads so the
+        // journal owner cannot resume queued input between them.
+        let clear_after_reads = request["type"] == "clear_queue"
+            && read_prefix > 0
+            && (deferred_clear || read_prefix == deferred.len());
+        if transition.is_none()
+            && active_command.is_none()
+            && (startup_blocked
                 || pending_thinking.is_some()
-                || pending_modes.iter().any(|pending| !pending.applied)
+                || clear_with_reads_pending
+                || mode_blocks_dispatch(&request, mode_application_pending)
                 || (mode_waits_for_settings(&request, &worker) && !pending_modes.is_empty())
-                || (!from_deferred && !deferred.is_empty()))
+                || (!from_deferred && !deferred.is_empty() && !clear_after_reads))
             && !bypasses_deferred(&request)
         {
             let shutdown = request["type"] == "shutdown";
@@ -531,12 +660,18 @@ pub(super) fn run(
             };
             if defer_request(request, &mut deferred, limit_error, response)? && shutdown {
                 shutdown_waiting = true;
-                // Cancel the operation while retaining FIFO acknowledgement:
-                // the worker drains any accepted selection at settlement.
-                if pending_thinking.is_some()
-                    && let Some(active) = &mut worker
-                {
-                    let _ = active.send(json!({"type":"cancel"}));
+                if input_pending_before_mode {
+                    // An input hook can hold the mode and the deferred shutdown.
+                    shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
+                }
+                if let Some(active) = &mut worker {
+                    if pending_thinking.is_some() {
+                        // Retain FIFO acknowledgement of the accepted selection.
+                        let _ = active.send(json!({"type":"cancel"}));
+                    } else if !startup_blocked {
+                        // Unblock the journal owner so an earlier mode can apply.
+                        let _ = active.send(json!({"type":"stop_prompt_preparation"}));
+                    }
                 }
             }
             continue;
@@ -544,8 +679,11 @@ pub(super) fn run(
         if transition.is_some() && matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
+            shutdown_deadline = None;
             if request["type"] == "shutdown" {
-                break Some(request);
+                shutdown_waiting = true;
+                pending_shutdown = Some(request);
+                continue;
             }
             response(&request, Ok(None))?;
             continue;
@@ -647,25 +785,87 @@ pub(super) fn run(
             request["type"].as_str(),
             Some("prompt" | "steer" | "follow_up")
         ) {
-            match submit_prompt(&request, &args, &mut worker) {
-                Ok(()) => pending_inputs.push(request),
-                Err(error) => response(&request, Err(error))?,
+            let pending = PendingInput::new(request);
+            match submit_prompt(&pending, &args, &mut worker, active_command) {
+                Ok(()) => pending_inputs.push(pending),
+                Err(error) => response(&pending.request, Err(error))?,
+            }
+            continue;
+        }
+        if request["type"] == "clear_queue" {
+            if eof_clear_timed_out {
+                // This request was still deferred when EOF grace expired.
+                response(&request, Err(Error::Config(CLEAR_STOPPED.into())))?;
+                continue;
+            }
+            let mut pending = PendingInput::new(request);
+            let mut control = json!({"type":"clear_queue","id":pending.worker_id});
+            let reads: Vec<_> = if clear_after_reads {
+                deferred
+                    .iter()
+                    .take(read_prefix)
+                    .cloned()
+                    .map(PendingInput::new)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !reads.is_empty() {
+                let requests: Vec<_> = reads
+                    .iter()
+                    .map(|read| {
+                        let mut request = read.request.clone();
+                        request["id"] = read.worker_id.clone();
+                        request
+                    })
+                    .collect();
+                let thinking_levels = requests
+                    .iter()
+                    .any(|request| request["type"] == "get_available_thinking_levels")
+                    .then(|| super::thinking::available_without_discovery(&mut args))
+                    .flatten();
+                control["read_before"] = json!({
+                    "requests":requests,
+                    "path":args.session,
+                    "context_window":args.effective_context_window(),
+                    "state":state_flags(&args, &worker)?,
+                    "thinking_levels":thinking_levels,
+                });
+                pending.clears_after_read = true;
+            }
+            let result = Worker::control(&mut worker, &args, control);
+            drop(deferred.drain(..reads.len()));
+            match result {
+                Ok(()) => {
+                    pending_inputs.extend(reads);
+                    pending_inputs.push(pending);
+                }
+                Err(error) => {
+                    for read in reads {
+                        response(
+                            &read.request,
+                            Err(Error::Config(format!("could not send session read: {error}"))),
+                        )?;
+                    }
+                    response(&pending.request, Err(error))?;
+                }
             }
             continue;
         }
         if request["type"] == "set_session_name" && busy(&worker) {
-            let result = session_name(&request).and_then(|name| {
+            let pending = PendingInput::new(request);
+            let result = session_name(&pending.request).and_then(|name| {
                 Worker::control(
                     &mut worker,
                     &args,
                     json!({
-                        "type":"set_session_name","name":name,"id":request.get("id")
+                        "type":"set_session_name","name":name,"id":pending.worker_id
                     }),
                 )
             });
             match result {
-                Ok(()) => pending_inputs.push(request),
-                Err(error) => response(&request, Err(error))?,
+                Ok(()) => pending_inputs.push(pending),
+                Err(error) => response(&pending.request, Err(error))?,
             }
             continue;
         }
@@ -700,30 +900,24 @@ pub(super) fn run(
         }
         if matches!(
             request["type"].as_str(),
-            Some("clear_queue" | "set_steering_mode" | "set_follow_up_mode")
+            Some("set_steering_mode" | "set_follow_up_mode")
         ) {
             let result = (|| {
                 let command = request["type"].as_str().expect("queue command");
-                let control = if command == "clear_queue" {
-                    json!({"type":"clear_queue","id":request.get("id")})
+                let mode: pi_rs::QueueMode = serde_json::from_value(request["mode"].clone())?;
+                let kind = if command == "set_steering_mode" {
+                    pi_rs::InputKind::Steer
                 } else {
-                    let mode: pi_rs::QueueMode = serde_json::from_value(request["mode"].clone())?;
-                    let kind = if command == "set_steering_mode" {
-                        pi_rs::InputKind::Steer
-                    } else {
-                        pi_rs::InputKind::FollowUp
-                    };
-                    let token = uuid::Uuid::new_v4().to_string();
-                    let control = json!({"type":"set_queue_mode","kind":kind,"mode":mode,"id":{"_rpc_mode_token":token}});
-                    Worker::control(&mut worker, &args, control)?;
-                    pending_modes.push(PendingMode {
-                        token,
-                        request: request.clone(),
-                        applied: false,
-                    });
-                    return Ok::<_, Error>(());
+                    pi_rs::InputKind::FollowUp
                 };
+                let token = uuid::Uuid::new_v4().to_string();
+                let control = json!({"type":"set_queue_mode","kind":kind,"mode":mode,"id":{"_rpc_mode_token":token}});
                 Worker::control(&mut worker, &args, control)?;
+                pending_modes.push(PendingMode {
+                    token,
+                    request: request.clone(),
+                    applied: false,
+                });
                 Ok::<_, Error>(())
             })();
             if let Err(error) = result {
@@ -873,12 +1067,13 @@ pub(super) fn run(
             }
         }
         if request["type"] == "shutdown" {
-            if !pending_aborts.is_empty() {
-                shutdown_waiting = true;
-                pending_shutdown = Some(request);
-                continue;
+            shutdown_waiting = true;
+            if let Some(active) = &mut worker {
+                let _ = active.send(json!({"type":"stop_prompt_preparation"}));
             }
-            break Some(request);
+            pending_shutdown = Some(request);
+            shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
+            continue;
         }
         if busy(&worker) && snapshot_command(request["type"].as_str().unwrap_or_default()) {
             let state = state_flags(&args, &worker)?;
@@ -1385,6 +1580,16 @@ fn reconcile_worker_queue_modes(
     }
 }
 
+fn mode_blocks_dispatch(request: &Value, application_pending: bool) -> bool {
+    // Each mode and clear reserves its place in the worker's FIFO. Forward
+    // consecutive changes now, or a later clear can miss the resume boundary.
+    application_pending
+        && !matches!(
+            request["type"].as_str(),
+            Some("set_steering_mode" | "set_follow_up_mode" | "clear_queue")
+        )
+}
+
 fn mode_waits_for_settings(request: &Value, worker: &Option<Worker>) -> bool {
     let command = request["type"].as_str().unwrap_or_default();
     (requires_idle(command) && !(command == "set_session_name" && busy(worker)))
@@ -1443,8 +1648,54 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
     }
 }
 
-fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Result<()> {
+struct PendingInput {
+    request: Value,
+    worker_id: Value,
+    clears_after_read: bool,
+}
+
+impl PendingInput {
+    fn new(request: Value) -> Self {
+        Self {
+            request,
+            worker_id: json!({"_rpc_input_token": uuid::Uuid::new_v4()}),
+            clears_after_read: false,
+        }
+    }
+}
+
+fn acknowledge_input(
+    pending: &mut Vec<PendingInput>,
+    event: &mut Value,
+    eof_clear_timed_out: bool,
+) {
+    if event["type"] == "response"
+        && let Some(index) = pending.iter().position(|pending| {
+            pending.worker_id == event["id"] && pending.request["type"] == event["command"]
+        })
+    {
+        let pending = pending.remove(index);
+        if eof_clear_timed_out && pending.clears_after_read && event["success"] == false {
+            event["error"] = json!(CLEAR_STOPPED);
+        }
+        if let Some(id) = pending.request.get("id") {
+            event["id"] = id.clone();
+        } else {
+            event.as_object_mut().expect("worker response").remove("id");
+        }
+    }
+}
+
+pub(super) const STREAMING_BEHAVIOR_REQUIRED: &str = "streamingBehavior is required while running";
+
+fn submit_prompt(
+    pending: &PendingInput,
+    args: &Cli,
+    worker: &mut Option<Worker>,
+    active_command: Option<super::process::RpcModelRun>,
+) -> Result<()> {
     use pi_rs::{InputKind, QueuedInput, QueuedMessage};
+    let request = &pending.request;
     let name = request["type"].as_str().expect("prompt command");
     let images: Vec<pi_rs::ImageContent> = request
         .get("images")
@@ -1458,30 +1709,50 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
     if request["message"].as_str().is_none() && images.is_empty() {
         return Err(Error::Config("message or images are required".into()));
     }
-    let active = worker.as_ref().is_some_and(|worker| worker.operation_busy());
     let streaming_kind = match request["streamingBehavior"].as_str() {
         Some("steer") => Some(InputKind::Steer),
         Some("followUp") => Some(InputKind::FollowUp),
         _ => None,
     };
-    if name == "prompt" && active && images.is_empty() && message.starts_with('/') {
-        let fallback = streaming_kind.map(|kind| QueuedMessage {
-            input: QueuedInput { id: uuid::Uuid::new_v4(), kind, content: message.into() },
-            images: Vec::new(),
-        });
-        return Worker::control(worker, args, json!({
-            "type": "active_input_command", "content": message, "fallback": fallback, "id": request.get("id"),
-        }));
+    if let Some(run) = active_command {
+        return worker
+            .as_mut()
+            .expect("active command worker")
+            .send_active_prompt(
+                args,
+                json!({
+                    "type":"active_prompt","run":run,"content":message,
+                    "images":images,"kind":streaming_kind,"id":pending.worker_id
+                }),
+            );
     }
     let queue_kind = match name {
         "steer" => Some(InputKind::Steer),
         "follow_up" => Some(InputKind::FollowUp),
-        _ if active => Some(streaming_kind.ok_or_else(|| Error::Config(
-            "streamingBehavior is required while running".into(),
-        ))?),
+        _ if worker
+            .as_ref()
+            .is_some_and(|worker| worker.operation_busy()) =>
+        {
+            Some(streaming_kind.ok_or_else(|| Error::Config(STREAMING_BEHAVIOR_REQUIRED.into()))?)
+        }
         _ => None,
     };
     if let Some(kind) = queue_kind {
+        // Keep the originating operation even for a worker-started continuation.
+        // A reserved submission can still be settling when its phase turns idle.
+        let prompt_operation = if name == "prompt" {
+            worker.as_ref().and_then(|worker| {
+                let (operation, phase) = worker.rpc_phase();
+                let operation = if phase == 0 {
+                    worker.rpc_pending_submission().unwrap_or(operation)
+                } else {
+                    operation
+                };
+                (operation != 0).then_some(operation)
+            })
+        } else {
+            None
+        };
         let queued = QueuedMessage {
             input: QueuedInput {
                 id: uuid::Uuid::new_v4(),
@@ -1494,14 +1765,15 @@ fn submit_prompt(request: &Value, args: &Cli, worker: &mut Option<Worker>) -> Re
             worker,
             args,
             json!({
-                "type":"queue_input","message":queued,"command":name,"id":request.get("id")
+                "type":"queue_input","message":queued,"command":name,"id":pending.worker_id,
+                "_rpc_prompt_operation":prompt_operation
             }),
         )
     } else {
         Worker::submit(
             worker,
             args,
-            json!({"type":"prompt","content":message,"images":images,"rpc":true,"id":request.get("id")}),
+            json!({"type":"prompt","content":message,"images":images,"rpc":true,"id":pending.worker_id}),
         )
     }
 }
@@ -3242,14 +3514,6 @@ fn respond_to_aborts(pending: &mut Vec<(u64, Value)>, operation: Option<u64>) ->
     Ok(())
 }
 
-fn emit_rpc_agent_start(stream: &mut super::rpc_events::Stream, args: &Cli) -> Result<()> {
-    emit(json!({"type":"agent_start"}))?;
-    for notification in stream.start_rpc_agent(args) {
-        emit(notification)?;
-    }
-    Ok(())
-}
-
 fn forward_event(
     event: Value,
     busy: &mut bool,
@@ -3263,6 +3527,12 @@ fn forward_event(
     match event["type"].as_str() {
         Some("warning") => {
             eprintln!("{}", event["message"].as_str().unwrap_or_default());
+            Ok(())
+        }
+        Some("selection_shutdown_warning") => {
+            if let Some(message) = event["message"].as_str() {
+                eprintln!("Extension selection notifications: {message}");
+            }
             Ok(())
         }
         Some("response") if event["command"] == "get_commands" => emit_command_catalog(event),
@@ -3345,6 +3615,7 @@ fn forward_event(
         }
         Some("agent_preparing") => {
             *busy = true;
+            stream.prepare_rpc_agent();
             Ok(())
         }
         Some("agent_started") => {
@@ -3353,7 +3624,10 @@ fn forward_event(
                 stream.reset();
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
-            emit_rpc_agent_start(stream, args)?;
+            let run_id = event["runId"].as_str().and_then(|id| id.parse().ok());
+            for mapped in stream.start_rpc_run(args, run_id) {
+                emit(mapped)?;
+            }
             stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
             Ok(())
         }
@@ -3369,17 +3643,26 @@ fn forward_event(
             *busy = false;
             let aborted = event["aborted"] == true;
             let mut started = event["started"] != false;
-            if !started
-                && aborted
-                && stream.has_committed_rpc_initial_input(event["_rpc_precommitted_input"].as_str())
-            {
-                // Cancellation interrupted startup after the initial message
-                // was admitted. Publish its buffered notifications before settling.
-                emit_rpc_agent_start(stream, args)?;
+            if !started && event["_rpc_committed_initial_input"] == true {
+                // Publish a complete run around the messages of an admitted
+                // prompt, including when preflight ends with a migration error.
+                for mapped in stream.start_rpc_run(args, None) {
+                    emit(mapped)?;
+                }
                 started = true;
+            } else {
+                // Queued input can commit even if its continuation never starts.
+                for mapped in stream.flush_rpc_initial_messages() {
+                    emit(mapped)?;
+                }
             }
             if started {
-                for mapped in stream.settle(aborted, event["success"] == true) {
+                for mapped in stream.settle_rpc_operation(
+                    args,
+                    aborted,
+                    event["success"] == true,
+                    event["_rpc_error"].as_str(),
+                ) {
                     emit(mapped)?;
                 }
             }
@@ -3391,11 +3674,10 @@ fn forward_event(
             Ok(())
         }
         _ => {
+            let mut event = event;
             let suppress_summary_record = stream.suppress_summary_record(&event);
-            if !stream.defer_rpc_initial_input(&event) {
-                for mapped in stream.observe(&event, args) {
-                    emit(mapped)?;
-                }
+            for mapped in stream.observe(&event, args) {
+                emit(mapped)?;
             }
             if suppress_summary_record {
                 return Ok(());
@@ -3416,11 +3698,19 @@ fn forward_event(
                         | "auto_retry_start"
                         | "auto_retry_end"
                         | "internal_request_thinking"
+                        | super::rpc_events::REQUEST_PREPARATION_EVENT
+                        | super::rpc_events::BEFORE_SETTLE_ERROR_EVENT
+                        | super::rpc_events::RUN_ENDED_EVENT
                         | "internal_tool_result_metadata"
                         | "internal_tool_attempt"
                 )
             ) {
                 return Ok(());
+            }
+            if event["type"] == "record"
+                && let Some(fields) = event.as_object_mut()
+            {
+                fields.remove("_boundary_draft");
             }
             emit(event)
         }
@@ -3541,7 +3831,7 @@ fn emit_command_catalog(event: Value) -> Result<()> {
     Ok(())
 }
 
-fn emit(value: Value) -> Result<()> {
+pub(super) fn emit(value: Value) -> Result<()> {
     let mut output = std::io::stdout().lock();
     writeln!(output, "{value}")?;
     output.flush()?;

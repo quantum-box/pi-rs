@@ -545,7 +545,7 @@ mod tests {
             failed: false,
             finished: true,
             parts: vec![],
-            numbered_diff: false,
+            numbered_diff: None,
             render_records: None,
             render_call_id: None,
             rendered: None,

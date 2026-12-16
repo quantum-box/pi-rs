@@ -1752,3 +1752,150 @@ async fn task_input_rejects_unsupported_existing_block_context_before_settlement
     }
     assert_eq!(h.conversation(id).unwrap().submissions.len(), 1);
 }
+
+#[tokio::test]
+async fn image_input_entry_keeps_metadata_and_blocks_across_reopen_and_fork() {
+    use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
+    use std::num::NonZeroUsize;
+
+    for transactional in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let adapter = Arc::new(Adapter::default());
+        let fit = Arc::new(UserImageAdmission::new(Arc::new(Processor::default())));
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let id = h.create_conversation(config("first")).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        let metadata = InputEntry {
+            kind: "app.photo".into(),
+            data: Some(json!(null)),
+        };
+        if transactional {
+            let fit = fit.clone();
+            let metadata = metadata.clone();
+            h.session_transaction_async(id, move |tx| {
+                Box::pin(async move {
+                    tx.submit_fitted_user_blocks_with_entry(
+                        Some("photo".into()),
+                        vec![json!({"type":"text","text":"look"}), image_block()],
+                        &fit,
+                        AdmissionOptions::default(),
+                        None,
+                        metadata,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap();
+        } else {
+            h.submit_fitted_user_blocks_with_entry(
+                id,
+                Some("photo".into()),
+                vec![json!({"type":"text","text":"look"}), image_block()],
+                &fit,
+                AdmissionOptions::default(),
+                metadata.clone(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let page = h
+            .session_messages(
+                &h.session_messages_start(id).unwrap(),
+                NonZeroUsize::new(32).unwrap(),
+            )
+            .unwrap();
+        let entry = page
+            .entries
+            .iter()
+            .find(|entry| entry.input_entry.is_some())
+            .unwrap();
+        assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+        assert_eq!(entry.blocks.as_ref().unwrap()[1]["data"], "bmV3");
+        let entry_id = entry.history.id;
+        drop(h);
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        h.resume_conversation(id, &CancellationToken::new())
+            .await
+            .unwrap();
+        let fork = h.fork_by_entry_id(id, entry_id).unwrap();
+        let page = h
+            .session_messages(
+                &h.session_messages_start(fork).unwrap(),
+                NonZeroUsize::new(32).unwrap(),
+            )
+            .unwrap();
+        let entry = page
+            .entries
+            .iter()
+            .find(|entry| entry.history.id == entry_id)
+            .unwrap();
+        assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+        assert_eq!(entry.blocks.as_ref().unwrap()[1]["data"], "bmV3");
+    }
+}
+
+#[tokio::test]
+async fn staged_image_entry_survives_reopen_and_is_placed_with_blocks() {
+    use pi_rs_durable::{
+        input_entry::InputEntry,
+        runtime::{InputMode, Scheduler, Status},
+    };
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let adapter = Arc::new(Adapter::default());
+    let fit = UserImageAdmission::new(Arc::new(Processor::default()));
+    let mut scheduler =
+        Scheduler::open_paused_with_provider_adapter(&path, options(), adapter.clone()).unwrap();
+    let id = scheduler.create_conversation(config("first")).unwrap();
+    scheduler.select_provider_adapter(id, true).unwrap();
+    let metadata = InputEntry {
+        kind: "app.staged-image".into(),
+        data: Some(json!(null)),
+    };
+    let result = scheduler
+        .stage_fitted_user_blocks_with_entry(
+            id,
+            vec![json!({"type":"text","text":"staged image"}), image_block()],
+            &fit,
+            InputMode::Steer,
+            metadata.clone(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let submission = scheduler
+        .conversation(id)
+        .unwrap()
+        .submissions
+        .into_iter()
+        .find(|item| item.id == result.submission_id)
+        .unwrap();
+    assert_eq!(submission.status, Status::Queued);
+    assert!(!submission.input_entry.unwrap().placed);
+    scheduler.shutdown().await.unwrap();
+    let mut scheduler =
+        Scheduler::open_paused_with_provider_adapter(&path, options(), adapter).unwrap();
+    scheduler.submit(id, None, "start".into()).unwrap();
+    scheduler.wait(id).await.unwrap();
+    let page = scheduler
+        .session_messages(
+            &scheduler.session_messages_start(id).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let entry = page
+        .entries
+        .iter()
+        .find(|entry| entry.input_entry.as_ref() == Some(&metadata))
+        .unwrap();
+    assert_eq!(entry.blocks.as_ref().unwrap()[1]["data"], "bmV3");
+    scheduler.shutdown().await.unwrap();
+}
