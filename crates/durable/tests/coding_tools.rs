@@ -63,23 +63,17 @@ async fn coding_tools_execute_through_durable_adapter() {
     names.sort();
     assert_eq!(names, ["bash", "edit", "read", "write"]);
     assert!(tools.iter().all(|t| t.replay == ReplayPolicy::Unsafe));
+    let path = "@types/global.d.ts";
+    let plain = dir.path().join("types/global.d.ts");
+    std::fs::create_dir(plain.parent().unwrap()).unwrap();
+    std::fs::write(&plain, "plain contents\n").unwrap();
     assert!(matches!(
-        call(
-            &tools,
-            "write",
-            json!({"path":"sub/file.txt","content":"one\ntwo\n"})
-        )
-        .await,
+        call(&tools, "write", json!({"path":path,"content":"one\ntwo\n"})).await,
         Outcome::Succeeded(_)
     ));
-    let read = call(
-        &tools,
-        "read",
-        json!({"path":"sub/file.txt","offset":2,"limit":1}),
-    )
-    .await;
+    let read = call(&tools, "read", json!({"path":path,"offset":2,"limit":1})).await;
     assert!(format!("{read:?}").contains("two"));
-    let edited = call(&tools, "edit", json!({"path":"sub/file.txt","edits":[{"oldText":"one","newText":"ONE"},{"oldText":"two","newText":"TWO"}]})).await;
+    let edited = call(&tools, "edit", json!({"path":path,"edits":[{"oldText":"one","newText":"ONE"},{"oldText":"two","newText":"TWO"}]})).await;
     assert!(
         matches!(
             edited,
@@ -90,13 +84,13 @@ async fn coding_tools_execute_through_durable_adapter() {
         "{edited:?}"
     );
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("sub/file.txt")).unwrap(),
+        std::fs::read_to_string(dir.path().join(path)).unwrap(),
         "ONE\nTWO\n"
     );
     let failed = call(
         &tools,
         "edit",
-        json!({"path":"sub/file.txt","edits":[{"oldText":"missing","newText":"x"}]}),
+        json!({"path":path,"edits":[{"oldText":"missing","newText":"x"}]}),
     )
     .await;
     assert!(
@@ -107,9 +101,10 @@ async fn coding_tools_execute_through_durable_adapter() {
         "{failed:?}"
     );
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("sub/file.txt")).unwrap(),
+        std::fs::read_to_string(dir.path().join(path)).unwrap(),
         "ONE\nTWO\n"
     );
+    assert_eq!(std::fs::read_to_string(plain).unwrap(), "plain contents\n");
     let bash = call(&tools, "bash", json!({"command":"printf durable"})).await;
     assert!(format!("{bash:?}").contains("durable"), "{bash:?}");
     let failed = call(&tools, "bash", json!({"command":"exit 7"})).await;

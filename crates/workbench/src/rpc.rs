@@ -3346,6 +3346,14 @@ fn respond_to_aborts(pending: &mut Vec<(u64, Value)>, operation: Option<u64>) ->
     Ok(())
 }
 
+fn emit_rpc_agent_start(stream: &mut super::rpc_events::Stream, args: &Cli) -> Result<()> {
+    emit(json!({"type":"agent_start"}))?;
+    for notification in stream.start_rpc_agent(args) {
+        emit(notification)?;
+    }
+    Ok(())
+}
+
 fn forward_event(
     event: Value,
     busy: &mut bool,
@@ -3449,10 +3457,7 @@ fn forward_event(
                 stream.reset();
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
-            emit(json!({"type":"agent_start"}))?;
-            for notification in stream.start_rpc_agent(args) {
-                emit(notification)?;
-            }
+            emit_rpc_agent_start(stream, args)?;
             stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
             Ok(())
         }
@@ -3466,15 +3471,24 @@ fn forward_event(
         }
         Some("agent_settled") => {
             *busy = false;
-            if event["started"] != false {
-                for mapped in stream.settle(event["aborted"] == true, event["success"] == true) {
+            let aborted = event["aborted"] == true;
+            let mut started = event["started"] != false;
+            if !started
+                && aborted
+                && stream.has_committed_rpc_initial_input(event["_rpc_precommitted_input"].as_str())
+            {
+                // Cancellation interrupted startup after the initial message
+                // was admitted. Publish its buffered notifications before settling.
+                emit_rpc_agent_start(stream, args)?;
+                started = true;
+            }
+            if started {
+                for mapped in stream.settle(aborted, event["success"] == true) {
                     emit(mapped)?;
                 }
             }
-            if event["started"] != false || event["preflight"] != true {
-                emit(
-                    json!({"type":"agent_settled","aborted":event["aborted"] == true || stream.aborted()}),
-                )?;
+            if started || event["preflight"] != true {
+                emit(json!({"type":"agent_settled","aborted":aborted || stream.aborted()}))?;
             }
             stream.reset();
             respond_to_aborts(pending_aborts, event["_rpc_operation"].as_u64())?;
@@ -3482,7 +3496,7 @@ fn forward_event(
         }
         _ => {
             let suppress_summary_record = stream.suppress_summary_record(&event);
-            if !stream.defer_rpc_initial_image(&event) {
+            if !stream.defer_rpc_initial_input(&event) {
                 for mapped in stream.observe(&event, args) {
                     emit(mapped)?;
                 }

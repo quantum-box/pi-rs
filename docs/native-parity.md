@@ -3732,6 +3732,25 @@ and registry restart. A PTY fixture built two versions of a Rust executable,
 invoked each version's tool through a model round trip, and verified that the
 same saved notes reached both requests.
 
+### Literal paths in file tools
+
+Native `read`, `write`, `edit`, `ls`, `grep` and `find` preserve a leading
+`@` in path arguments. For example, `@types/global.d.ts` resolves under
+`@types`, distinct from `types/global.d.ts`. Injected remote operations
+receive the resolved literal path and continue to apply backend access
+policy. Scoped native tools keep their workspace and traversal checks.
+The opt-in Durable `read`, `write` and `edit` tools share the workbench
+implementations.
+
+In CLI arguments, the first `@` still marks a file attachment. Use
+`@@types/global.d.ts` to attach a file whose path starts with `@`.
+As in Pi, a bare `@` is an attachment with an empty path, even after
+the prompt. The native reader rejects the resulting workspace directory
+because attachments must be regular files.
+[Pi attachment argument parsing](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/cli/args.ts#L289-L292),
+[Pi attachment file processing](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/cli/file-processor.ts#L24-L32)
+and [Pi tool path normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/path-utils.ts#L40-L54).
+
 ### Streaming search checkpoint
 
 Unrestricted local built-in tools coerce model arguments to their declared
@@ -4210,10 +4229,13 @@ The last registered callback wraps earlier callbacks and the native fallback.
 lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
 lower call or replace its result. The terminal calculates built-in and catalog
 fallback for the forwarded snapshot and keeps a delegated null distinct from
-falling through on the original snapshot. Application of a callback's
-suggestions uses Pi's combined provider semantics on the supplied draft and
-cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
-which the combined application prefixes with a slash. Quoted built-in directory
+falling through on the original snapshot. For a non-forced delegated lookup,
+the combined provider can return slash-command candidates on the cursor's
+current line. The editor opens its native slash menu on the first line.
+Application of a callback's suggestions uses Pi's combined provider semantics
+on the supplied draft and cursor, including virtual prefixes. Built-in slash
+candidates passed to a callback carry bare command names, which the combined
+application prefixes with a slash. Quoted built-in directory
 candidates carry slash-terminated labels, so forwarded application leaves the
 cursor inside the closing quote for continued completion. Unmodified native
 built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
@@ -5349,8 +5371,8 @@ Unrestricted local tools pass failures to the model and JSON/RPC clients
 as error-marked text with the tool's diagnostic. Direct and programmatic calls
 keep their native outcome representation.
 
-The file tools share Pi-style input normalization for leading `@`, home-directory
-paths, file URLs and Unicode space variants. Windows input also accepts drive
+The file tools preserve a leading `@` and share Pi-style normalization for
+home-directory paths, file URLs and Unicode space variants. Windows input also accepts drive
 paths written in Git Bash, Cygwin and WSL form, with case-insensitive `mnt` and
 `cygdrive` prefixes as in Pi. Dot segments resolve before file
 lookup. Existing canonical-path checks and parent traversal restrictions remain
@@ -7099,22 +7121,60 @@ available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
 RPC. The host normalizes text blocks with newlines, runs input hooks with
 `InputSource::Extension`, and journals the result as a user message.
 A handled input does not start a turn. An idle command can submit one initial
-user message.
+user message. For image-bearing input, Workbench saves the text and original
+images with the run marker in the native journal so an interrupted preflight
+can resume. The copy is retained in native JSONL and stays outside the
+transcript. Stores without record metadata write a separate recovery record
+before the run marker. That record is enough to resume the same pending run.
+Workbench passes the original images to `before_agent_start` and saves the
+hook results before preparing images. With `images.autoResize` enabled,
+Workbench uses the selected model's resize profile when available and Pi's
+defaults otherwise.
+The saved hook results and prepared input are reused on resume. A later switch
+during `agent_start` can change the model used for the first request while the
+request and transcript keep the prepared images. When a run is cancelled during
+replay of a prior `turn_end`, automatic pre-start compaction, or
+`before_agent_start`, Workbench prepares the admitted images for the selected
+model and records the result. A run-wide abort during pre-start compaction
+still records the admitted input when a hard summary budget error takes
+precedence and the run fails. Cancelling during image preparation takes effect
+after the prepared input is saved and before the first turn request. Cancelling
+during `agent_start` records the prepared input or retains the direct RPC
+attachment already in the transcript. For these cancelled image prompts, RPC emits
+`agent_start` and `turn_start` before the user message notifications, then sends
+`agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
+each image that fails preparation and appends the reason to the user text.
+The terminal draws committed user text and images using the same content for
+live display and replay.
 
 A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
 snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
-session owner records the queue entries. The same delivery modes are
-available to model-invoked tools through `ToolHost::send_user_message` on
-the native agent. The executable protocol advertises `active_input_commands`
+session owner records the queue entries. The queue retains the original
+attachments until delivery, when Workbench applies the same image preparation
+rules. Like Pi, the worker prepares images once before the message-start
+hook. Switching models during that hook leaves the already delivered image
+unchanged for both the transcript and the request.
+For terminal input, command lookup
+trims leading and trailing Pi whitespace. An unmatched draft keeps its
+original whitespace, including indentation and spaces within a path. The same
+delivery modes are available to model-invoked tools through
+`ToolHost::send_user_message` on the native agent. Workbench keeps those queued
+attachments in their original form until delivery, then applies
+`images.autoResize` using the delivery model's profile. The executable protocol
+advertises `active_input_commands`
 and negotiates the tool host call with `has_user_messages`. The browser SDK
 does not load native executable extensions.
 
 Extension input is literal. Pi also provides opt-in prompt-template,
 skill, and slash-command expansion, and supports user-input sends from
 additional lifecycle callbacks. Those surfaces remain open in Rust.
-[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652) ·
+[Pi preflight image preparation](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/agent-session.ts#L2057-L2088) ·
+[Pi queued image delivery](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L1226-L1231) ·
+[Pi terminal submission](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3448-L3453) ·
+[Pi live user messages](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3760-L3767)
 
 ### Active-run native custom messages
 
@@ -7541,9 +7601,8 @@ cancellation, an explicit adapter budget failure, or a summary that exceeds
 its allowance stops the run. If the cancelled summary was dispatched, usage
 settlement runs before preflight returns cancellation. Journal failures, including
 writes requested by the failed-compaction hook, and usage settlement failures
-also stop it. Cancelling preflight or the native agent-start hook stops the run
-before RPC emits `agent_start`. RPC reports a started prompt after compaction
-and the startup hooks complete,
+also stop it. RPC reports a started prompt after compaction and the startup
+hooks complete,
 following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
 If a run is interrupted during pre-start compaction, recovery settles the latest
 dispatched summary attempt using its recorded usage and metadata. It compares
@@ -8520,14 +8579,114 @@ Tab opens a selectable list when more than one file or command matches. The
 selection replaces only the current word, preserving text to the right of
 the cursor. Enter and the configured `app.message.followUp` key submit the
 completed command from the slash command-name menu. Both keys insert a file
-completion and leave the draft in the editor. Tab inserts the selected
-completion, and Escape keeps the original draft.
+completion and leave the draft in the editor. A slash catalog can offer an
+absolute path, including a root-level file such as `/report.txt` or
+`/quit notes.txt`. The path keeps its leading slash through callback
+delegation and stays in the editor after confirmation. In a command-name
+lookup, catalog entries for known commands are passed to callbacks without
+the leading slash and keep supported arguments. Enter also runs known
+slash-led commands returned by a callback in this context. While a path
+from a filesystem search or a forced lookup remains in the menu, Enter keeps
+every row with the same slash-prefixed value editable, regardless of lookup
+order, row order, or label. Return the bare command name to make that row executable.
+`Next` discards the origins from that callback's earlier lookups. A fresh
+command lookup can restore its slash and run normally. Tab inserts the
+selected completion, and Escape keeps the original draft. A pending refresh
+of a menu with file candidates consumes Enter and the follow-up key.
+
+Command submission accepts Pi's leading whitespace, including a BOM.
+Ordinary prompts keep their draft whitespace. Explicitly submitting a
+slash-led draft checks the full normalized command name in the worker,
+including a name such as `ops/status`.
+When a draft starts with whitespace or a BOM and command lookup misses,
+ordinary prompt handling receives the original draft, including all leading
+and trailing whitespace. Unregistered `/skill:name` invocations also keep
+their original whitespace, even without leading padding. Other unregistered
+slash commands without leading whitespace report `Unknown command. Use /help.`,
+including multi-component names.
+[Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
+
+Selecting a built-in `@` file completion removes the search trigger from
+the draft and keeps any `@` that belongs to the name, such as `@types`.
+The menu shows file names with their paths. Windows paths use forward slashes.
+Unix backslashes retain their filename meaning. A query such as `@ty` can match
+`@types` in the current search directory by matching consecutive characters in the
+name. Like Pi, file completion scans the current line up to the cursor, so an
+unmatched quote on another line has no effect. A closing double quote ends
+the quoted file token. An equals sign can
+introduce a token such as `mode=@file`. Pi-rs also supports literal equals
+signs after an explicit file trigger, as in `mode=@cfg=value/child`, within
+the same token. Directory completions continue inside double quotes.
+Quoted Unix paths escape literal double quotes and backslashes.
+A directory symlink keeps its link name and gains a trailing slash, so
+completion continues through it. File symlinks and links whose target cannot
+be resolved use file completion. A file adds a separating space. A path such as
+`!date` becomes `./!date`.
+Native `@` completion quotes slash-led
+absolute paths, including `/export` and `/tmp/report.txt`, so they reach the
+model even if an extension registers the same path as a command. The
+provider sees the trigger while completion
+continues. Leaving the token, submitting, replacing or recalling the draft,
+undoing, or changing providers clears that state. Extension-owned completion
+values continue to use the existing API, including a literal `@` in items
+returned directly by an extension. A wrapper can change `force` and retain
+native file behavior by delegating for the same text and cursor and keeping
+the native value and token prefix. The editor tracks the candidates actually
+returned by that fallback, including files that appear during the request
+and candidates kept across repeated delegation. Only calls on the original
+draft and caret can contribute built-in file candidates. When a callback
+returns `Next`, the next provider and its nested lookups can supply new
+native origins for the returned rows.
+For a tracked built-in file selection, the editor uses the native edit range
+when the reply produces the same text and keeps the caret from the reply.
+This works when `AfterDelegate` returns the edit or returns `null` to pass it
+through. A quoted file consumes the search marker even if the edit only adds
+a space after the closing quote. A quoted
+directory keeps its caret inside the closing quote without a separating
+space. Pi inserts a marker for a long paste and uses that line for
+completion. Pi-rs keeps the expanded draft in its extension API and uses
+collapsed pastes as boundaries for built-in and delegated fallback
+completion on the current draft. A removed `@` stops following the cursor
+across a paste marker, and a quote inside a collapsed paste stays in the
+payload. A visible closing quote still participates in completion.
+[Pi current-line completion](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L332-L353),
+[Pi file-token extraction](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L520-L535),
+[Pi paste storage](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L1249-L1266),
+[Pi completion view](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L2314-L2344),
+[Pi quote handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L433-L447).
+
+Delegated edits that pass through a wrapper keep unchanged leading
+and trailing text outside the projected range. This preserves an unchanged
+collapsed paste even when an extension's own prefix spans it.
+Native rows match on value, label, and description first, consuming each
+source row once. For a decorated item, value alone can match when it occurs
+once in the returned menu and matches exactly one remaining native row. The
+existing protocol carries value, label, and description, so a single
+replacement with the same value is indistinguishable from a relabeling. If returned rows are
+identical, the first exact match consumes the native row. If several
+decorated rows have the same value and there is no exact match, their
+leading `@` stays literal. A wrapper
+can also insert only a suffix if the edit still produces the selected native
+token. The terminal withholds Enter and follow-up confirmation while a
+changed file menu is refreshing. This includes menus with a slash-prefixed
+path and refreshes requested with Tab. Superseded replies cannot complete the
+pending selection.
+[Pi file completion update](https://github.com/earendil-works/pi/commit/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596)
+and [path completion symlink handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L675-L685).
+
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash
 command alongside the native commands, with descriptions and inline argument
 hints. Built-in command metadata takes precedence over a same-named prompt
-template. Native command-name matching uses prefixes.
+template. Slash command names use Pi's case-insensitive fuzzy score, with
+matches on bare skill names ordered before matches found through the full
+skill invocation. Equal scores preserve the native resource load order,
+including explicit path order and path-sorted directory scans. Native
+absolute paths with multiple components use file completion. An active `@`
+file token takes precedence over slash-name ranking, including after a tab
+or nonbreaking space.
+[Pinned Pi file and slash provider](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/tui/src/autocomplete.ts#L338-L385)
 [Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 
