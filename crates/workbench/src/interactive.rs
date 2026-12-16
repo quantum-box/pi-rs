@@ -2160,11 +2160,15 @@ impl View {
                     );
                 }
             }
-            args.model_scope = super::model_selection::scoped_choices(
-                args.model_scope_patterns.iter().map(String::as_str),
-                &catalogs,
-            )
-            .0;
+            if updated_provider == Some("openrouter") {
+                openrouter_catalog::refresh_model_scope(args, &catalogs);
+            } else {
+                args.model_scope = super::model_selection::scoped_choices(
+                    args.model_scope_patterns.iter().map(String::as_str),
+                    &catalogs,
+                )
+                .0;
+            }
         }
         let Some(picker) = &self.picker else {
             return;

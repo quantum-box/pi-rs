@@ -115,7 +115,7 @@ pub(super) fn run(
     let mut eof_clear_timed_out = false;
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
-    let mut model_queries: Vec<(Value, mpsc::Receiver<Result<AvailableModels>>)> = Vec::new();
+    let mut model_queries = Vec::<PendingModelListing>::new();
     let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
@@ -221,24 +221,18 @@ pub(super) fn run(
                 }
             }
         }
-        let mut index = 0;
-        while index < model_queries.len() {
-            match model_queries[index].1.try_recv() {
-                Ok(result) => {
-                    let (request, _) = model_queries.swap_remove(index);
-                    response(
-                        &request,
-                        result.map(|models| Some(models.list_response(&mut args))),
-                    )?;
+        if !model_queries.is_empty() {
+            let configuration = ModelListingConfiguration::capture(&args);
+            let mut index = 0;
+            while index < model_queries.len() {
+                if let Some(result) =
+                    model_queries[index].poll(&mut args, &configuration, start_model_listing)
+                {
+                    let listing = model_queries.swap_remove(index);
+                    response(&listing.request, result.map(Some))?;
+                } else {
+                    index += 1;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let (request, _) = model_queries.swap_remove(index);
-                    response(
-                        &request,
-                        Err(Error::Config("model discovery worker stopped".into())),
-                    )?;
-                }
-                Err(mpsc::TryRecvError::Empty) => index += 1,
             }
         }
         if startup_drain
@@ -710,14 +704,11 @@ pub(super) fn run(
                     Err(Error::Config("too many pending model queries".into())),
                 )?;
             } else {
-                let generation = next_model_generation(&args);
-                let args = args.clone();
-                let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let result = available_models_at(args, true, generation);
-                    let _ = sender.send(result);
+                model_queries.push(PendingModelListing {
+                    request,
+                    configuration: Some(ModelListingConfiguration::capture(&args)),
+                    receiver: start_model_listing(&args),
                 });
-                model_queries.push((request, receiver));
             }
             continue;
         }
@@ -3330,6 +3321,71 @@ fn rpc_restore_catalog(
             .then(|| args.complete_catalog(catalog, generation))
             .flatten()
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ModelListingConfiguration {
+    workspace: std::path::PathBuf,
+    profiles_revision: String,
+    auth_revision: String,
+    proxy_fingerprint: Option<String>,
+    provider: Provider,
+    endpoint: String,
+}
+
+impl ModelListingConfiguration {
+    fn capture(args: &Cli) -> Self {
+        Self {
+            workspace: args.workspace.clone(),
+            profiles_revision: args.model_profiles.revision().to_owned(),
+            auth_revision: args.model_keys.revision().to_owned(),
+            proxy_fingerprint: super::http_proxy::fingerprint(&args.settings),
+            provider: args.provider.clone(),
+            endpoint: args.endpoint.clone(),
+        }
+    }
+}
+
+struct PendingModelListing {
+    request: Value,
+    configuration: Option<ModelListingConfiguration>,
+    receiver: mpsc::Receiver<Result<AvailableModels>>,
+}
+
+impl PendingModelListing {
+    fn poll(
+        &mut self,
+        args: &mut Cli,
+        current: &ModelListingConfiguration,
+        restart: impl FnOnce(&Cli) -> mpsc::Receiver<Result<AvailableModels>>,
+    ) -> Option<Result<Value>> {
+        if self.configuration.as_ref() != Some(current) {
+            // Remember the change even if the settings revert before the lookup finishes.
+            self.configuration = None;
+        }
+        match self.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => None,
+            _ if self.configuration.is_none() => {
+                self.receiver = restart(args);
+                self.configuration = Some(current.clone());
+                None
+            }
+            Ok(result) => Some(result.map(|models| models.list_response(args))),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(Error::Config("model discovery worker stopped".into())))
+            }
+        }
+    }
+}
+
+fn start_model_listing(args: &Cli) -> mpsc::Receiver<Result<AvailableModels>> {
+    let generation = next_model_generation(args);
+    let args = args.clone();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(available_models_at(args, true, generation));
+    });
+    receiver
 }
 
 #[derive(Default)]
@@ -6031,6 +6087,93 @@ mod tests {
     }
 
     #[test]
+    fn pending_rpc_model_listing_retries_with_current_proxy_settings() {
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let settings = |proxy| {
+            std::fs::write(&settings_path, json!({"httpProxy": proxy}).to_string()).unwrap();
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings_path)
+                .unwrap()
+        };
+
+        for restore_original_proxy in [false, true] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            args.workspace = directory.path().to_owned();
+            args.settings = settings("http://127.0.0.1:1");
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {"baseUrl": "http://127.0.0.1:2/v1"}}
+            }))
+            .unwrap();
+            let provider = args.model_profiles.provider(PROVIDER).unwrap();
+            let listing = |args: &Cli, model: &str| {
+                let mut catalog = crate::model_selection::Catalog::static_models(
+                    args,
+                    provider.clone(),
+                    vec![model.into()],
+                );
+                catalog.advertised_models = Some(catalog.models.clone());
+                AvailableModels {
+                    rows: vec![model_value_without_cache(args, &provider, model)],
+                    restore_catalogs: vec![
+                        rpc_restore_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                    ],
+                    ..Default::default()
+                }
+            };
+
+            let request = json!({"id": "list", "type": "get_available_models"});
+            let (old_sender, old_receiver) = mpsc::channel();
+            let mut pending = PendingModelListing {
+                request,
+                configuration: Some(ModelListingConfiguration::capture(&args)),
+                receiver: old_receiver,
+            };
+            let old = listing(&args, "relay-before");
+
+            args.settings = settings("http://127.0.0.1:3");
+            let current = ModelListingConfiguration::capture(&args);
+            assert!(
+                pending
+                    .poll(&mut args, &current, |_| panic!("lookup still in flight"))
+                    .is_none()
+            );
+            if restore_original_proxy {
+                args.settings = settings("http://127.0.0.1:1");
+            }
+            let current = ModelListingConfiguration::capture(&args);
+            assert!(old_sender.send(Ok(old)).is_ok());
+
+            let (new_sender, new_receiver) = mpsc::channel();
+            assert!(
+                pending
+                    .poll(&mut args, &current, |args| {
+                        assert!(ModelListingConfiguration::capture(args) == current);
+                        assert!(new_sender.send(Ok(listing(args, "relay-after"))).is_ok());
+                        new_receiver
+                    })
+                    .is_none()
+            );
+            assert!(args.advertised_models(&provider).is_none());
+
+            let models = pending
+                .poll(&mut args, &current, |_| {
+                    panic!("current lookup already started")
+                })
+                .unwrap()
+                .unwrap();
+            let response = response_value(&pending.request, Ok(Some(models)));
+            assert_eq!(response["id"], "list");
+            assert_eq!(response["command"], "get_available_models");
+            assert_eq!(response["success"], true);
+            let rows = response["data"]["models"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "relay-after");
+            assert_eq!(args.advertised_models(&provider).unwrap(), ["relay-after"]);
+        }
+    }
+
+    #[test]
     fn qwen_history_restore_refreshes_the_catalog_after_a_same_directory_proxy_change() {
         use std::io::BufReader;
         use std::net::TcpListener;
@@ -7149,14 +7292,19 @@ mod tests {
         const INITIAL: &str = "openai/gpt-6.2-sol";
         const MASKED: &str = "anthropic/claude-fable-5.2";
         const ALTERNATE: &str = "fixture/alternate";
+        const QWEN: &str = "qwen-token-plan-individual";
+        const SAVED_QWEN: &str = "qwen4-max-preview";
         let directory = tempfile::tempdir().unwrap();
         let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
         args.session = directory.path().join("session.jsonl");
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
-            "providers": {"openrouter": {
-                "apiKey":"fixture-a",
-                "models":[{"id":ALTERNATE, "headers":{"Authorization":"Bearer fixture-b"}}]
-            }}
+            "providers": {
+                "openrouter": {
+                    "apiKey":"fixture-a",
+                    "models":[{"id":ALTERNATE, "headers":{"Authorization":"Bearer fixture-b"}}]
+                },
+                (QWEN): {"baseUrl":"http://127.0.0.1:1/v1", "apiKey":"fixture-qwen"}
+            }
         }))
         .unwrap()
         .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
@@ -7169,9 +7317,22 @@ mod tests {
 
         let models = args.model_profiles.model_ids(&args.provider);
         assert!(!models.iter().any(|id| id == MASKED));
-        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
-        args.resolve_model_scope(vec![format!("openrouter/{MASKED}")], &catalogs);
-        assert!(args.model_scope.is_empty());
+        let qwen = args.model_profiles.provider(QWEN).unwrap();
+        assert!(args.advertised_models(&qwen).is_none());
+        let catalogs = [
+            Catalog::static_models(&args, args.provider.clone(), models),
+            Catalog::static_models(&args, qwen, vec![SAVED_QWEN.into()]),
+        ];
+        args.resolve_model_scope(
+            vec![
+                format!("{QWEN}/qwen4-max-[p]review:low"),
+                format!("openrouter/{MASKED}"),
+            ],
+            &catalogs,
+        );
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].model, SAVED_QWEN);
+        let retained = args.model_scope[0].clone();
 
         let response = command(
             &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
@@ -7189,10 +7350,16 @@ mod tests {
             .await
             .unwrap();
         assert!(catalog.models.iter().any(|id| id == MASKED));
-        let (cycle_scope, _) = available_models(&args, false).unwrap();
-        assert_eq!(cycle_scope.len(), 1);
-        let next = crate::model_selection::next_model(&args, &cycle_scope, false).unwrap();
-        assert_eq!(next.model, MASKED);
+        let cycle_scope = available_models(&args, false).unwrap().choices;
+        assert_eq!(cycle_scope.len(), 2);
+        assert!(cycle_scope[0] == retained);
+        assert_eq!(cycle_scope[1].model, MASKED);
+
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["id"], SAVED_QWEN);
+        assert_eq!(cycled["thinkingLevel"], "low");
     }
 
     #[test]

@@ -7077,7 +7077,9 @@ the first choice and reverse cycling selects the last, even for a single choice.
 RPC returns `null` if the list is empty or its sole entry is already active.
 A configured scope with zero available matches remains active for both controls.
 RPC `get_available_models` returns the available catalogs independently of
-the cycling scope. Account-backed routes use configured and cached catalog
+the cycling scope. A listing still running when its workspace or model
+configuration changes is retried against the current configuration under the
+same request ID. Account-backed routes use configured and cached catalog
 data and retain models discovered at startup. GitHub Copilot listings reread
 the saved subscription or API key. Concurrent listings serialize reads and
 snapshot updates, with a single 100 ms wait budget per caller.
@@ -8991,8 +8993,9 @@ first candidate is OpenRouter. It keeps the same provider preference order if th
 candidate. Startup leaves credential commands to the usual request or catalog
 refresh paths. On a model change, the workbench rechecks the catalog URL and
 authorization. A model-specific route or authorization can suspend the account
-filter. Returning to the original account can restore its matching snapshot
-from memory or disk.
+filter. The resulting scope update refreshes OpenRouter choices and preserves
+the existing choices and thinking levels for other providers. Returning to
+the original account can restore its matching snapshot from memory or disk.
 
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. An HTTP 404 from
