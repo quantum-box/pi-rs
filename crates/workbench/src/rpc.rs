@@ -5758,7 +5758,7 @@ mod tests {
         let alpha = "relay-fixture-alpha";
         let beta = "relay-fixture-beta";
         let gamma = "relay-fixture-gamma";
-        for (reply, same_endpoint, same_profile, same_proxy, keep_scope) in [
+        for ((reply, same_endpoint, same_profile, same_proxy, keep_scope), had_catalog) in [
             (ConnectionRefused, true, true, true, true),
             (CloseBeforeHeaders, true, true, true, true),
             (CloseDuringBody, true, true, true, true),
@@ -5769,7 +5769,11 @@ mod tests {
             (Http("200 OK"), true, true, false, true),
             (Http("401 Unauthorized"), true, true, true, false),
             (Http("200 OK"), true, true, true, false),
-        ] {
+        ]
+        .into_iter()
+        .map(|case| (case, true))
+        .chain([((Http("200 OK"), true, true, false, true), false)])
+        {
             let proxy_switch = !same_proxy && matches!(reply, Http("200 OK"));
             let next = if proxy_switch {
                 "relay-fixture-new"
@@ -5812,13 +5816,23 @@ mod tests {
                     "/other/v1/models"
                 };
                 let mut listed_relay = false;
-                for (path, reply, body) in [
-                    ("/v1/models", Http("200 OK"), initial.as_str()),
-                    ("/v1/models", Http("200 OK"), updated.as_str()),
-                ]
-                .into_iter()
-                .chain(proxy_switch.then_some((path, Http("503 Service Unavailable"), "{}")))
-                .chain([(path, reply, switched.as_str())])
+                let before_switch = if had_catalog {
+                    vec![
+                        ("/v1/models", Http("200 OK"), initial.as_str(), false),
+                        ("/v1/models", Http("200 OK"), updated.as_str(), false),
+                    ]
+                } else {
+                    vec![("/v1/models", Http("503 Service Unavailable"), "{}", false)]
+                };
+                for (path, reply, body, expect_tunnel) in before_switch
+                    .into_iter()
+                    .chain(proxy_switch.then_some((
+                        path,
+                        Http("503 Service Unavailable"),
+                        "{}",
+                        true,
+                    )))
+                    .chain([(path, reply, switched.as_str(), proxy_switch)])
                 {
                     if matches!(reply, ConnectionRefused) {
                         drop(listener);
@@ -5859,8 +5873,8 @@ mod tests {
                                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .unwrap();
                         } else {
-                            if proxy_switch && matches!(reply, Http("503 Service Unavailable")) {
-                                assert!(tunneled, "initial switch must use the new proxy");
+                            if expect_tunnel {
+                                assert!(tunneled, "session switch must use the new proxy");
                             }
                             break socket;
                         }
@@ -5892,6 +5906,9 @@ mod tests {
             .unwrap();
             let profiles = |key| {
                 let mut providers = json!({"ollama":{"baseUrl":endpoint, "apiKey":key}});
+                if !had_catalog {
+                    providers["ollama"]["models"] = json!([{"id":alpha}]);
+                }
                 if proxy_switch {
                     providers["relay"] = json!({
                         "baseUrl": format!("http://{address}/relay/v1"),
@@ -5913,7 +5930,9 @@ mod tests {
             args.connection_explicit = proxy_switch;
             args.provider_argument = proxy_switch.then(|| "ollama".into());
             args.remember_initial_selection();
-            args.selection_discovery_retry = SelectionDiscovery::Workspace;
+            if had_catalog {
+                args.selection_discovery_retry = SelectionDiscovery::Workspace;
+            }
             args.refresh_workspace_selection().unwrap();
             let scope = |args: &Cli| {
                 args.model_scope
@@ -5921,7 +5940,14 @@ mod tests {
                     .map(|choice| choice.model.clone())
                     .collect::<Vec<_>>()
             };
-            assert_eq!(scope(&args), [alpha, beta]);
+            assert_eq!(
+                scope(&args),
+                if had_catalog {
+                    vec![alpha, beta]
+                } else {
+                    vec![alpha]
+                }
+            );
             let old = AvailableModels {
                 restore_catalogs: args.complete_catalogs.clone(),
                 ..Default::default()
@@ -5936,7 +5962,20 @@ mod tests {
                 .filter(|row| row["provider"] == "ollama")
                 .map(|row| row["id"].as_str().unwrap())
                 .collect();
-            assert_eq!(listed, [alpha, gamma]);
+            assert_eq!(
+                listed,
+                if had_catalog {
+                    vec![alpha, gamma]
+                } else {
+                    vec![alpha]
+                }
+            );
+            if !had_catalog {
+                assert!(args.advertised_models(&Provider::Ollama).is_none());
+                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
+                args.refresh_workspace_selection().unwrap();
+                assert_eq!(scope(&args), [alpha]);
+            }
             if same_endpoint
                 && same_profile
                 && same_proxy
@@ -6000,7 +6039,14 @@ mod tests {
                     &mut None,
                 )
                 .unwrap();
-                assert_eq!(scope(&args), ["relay-scoped"]);
+                assert_eq!(
+                    scope(&args),
+                    if had_catalog {
+                        vec!["relay-scoped"]
+                    } else {
+                        vec![alpha, "relay-scoped"]
+                    }
+                );
                 assert!(args.advertised_models(&Provider::Ollama).is_none());
                 command(
                     &json!({"type":"switch_session","sessionPath":retry_session}),

@@ -113,6 +113,8 @@ struct Cli {
     #[arg(skip)]
     selection_workspace: Option<PathBuf>,
     #[arg(skip)]
+    selection_proxy_fingerprint: Option<String>,
+    #[arg(skip)]
     selection_discovery_retry: SelectionDiscovery,
     #[arg(skip)]
     discovered_models: Vec<(String, String)>,
@@ -1919,6 +1921,7 @@ impl Cli {
 
     fn remember_initial_selection(&mut self) {
         self.selection_workspace = Some(self.workspace.clone());
+        self.selection_proxy_fingerprint = http_proxy::fingerprint(&self.settings);
         self.initial_selection = Some(InitialSelection {
             provider: self.provider.clone(),
             endpoint: self.endpoint.clone(),
@@ -1960,6 +1963,9 @@ impl Cli {
                 && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
                     (Ok(previous), Ok(current)) if previous == current)
         });
+        let proxy_fingerprint = http_proxy::fingerprint(&self.settings);
+        let proxy_changed = self.selection_workspace.is_some()
+            && self.selection_proxy_fingerprint != proxy_fingerprint;
         let ollama_scope = self.ollama_catalog_scope();
         let mut discarded_ollama_catalog = false;
         self.complete_catalogs.retain(|catalog| {
@@ -2061,8 +2067,10 @@ impl Cli {
         let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
         let discovery = match self.selection_discovery_retry {
             _ if workspace_changed => SelectionDiscovery::Workspace,
-            // Settings may have changed between sessions in the same directory.
-            SelectionDiscovery::Idle if discarded_ollama_catalog && ollama_scope.is_some() => {
+            // A proxy update can restore access even if discovery has never succeeded.
+            SelectionDiscovery::Idle
+                if (proxy_changed || discarded_ollama_catalog) && ollama_scope.is_some() =>
+            {
                 SelectionDiscovery::Ollama
             }
             retry => retry,
@@ -2264,6 +2272,7 @@ impl Cli {
             }
         }
         self.selection_workspace = Some(self.workspace.clone());
+        self.selection_proxy_fingerprint = proxy_fingerprint;
         if let Some(catalog) = catalogs
             .iter()
             .find_map(|catalog| catalog.llama_chat.clone())

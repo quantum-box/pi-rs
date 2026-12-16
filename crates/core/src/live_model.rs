@@ -14,7 +14,11 @@ pub struct LiveModelSelection {
 }
 
 type SelectionCompletion = Box<dyn FnOnce(Result<crate::ExtensionStates>) + Send>;
-type PendingSelection = (Arc<LiveModelSelection>, SelectionCompletion);
+struct PendingSelection {
+    selection: Arc<LiveModelSelection>,
+    recorded_model: String,
+    complete: SelectionCompletion,
+}
 
 #[derive(Clone)]
 pub(crate) struct StagedSelection {
@@ -57,13 +61,29 @@ impl LiveModelControl {
         selection: Arc<LiveModelSelection>,
         complete: impl FnOnce(Result<crate::ExtensionStates>) + Send + 'static,
     ) -> Result<()> {
+        let recorded_model = selection.model.clone();
+        self.submit_thinking_for_model(selection, recorded_model, complete)
+    }
+
+    /// Submit a thinking-only update with the session's recorded model ID.
+    #[doc(hidden)]
+    pub fn submit_thinking_for_model(
+        &self,
+        selection: Arc<LiveModelSelection>,
+        recorded_model: String,
+        complete: impl FnOnce(Result<crate::ExtensionStates>) + Send + 'static,
+    ) -> Result<()> {
         let mut pending = self.0.pending.lock().expect("pending live model");
         if pending.is_some() {
             return Err(crate::Error::Config(
                 "a model selection is already pending".into(),
             ));
         }
-        *pending = Some((selection, Box::new(complete)));
+        *pending = Some(PendingSelection {
+            selection,
+            recorded_model,
+            complete: Box::new(complete),
+        });
         self.0.ready.notify_one();
         Ok(())
     }
@@ -81,7 +101,12 @@ impl LiveModelControl {
     /// Commit a submitted change in the agent or as the run settles.
     #[doc(hidden)]
     pub fn commit_pending(&self, session: &mut Session, observe: &mut dyn FnMut(Notification<'_>)) {
-        let Some((selection, complete)) = self.take_pending() else {
+        let Some(PendingSelection {
+            selection,
+            recorded_model,
+            complete,
+        }) = self.take_pending()
+        else {
             return;
         };
         let result = if session.host_binding().is_some() {
@@ -92,7 +117,7 @@ impl LiveModelControl {
             let before = session.records().len();
             let result = session.select_thinking_level(
                 selection.provider.as_deref(),
-                &selection.model,
+                &recorded_model,
                 selection.thinking.as_deref().unwrap_or("off"),
             );
             for record in &session.records()[before..] {
@@ -108,7 +133,7 @@ impl LiveModelControl {
 
     #[doc(hidden)]
     pub fn reject_pending(&self, error: crate::Error) {
-        if let Some((_, complete)) = self.take_pending() {
+        if let Some(PendingSelection { complete, .. }) = self.take_pending() {
             complete(Err(error));
         }
     }

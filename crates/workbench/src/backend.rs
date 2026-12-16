@@ -3773,27 +3773,29 @@ async fn select_live_model(
         let adopted = adopted.clone();
         let session_id = live.session_id;
         let hooks = hooks.cloned();
-        live.control.submit_thinking(selection, move |result| {
-            control_response(
-                "select_live_model",
-                Some(json!(request_id)),
-                result.and_then(|states| {
-                    *adopted.lock().expect("adopted RPC model") =
-                        Some((args, adapter, reported_thinking));
-                    if let Some(hooks) = hooks {
-                        drop(hooks.enqueue(
-                            LifecycleEvent::ThinkingLevelSelect {
-                                level,
-                                previous_level,
-                            },
-                            states,
-                            session_id,
-                        )?);
-                    }
-                    Ok(response)
-                }),
-            );
-        })?;
+        let recorded_model = args.recorded_model().to_owned();
+        live.control
+            .submit_thinking_for_model(selection, recorded_model, move |result| {
+                control_response(
+                    "select_live_model",
+                    Some(json!(request_id)),
+                    result.and_then(|states| {
+                        *adopted.lock().expect("adopted RPC model") =
+                            Some((args, adapter, reported_thinking));
+                        if let Some(hooks) = hooks {
+                            drop(hooks.enqueue(
+                                LifecycleEvent::ThinkingLevelSelect {
+                                    level,
+                                    previous_level,
+                                },
+                                states,
+                                session_id,
+                            )?);
+                        }
+                        Ok(response)
+                    }),
+                );
+            })?;
         return Ok(true);
     }
     let response = if args.uses_llama_chat_router() {
@@ -4000,6 +4002,97 @@ fn initialize_queue_modes_from_settings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod live_model_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn rpc_thinking_before_an_assistant_reply_preserves_the_qwen_history_id() {
+        let provider = "qwen-token-plan-individual";
+        let saved = "qwen4-max-preview";
+        let advertised = "QWEN4-MAX-PREVIEW";
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{(provider):{
+                "baseUrl":"http://127.0.0.1:1234/v1",
+                "apiKey":"fixture-key",
+                "modelOverrides":{(saved):{"maxTokens":8192}}
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider(provider).unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        args.model = "qwen4-max".into();
+        args.remember_initial_selection();
+        args.remember_advertised_models(super::super::CompleteCatalog {
+            provider: args.provider.clone(),
+            endpoint: args.endpoint.clone(),
+            ollama_scope: None,
+            models: Some(vec![advertised.into()]),
+            generation: 0,
+        });
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .select_provider_model(Some(provider), saved, Some("xhigh"))
+            .unwrap();
+        session
+            .append_user_with_images("pending reply".into(), vec![], None)
+            .unwrap();
+        args.restore_session_model(&session).unwrap();
+        assert_eq!(args.model, advertised);
+        assert_eq!(
+            args.selected_model_metadata().unwrap().max_tokens,
+            Some(8192)
+        );
+
+        let live = LiveModelRun::new(&args, true, session.session_id());
+        let run_id = live.id;
+        let control = live.control.clone();
+        let adopted = live.rpc_adopted.as_ref().unwrap().clone();
+        let state = Mutex::new(ControlState {
+            live_model: Some(live),
+            ..Default::default()
+        });
+        assert!(
+            select_live_model(
+                &state,
+                run_id,
+                LiveModelRequest {
+                    id: Uuid::new_v4(),
+                    provider: provider.into(),
+                    model: advertised.into(),
+                    thinking: Some("low".into()),
+                    reported_reasoning: Some(true),
+                    reported_thinking: true,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        // An HTTP failure before any assistant output leaves this thinking update
+        // as the last selection in the native journal.
+        control.commit_pending(&mut session, &mut |_| {});
+        assert_eq!(
+            session.model_selection(),
+            Some((saved.into(), Some("low".into())))
+        );
+        assert_eq!(
+            adopted.lock().unwrap().as_ref().unwrap().0.model,
+            advertised
+        );
+
+        args.restore_session_model(&session).unwrap();
+        assert_eq!(args.model, advertised);
+        assert_eq!(args.thinking.as_deref(), Some("low"));
+        assert_eq!(
+            args.selected_model_metadata().unwrap().max_tokens,
+            Some(8192)
+        );
+    }
 }
 
 #[cfg(test)]
