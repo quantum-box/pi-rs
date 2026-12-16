@@ -14464,7 +14464,7 @@ fn qwen_relay_advertised_spelling_keeps_bundled_limits_in_print_rpc_and_resume()
         resume,
         &["--max-output-tokens", "100000"],
         listener,
-        &[NEW_SPELLING],
+        &[NEW_SPELLING, "qwen3.7-plus"],
     );
     assert_eq!(body["model"], NEW_SPELLING, "{body}");
     assert_eq!(body["max_tokens"], 65_536, "{body}");
@@ -14555,6 +14555,202 @@ fn qwen_saved_defaults_use_the_advertised_spelling_on_startup_and_new_session() 
         assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
         assert_eq!(body["model"], advertised, "{body}");
         assert_eq!(body["max_tokens"], 8192, "{body}");
+    }
+}
+
+#[test]
+fn qwen_relay_resume_resolves_the_model_selected_after_the_last_request() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen3.6-flash";
+    const ADVERTISED: &str = "QWEN3.6-FLASH";
+    const LOCAL: &str = "fixture-local";
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":"ollama", "defaultModel":LOCAL}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers": {
+            (PROVIDER): {
+                "baseUrl": base, "apiKey": "fixture-relay",
+                "modelOverrides": {(SAVED): {"maxTokens": 8192}}
+            },
+            "ollama": {"baseUrl": "http://127.0.0.1:1/v1", "models":[{"id":LOCAL}]}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let history = workspace.join("history.jsonl");
+    {
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session.select_model(LOCAL, Some("off")).unwrap();
+        session.record_request_identity("ollama", LOCAL).unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+    }
+
+    let catalog =
+        qwen_relay_catalog_fixture(listener.try_clone().unwrap(), vec![Some(vec![ADVERTISED])]);
+    let scope = format!("ollama/{LOCAL},{PROVIDER}/{SAVED}:low");
+    let mut child = isolated_cli_command(&workspace)
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"])
+        .args(["--mode", "rpc", "--models", &scope, "--session"])
+        .arg(&history)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id":"cycle", "type":"cycle_model"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cycled = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["id"] == "cycle")
+        .unwrap();
+    assert_eq!(cycled["data"]["model"]["id"], ADVERTISED, "{cycled}");
+    assert_eq!(cycled["data"]["thinkingLevel"], "low", "{cycled}");
+    catalog.join().unwrap();
+    assert_eq!(
+        Session::snapshot(&history).unwrap().model_selection(),
+        Some((SAVED.into(), Some("low".into())))
+    );
+
+    let mut resume = isolated_cli_command(&workspace);
+    resume
+        .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
+        .arg(&history);
+    let (_, authorization, body) =
+        qwen_relay_print_request_with_command(resume, &[], listener, &[ADVERTISED]);
+    assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
+    assert_eq!(body["model"], ADVERTISED, "{body}");
+    assert_eq!(body["max_tokens"], 8192, "{body}");
+    assert_eq!(body["enable_thinking"], true, "{body}");
+    assert!(body["thinking_budget"].is_number(), "{body}");
+    assert_eq!(
+        Session::snapshot(&history).unwrap().model_selection(),
+        Some((SAVED.into(), Some("low".into())))
+    );
+}
+
+#[test]
+fn qwen_saved_models_skip_ambiguous_relay_spellings_without_an_exact_match() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const FALLBACK: &str = "qwen4-max";
+
+    for (saved, upper, title) in [
+        ("qwen3.6-flash", "QWEN3.6-FLASH", "Qwen3.6-Flash"),
+        (
+            "qwen4-max-preview",
+            "QWEN4-MAX-PREVIEW",
+            "Qwen4-Max-Preview",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(
+            workspace.join("settings.json"),
+            json!({
+                "defaultProvider":PROVIDER, "defaultModel":saved, "defaultThinkingLevel":"off"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("models.json"),
+            json!({"providers": {
+                (PROVIDER): {"baseUrl":base, "apiKey":"fixture-relay"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        for (advertised, expected) in [
+            (vec![upper, title, FALLBACK], FALLBACK),
+            (vec![title, upper, FALLBACK, saved], saved),
+        ] {
+            let catalog = qwen_relay_catalog_fixture(
+                listener.try_clone().unwrap(),
+                vec![Some(advertised.clone())],
+            );
+            for model in saved_model_states(saved_model_rpc(&workspace, &[], &[])) {
+                assert_eq!(model["id"], expected, "{advertised:?}: {model}");
+            }
+            catalog.join().unwrap();
+
+            let history = workspace.join(format!("{expected}.jsonl"));
+            {
+                let mut session = Session::open(&history).unwrap();
+                session.set_working_directory(&workspace).unwrap();
+                session
+                    .select_provider_model(Some(PROVIDER), saved, Some("low"))
+                    .unwrap();
+                session
+                    .append_user_with_images("saved conversation".into(), vec![], None)
+                    .unwrap();
+            }
+            let mut resume = isolated_cli_command(&workspace);
+            resume
+                .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
+                .arg(&history);
+            let (_, authorization, body) = qwen_relay_print_request_with_command(
+                resume,
+                &[],
+                listener.try_clone().unwrap(),
+                &advertised,
+            );
+            assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
+            assert_eq!(body["model"], expected, "{advertised:?}: {body}");
+        }
+
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(vec![upper, title])],
+        );
+        let output = saved_model_rpc(&workspace, &["--provider", PROVIDER], &[]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no model is available"), "{stderr}");
+        catalog.join().unwrap();
+
+        let history = workspace.join("exact.jsonl");
+        {
+            let mut session = Session::open(&history).unwrap();
+            session.set_working_directory(&workspace).unwrap();
+            session
+                .select_provider_model(Some(PROVIDER), upper, Some("low"))
+                .unwrap();
+            session
+                .append_user_with_images("saved conversation".into(), vec![], None)
+                .unwrap();
+        }
+        let mut resume = isolated_cli_command(&workspace);
+        resume
+            .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
+            .arg(&history);
+        let (_, _, body) =
+            qwen_relay_print_request_with_command(resume, &[], listener, &[upper, title]);
+        assert_eq!(body["model"], upper, "{body}");
     }
 }
 
@@ -14801,9 +14997,12 @@ fn assert_qwen_token_plan_print_relay_resume(
                 }
             }
             if first.starts_with("GET /v1/models ") {
-                let id = advertised[requests.len()];
-                listings.push(id);
-                let body = json!({"data":[{"id":id}]}).to_string();
+                let mut models = vec![json!({"id":current})];
+                if let Some(&id) = advertised.get(requests.len()) {
+                    listings.push(id);
+                    models.push(json!({"id":id}));
+                }
+                let body = json!({"data":models}).to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 return None;
             }
@@ -14945,7 +15144,7 @@ async fn qwen_token_plan_rpc_live_thinking_keeps_the_advertised_image_profile() 
             let (content_type, response) = if first.starts_with("GET /v1/models ") {
                 (
                     "application/json",
-                    json!({"data":[{"id":ADVERTISED}]}).to_string(),
+                    json!({"data":[{"id":ADVERTISED}, {"id":"qwen4-max"}]}).to_string(),
                 )
             } else if first.starts_with("GET /api/ps ") {
                 socket
@@ -15143,7 +15342,12 @@ fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let server = qwen_relay_catalog_fixture(listener, vec![Some(vec![advertised])]);
+        let mut listings = Vec::new();
+        if default_model == current {
+            listings.extend([None, None, None]);
+        }
+        listings.push(Some(vec![advertised, current]));
+        let server = qwen_relay_catalog_fixture(listener, listings);
         let ordinary_model = "fixture-uncatalogued-model";
         let mut requests = vec![json!({"id":"start", "type":"get_state"})];
         if default_model == current {
@@ -15270,6 +15474,8 @@ fn qwen_relay_resume_keeps_a_distinct_advertised_id_over_a_configured_alias() {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
+        let mut advertised = advertised;
+        advertised.push("qwen4-max");
         let server = qwen_relay_catalog_fixture(listener, vec![Some(advertised)]);
         let events = qwen_relay_rpc_events(
             &workspace,
@@ -15349,7 +15555,7 @@ fn qwen_relay_saved_default_keeps_its_exact_advertised_spelling() {
         (SAVED, vec![CONFIGURED, SAVED], false, SAVED, 8192, "xhigh"),
         (SAVED, vec![CONFIGURED, SAVED], true, SAVED, 8192, "xhigh"),
         (SAVED, vec![CONFIGURED], true, CONFIGURED, 4096, "off"),
-        (SAVED, vec![SAVED], true, CONFIGURED, 4096, "off"),
+        (SAVED, vec![SAVED], true, SAVED, 8192, "xhigh"),
         (
             CONFIGURED,
             vec![CONFIGURED, SAVED],

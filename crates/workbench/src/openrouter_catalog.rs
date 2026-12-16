@@ -256,12 +256,11 @@ fn cached_at(args: &Cli, profiles: Profiles, path: &Path) -> Profiles {
 
 pub(super) fn overridden(args: &Cli, profiles: &Profiles) -> bool {
     profiles.provider("openrouter").is_some_and(|provider| {
-        args.explicit_endpoint_for(&provider)
-            .is_some_and(|endpoint| {
-                let configured = profiles.endpoint(&provider);
-                endpoint != configured
-                    && models_url(endpoint).is_none_or(|url| Some(url) != models_url(configured))
-            })
+        args.explicit_endpoint_for(&provider).is_some_and(|endpoint| {
+            let configured = profiles.endpoint(&provider);
+            endpoint != configured
+                && models_url(endpoint).is_none_or(|url| Some(url) != models_url(configured))
+        })
     })
 }
 
@@ -358,10 +357,7 @@ fn authorization(
             .filter(|(initial, _)| initial == provider)
             .map(|(_, endpoint)| args.initial_model_endpoint.as_deref().unwrap_or(endpoint));
         let bound = bound.map(|endpoint| {
-            (
-                endpoint,
-                session_credential(args, profiles, provider, endpoint),
-            )
+            (endpoint, session_credential(args, profiles, provider, endpoint))
         });
         // The startup route binds CLI overrides. Configured credentials follow
         // the current provider route when models.json is reloaded.

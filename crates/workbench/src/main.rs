@@ -401,6 +401,12 @@ enum SelectionDiscovery {
     Proxy,
 }
 
+enum SavedQwenRelayModel {
+    Unchanged,
+    Advertised(model_profiles::RelayModelOverride),
+    Unavailable,
+}
+
 #[derive(Clone)]
 struct InitialSelection {
     provider: Provider,
@@ -1541,9 +1547,47 @@ impl Cli {
         self.thinking_profile = None;
     }
 
-    fn restore_initial_selection(&mut self, thinking: Option<String>) {
+    fn restore_initial_selection(&mut self, thinking: Option<String>) -> Result<()> {
         if !self.model_explicit {
             self.activate_initial_selection();
+            let saved = self.recorded_model();
+            match self.resolve_saved_qwen_relay_model(&self.provider, saved) {
+                SavedQwenRelayModel::Advertised(alias) => {
+                    self.model.clone_from(&alias.advertised);
+                    self.model_profiles.relay_model_override = Some(alias);
+                }
+                SavedQwenRelayModel::Unavailable => {
+                    let models = self
+                        .relay_fallback_models(&self.provider, false, saved)
+                        .unwrap_or_default();
+                    self.model = self
+                        .model_scope
+                        .iter()
+                        .find(|choice| {
+                            choice.provider == self.provider && models.contains(&choice.model)
+                        })
+                        .map(|choice| &choice.model)
+                        .or_else(|| model_selection::default_for_provider(&self.provider, &models))
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::Config(format!(
+                                "Saved model {}/{saved} is unavailable on the relay; pass --model",
+                                self.provider.id(),
+                            ))
+                        })?;
+                    self.model_profiles.relay_model_override = None;
+                }
+                SavedQwenRelayModel::Unchanged => {
+                    if self.saved_relay_model().is_some()
+                        && self
+                            .advertised_models(&self.provider)
+                            .is_some_and(|ids| ids.iter().any(|id| id == saved))
+                    {
+                        self.model = saved.to_owned();
+                        self.model_profiles.relay_model_override = None;
+                    }
+                }
+            }
         }
         if !self.thinking_explicit {
             self.thinking = Some(
@@ -1552,6 +1596,7 @@ impl Cli {
                     .unwrap_or_else(|| self.default_branch_thinking()),
             );
         }
+        Ok(())
     }
 
     fn default_branch_thinking(&self) -> String {
@@ -1775,36 +1820,58 @@ impl Cli {
         literal_choice(unqualified(reference, provider.id()), true).map(|choice| (choice, None))
     }
 
+    fn resolve_saved_qwen_relay_model(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> SavedQwenRelayModel {
+        use SavedQwenRelayModel::*;
+
+        if !self.saved_qwen_model_uses_catalog(provider, model) {
+            return Unchanged;
+        }
+        let Some(advertised) = self.advertised_models(provider) else {
+            return Unchanged;
+        };
+        if advertised.iter().any(|id| id == model) {
+            return Unchanged;
+        }
+        self.unique_qwen_relay_spelling(provider, model, advertised)
+            .and_then(|id| self.relay_model_override(provider, model, id))
+            .map_or(Unavailable, Advertised)
+    }
+
     fn qwen_relay_alias(
         &self,
         provider: &Provider,
         model: &str,
     ) -> Option<model_profiles::RelayModelOverride> {
-        if !self.is_retired_qwen_relay_model(provider, model)
-            && !self.is_bundled_qwen_relay_model(provider, model)
-        {
-            return None;
+        match self.resolve_saved_qwen_relay_model(provider, model) {
+            SavedQwenRelayModel::Advertised(alias) => Some(alias),
+            _ => None,
         }
-        let advertised = self.advertised_models(provider)?;
-        let id = self.unique_qwen_relay_spelling(provider, model, advertised)?;
-        self.relay_model_override(provider, model, id)
     }
 
-    fn is_bundled_qwen_relay_model(&self, provider: &Provider, model: &str) -> bool {
-        model_selection::is_qwen_token_plan(provider)
+    fn saved_qwen_model_uses_catalog(&self, provider: &Provider, model: &str) -> bool {
+        self.model_profiles.warning().is_none()
+            && model_selection::is_qwen_token_plan(provider)
             && self.retirement_requires_relay_catalog(provider)
-            && self.model_profiles.has_model_definition(provider, model)
             && !self
                 .model_profiles
                 .configured_model_ids(provider)
                 .any(|id| id == model)
+            && self.model_profiles.has_model_definition_for_endpoint(
+                provider,
+                model,
+                self.endpoint_for(provider),
+            )
+            && self.models_share_catalog_route(provider, Some(model), None)
     }
 
-    fn bundled_qwen_default_needs_catalog(&self, provider: &Provider, model: &str) -> bool {
-        self.is_bundled_qwen_relay_model(provider, model)
-            && self
-                .saved_qwen_relay_provider(Some((provider.id(), model, true)), provider)
-                .is_some()
+    fn saved_qwen_model_needs_catalog(&self, provider: &Provider, model: &str) -> bool {
+        self.saved_qwen_model_uses_catalog(provider, model)
+            && self.allow_endpoint_probes(self.endpoint_for(provider))
+            && self.advertised_models(provider).is_none()
     }
 
     fn relay_model_override(
@@ -2009,7 +2076,15 @@ impl Cli {
         }
     }
 
-    fn retired_model_is_missing(&self, provider: &Provider, model: &str) -> bool {
+    fn saved_model_is_missing(&self, provider: &Provider, model: &str) -> bool {
+        if model_selection::is_qwen_token_plan(provider)
+            && self.retirement_requires_relay_catalog(provider)
+        {
+            return matches!(
+                self.resolve_saved_qwen_relay_model(provider, model),
+                SavedQwenRelayModel::Unavailable
+            );
+        }
         if !model_selection::is_unconfigured_retired_builtin_model(
             &self.model_profiles,
             provider,
@@ -2018,14 +2093,6 @@ impl Cli {
             return false;
         }
         if self.retirement_requires_relay_catalog(provider) {
-            if model_selection::is_qwen_token_plan(provider) {
-                return self.models_share_catalog_route(provider, Some(model), None)
-                    && self.advertised_models(provider).is_some_and(|models| {
-                        !models
-                            .iter()
-                            .any(|id| self.qwen_catalog_matches(provider, model, id))
-                    });
-            }
             return self
                 .advertised_models(provider)
                 .is_some_and(|models| !models.iter().any(|id| id.eq_ignore_ascii_case(model)));
@@ -2040,6 +2107,7 @@ impl Cli {
         &self,
         provider: &Provider,
         include_bundled: bool,
+        unavailable_model: &str,
     ) -> Option<Vec<String>> {
         if !self.retirement_requires_relay_catalog(provider) {
             return None;
@@ -2065,6 +2133,11 @@ impl Cli {
             .chain(advertised.iter().map(String::as_str))
             .chain(bundled.iter().map(String::as_str))
         {
+            if model_selection::is_qwen_token_plan(provider)
+                && id.eq_ignore_ascii_case(unavailable_model)
+            {
+                continue;
+            }
             // An advertised Qwen ID is distinct when the relay lists both spellings.
             // Otherwise the configured spelling owns the case variants for fallback.
             let distinct = model_selection::is_qwen_token_plan(provider)
@@ -2094,12 +2167,13 @@ impl Cli {
         Some(models)
     }
 
-    fn relay_retirement_fallbacks(
+    fn saved_model_fallbacks(
         &self,
         provider: &Provider,
+        unavailable_model: &str,
         catalogs: &mut Vec<model_selection::Catalog>,
     ) -> (Option<Vec<String>>, Option<Vec<String>>) {
-        let preferred = self.relay_fallback_models(provider, false);
+        let preferred = self.relay_fallback_models(provider, false, unavailable_model);
         if self.cli_selection.is_none()
             && model_selection::is_qwen_token_plan(provider)
             && let Some(models) = &preferred
@@ -2129,17 +2203,18 @@ impl Cli {
                 }
             }
             if let Some(advertised) = self.advertised_models(provider) {
-                // A differently cased alternate route can own the folded ID
-                // for automatic fallback. Keep the exact relay spelling in scope.
+                // A literal scope can name an advertised ID on an ambiguous
+                // or separately routed folded match.
                 confirmed.scope_exact_relay_models = advertised
                     .iter()
                     .filter(|id| {
                         !models.contains(id)
                             && self.models_share_catalog_route(provider, Some(id), None)
-                            && confirmed
-                                .scope_literal_models
-                                .iter()
-                                .any(|configured| configured.eq_ignore_ascii_case(id))
+                            && (id.eq_ignore_ascii_case(unavailable_model)
+                                || confirmed
+                                    .scope_literal_models
+                                    .iter()
+                                    .any(|configured| configured.eq_ignore_ascii_case(id)))
                     })
                     .cloned()
                     .collect();
@@ -2153,10 +2228,12 @@ impl Cli {
                 catalogs.push(confirmed);
             }
         }
-        (
-            self.relay_fallback_models(provider, true),
-            preferred.filter(|models| !models.is_empty()),
-        )
+        let available = if model_selection::is_qwen_token_plan(provider) {
+            preferred.clone()
+        } else {
+            self.relay_fallback_models(provider, true, unavailable_model)
+        };
+        (available, preferred.filter(|models| !models.is_empty()))
     }
 
     fn scoped_relay_fallback_allowed(
@@ -2175,7 +2252,7 @@ impl Cli {
         mut model: String,
         thinking: Option<String>,
         provider: Option<&str>,
-    ) -> bool {
+    ) -> Result<bool> {
         let mut relay_model_override = None;
         let mut restored_qwen_relay = false;
         let unavailable = self
@@ -2194,22 +2271,27 @@ impl Cli {
                     &model,
                 );
                 let retired_on_relay = retired && self.retirement_requires_relay_catalog(&provider);
-                if retired_on_relay && self.retired_model_is_missing(&provider, &model) {
+                if !self.model_explicit {
+                    match self.resolve_saved_qwen_relay_model(&provider, &model) {
+                        SavedQwenRelayModel::Unavailable => return true,
+                        SavedQwenRelayModel::Advertised(alias) => {
+                            model.clone_from(&alias.advertised);
+                            relay_model_override = Some(alias);
+                            restored_qwen_relay = true;
+                            return false;
+                        }
+                        SavedQwenRelayModel::Unchanged => {}
+                    }
+                } else if retired_on_relay && self.saved_model_is_missing(&provider, &model) {
                     return true;
-                }
-                if !self.model_explicit
-                    && let Some(alias) = self.qwen_relay_alias(&provider, &model)
-                {
-                    model.clone_from(&alias.advertised);
-                    relay_model_override = Some(alias);
-                    restored_qwen_relay = true;
-                    return false;
                 }
                 if retired_on_relay {
                     restored_qwen_relay =
                         !self.model_explicit && self.is_retired_qwen_relay_model(&provider, &model);
                     return false;
                 }
+                restored_qwen_relay =
+                    !self.model_explicit && self.saved_qwen_model_uses_catalog(&provider, &model);
                 let endpoint = self.endpoint_for(&provider);
                 let known = self
                     .model_profiles
@@ -2234,8 +2316,8 @@ impl Cli {
                     && (official_catalog || self.advertised_models(&provider).is_some() || retired)
             });
         if unavailable || !self.restore_model_selection(model, thinking.clone(), provider, true) {
-            self.restore_initial_selection(thinking);
-            return false;
+            self.restore_initial_selection(thinking)?;
+            return Ok(false);
         }
         if !self.model_explicit
             && (self.model_profiles.relay_model_override.is_some()
@@ -2244,45 +2326,27 @@ impl Cli {
             self.model_profiles.relay_model_override = relay_model_override;
             self.thinking_profile = None;
         }
-        restored_qwen_relay
+        Ok(restored_qwen_relay)
     }
 
     fn saved_qwen_relay_provider(
         &self,
-        saved_model: Option<(&str, &str, bool)>,
+        saved_model: Option<(&str, &str)>,
         connection_provider: &Provider,
     ) -> Option<Provider> {
-        let (id, model, used_relay_alias) = saved_model?;
-        if self.model_profiles.warning().is_some() || self.model_explicit {
-            return None;
-        }
+        let (id, model) = saved_model?;
         let provider = self.model_profiles.provider(id)?;
-        let endpoint = self.endpoint_for(&provider);
-        // A differently cased definition can still shadow a separate advertised ID.
-        ((!self.connection_explicit || &provider == connection_provider)
-            && self.retirement_requires_relay_catalog(&provider)
-            && model_selection::is_qwen_token_plan(&provider)
-            && (used_relay_alias
-                || model_selection::retired_builtin_model_id(&provider, model).is_some())
-            && !self
-                .model_profiles
-                .configured_model_ids(&provider)
-                .any(|id| id == model)
-            && self
-                .model_profiles
-                .has_model_definition_for_endpoint(&provider, model, endpoint)
-            && self.models_share_catalog_route(&provider, Some(model), None)
-            && self.allow_endpoint_probes(endpoint)
-            && self.advertised_models(&provider).is_none())
+        (!self.model_explicit
+            && (!self.connection_explicit || &provider == connection_provider)
+            && self.saved_qwen_model_needs_catalog(&provider, model))
         .then_some(provider)
     }
 
     fn saved_qwen_default_needs_catalog(&self, provider: &Provider, saved: &str) -> bool {
-        model_selection::configured_retired_model_id(&self.model_profiles, provider, saved)
-            .is_some_and(|configured| configured != saved)
-            && self
-                .saved_qwen_relay_provider(Some((provider.id(), saved, false)), provider)
-                .is_some()
+        !self.model_explicit
+            && model_selection::configured_retired_model_id(&self.model_profiles, provider, saved)
+                .is_some_and(|configured| configured != saved)
+            && self.saved_qwen_model_needs_catalog(provider, saved)
     }
 
     fn saved_model_id(&self, provider: &Provider, saved: &str) -> String {
@@ -2292,12 +2356,8 @@ impl Cli {
         if configured != saved
             && self.is_retired_qwen_relay_model(provider, saved)
             && (!self.models_share_catalog_route(provider, Some(saved), Some(configured))
-                || self.advertised_models(provider).is_some_and(|models| {
-                    models
-                        .iter()
-                        .any(|id| id == saved && self.qwen_catalog_matches(provider, saved, id))
-                        && model_selection::has_distinct_model_spelling(models, saved)
-                }))
+                || (self.saved_qwen_model_uses_catalog(provider, saved)
+                    && self.advertised_models(provider).is_some()))
         {
             return saved.to_owned();
         }
@@ -2319,6 +2379,14 @@ impl Cli {
     ) -> Result<()> {
         let previous = openrouter_catalog::account(self, &self.model_profiles);
         self.restore_session_model_inner(session, refresh_workspace)?;
+        if self.model.is_empty()
+            && model_selection::is_qwen_token_plan(&self.provider)
+            && self.advertised_models(&self.provider).is_some()
+        {
+            return Err(Error::Config(
+                "no model is available for the selected provider; pass --model".into(),
+            ));
+        }
         openrouter_catalog::reconcile_route(self, previous);
         Ok(())
     }
@@ -2348,29 +2416,7 @@ impl Cli {
             }) => Some((provider.as_str(), model.as_str())),
             _ => None,
         };
-        let saved_model = saved_model.map(|(provider, model)| {
-            // A previous request can warrant discovery for a current bundled
-            // ID. Ordinary exact selections need no extra catalog request.
-            let used_relay_alias = session
-                .branch()
-                .iter()
-                .rev()
-                .find_map(|record| match &record.event {
-                    pi_rs::Event::SourceEntry { format, entry }
-                        if format == "pi-rs:request-identity" =>
-                    {
-                        Some(
-                            entry["provider"] == provider
-                                && entry["model"].as_str().is_some_and(|id| {
-                                    id != model && id.eq_ignore_ascii_case(model)
-                                }),
-                        )
-                    }
-                    _ => None,
-                })
-                .unwrap_or(false);
-            (provider, model, used_relay_alias)
-        });
+        // The journal selection can change before another request is sent.
         let timeout = Duration::from_secs(15);
         if refresh_workspace {
             self.refresh_workspace_selection_with_timeout(timeout, saved_model)?;
@@ -2433,7 +2479,7 @@ impl Cli {
         let restored_qwen_relay = match selection {
             BranchSelection::Native => {
                 if let Some((model, thinking)) = native_model {
-                    self.restore_branch_selection(model, thinking, session.model_provider())
+                    self.restore_branch_selection(model, thinking, session.model_provider())?
                 } else {
                     false
                 }
@@ -2442,9 +2488,9 @@ impl Cli {
                 provider,
                 model,
                 thinking,
-            } => self.restore_branch_selection(model, thinking, Some(&provider)),
+            } => self.restore_branch_selection(model, thinking, Some(&provider))?,
             BranchSelection::Unresolved { thinking } => {
-                self.restore_initial_selection(thinking);
+                self.restore_initial_selection(thinking)?;
                 false
             }
         };
@@ -2490,7 +2536,7 @@ impl Cli {
     fn refresh_workspace_selection_with_timeout(
         &mut self,
         timeout: Duration,
-        saved_model: Option<(&str, &str, bool)>,
+        saved_model: Option<(&str, &str)>,
     ) -> Result<()> {
         let patterns: Vec<String> = self
             .models
@@ -2621,7 +2667,9 @@ impl Cli {
         let default_relay_provider = configured_model
             .is_some_and(|id| {
                 self.saved_qwen_default_needs_catalog(&provider, id)
-                    || self.bundled_qwen_default_needs_catalog(&provider, id)
+                    || (!self.model_explicit
+                        && self.model_profiles.has_model_definition(&provider, id)
+                        && self.saved_qwen_model_needs_catalog(&provider, id))
             })
             .then(|| provider.clone());
         let discovery = match self.selection_discovery_retry {
@@ -2874,14 +2922,12 @@ impl Cli {
         {
             self.include_unconfirmed_qwen_default_in_scope(&provider, model, &mut catalogs);
         }
-        let missing_retired_default = !degraded
-            && configured_model
-                .is_some_and(|model| self.retired_model_is_missing(&provider, model));
-        let (custom_fallback, preferred_fallback) = if missing_retired_default {
-            self.relay_retirement_fallbacks(&provider, &mut catalogs)
-        } else {
-            (None, None)
-        };
+        let unavailable_default = configured_model
+            .filter(|model| !degraded && self.saved_model_is_missing(&provider, model));
+        let (custom_fallback, preferred_fallback) = unavailable_default
+            .map_or((None, None), |id| {
+                self.saved_model_fallbacks(&provider, id, &mut catalogs)
+            });
 
         let requested_provider = &provider;
         let eligible = |provider: &Provider, model: &str| {
@@ -2894,27 +2940,28 @@ impl Cli {
         // when the launch workspace used a different provider.
         let workspace_relay_replacement =
             workspace_changed && custom_fallback.as_ref().is_some_and(|ids| !ids.is_empty());
-        let provider =
-            if missing_retired_default && !self.connection_explicit && !workspace_relay_replacement
-            {
-                fallback.provider.clone()
-            } else {
-                provider.clone()
-            };
+        let provider = if unavailable_default.is_some()
+            && !self.connection_explicit
+            && !workspace_relay_replacement
+        {
+            fallback.provider.clone()
+        } else {
+            provider.clone()
+        };
         let keep_fallback = provider == fallback.provider
             && eligible(&provider, &fallback.model)
             && (&provider != requested_provider
                 || preferred_fallback
                     .as_ref()
                     .is_none_or(|models| models.contains(&fallback.model)))
-            && !(missing_retired_default
+            && !(unavailable_default.is_some()
                 && model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
                     &provider,
                     &fallback.model,
                 ));
         let verified_model = configured_model.filter(|model| {
-            !missing_retired_default
+            unavailable_default.is_none()
                 && (!degraded
                     || saved_provider_matches
                     || self.explicit_endpoint_for(&provider).is_some())
@@ -2990,7 +3037,7 @@ impl Cli {
                     choices.find(|choice| !self.connection_explicit || choice.provider == provider)
                 })
         };
-        let (provider, model) = chosen.map_or_else(
+        let (provider, mut model) = chosen.map_or_else(
             || (provider.clone(), model.clone()),
             |choice| {
                 let model = relay_model_override
@@ -3003,9 +3050,17 @@ impl Cli {
             },
         );
         if self.cli_selection.is_none() && chosen.is_none() && !eligible(&provider, &model) {
-            return Err(Error::Config(
-                "no model is available for the selected provider; pass --model".into(),
-            ));
+            if saved_model.is_some()
+                && model_selection::is_qwen_token_plan(requested_provider)
+                && self.retirement_requires_relay_catalog(requested_provider)
+            {
+                // A session selection can be usable even when its default is ambiguous.
+                model.clear();
+            } else {
+                return Err(Error::Config(
+                    "no model is available for the selected provider; pass --model".into(),
+                ));
+            }
         }
         let endpoint = self
             .explicit_endpoint_for(&provider)
@@ -3960,9 +4015,12 @@ async fn execute(
                 .model_profiles
                 .model(&args.provider, &args.model)
                 .is_none());
-    let bundled_qwen_default = starts_model_session
+    let qwen_default_needs_catalog = starts_model_session
         && !args.model_explicit
-        && args.bundled_qwen_default_needs_catalog(&args.provider, &saved_model);
+        && args.saved_qwen_model_needs_catalog(
+            &args.provider,
+            saved_relay_default.as_deref().unwrap_or(&saved_model),
+        );
     let mut retired_catalog_error = None;
     let patterns: Vec<String> = if let Some(patterns) = &args.models {
         patterns.split(',').map(str::to_owned).collect()
@@ -4009,11 +4067,10 @@ async fn execute(
         || (retired_default
             && (!args.is_retired_qwen_relay_model(&args.provider, &saved_model)
                 || args.models_share_catalog_route(&args.provider, Some(&saved_model), None)))
-        || bundled_qwen_default
-        || (starts_model_session && saved_relay_default.is_some())
+        || qwen_default_needs_catalog
     {
         args.verify_default_provider_route()?;
-        let probe = if degraded || bundled_qwen_default || saved_relay_default.is_some() {
+        let probe = if degraded || qwen_default_needs_catalog {
             args.allow_endpoint_probes(args.endpoint_for(&args.provider))
         } else {
             args.allow_model_probes()
@@ -4049,26 +4106,35 @@ async fn execute(
         .iter()
         .filter_map(|catalog| args.complete_catalog(catalog, 0))
         .collect();
-    let missing_retired_default =
-        retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
-    let (custom_fallback, preferred_fallback) = if missing_retired_default {
-        args.relay_retirement_fallbacks(&args.provider, &mut catalogs)
+    let saved_model = saved_relay_default.as_deref().unwrap_or(&saved_model);
+    let unavailable_default = if retired_default {
+        args.saved_model_is_missing(&args.provider, saved_model)
+    } else {
+        starts_model_session
+            && !args.model_explicit
+            && matches!(
+                args.resolve_saved_qwen_relay_model(&args.provider, saved_model),
+                SavedQwenRelayModel::Unavailable
+            )
+    };
+    let (custom_fallback, preferred_fallback) = if unavailable_default {
+        args.saved_model_fallbacks(&args.provider, saved_model, &mut catalogs)
     } else {
         (None, None)
     };
-    if let Some(saved) = saved_relay_default {
-        args.model = args.saved_model_id(&args.provider, &saved);
+    if saved_relay_default.is_some() {
+        args.model = args.saved_model_id(&args.provider, saved_model);
     }
-    if missing_retired_default {
+    if unavailable_default {
         args.model.clear();
     } else if !args.model_explicit {
-        if retired_default && args.is_retired_qwen_relay_model(&args.provider, &saved_model) {
-            args.model.clone_from(&saved_model);
+        if retired_default && args.is_retired_qwen_relay_model(&args.provider, saved_model) {
+            args.model = saved_model.to_owned();
             args.model_is_literal = true;
             if has_patterns {
                 args.include_unconfirmed_qwen_default_in_scope(
                     &args.provider,
-                    &saved_model,
+                    saved_model,
                     &mut catalogs,
                 );
             }
@@ -4076,7 +4142,7 @@ async fn execute(
         let relay_default = if args.model_is_literal {
             args.model.as_str()
         } else {
-            &saved_model
+            saved_model
         };
         if let Some(alias) = args.qwen_relay_alias(&args.provider, relay_default) {
             args.model.clone_from(&alias.advertised);
@@ -4182,7 +4248,7 @@ async fn execute(
         .cloned();
         let selected = if selected.is_none()
             && can_select_automatically
-            && (missing_retired_default
+            && (unavailable_default
                 || (args.settings.string("defaultProvider").is_none()
                     && args.settings.string("defaultModel").is_none()))
         {
@@ -4220,17 +4286,25 @@ async fn execute(
             return Err(error);
         }
         args.verify_default_provider_route()?;
-        args.model = model_selection::default_for_provider(
+        if let Some(model) = model_selection::default_for_provider(
             &args.provider,
             preferred_fallback
                 .as_deref()
                 .or(custom_fallback.as_deref())
                 .unwrap_or(available),
-        )
-        .cloned()
-        .ok_or_else(|| {
-            Error::Config("no model is available for the selected provider; pass --model".into())
-        })?;
+        ) {
+            args.model.clone_from(model);
+        } else if !(unavailable_default
+            && model_selection::is_qwen_token_plan(&args.provider)
+            && args.retirement_requires_relay_catalog(&args.provider)
+            && (args.resume_requires_existing()
+                || args.continue_session
+                || (!args.no_session && args.session.is_file())))
+        {
+            return Err(Error::Config(
+                "no model is available for the selected provider; pass --model".into(),
+            ));
+        }
     }
 
     args.bind_initial_model_endpoint();

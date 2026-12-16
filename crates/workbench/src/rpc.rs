@@ -170,9 +170,7 @@ pub(super) fn run(
         if transition.is_some() {
             let boundary = accepted.load(Ordering::Acquire);
             while received < boundary {
-                let Ok(line) = receiver.recv() else {
-                    break;
-                };
+                let Ok(line) = receiver.recv() else { break; };
                 received += 1;
                 let request = match parse_request(&line?) {
                     Ok(request) => request,
@@ -484,15 +482,11 @@ pub(super) fn run(
             .filter(|drain| drain.contains(received));
         let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
         let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
-        let clear_with_reads_pending = pending_inputs
-            .iter()
-            .any(|pending| pending.clears_after_read);
+        let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
         let clear_pending = pending_inputs
             .iter()
             .any(|pending| pending.request["type"] == "clear_queue")
-            || deferred
-                .iter()
-                .any(|request| request["type"] == "clear_queue");
+            || deferred.iter().any(|request| request["type"] == "clear_queue");
         // Wait until every stdin line has been routed before starting EOF grace.
         let eof_waiting_for_clear = clear_pending
             && input_eof.load(Ordering::Acquire)
@@ -545,11 +539,11 @@ pub(super) fn run(
                 .iter()
                 .take_while(|request| match request["type"].as_str() {
                     Some("get_commands") => true,
-                    Some("get_available_thinking_levels") => *thinking_levels_are_local
-                        .get_or_insert_with(|| {
-                            super::thinking::available_without_discovery(&mut args.clone())
-                                .is_some()
-                        }),
+                    Some("get_available_thinking_levels") => {
+                        *thinking_levels_are_local.get_or_insert_with(|| {
+                            super::thinking::available_without_discovery(&mut args.clone()).is_some()
+                        })
+                    }
                     Some(name) => snapshot_command(name),
                     None => false,
                 })
@@ -575,7 +569,7 @@ pub(super) fn run(
                 Ok(line) => {
                     received += 1;
                     line?
-                }
+                },
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
@@ -886,9 +880,7 @@ pub(super) fn run(
                     for read in reads {
                         response(
                             &read.request,
-                            Err(Error::Config(format!(
-                                "could not send session read: {error}"
-                            ))),
+                            Err(Error::Config(format!("could not send session read: {error}"))),
                         )?;
                     }
                     response(&pending.request, Err(error))?;
@@ -1220,11 +1212,7 @@ pub(super) fn run(
                 )?);
             }
             (Some(previous), Ok(data)) if replaced => {
-                pending_start = Some(PendingStart::Replacement {
-                    request,
-                    data,
-                    previous,
-                });
+                pending_start = Some(PendingStart::Replacement { request, data, previous });
             }
             (_, result) => response(&request, result)?,
         }
@@ -1477,9 +1465,7 @@ fn cancel_startup_operations(
 
 fn emit_thinking_change(previous: &Cli, args: &Cli) -> Result<()> {
     if previous.thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
-        emit(
-            json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}),
-        )?;
+        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
     }
     Ok(())
 }
@@ -4150,15 +4136,9 @@ mod tests {
         assert_eq!(stats["cost"], 0.125);
         let summary = super::super::sessions::summary(&path, &session);
         let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
-        assert_eq!(
-            serde_json::to_value(breakdown).unwrap(),
-            json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}])
-        );
+        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}]));
         assert_eq!(summary.total_tokens, 9);
-        assert_eq!(
-            serde_json::to_value(summary.operation_usage).unwrap(),
-            usage
-        );
+        assert_eq!(serde_json::to_value(summary.operation_usage).unwrap(), usage);
         assert_eq!(summary.output_tokens, 3);
         let (messages, _) = super::super::rpc_messages::snapshot(&session);
         let results: Vec<_> = messages
@@ -5897,8 +5877,14 @@ mod tests {
         session
             .append_user_with_images("fixture".into(), vec![], None)
             .unwrap();
-        let created_id =
-            sessions::fork(&session, &source, session.head(), &destination, root.path()).unwrap();
+        let created_id = sessions::fork(
+            &session,
+            &source,
+            session.head(),
+            &destination,
+            root.path(),
+        )
+        .unwrap();
         drop(session);
 
         let replacement = Session::open(&replacement_path).unwrap();
@@ -5910,9 +5896,7 @@ mod tests {
         std::fs::rename(&replacement_path, &destination).unwrap();
 
         let error = switch_session_with_id(&mut args, &destination, Some(created_id)).unwrap_err();
-        assert!(
-            matches!(error, Error::Session(message) if message == "journal session ID changed")
-        );
+        assert!(matches!(error, Error::Session(message) if message == "journal session ID changed"));
         assert_eq!(args.session, source);
         assert_eq!(std::fs::read(&destination).unwrap(), replacement_bytes);
         assert_eq!(Session::snapshot(&moved).unwrap().session_id(), created_id);
@@ -7945,6 +7929,86 @@ mod tests {
                 assert_eq!(cycled["thinkingLevel"], "medium");
             }
         }
+    }
+
+    #[test]
+    fn rpc_cycle_model_filters_qwen_replacements_after_openrouter_account_change() {
+        use crate::model_selection::{Catalog, cached_catalogs, restorable_catalog};
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "qwen/qwen3.6-flash";
+        const ALTERNATE: &str = "fixture/alternate";
+        const QWEN: &str = "qwen-token-plan-individual";
+        const BUNDLED: &str = "qwen3.6-flash";
+        const WIRE: &str = "QWEN3.6-FLASH";
+        let root = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = root.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openrouter": {
+                    "apiKey":"fixture-a",
+                    "models":[{"id":ALTERNATE,"baseUrl":"http://127.0.0.1:1/v1",
+                               "headers":{"Authorization":"Bearer fixture-b"}}],
+                    "modelOverrides":{(MASKED):{"rank":-4}}
+                },
+                (QWEN): {
+                    "apiKey":"fixture-c","baseUrl":"https://relay.example/v1",
+                    "modelOverrides":{(BUNDLED):{"rank":-3}}
+                }
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED):{}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+        command(
+            &json!({"type":"set_model","provider":"openrouter","modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap();
+        let qwen = args.model_profiles.provider(QWEN).unwrap();
+        let publish = |args: &mut Cli, id: &str, generation| {
+            let mut catalog = Catalog::static_models(args, qwen.clone(), vec![]);
+            catalog.advertised_models = Some(vec![id.into()]);
+            args.remember_advertised_models(
+                restorable_catalog(args, &catalog, generation).unwrap(),
+            );
+        };
+        publish(&mut args, "qwen4-max", 1);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![format!("openrouter/{ALTERNATE}"), "3.6-fla:low".into()],
+            &catalogs,
+        );
+        assert_eq!(args.model_scope[1].model, MASKED);
+        let mut replacements = args.model_scope.clone();
+        crate::openrouter_catalog::filter_cycle_candidates(&args, &mut replacements);
+        assert_eq!(replacements[1].provider.id(), QWEN);
+        assert_eq!(replacements[1].model, BUNDLED);
+        let request = json!({"type":"cycle_model"});
+        assert_eq!(
+            command(&request, &mut args, &mut None).unwrap(),
+            Some(Value::Null)
+        );
+        assert_eq!(args.model, ALTERNATE);
+        publish(&mut args, WIRE, 2);
+        let selected = command(&request, &mut args, &mut None).unwrap().unwrap();
+        assert_eq!(selected["model"]["provider"], QWEN);
+        assert_eq!(selected["model"]["id"], WIRE);
+        assert_eq!(selected["thinkingLevel"], "low");
+        assert_eq!(args.recorded_model(), BUNDLED);
     }
 
     #[test]

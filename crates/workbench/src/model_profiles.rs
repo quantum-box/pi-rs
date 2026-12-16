@@ -116,11 +116,7 @@ impl RequestHeaders {
         !self.auth_header
             && self.values.contains_key(AUTHORIZATION.as_str())
             && self
-                .static_values(
-                    self.values
-                        .iter()
-                        .filter(|(_, value)| !value.starts_with('!')),
-                )
+                .static_values(self.values.iter().filter(|(_, value)| !value.starts_with('!')))
                 .is_ok_and(|headers| {
                     headers
                         .get(AUTHORIZATION)
@@ -2539,9 +2535,7 @@ impl Profiles {
     }
 
     pub(super) fn openrouter_snapshot(&self) -> Option<&Value> {
-        self.openrouter_catalog
-            .as_ref()
-            .map(|catalog| &catalog.snapshot)
+        self.openrouter_catalog.as_ref().map(|catalog| &catalog.snapshot)
     }
 
     pub(super) fn has_openrouter_catalog(&self) -> bool {

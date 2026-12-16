@@ -263,7 +263,7 @@ as `'${CLIENT_SECRET}'` or use `!command` to resolve the secret during login
 without storing its value in that configuration file.
 
 Local package sources expand `~` using a nonempty `HOME` or the platform
-home-directory fallback, including `~\` on Windows. On Unix an explicitly
+home-directory fallback, including `~` on Windows. On Unix an explicitly
 empty `HOME` remains empty. Relative home values resolve from the source
 settings scope, matching Pi. On Windows, local package sources and resource
 filters accept Git Bash/MSYS, Cygwin, and WSL drive spellings such as `/c/...`,
@@ -557,40 +557,28 @@ with the December 15, 2026 models.dev v2 snapshot. Each Team region lists
 19 chat models and each Individual region lists 13, including `qwen4-max`.
 If a saved default names the retired `qwen4-max-preview`, or a Team model
 removed in this snapshot, startup selects an available model on an official
-endpoint. On a custom relay, retirement requires a model list that omits the
-saved ID. If the catalog lookup fails, either `--models` or `enabledModels`
-can still match the saved ID, including when `modelOverrides` supplies metadata.
-Startup and RPC `new_session` prefer the saved model when it matches the scope
-and use the relay's spelling for a case-insensitive catalog match. When the
-relay advertises the saved ID among distinct case variants, startup and
-RPC `new_session` prefer that exact ID to a differently cased configured ID.
-A single advertised spelling keeps the existing configured alias behavior
-when both IDs use the same URL and request authorization. A saved ID keeps
-its own route when a differently cased definition uses a separate URL or
-model-specific authorization.
-If the advertised ID has no corresponding setting, that match carries over the
-saved ID's model override and per-model thinking level on the same route.
-Saving that selection as the default stores the original ID. Startup and RPC
-`new_session` resolve the current relay spelling for a bundled or retired
-default, including without a model scope. If discovery fails before a list
-has been confirmed, the original ID and its settings remain available. When
-a spelling is resolved, its settings take precedence and the original ID
-supplies fallback settings.
-Restoring a session with conversation history in print, interactive, or RPC
-mode checks the relay catalog for a retired model saved in that history when
-the route has no complete catalog and endpoint probes are allowed. If the
-saved ID still matches, restoration sends the relay's advertised spelling
-and keeps the saved ID in the session selection. When the relay lists the
-saved spelling and a differently cased configured ID, restoration uses the
-exact saved ID and its settings. The same route check applies at startup,
-in a new session, and when resuming. A provider-wide list can confirm
-retirement only for models that share its URL and authorization. In
-particular, a saved model can still use an Authorization header from
-`modelOverrides` when the provider's key does not list that model. For an
-imported Pi branch, pi-rs records the saved ID and thinking level before
-requesting a reply through the relay alias. Later resumes can resolve the current relay spelling
-and reuse the saved ID's overrides. A thinking level change during a request
-in interactive or RPC mode preserves the saved ID even if the request fails
+endpoint. On a custom relay, startup, RPC `new_session`, and session resume
+use the same catalog rule for saved bundled and retired IDs. The exact saved
+ID takes precedence. A single case-insensitive match on the same route
+supplies the request spelling. If a confirmed list has no exact match and
+the folded spelling is absent or ambiguous, selection falls back to an
+available model or reports that none is available. An exact scoped ID can
+select a specific advertised variant.
+If discovery fails before a list has been confirmed, the saved ID and its
+settings remain available. The list governs the provider's URL and
+authorization. A model-specific route or authorization in `modelOverrides`
+can keep the saved ID available independently.
+
+Saving a relay selection as the default stores its original ID. A session
+also records the selected ID and thinking level. Resume checks that
+selection against the relay catalog when probes are allowed, including when
+the previous request used a different model or a different spelling. The
+advertised ID's settings take precedence, with the saved ID's settings as
+fallback. For an imported Pi branch, pi-rs records the saved ID and thinking
+level before requesting a reply through the relay alias. Later resumes can
+resolve the current relay spelling and reuse the saved ID's overrides. A
+thinking level change during a request in interactive or RPC mode preserves
+the saved ID even if the request fails
 before recording an assistant reply. Image resizing and tool execution keep
 using the advertised model's effective settings. When
 the history has no recorded thinking level, restoration can use the saved
@@ -2964,7 +2952,7 @@ participate in matching. An unusable positive file-URL glob is skipped on its
 own. Native filesystem-pattern validation still applies to other entries.
 A positive theme glob starting with `~/` uses a
 literal `~` directory at the package root when present and expands against
-the home directory otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
+the home directory otherwise. Windows applies the same rule to `~` and recognizes Git Bash/MSYS,
 Cygwin, and WSL drive spellings before detecting volume-relative paths.
 Theme glob scans stay inside the package and honor its ignore rules. A positive
 theme glob skips files with a dot-prefixed component below the package root.

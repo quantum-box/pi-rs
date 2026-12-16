@@ -627,11 +627,7 @@ pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Cata
     .await
 }
 
-pub(super) async fn listing_catalog(
-    args: &Cli,
-    provider: Provider,
-    probe: bool,
-) -> Result<Catalog> {
+pub(super) async fn listing_catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
     catalog_with_lookup(
         args,
         provider,
@@ -902,7 +898,12 @@ async fn catalog_with_client(
 }
 
 pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
-    catalogs_with_llama_cache(args, automatic, LlamaCachePolicy::ReadWrite).await
+    catalogs_with_llama_cache(
+        args,
+        automatic,
+        LlamaCachePolicy::ReadWrite,
+    )
+    .await
 }
 
 pub(super) async fn catalogs_with_llama_cache(
@@ -921,11 +922,7 @@ pub(super) async fn listing_catalogs(
     query_catalogs(args, automatic, CatalogLookup::Listing(llama_cache)).await
 }
 
-async fn query_catalogs(
-    args: &Cli,
-    automatic: bool,
-    lookup: CatalogLookup,
-) -> Result<Vec<Catalog>> {
+async fn query_catalogs(args: &Cli, automatic: bool, lookup: CatalogLookup) -> Result<Vec<Catalog>> {
     let providers = std::iter::once(args.provider.clone()).chain(
         args.model_profiles
             .providers()
@@ -1767,46 +1764,77 @@ pub(super) struct CycleCandidates {
 impl CycleCandidates {
     pub(super) fn for_scope(args: &Cli) -> Self {
         let mut candidates = Self::default();
-        for choice in &args.model_scope {
+        candidates.extend_scope(args, &args.model_scope);
+        candidates
+    }
+
+    fn extend_scope(&mut self, args: &Cli, scope: &[ScopedChoice]) {
+        for choice in scope {
             let Some(model) = scoped_cycle_model(args, choice) else {
                 continue;
             };
             let mut candidate = choice.clone();
             if model != choice.model {
                 // An exact scope entry keeps its own position and thinking level.
-                if args
-                    .model_scope
+                if scope
                     .iter()
-                    .chain(&candidates.choices)
+                    .chain(&self.choices)
                     .any(|entry| entry.provider == choice.provider && entry.model == model)
                 {
                     continue;
                 }
-                candidates.relay_overrides.extend(args.relay_model_override(
+                self.relay_overrides.extend(args.relay_model_override(
                     &choice.provider,
                     &choice.model,
                     model,
                 ));
                 candidate.model = model.to_owned();
             }
-            candidates.choices.push(candidate);
+            self.choices.push(candidate);
         }
-        candidates
+    }
+
+    pub(super) fn filter_destination(&mut self, args: &Cli, target: Option<Cli>) {
+        if !self
+            .choices
+            .iter()
+            .any(|choice| choice.provider.id() == "openrouter")
+        {
+            return;
+        }
+        if let Some(target) = target {
+            openrouter_catalog::filter_cycle_candidates_for_catalog(
+                args,
+                target,
+                &mut self.choices,
+            );
+        } else {
+            openrouter_catalog::filter_cycle_candidates(args, &mut self.choices);
+        }
+        if args.has_model_scope() && !args.model_scope_patterns.is_empty() {
+            // Re-resolving a bare pattern can add a different provider. Its
+            // route and advertised spelling still govern the replacement.
+            let refreshed = std::mem::take(&mut self.choices);
+            self.extend_scope(args, &refreshed);
+        }
     }
 
     pub(super) fn next(&self, args: &Cli, reverse: bool) -> Option<ScopedChoice> {
-        let current =
+        // Keep the session's saved slot when the relay reverts to its original
+        // spelling. A distinct, exact advertised choice still takes precedence.
+        let current = if self
+            .choices
+            .iter()
+            .any(|choice| choice.provider == args.provider && choice.model == args.model)
+        {
+            args.model.as_str()
+        } else {
+            let saved = args.recorded_model();
             self.relay_overrides
                 .iter()
-                .find(|alias| {
-                    alias.provider == args.provider.id() && alias.saved == args.recorded_model()
-                })
-                .filter(|_| {
-                    !self.choices.iter().any(|choice| {
-                        choice.provider == args.provider && choice.model == args.model
-                    })
-                })
-                .map_or(args.model.as_str(), |alias| alias.advertised.as_str());
+                .find(|alias| alias.provider == args.provider.id() && alias.saved == saved)
+                .map_or(saved, |alias| alias.advertised.as_str())
+        };
         next_model_from(args, (&args.provider, current), &self.choices, reverse)
     }
 
@@ -1817,7 +1845,7 @@ impl CycleCandidates {
         mode: ModelChangeMode,
         check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<Option<Cli>> {
-        openrouter_catalog::filter_cycle_candidates(args, &mut self.choices);
+        self.filter_destination(args, None);
         let mut route_error = None;
         loop {
             check_cancelled()?;
@@ -1844,11 +1872,7 @@ impl CycleCandidates {
                 Ok(selected) if next.in_openrouter_catalog(&selected) => return Ok(Some(selected)),
                 // Preparing the destination can discover an account catalog.
                 Ok(selected) if args.has_model_scope() => {
-                    openrouter_catalog::filter_cycle_candidates_for_catalog(
-                        args,
-                        selected,
-                        &mut self.choices,
-                    );
+                    self.filter_destination(args, Some(selected));
                 }
                 Ok(_) => {}
                 Err(error @ Error::Config(_)) if next.provider.id() == "openrouter" => {
@@ -2285,9 +2309,7 @@ mod tests {
             ("ollama".into(), "fixture-other-provider".into()),
         ];
 
-        let catalog = super::listing_catalog(&args, provider, false)
-            .await
-            .unwrap();
+        let catalog = super::listing_catalog(&args, provider, false).await.unwrap();
         for id in ["claude-opus-4-6", "fixture-account-model"] {
             let count = catalog.models.iter().filter(|model| *model == id).count();
             assert_eq!(count, 1, "{id}");
