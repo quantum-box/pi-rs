@@ -6821,31 +6821,56 @@ mod message_host_tests {
         check_queued_image_batch_model(QueuedImageBatch::WorkerRetry).await;
     }
 
+    #[tokio::test]
+    async fn queued_worker_start_allows_a_live_switch_on_preparation_retry() {
+        check_queued_image_batch_model(QueuedImageBatch::WorkerPreparationRetry).await;
+    }
+
     enum QueuedImageBatch {
         InRun,
         WorkerFollowUp,
         WorkerRetry,
+        WorkerPreparationRetry,
     }
 
     async fn check_queued_image_batch_model(case: QueuedImageBatch) {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use clap::Parser;
-        use pi_rs::{Event, ImageContent, Message, Model, ModelEvent, ModelRequest, ModelStream};
+        use pi_rs::{
+            Event, Extension, ExtensionResult, ExtensionState, ImageContent, Message, Model,
+            ModelEvent, ModelRequest, ModelStream,
+        };
         use tokio::sync::Notify;
 
         let queued_only = !matches!(case, QueuedImageBatch::InRun);
         let retry_first_request = matches!(case, QueuedImageBatch::WorkerRetry);
+        let retry_first_preparation = matches!(case, QueuedImageBatch::WorkerPreparationRetry);
+        let has_second_request = queued_only && !retry_first_preparation;
 
         #[derive(Default)]
         struct Capture {
             requests: Mutex<Vec<ModelRequest>>,
+            prepared_models: Mutex<Vec<String>>,
             first_request: Notify,
             release_first_request: Notify,
             retry_first_request: bool,
+            retry_first_preparation: bool,
         }
 
         #[async_trait::async_trait]
         impl Model for Capture {
+            async fn prepare_context<'a>(
+                &'a self,
+                request: &ModelRequest,
+            ) -> Result<Option<Arc<dyn Model + 'a>>> {
+                let mut models = self.prepared_models.lock().unwrap();
+                models.push(request.model.clone());
+                if self.retry_first_preparation && models.len() == 1 {
+                    return Err(Error::RetryableModel("fixture preparation retry".into()));
+                }
+                Ok(None)
+            }
+
             async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
                 let first = {
                     let mut requests = self.requests.lock().unwrap();
@@ -6869,9 +6894,34 @@ mod message_host_tests {
             }
         }
 
+        #[derive(Default)]
+        struct CaptureStarts(Mutex<Vec<(Uuid, String)>>);
+
+        #[async_trait::async_trait]
+        impl Extension for CaptureStarts {
+            fn id(&self) -> &str {
+                "capture-agent-start"
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle(
+                &self,
+                event: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<()> {
+                if let LifecycleEvent::AgentStart { run_id, model, .. } = event {
+                    self.0.lock().unwrap().push((*run_id, model.clone()));
+                }
+                Ok(())
+            }
+        }
+
         let root = tempfile::tempdir().unwrap();
         let mut session = Session::open(root.path().join("session.jsonl")).unwrap();
-        if retry_first_request {
+        if retry_first_request || retry_first_preparation {
             session.retry_control().configure(pi_rs::RetrySettings {
                 base_delay_ms: 0,
                 max_retries: 1,
@@ -6933,6 +6983,7 @@ mod message_host_tests {
         }));
         let model = Arc::new(Capture {
             retry_first_request,
+            retry_first_preparation,
             ..Capture::default()
         });
         let stage = |name: &str| {
@@ -6978,7 +7029,11 @@ mod message_host_tests {
                 }
             }
         };
-        let registry = pi_rs::Registry::default();
+        let starts = Arc::new(CaptureStarts::default());
+        let mut registry = pi_rs::Registry::default();
+        if queued_only {
+            registry.register(starts.clone()).unwrap();
+        }
         let agent = pi_rs::Agent {
             model: model.as_ref(),
             model_name: "initial",
@@ -6987,9 +7042,9 @@ mod message_host_tests {
             limits: Default::default(),
         };
         let cancel = CancellationToken::new();
+        let run_id = Uuid::new_v4();
         let operation = Box::pin(async {
             let mut observe = |_: pi_rs::Notification<'_>| {};
-            let run_id = Uuid::new_v4();
             if queued_only {
                 let (delivered, model) = agent
                     .apply_worker_queued_inputs(&mut session, &cancel, &mut observe)
@@ -7030,7 +7085,7 @@ mod message_host_tests {
                     release_first.notify_one();
 
                     model.first_request.notified().await;
-                    if queued_only {
+                    if has_second_request {
                         stage("last");
                         if !retry_first_request {
                             sender
@@ -7047,13 +7102,36 @@ mod message_host_tests {
         assert_eq!(result.unwrap(), "done");
 
         let requests = model.requests.lock().unwrap();
-        assert_eq!(requests.len(), if queued_only { 2 } else { 1 });
-        let (first_model, first_width) = if retry_first_request {
+        assert_eq!(requests.len(), if has_second_request { 2 } else { 1 });
+        let (delivery_model, first_width) = if retry_first_request {
             ("initial", 40)
         } else {
             ("delivery", 24)
         };
-        assert_eq!(requests[0].model, first_model);
+        let first_request_model = if retry_first_preparation {
+            assert_eq!(
+                model.prepared_models.lock().unwrap().as_slice(),
+                ["delivery", "next"],
+            );
+            "next"
+        } else {
+            delivery_model
+        };
+        assert_eq!(requests[0].model, first_request_model);
+        if queued_only {
+            assert_eq!(
+                starts.0.lock().unwrap().as_slice(),
+                [(run_id, delivery_model.to_owned())],
+            );
+        }
+        assert!(
+            session
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::ModelRequested { .. }))
+                .map(|record| record.run_id)
+                .eq(std::iter::repeat_n(Some(run_id), requests.len()))
+        );
         let expected = [
             ("first", first_width),
             ("second", first_width),
@@ -7079,7 +7157,7 @@ mod message_host_tests {
             }
         };
         assert_images(&requests[0], &expected[..2]);
-        if queued_only {
+        if has_second_request {
             assert_eq!(requests[1].model, "last");
             let count = if retry_first_request { 2 } else { 3 };
             assert_images(&requests[1], &expected[..count]);

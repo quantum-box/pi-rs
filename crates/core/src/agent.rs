@@ -2997,12 +2997,15 @@ impl<'agent> Agent<'agent> {
                     .and(Err(error))
             } else if prior_result.is_ok() && lifecycle && !continuing_activity {
                 let states = session.extension_states();
+                let model = queued_start_model
+                    .and_then(|start| start.0.as_deref())
+                    .map_or(self.model_name, |selection| selection.model.as_str());
                 self.observe_active_lifecycle_with_inputs(
                     session,
                     crate::LifecycleEvent::AgentStart {
                         session_id: session.session_id(),
                         run_id,
-                        model: self.model_name.into(),
+                        model: model.into(),
                     },
                     &states,
                     cancel,
@@ -4795,6 +4798,7 @@ impl<'agent> Agent<'agent> {
                         let settings = control.settings();
                         retry_attempt += 1;
                         record_preparation_retry(session, retry_attempt, observer)?;
+                        use_queued_start_model = false;
                         reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
@@ -4878,6 +4882,7 @@ impl<'agent> Agent<'agent> {
                         let settings = control.settings();
                         retry_attempt += 1;
                         record_preparation_retry(session, retry_attempt, observer)?;
+                        use_queued_start_model = false;
                         reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();

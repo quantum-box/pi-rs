@@ -9992,10 +9992,11 @@ unchanged. A more permissive model cannot recover pixels removed at
 admission. Disabling `images.autoResize` also disables the delivery check.
 The worker uses one applied profile throughout a delivery batch even if
 another model is selected while a message hook runs. A terminal run that
-starts with queued images uses that same model for its first request. Later
-requests can pick up a newer selection. Tests cover images
-queued by RPC and by a terminal input hook, a live switch and the bytes
-in the provider request and the journal.
+starts with queued images reports the delivery model in `agent_start.model`
+and keeps it through any compaction required before the first turn request.
+A retry after a preparation or provider failure can adopt a newer selection,
+as can subsequent turns. Tests compare the provider request and journal
+after a live switch and cover images queued by RPC and terminal input hooks.
 [Pi's queued input handling](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/coding-agent/src/core/agent-session.ts#L1245-L1262)
 
 Loopback checks covered a raw RPC prompt,
