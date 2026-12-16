@@ -4155,8 +4155,11 @@ impl Handler for Executor {
                     after_result,
                     abort_result,
                 };
-                let graph_start_boundary =
-                    admission.cancel_receipt_boundary(graph_start_boundary, skip_after)?;
+                let final_unhooked_abort = receipt.is_final_unhooked_completion(task);
+                let graph_start_boundary = admission.cancel_receipt_boundary(
+                    graph_start_boundary,
+                    skip_after || final_unhooked_abort,
+                )?;
                 let receipt_admission = admission.with_graph_start_boundary(graph_start_boundary);
                 let saved = receipt_admission.store_conversation_cancel_completion(
                     self,
@@ -4168,7 +4171,13 @@ impl Handler for Executor {
                     nested,
                 );
                 if let Err(error) = saved {
-                    if snapshot_check.is_some() || skip_after {
+                    // Retain the ordinary final receipt only when publication
+                    // was blocked before its transaction began.
+                    if snapshot_check.is_some()
+                        || skip_after
+                        || final_unhooked_abort
+                            && matches!(error, crate::task_scheduler::HookFenceError::WriteLockBusy)
+                    {
                         retained = Some(crate::task_scheduler::AbortRun::KnownConversationCancel(
                             crate::task_scheduler::KnownConversationCancel::from_receipt(
                                 receipt,
@@ -4719,14 +4728,12 @@ impl Handler for Executor {
         {
             return Err("tool identity changed during execution".into());
         }
-        if serde_json::to_vec(&result)
+        let oversized = serde_json::to_vec(&result)
             .map_err(|e| e.to_string())?
             .len()
-            > 65536
-        {
-            return Err("durable result too large".into());
-        }
-        let mut successful_diagnostics = if admission.is_conversation_checkpointable()
+            > 65536;
+        let mut successful_diagnostics = if !oversized
+            && admission.is_conversation_checkpointable()
             && matches!(
                 &result,
                 DurableToolStep::Complete(
@@ -4745,9 +4752,10 @@ impl Handler for Executor {
         } else {
             Vec::new()
         };
-        let step = match &result {
+        let step: Result<Step, String> = (|| match &result {
+            _ if oversized => Err("durable result too large".into()),
             DurableToolStep::Complete(Outcome::Pending { .. } | Outcome::Unknown(_)) => {
-                return Err("uncertain tool outcome requires reconciliation".into());
+                Err("uncertain tool outcome requires reconciliation".into())
             }
             DurableToolStep::Complete(outcome) if self.hook.is_some() => {
                 let data = serde_json::to_value(HookCheckpoint {
@@ -4765,14 +4773,14 @@ impl Handler for Executor {
                 if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
                     return Err("after checkpoint too large".into());
                 }
-                Step::Continue(Checkpoint {
+                Ok(Step::Continue(Checkpoint {
                     phase: "replay-safe-async-after".into(),
                     data,
-                })
+                }))
             }
-            DurableToolStep::Complete(outcome) => {
-                Step::Succeed(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
-            }
+            DurableToolStep::Complete(outcome) => Ok(Step::Succeed(
+                serde_json::to_value(outcome).map_err(|e| e.to_string())?,
+            )),
             DurableToolStep::Park { checkpoint, wait } => {
                 let condition = match wait {
                     DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
@@ -4832,15 +4840,28 @@ impl Handler for Executor {
                     park.park_attempt = Some(task.attempt_id().ok_or("missing park attempt")?);
                 }
                 let data = serde_json::to_value(park).map_err(|e| e.to_string())?;
-                Step::Wait {
+                Ok(Step::Wait {
                     checkpoint: Checkpoint {
                         phase: "replay-safe-async-wait".into(),
                         data,
                     },
                     condition,
                     children: vec![],
-                }
+                })
             }
+        })();
+        let step = match step {
+            Err(reason)
+                if matches!(result, DurableToolStep::Park { .. })
+                    && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+                    && !cancellation.is_cancelled() =>
+            {
+                // The tool reached intent. Retain its subject with the failure.
+                let docs = host.docs.into_inner()?;
+                self.stage_nested_subject(task, docs, &args, admission, cancellation);
+                return Ok(Step::Fail(reason));
+            }
+            step => step?,
         };
         let docs = host.docs.into_inner()?;
         if matches!(step, Step::Succeed(_)) && args.is_object() {

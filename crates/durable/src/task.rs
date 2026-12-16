@@ -42,6 +42,7 @@ impl Task {
             nested_tool_subject: None,
             nested_cancel_subject: None,
             retired_attempt_id: None,
+            waking_park_attempt: None,
             aborted_park_attempt: None,
             restarts: 0,
             restart_limit,
@@ -189,6 +190,7 @@ impl Task {
     pub(crate) fn migrate(&mut self, version: u32, input: Value, checkpoint: Checkpoint) {
         self.definition_version = version;
         self.input = input;
+        self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
@@ -221,6 +223,7 @@ impl Task {
             && self.nested_tool_subject.is_none()
             && self.nested_cancel_subject.is_none()
             && self.retired_attempt_id.is_none()
+            && self.waking_park_attempt.is_none()
             && self.aborted_park_attempt.is_none()
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()
@@ -231,6 +234,13 @@ impl Task {
             && self.child_wait_deadline_millis.is_none()
     }
 
+    fn tracks_nested_tool_park(&self) -> bool {
+        self.replay_safe
+            && self.task_tool
+            && matches!(self.owner, TaskOwner::Task(_))
+            && self.checkpoint.phase == "replay-safe-async-wait"
+    }
+
     pub(crate) fn request_abort(&mut self) -> Result<(), TransitionError> {
         if self.is_terminal() {
             return Err(TransitionError::InvalidState);
@@ -238,15 +248,14 @@ impl Task {
         self.restart_internal_abort = false;
         self.recovered_restart_subject_intent = None;
         if !self.abort_requested {
-            if self.replay_safe
-                && self.task_tool
-                && matches!(self.owner, TaskOwner::Task(_))
-                && matches!(self.state, TaskState::Waiting(_) | TaskState::Ready)
-                && self.checkpoint.phase == "replay-safe-async-wait"
+            if self.tracks_nested_tool_park()
+                && matches!(
+                    self.state,
+                    TaskState::Waiting(_) | TaskState::Ready | TaskState::Running
+                )
             {
-                // Waking a park leaves its retired attempt in place until
-                // reservation. Abort cleanup still has to verify that park.
-                self.aborted_park_attempt = self.retired_attempt_id;
+                self.aborted_park_attempt =
+                    self.waking_park_attempt.take().or(self.retired_attempt_id);
             }
             if self.state == TaskState::Running {
                 self.aborted_execution_attempt = self.attempt_id;
@@ -417,6 +426,11 @@ impl Task {
         if self.restarts > 0 && self.restarts >= self.restart_limit {
             return Err(TransitionError::RestartLimit);
         }
+        // A wake can be aborted before its own arguments are recorded. Carry
+        // the park reservation across start and recovery of this checkpoint.
+        if !self.abort_requested && self.tracks_nested_tool_park() {
+            self.waking_park_attempt = self.waking_park_attempt.or(self.retired_attempt_id);
+        }
         self.state = TaskState::Running;
         self.attempt_id = None;
         self.retired_attempt_id = None;
@@ -501,6 +515,7 @@ impl Task {
             return Err(TransitionError::UnchangedCheckpoint);
         }
         self.checkpoint = checkpoint;
+        self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.restarts = 0;
         self.recovered_restart_subject_intent = None;
@@ -594,6 +609,7 @@ impl Task {
         self.state = TaskState::Waiting(condition);
         self.attempt_id = None;
         self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         Ok(())
@@ -619,6 +635,7 @@ impl Task {
         self.state = TaskState::Succeeded(result);
         self.attempt_id = None;
         self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
@@ -833,6 +850,7 @@ impl Task {
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
         self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
@@ -849,6 +867,7 @@ impl Task {
             return Err(TransitionError::InvalidState);
         }
         self.state = TaskState::Failed("abort restart limit".into());
+        self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.typed_wake = None;
         self.registry_wake = None;
@@ -887,6 +906,7 @@ impl Task {
         self.attempt_id = None;
         self.retired_attempt_id = None;
         self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;

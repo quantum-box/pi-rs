@@ -643,7 +643,9 @@ the validated execution arguments. The native write and edit tools provide their
 path. The object is retained with the child outcome and restored in the
 Code Mode call's `details.calls[].subject` when the journal is replayed.
 A replay-safe child that returns an execution error after input validation
-retains its subject with the failed task.
+retains its subject with the failed task. A child also retains its subject if
+the executor rejects its park after execution. An invalid park from a
+replay-unsafe child still requires outcome reconciliation.
 A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
 JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/docs/spec.md#L4184-L4216).
@@ -678,10 +680,13 @@ cleanup when the subject comes from the confirmed wake intent.
 If the writer is busy when recording the final arguments, the child retries
 without holding the task gate between attempts. Cancellation can stop the
 retry before the tool runs.
-An owned replay-safe child cancelled while parked or after wake and before
-its next reservation retains its subject if the committed wait, execution
-arguments and park result belong to the same attempt. Waiting at an admission
-gate does not establish execution intent.
+An owned replay-safe child cancelled while parked or after wake retains
+its subject if the committed wait, execution arguments and park result belong
+to the same attempt. This includes the time between reserving the next
+attempt and recording its execution arguments. Waiting at an admission gate
+does not establish execution intent. Recovery preserves the original attempt
+through parked descendants. The abort retry limit counts interrupted aborts
+separately from interrupted tool executions.
 After a wake, an interrupted call can retain a subject from the confirmed
 wake intent even if no after result was saved. An interrupted first execution
 of a non-replay-safe child can also retain its subject when the original
@@ -699,9 +704,10 @@ after hook for both parked and interrupted woken calls. A confirmed parked
 callback records the host-generated abort result. A confirmed woken callback
 records its completion and leaves the Tool outcome uncertain. When SQLite's
 writer is busy, the driver retains the finished callback's receipt and retries
-only the checked write. The retry requires the original claim, lease and
-graph evidence. With legacy graph tracking, changes under the fenced graph
-prefixes after receipt preparation require reconciliation.
+only the checked write. This includes the final parked attempt for ordinary
+registrations without selected hooks. The retry requires the original claim,
+lease and graph evidence. With legacy graph tracking, changes under the
+fenced graph prefixes after receipt preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
 on cancellation.
 A standalone nested tool also retains its subject at the restart limit

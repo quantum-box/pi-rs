@@ -878,13 +878,46 @@ async fn exercise_registered_leaf(
 
 #[tokio::test]
 async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
-    struct SubjectTool(&'static str);
+    exercise_failed_nested_child(false, "validated/target", None).await;
+}
+
+#[tokio::test]
+async fn invalid_nested_park_keeps_the_subject_of_its_validated_arguments() {
+    // The path and the JSON object syntax total exactly 1,024 UTF-16 code units.
+    exercise_failed_nested_child(true, &"界".repeat(1013), None).await;
+}
+
+#[tokio::test]
+async fn invalid_nested_park_keeps_the_warning_for_an_oversized_subject() {
+    exercise_failed_nested_child(
+        true,
+        &"界".repeat(1014),
+        Some("tool subject exceeded 1,024 UTF-16 code units"),
+    )
+    .await;
+}
+
+async fn exercise_failed_nested_child(
+    invalid_park: bool,
+    validated_path: &str,
+    subject_warning: Option<&'static str>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct SubjectTool {
+        name: &'static str,
+        invalid_park: bool,
+        validated_path: String,
+        subject_warning: Option<&'static str>,
+        subject_calls: Arc<AtomicUsize>,
+    }
 
     #[async_trait]
     impl Tool for SubjectTool {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: self.0.into(),
+                name: self.name.into(),
                 description: String::new(),
                 parameters: json!({"type":"object"}),
             }
@@ -894,8 +927,8 @@ async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
             &self,
             mut arguments: Value,
         ) -> pi_rs_core::ExtensionResult<Value> {
-            if self.0 == "leaf" {
-                arguments["path"] = json!("validated/target");
+            if self.name == "leaf" {
+                arguments["path"] = json!(self.validated_path);
             }
             Ok(arguments)
         }
@@ -904,6 +937,7 @@ async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
             &self,
             arguments: &Value,
         ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+            self.subject_calls.fetch_add(1, Ordering::SeqCst);
             Ok(Some(serde_json::Map::from_iter([(
                 "path".into(),
                 arguments["path"].clone(),
@@ -919,28 +953,41 @@ async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
     impl DurableAsyncTool for SubjectTool {
         async fn execute_durable(
             &self,
-            args: Value,
+            mut args: Value,
             _: ToolContext,
             resume: DurableToolResume,
             host: &dyn DurableTaskHost,
         ) -> Result<DurableToolStep, String> {
-            if self.0 == "leaf" {
-                assert_eq!(args["path"], "validated/target");
+            if self.name == "leaf" {
+                assert_eq!(args["path"], self.validated_path.as_str());
+                if self.invalid_park {
+                    args["path"] = json!("modified by execution");
+                    return Ok(DurableToolStep::Park {
+                        checkpoint: args,
+                        wait: DurableWait::All(vec![]),
+                    });
+                }
                 return Err("fixture execution failed".into());
             }
             if let Some(checkpoint) = resume.checkpoint {
                 let child: AsyncTaskCall = serde_json::from_value(checkpoint).unwrap();
+                let reason = if self.invalid_park {
+                    "invalid wait size"
+                } else {
+                    "fixture execution failed"
+                };
                 assert_eq!(
                     host.child_result(&child).await?,
-                    Some(AsyncTaskResult::Failed("fixture execution failed".into()))
+                    Some(AsyncTaskResult::Failed(reason.into()))
                 );
-                assert_eq!(
-                    host.child_subject(&child).await?,
-                    Some(Ok(serde_json::Map::from_iter([(
+                let expected_subject = match self.subject_warning {
+                    Some(warning) => Err(warning.into()),
+                    None => Ok(serde_json::Map::from_iter([(
                         "path".into(),
-                        json!("validated/target"),
-                    )])))
-                );
+                        json!(self.validated_path),
+                    )])),
+                };
+                assert_eq!(host.child_subject(&child).await?, Some(expected_subject));
                 return Ok(DurableToolStep::Complete(Outcome::Succeeded(
                     "left+right".into(),
                 )));
@@ -955,10 +1002,21 @@ async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
         }
     }
 
+    let subject_calls = Arc::new(AtomicUsize::new(0));
+    let root = SubjectTool {
+        name: "root",
+        invalid_park,
+        validated_path: validated_path.into(),
+        subject_warning,
+        subject_calls: subject_calls.clone(),
+    };
     let mut registry = Registry::default();
     let leaf = register_conversation_replay_safe_durable_tool(
         &mut registry,
-        Arc::new(SubjectTool("leaf")),
+        Arc::new(SubjectTool {
+            name: "leaf",
+            ..root.clone()
+        }),
         "failed-subject-child",
         1,
         vec![],
@@ -970,10 +1028,11 @@ async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
         leaf,
         ["left".into(), "right".into()],
         false,
-        Some(Arc::new(SubjectTool("root"))),
+        Some(Arc::new(root)),
         false,
     )
     .await;
+    assert_eq!(subject_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1117,32 +1176,51 @@ async fn exercise_parent_cancellation_subjects(control: LiveChildrenControl) {
 
 #[tokio::test]
 async fn abort_retains_subjects_of_replay_safe_children_still_parked() {
-    exercise_parked_child_subjects(false, false).await;
+    exercise_parked_child_subjects(ParkAbortTiming::Parked, false).await;
 }
 
 #[tokio::test]
 async fn abort_rejects_an_older_park_attempt_and_a_replaced_park_result() {
-    exercise_parked_child_subjects(false, true).await;
+    exercise_parked_child_subjects(ParkAbortTiming::Parked, true).await;
 }
 
 #[tokio::test]
 async fn abort_retains_subjects_of_replay_safe_children_woken_before_reservation() {
-    exercise_parked_child_subjects(true, false).await;
+    exercise_parked_child_subjects(ParkAbortTiming::Woken, false).await;
 }
 
 #[tokio::test]
 async fn abort_after_wake_rejects_an_older_park_attempt_and_a_replaced_park_result() {
-    exercise_parked_child_subjects(true, true).await;
+    exercise_parked_child_subjects(ParkAbortTiming::Woken, true).await;
 }
 
-async fn exercise_parked_child_subjects(wake_before_abort: bool, replace_evidence: bool) {
+#[tokio::test]
+async fn abort_after_wake_reservation_retains_the_last_proven_park_subject() {
+    exercise_parked_child_subjects(ParkAbortTiming::Reserved, false).await;
+}
+
+#[tokio::test]
+async fn abort_after_wake_reservation_rejects_an_older_park_and_a_replaced_result() {
+    exercise_parked_child_subjects(ParkAbortTiming::Reserved, true).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParkAbortTiming {
+    Parked,
+    Woken,
+    Reserved,
+}
+
+async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidence: bool) {
     use durable_store::{Check, Expected, Mutation};
     use pi_rs_durable::{
         runtime::Harness,
         task::{TaskOwner, WaitFor},
+        task_scheduler::TickReservation,
         task_store::{TaskStore, WakeResult},
     };
 
+    let wake_before_abort = timing != ParkAbortTiming::Parked;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let (options, registry) = live_children_setup(
@@ -1246,11 +1324,11 @@ async fn exercise_parked_child_subjects(wake_before_abort: bool, replace_evidenc
     }
 
     let deliveries = if wake_before_abort {
-        // Keep the driver stopped across the wake and abort commits so there
-        // cannot be a second reservation between them.
+        // With the driver stopped, control exactly when the next reservation
+        // commits and leave its handler undispatched.
         driver.shutdown().unwrap();
         scheduler.shutdown().await.unwrap();
-        let mut harness = Harness::open_paused(&path, options).unwrap();
+        let mut harness = Harness::open_paused(&path, options.clone()).unwrap();
         for child in &children {
             let id = child.task.id();
             let parked = tasks.load(id).unwrap().unwrap();
@@ -1271,13 +1349,55 @@ async fn exercise_parked_child_subjects(wake_before_abort: bool, replace_evidenc
             assert_eq!(ready.checkpoint(), parked.task.checkpoint());
             assert!(!ready.abort_requested());
 
-            harness.request_abort_task(id).unwrap();
-            let aborted = tasks.load(id).unwrap().unwrap().task;
-            assert_eq!(aborted.state(), &TaskState::Ready);
-            assert_eq!(aborted.checkpoint(), parked.task.checkpoint());
-            assert!(aborted.abort_requested());
-            let saved = serde_json::to_value(&aborted).unwrap();
-            assert_eq!(&saved["aborted_park_attempt"], park_attempt);
+            if timing == ParkAbortTiming::Woken {
+                harness.request_abort_task(id).unwrap();
+                let aborted = tasks.load(id).unwrap().unwrap().task;
+                assert_eq!(aborted.state(), &TaskState::Ready);
+                assert_eq!(aborted.checkpoint(), parked.task.checkpoint());
+                assert!(aborted.abort_requested());
+                let saved = serde_json::to_value(&aborted).unwrap();
+                assert_eq!(&saved["aborted_park_attempt"], park_attempt);
+            }
+        }
+
+        if timing == ParkAbortTiming::Reserved {
+            let mut task_scheduler = harness.attach_tasks(registry.clone()).unwrap();
+            let mut reserved = Vec::with_capacity(children.len());
+            for _ in &children {
+                let TickReservation::Invocation(invocation) =
+                    task_scheduler.reserve_tick(0).unwrap()
+                else {
+                    panic!("expected a woken child reservation");
+                };
+                let id = invocation.task_id();
+                let parked = children.iter().find(|child| child.task.id() == id).unwrap();
+                let running = tasks.load(id).unwrap().unwrap().task;
+                assert_eq!(running.state(), &TaskState::Running);
+                assert_eq!(running.checkpoint(), parked.task.checkpoint());
+                assert!(!running.abort_requested());
+                let running = serde_json::to_value(&running).unwrap();
+                let attempt = running["attempt_id"].as_str().unwrap();
+                let park = serde_json::to_value(&parked.task).unwrap();
+                assert_ne!(running["attempt_id"], park["retired_attempt_id"]);
+                let dispatch =
+                    format!("durable/checkpointable-cancel-subject/{id}/{attempt}/dispatch");
+                assert!(store.get(dispatch.as_bytes()).unwrap().is_none());
+                reserved.push(invocation);
+            }
+
+            for invocation in &reserved {
+                let id = invocation.task_id();
+                harness.request_abort_task(id).unwrap();
+                let marked = tasks.load(id).unwrap().unwrap().task;
+                assert_eq!(marked.state(), &TaskState::Running);
+                assert!(marked.abort_requested());
+            }
+
+            // Reopen with the committed marks and no executor for either wake.
+            drop(reserved);
+            drop(task_scheduler);
+            drop(harness);
+            harness = Harness::open_paused(&path, options).unwrap();
         }
 
         let driver = harness.start_tasks(registry).unwrap();
@@ -1320,6 +1440,9 @@ async fn exercise_parked_child_subjects(wake_before_abort: bool, replace_evidenc
     for record in children {
         let child = tasks.load(record.task.id()).unwrap().unwrap().task;
         assert_eq!(child.state(), &TaskState::Cancelled);
+        if timing == ParkAbortTiming::Reserved {
+            assert_eq!(child.restarts(), 0, "the wake was not an abort attempt");
+        }
         let left = child.input()["value"] == "left";
         if left {
             left_id = Some(child.id());

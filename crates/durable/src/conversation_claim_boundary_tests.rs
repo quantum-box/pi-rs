@@ -25,7 +25,10 @@ struct ModelStub {
 }
 struct ClaimPassHook(Option<Arc<std::sync::atomic::AtomicUsize>>, bool);
 
-struct FailCancelAfter(Arc<std::sync::atomic::AtomicUsize>);
+struct FailCancelAfter {
+    unexpected: Arc<std::sync::atomic::AtomicUsize>,
+    completed_leaf: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
 
 #[async_trait]
 impl crate::extension::Hook for FailCancelAfter {
@@ -43,8 +46,16 @@ impl crate::extension::Hook for FailCancelAfter {
         _: &Value,
         _: &crate::extension::Context<'_>,
     ) -> Result<Option<Value>, String> {
+        if call.name == "leaf"
+            && let Some(completed) = &self.completed_leaf
+        {
+            // This child completes normally before the parent wakes.
+            completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(None);
+        }
         if matches!(call.name.as_str(), "root" | "leaf") {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.unexpected
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err("abort hook failed".into());
         }
         Ok(None)
@@ -922,7 +933,9 @@ async fn exercise_conversation_park_claim_with_late_publication(
         DurableParkCancel, register_conversation_unsafe_durable_tool_with_park_cancel,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let retry_final_park_receipt = case == "nested_claim_actual_selected_final_abort_busy";
+    let retry_final_unhooked_receipt = case == "nested_claim_actual_final_abort_busy";
+    let retry_final_park_receipt =
+        retry_final_unhooked_receipt || case == "nested_claim_actual_selected_final_abort_busy";
     let retry_final_woken_receipt = case == "selection_hook_woken_live_final_abort_busy";
     let substitute_final_park_receipt = case == "nested_claim_actual_selected_final_abort_foreign";
     let final_abort = retry_final_park_receipt
@@ -933,6 +946,7 @@ async fn exercise_conversation_park_claim_with_late_publication(
             "nested_claim_actual_selected_final_abort" | "selection_hook_woken_live_final_abort"
         );
     let case = match case {
+        "nested_claim_actual_final_abort_busy" => "nested_claim_actual",
         "nested_claim_actual_selected_final_abort"
         | "nested_claim_actual_selected_final_abort_busy"
         | "nested_claim_actual_selected_final_abort_foreign" => "nested_claim_actual_selected",
@@ -1180,6 +1194,8 @@ async fn exercise_conversation_park_claim_with_late_publication(
     let gate = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
     let after_calls = Arc::new(AtomicUsize::new(0));
+    let completed_leaf =
+        (final_abort && case == "selection_hook_woken_live").then(|| Arc::new(AtomicUsize::new(0)));
     let callback_scheduler = Arc::new(std::sync::Mutex::new(None));
     let selected = std::env::var_os("PI_TEST_NESTED_UNHOOKED").is_none()
         && matches!(
@@ -1212,8 +1228,10 @@ async fn exercise_conversation_park_claim_with_late_publication(
                 crate::extension::Extension {
                     name: "policy".into(),
                     hooks: vec![if final_abort {
-                        Arc::new(FailCancelAfter(after_calls.clone()))
-                            as Arc<dyn crate::extension::Hook>
+                        Arc::new(FailCancelAfter {
+                            unexpected: after_calls.clone(),
+                            completed_leaf: completed_leaf.clone(),
+                        }) as Arc<dyn crate::extension::Hook>
                     } else if matches!(
                         case,
                         "selection_hook_woken_schema" | "selection_hook_output_schema"
@@ -1852,6 +1870,8 @@ async fn exercise_conversation_park_claim_with_late_publication(
         }
         let receipt_attempts =
             retry_final_park_receipt.then(|| contend_for_cancel_receipt(root_id, &path));
+        let nested_receipt_attempts =
+            retry_final_unhooked_receipt.then(|| contend_for_cancel_receipt(child_id, &path));
         let foreign_receipt_saved = substitute_final_park_receipt.then(|| {
             let path = path.clone();
             let (saved, observed) = tokio::sync::oneshot::channel();
@@ -2106,7 +2126,25 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     }
                 );
             }
-            if final_abort {
+            if retry_final_unhooked_receipt {
+                for (id, attempts) in [
+                    (child_id, nested_receipt_attempts.unwrap()),
+                    (root_id, receipt_attempts.unwrap()),
+                ] {
+                    assert_eq!(attempts.load(Ordering::SeqCst), BUSY_RECEIPT_ATTEMPTS + 1);
+                    let task = tasks.load(id).unwrap().unwrap();
+                    assert!(task.task.is_final_abort_attempt());
+                    let (receipt, checks) =
+                        crate::task_scheduler::parked_terminal_receipt_checks(&store, &task)
+                            .unwrap();
+                    assert_eq!(receipt.version, 1);
+                    assert!(receipt.after_result.is_none());
+                    assert!(receipt.abort_result.is_none());
+                    assert!(receipt.nested_subject.is_none());
+                    store.commit(&checks, &[]).unwrap();
+                }
+                assert_eq!(subject_calls.load(Ordering::SeqCst), subjects_before_abort);
+            } else if final_abort {
                 if let Some(attempts) = receipt_attempts {
                     assert_eq!(attempts.load(Ordering::SeqCst), BUSY_RECEIPT_ATTEMPTS + 1);
                 }
@@ -2346,6 +2384,10 @@ async fn exercise_conversation_park_claim_with_late_publication(
         })
         .await
         .unwrap();
+        if let Some(completed) = &completed_leaf {
+            assert_eq!(completed.load(Ordering::SeqCst), 1);
+            assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+        }
         let receipt_attempts =
             retry_final_woken_receipt.then(|| contend_for_cancel_receipt(root_id, &path));
         let abort_result = tokio::time::timeout(
@@ -2369,6 +2411,8 @@ async fn exercise_conversation_park_claim_with_late_publication(
         .unwrap();
         if case == "selection_hook_woken_live" {
             if final_abort {
+                assert_eq!(completed_leaf.as_ref().unwrap().load(Ordering::SeqCst), 1);
+                assert_eq!(after_calls.load(Ordering::SeqCst), 0);
                 let entry = store
                     .get(&crate::task_scheduler::woken_conversation_receipt_key(
                         root_id,
@@ -8212,6 +8256,11 @@ async fn final_selected_park_cancel_skips_after_and_subject() {
 #[tokio::test]
 async fn final_selected_park_cancel_settles_after_repeated_receipt_writer_contention() {
     exercise_conversation_park_claim("nested_claim_actual_selected_final_abort_busy").await;
+}
+
+#[tokio::test]
+async fn final_unhooked_park_cancel_retries_receipt_without_reinvoking_callbacks() {
+    exercise_conversation_park_claim("nested_claim_actual_final_abort_busy").await;
 }
 
 #[tokio::test]

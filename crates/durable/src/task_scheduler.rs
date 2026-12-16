@@ -1253,6 +1253,10 @@ pub(crate) struct ConversationCancelReceipt {
 }
 
 impl ConversationCancelReceipt {
+    pub(crate) fn is_final_unhooked_completion(&self, task: &Task) -> bool {
+        self.version == 1 && self.result == "callback returned" && task.is_final_abort_attempt()
+    }
+
     pub(crate) fn matches_hook_selection(&self, task: &Task, selected: bool) -> bool {
         match self.version {
             1 => !selected,
@@ -1507,8 +1511,21 @@ fn parked_cancel_subject_arguments(
     {
         return Ok(None);
     }
+    // A verified execution caught by abort takes priority over its park.
+    let aborted_key = aborted_subject_intent_key(task.id());
+    if store
+        .get(&aborted_key)
+        .map_err(task_store::Error::from)?
+        .is_some()
+    {
+        return Ok(None);
+    }
     let mut checks = Vec::from(execution.checks);
     checks.extend([
+        durable_store::Check {
+            key: aborted_key,
+            expected: durable_store::Expected::Missing,
+        },
         durable_store::Check {
             key: arguments_key,
             expected: durable_store::Expected::Version(entry.version),
@@ -4859,10 +4876,11 @@ impl CompletedInvocation {
             return false;
         }
         match &self.result {
-            InvocationResult::KnownConversationCancel(known) => known
-                .receipt
-                .as_ref()
-                .is_some_and(|receipt| receipt.version == 3),
+            InvocationResult::KnownConversationCancel(known) => {
+                known.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.version == 3 || receipt.is_final_unhooked_completion(&self.running.task)
+                })
+            }
             InvocationResult::KnownWokenCancel(known) => {
                 known.receipt.version == 1 && known.snapshot.is_none()
             }
@@ -6303,6 +6321,7 @@ impl AdmissionHandle<'_> {
             None,
             None,
             false,
+            false,
         )
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -6327,6 +6346,7 @@ impl AdmissionHandle<'_> {
             Some(marker),
             None,
             None,
+            false,
             false,
         )
         .map(|_| ())
@@ -6425,6 +6445,7 @@ impl AdmissionHandle<'_> {
             Some(snapshot_check),
             Some((key, value)),
             nested,
+            false,
         )
         .map_err(|e| e.to_string())
     }
@@ -6449,6 +6470,7 @@ impl AdmissionHandle<'_> {
             None,
             None,
             true,
+            false,
         )
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -6477,6 +6499,7 @@ impl AdmissionHandle<'_> {
             snapshot,
             None,
             nested,
+            receipt.is_final_unhooked_completion(&self.running.task),
         )
         .map(|_| ())
     }
@@ -6492,6 +6515,7 @@ impl AdmissionHandle<'_> {
         snapshot_check: Option<&durable_store::Check>,
         memo: Option<(&str, Option<Value>)>,
         nested: bool,
+        final_unhooked_abort: bool,
     ) -> Result<Option<Value>, HookFenceError> {
         if !valid_cancel_subject(receipt.nested_subject.as_ref(), nested)
             || receipt.nested_subject.is_some() && receipt.result != "callback returned"
@@ -6506,7 +6530,7 @@ impl AdmissionHandle<'_> {
         }
         let attempt = self.running.task.attempt_id().ok_or("missing attempt")?;
         let owner = &self.lease.attachment.owner;
-        let final_abort = receipt.version == 3;
+        let final_abort = receipt.version == 3 || final_unhooked_abort;
         let _gate = self.lock_cancel_receipt_task_gate(final_abort)?;
         let selection_gate = self.validator.map(|h| h.checkpointable_extension_gate());
         let _selection = selection_gate
@@ -6566,7 +6590,7 @@ impl AdmissionHandle<'_> {
         {
             return Err("cancel subject evidence does not match the selected hooks".into());
         }
-        if receipt.version == 3
+        if final_abort
             && (marker.is_none()
                 || !receipt
                     .matches_hook_selection(&current.task, identity.has_conversation_hooks()))
@@ -15492,10 +15516,9 @@ impl Scheduler {
                 return Ok(None);
             };
             (arguments.clone(), checks)
-        } else if let Some(attempt) = task.aborted_park_attempt() {
-            let Some(evidence) = parked_cancel_subject_arguments(store, task, attempt)? else {
-                return Ok(None);
-            };
+        } else if let Some(attempt) = task.aborted_park_attempt()
+            && let Some(evidence) = parked_cancel_subject_arguments(store, task, attempt)?
+        {
             evidence
         } else if task.checkpoint().phase == "replay-safe-async-after" {
             use crate::async_task_tool::{
