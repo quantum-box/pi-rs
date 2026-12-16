@@ -11839,9 +11839,21 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
             let profiles = json!({"providers":{(provider):profile}});
             std::fs::write(root.path().join("models.json"), profiles.to_string()).unwrap();
         }
+        // Discovery, listing and RPC checks reuse this listener before the
+        // prompt. Start its 30-second response deadline with the prompt.
+        let (start_prompt, prompt) = std::sync::mpsc::channel::<Instant>();
         let server = std::thread::spawn(move || {
             let mut listed = false;
-            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let deadline = std::cell::Cell::new(None);
+            let keep_waiting = || {
+                match prompt.try_recv() {
+                    Ok(until) => deadline.set(Some(until)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                }
+                deadline.get().is_none_or(|until| Instant::now() < until)
+            };
+            handle_proxy_requests_while(listener, keep_waiting, |mut socket, mut reader, first| {
                 let mut length = 0;
                 loop {
                     let mut line = String::new();
@@ -12005,6 +12017,9 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
                 "20000",
             ]);
         }
+        start_prompt
+            .send(Instant::now() + Duration::from_secs(30))
+            .unwrap();
         let output = print.args(["--print", "hello"]).output().unwrap();
         assert!(
             output.status.success(),
