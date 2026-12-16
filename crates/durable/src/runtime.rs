@@ -2445,6 +2445,16 @@ fn append_diagnostic_text(content: &mut String, diagnostic: &str) {
     content.push_str(diagnostic);
 }
 
+fn leading_tool_projection_matches(blocks: &[serde_json::Value], projection: &str) -> bool {
+    blocks
+        .first()
+        .filter(|block| block["type"] == "text")
+        .and_then(|block| block["text"].as_str())
+        .and_then(|text| text.strip_prefix(projection))
+        .and_then(pi_rs_core::tool_output_note)
+        .is_some()
+}
+
 // Remove an exact host-generated projection even if a hook split it across
 // text blocks, preserving independently written content and non-text blocks.
 fn strip_structured_projection(blocks: &mut [serde_json::Value], projection: &str) {
@@ -7194,6 +7204,7 @@ impl Harness {
         // structured value violates the currently configured schema.
         let schema = c.tool_filters.output_schemas.get(&call.name);
         let mut structured_projection = None;
+        let mut replacement_is_structured = None;
         let mut output_type_known = host_generated;
         if !host_generated {
             let checkpoint = task.checkpoint();
@@ -7216,6 +7227,17 @@ impl Harness {
             if let Some(crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome)) =
                 evidence
             {
+                let leading_output = match task.state() {
+                    crate::task::TaskState::Succeeded(value) => value
+                        .get(crate::async_task_tool::LEADING_TOOL_OUTPUT_FIELD)
+                        .map(|value| serde_json::from_value::<LeadingToolOutput>(value.clone()))
+                        .transpose()?,
+                    _ => None,
+                };
+                let leading_replaced = matches!(
+                    leading_output,
+                    Some(LeadingToolOutput::Replaced | LeadingToolOutput::ReplacedWithMetadata)
+                );
                 match &outcome {
                     Outcome::Structured { data, .. }
                     | Outcome::StructuredWithDetails { data, .. } => {
@@ -7226,11 +7248,13 @@ impl Harness {
                                     .map_or(true, |validator| !validator.is_valid(data))
                         }) {
                             strip_structured_projection(&mut result.output, &projection);
-                        } else {
+                        } else if !leading_replaced {
                             structured_projection = Some(projection);
                         }
                     }
-                    Outcome::Succeeded(output) | Outcome::SucceededWithDetails { output, .. } => {
+                    Outcome::Succeeded(output) | Outcome::SucceededWithDetails { output, .. }
+                        if !leading_replaced =>
+                    {
                         if let Some(data) = &metadata.structured_output {
                             let projection = serde_json::json!({
                                 "data": data,
@@ -7246,6 +7270,24 @@ impl Harness {
                         }
                     }
                     _ => (),
+                }
+                if leading_output == Some(LeadingToolOutput::ReplacedWithMetadata)
+                    && matches!(
+                        outcome,
+                        Outcome::Succeeded(_)
+                            | Outcome::SucceededWithDetails { .. }
+                            | Outcome::Structured { .. }
+                            | Outcome::StructuredWithDetails { .. }
+                    )
+                {
+                    replacement_is_structured = Some(
+                        metadata.structured_output.as_ref().is_some_and(|data| {
+                            let projection =
+                                serde_json::json!({"data": data, "attachments": metadata.attachments})
+                                    .to_string();
+                            leading_tool_projection_matches(&result.output, &projection)
+                        }),
+                    );
                 }
             }
         }
@@ -7308,17 +7350,11 @@ impl Harness {
         let simple = result.output.len() == 1
             && result.output[0].as_object().is_some_and(|o| o.len() == 2)
             && result.output[0]["type"] == "text";
-        let is_structured = result
-            .output
-            .first()
-            .filter(|block| block["type"] == "text")
-            .and_then(|block| block["text"].as_str())
-            .zip(structured_projection.as_deref())
-            .is_some_and(|(text, projection)| {
-                text.strip_prefix(projection)
-                    .and_then(pi_rs_core::tool_output_note)
-                    .is_some()
-            });
+        let is_structured = replacement_is_structured.unwrap_or_else(|| {
+            structured_projection.as_deref().is_some_and(|projection| {
+                leading_tool_projection_matches(&result.output, projection)
+            })
+        });
         if simple && !self.status_aware(c) {
             let text = result.output[0]["text"]
                 .as_str()
@@ -27596,20 +27632,16 @@ impl Harness {
                             && !metadata.redacted
                             && !metadata.metadata_truncated
                             && let Some(data) = &metadata.structured_output
-                            && let Some(block) = block_result.output.first()
-                            && block["type"] == "text"
-                            && let Some(text) = block["text"].as_str()
                         {
                             let envelope = serde_json::json!({
                                 "data": data,
                                 "attachments": metadata.attachments,
                             })
                             .to_string();
-                            is_structured = Some(
-                                text.strip_prefix(envelope.as_str())
-                                    .and_then(pi_rs_core::tool_output_note)
-                                    .is_some(),
-                            );
+                            is_structured = Some(leading_tool_projection_matches(
+                                &block_result.output,
+                                &envelope,
+                            ));
                         }
                         if retained_output_unchanged
                             && let Some(diagnostic) = truncation.or(interrupted_truncation)
@@ -44668,6 +44700,268 @@ mod scheduler_tests {
                             .is_err()
                     );
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpointable_text_result_hooks_keep_replacement_provenance_on_reopen() {
+        use crate::async_task_tool::{
+            DurableAsyncTool, DurableTaskHost, DurableToolResume, DurableToolStep,
+            ReplaySafeAuthorization, ReplaySafeConversationHooksAuthorization,
+            register_conversation_replay_safe_durable_tool_with_selected_hooks,
+        };
+        use crate::extension::{Context, Extension, ExtensionIdentity, Hook, OutputProvenance};
+        use serde_json::{Value, json};
+
+        struct ToolThenAnswer;
+        #[async_trait::async_trait]
+        impl Model for ToolThenAnswer {
+            async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                let calls = if request
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, Message::Tool { .. }))
+                {
+                    vec![]
+                } else {
+                    vec![ToolCall {
+                        id: "call".into(),
+                        name: "provenance_job".into(),
+                        arguments: "{}".into(),
+                    }]
+                };
+                Ok(stream::iter([
+                    Ok(ModelEvent::Text("ok".into())),
+                    Ok(ModelEvent::Complete { calls, usage: None }),
+                ])
+                .boxed())
+            }
+        }
+
+        struct Reply(Arc<Semaphore>);
+        #[async_trait::async_trait]
+        impl Tool for Reply {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "provenance_job".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+
+            async fn invoke(&self, _: Value, _: pi_rs_core::ToolContext) -> Outcome {
+                Outcome::Succeeded("plain".into())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl DurableAsyncTool for Reply {
+            async fn execute_durable(
+                &self,
+                args: Value,
+                ctx: pi_rs_core::ToolContext,
+                _: DurableToolResume,
+                _: &dyn DurableTaskHost,
+            ) -> Result<DurableToolStep, String> {
+                tokio::time::timeout(Duration::from_secs(10), self.0.acquire())
+                    .await
+                    .map_err(|_| "tool was not released".to_owned())?
+                    .map_err(|e| e.to_string())?
+                    .forget();
+                Ok(DurableToolStep::Complete(self.invoke(args, ctx).await))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Edit {
+            Project(u64),
+            ReplaceWithSameText,
+            AppendNote,
+        }
+
+        fn structured(value: u64) -> Outcome {
+            Outcome::Structured {
+                data: json!({
+                    "value": value,
+                    "content":[{"type":"image","mimeType":"image/png","data":"AA=="}],
+                }),
+                attachments: vec![],
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Hook for Edit {
+            async fn after_tool_result_with_provenance(
+                &self,
+                _: &crate::extension::ToolCall,
+                result: &crate::extension::ToolResult,
+                _: &Context<'_>,
+            ) -> Result<Option<(crate::extension::ToolResult, OutputProvenance)>, String>
+            {
+                let mut result = result.clone();
+                let provenance = match *self {
+                    Self::Project(value) => {
+                        let projection = structured(value);
+                        result.output = projection.tool_content();
+                        if let Outcome::Structured { data, .. } = projection {
+                            result.structured_output = Some(data);
+                        }
+                        OutputProvenance::Replaced
+                    }
+                    Self::ReplaceWithSameText => OutputProvenance::Replaced,
+                    Self::AppendNote => {
+                        result.output.push_str("\r\nnote");
+                        OutputProvenance::Infer
+                    }
+                };
+                Ok(Some((result, provenance)))
+            }
+        }
+
+        for (name, replacement, value, expected) in [
+            ("provenance_note", None, 1, true),
+            (
+                "provenance_equal",
+                Some(Edit::ReplaceWithSameText),
+                1,
+                false,
+            ),
+            ("provenance_new", Some(Edit::Project(2)), 2, true),
+        ] {
+            for checkpointable in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("db");
+                let release = Arc::new(Semaphore::new(0));
+                let reply = Arc::new(Reply(release.clone()));
+                let mut edits = vec![Edit::Project(1)];
+                edits.extend(replacement);
+                edits.push(Edit::AppendNote);
+                let identity = ExtensionIdentity::new(
+                    1,
+                    name.into(),
+                    (0..edits.len()).map(|i| format!("{name}-{i}")).collect(),
+                )
+                .unwrap();
+                let mut extensions = crate::extension::Registry::default();
+                extensions
+                    .install_identified(
+                        Extension {
+                            name: name.into(),
+                            hooks: edits
+                                .into_iter()
+                                .map(|edit| Arc::new(edit) as Arc<dyn Hook>)
+                                .collect(),
+                            ..Default::default()
+                        },
+                        identity,
+                    )
+                    .unwrap();
+
+                let selection = [name.to_owned()];
+                let mut registry = crate::task_scheduler::Registry::default();
+                let tool = if checkpointable {
+                    register_conversation_replay_safe_durable_tool_with_selected_hooks(
+                        &mut registry,
+                        reply,
+                        name,
+                        1,
+                        vec![],
+                        &extensions.snapshot(),
+                        &selection,
+                        ReplaySafeAuthorization::host_attests_replay_safe(),
+                        ReplaySafeConversationHooksAuthorization::host_attests_hooks_replay_safe(),
+                    )
+                    .unwrap()
+                    .register()
+                } else {
+                    RegisteredTool {
+                        tool: reply,
+                        replay: ReplayPolicy::Unsafe,
+                    }
+                };
+                let open = || {
+                    let h = Harness::open_paused(
+                        &path,
+                        Options {
+                            model: Arc::new(ToolThenAnswer),
+                            tools: vec![tool.clone()],
+                            restart_limit: 3,
+                            max_turns: 4,
+                            uncertain_policy: UncertainPolicy::InterruptedResult,
+                        },
+                    )
+                    .unwrap();
+                    h.set_extension_registry_for_test(extensions.clone());
+                    h
+                };
+                let mut h = open();
+                let id = h.create_conversation(config()).unwrap();
+                h.select_extensions(id, selection.to_vec()).unwrap();
+                h.set_tool_output_schema(
+                    id,
+                    "provenance_job".into(),
+                    Some(json!({"type":"object","required":["value","content"]})),
+                )
+                .unwrap();
+                let driver = checkpointable.then(|| h.start_tasks(registry.clone()).unwrap());
+                let cancel = CancellationToken::new();
+                h.submit_and_run(id, None, "go".into(), &cancel)
+                    .await
+                    .unwrap();
+                if let Some(driver) = driver {
+                    let task = h
+                        .conversation(id)
+                        .unwrap()
+                        .tool_attempt()
+                        .unwrap()
+                        .operation_id;
+                    release.add_permits(1);
+                    let task = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        driver.wait_for_task(task, &cancel),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert!(matches!(task.state(), crate::task::TaskState::Succeeded(_)));
+                    assert_eq!(task.checkpoint().phase, "replay-safe-async-after");
+                    assert!(h.conversation(id).unwrap().tool_results.is_empty());
+                    driver.shutdown().unwrap();
+                    drop(h);
+
+                    h = open();
+                    let driver = h.start_tasks(registry).unwrap();
+                    h.resume_conversation(id, &cancel).await.unwrap();
+                    driver.shutdown().unwrap();
+                }
+                drop(h);
+
+                let h = open();
+                let conversation = h.conversation(id).unwrap();
+                let results: Vec<_> = conversation
+                    .messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::Tool {
+                            content,
+                            is_structured,
+                            ..
+                        } => Some((content, *is_structured)),
+                        _ => None,
+                    })
+                    .collect();
+                let expected_text = format!("{}\r\nnote", structured(value).tool_content());
+                assert_eq!(
+                    results,
+                    vec![(&expected_text, Some(expected))],
+                    "{name}, checkpointable={checkpointable}"
+                );
+                assert_eq!(conversation.tool_results.len(), 1);
+                let Some(data) = &conversation.tool_results[0].structured_output else {
+                    panic!("the schema-valid hook metadata must survive settlement");
+                };
+                assert_eq!(data["value"], value);
             }
         }
     }

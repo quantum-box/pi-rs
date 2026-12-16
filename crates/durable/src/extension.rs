@@ -269,11 +269,38 @@ pub enum OutputProvenance {
     Infer,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum LeadingToolOutput {
     Retained,
     Replaced,
     ReplacedWithMetadata,
+}
+
+impl LeadingToolOutput {
+    fn apply_result_hook(
+        &mut self,
+        before: &ToolResult,
+        after: &ToolResult,
+        provenance: OutputProvenance,
+        output_is_replaced: bool,
+    ) {
+        let metadata_changed = after.structured_output != before.structured_output
+            || after.attachments != before.attachments;
+        let leading_replaced = output_is_replaced
+            && (provenance == OutputProvenance::Replaced
+                || !appends_output_note(&before.output, &after.output));
+        if leading_replaced {
+            *self = if metadata_changed {
+                Self::ReplacedWithMetadata
+            } else {
+                Self::Replaced
+            };
+        } else if metadata_changed && *self == Self::ReplacedWithMetadata {
+            // The replacement's metadata must come from the same hook.
+            *self = Self::Replaced;
+        }
+    }
 }
 
 fn output_replaced<T: PartialEq>(before: &T, after: &T, provenance: OutputProvenance) -> bool {
@@ -1658,24 +1685,12 @@ impl Resolved {
                                     &remaining_derived,
                                 );
                             }
-                            let metadata_changed = value.structured_output
-                                != result.structured_output
-                                || value.attachments != result.attachments;
-                            let leading_replaced = output_is_replaced
-                                && (provenance == OutputProvenance::Replaced
-                                    || !appends_output_note(&result.output, &value.output));
-                            if leading_replaced {
-                                leading_output = if metadata_changed {
-                                    LeadingToolOutput::ReplacedWithMetadata
-                                } else {
-                                    LeadingToolOutput::Replaced
-                                };
-                            } else if metadata_changed
-                                && leading_output == LeadingToolOutput::ReplacedWithMetadata
-                            {
-                                // The replacement's metadata must come from the same hook.
-                                leading_output = LeadingToolOutput::Replaced;
-                            }
+                            leading_output.apply_result_hook(
+                                &result,
+                                &value,
+                                provenance,
+                                output_is_replaced,
+                            );
                             output_changed |= output_is_replaced;
                             result = value;
                             replaced = true;
@@ -1807,12 +1822,13 @@ impl Resolved {
         validate_initial: F,
         validate: G,
         strip_structured: bool,
-    ) -> Result<ToolBlockResult, String>
+    ) -> Result<(ToolBlockResult, LeadingToolOutput), String>
     where
         F: Fn(&ToolBlockResult) -> Result<(), String> + Sync,
         G: Fn(&ToolBlockResult) -> Result<(), String> + Sync,
     {
         validate_initial(&result)?;
+        let mut leading_output = LeadingToolOutput::Retained;
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 if let Some(input) = Self::durable_text_result(&result)? {
@@ -1822,16 +1838,23 @@ impl Resolved {
                     })
                     .await
                     {
-                        Ok(Some((value, _))) if value != input => {
-                            let mut candidate =
-                                Self::durable_result_blocks(value, &input, &result)?;
-                            if strip_structured {
-                                candidate.extra.remove("structuredOutput");
+                        Ok(Some((value, provenance))) => {
+                            leading_output.apply_result_hook(
+                                &input,
+                                &value,
+                                provenance,
+                                output_replaced(&input.output, &value.output, provenance),
+                            );
+                            if value != input {
+                                let mut candidate =
+                                    Self::durable_result_blocks(value, &input, &result)?;
+                                if strip_structured {
+                                    candidate.extra.remove("structuredOutput");
+                                }
+                                validate(&candidate)?;
+                                result = candidate;
                             }
-                            validate(&candidate)?;
-                            result = candidate;
                         }
-                        Ok(Some(_)) => (),
                         Ok(None) => (),
                         Err(error) => return Err(error),
                     }
@@ -1844,6 +1867,18 @@ impl Resolved {
                             value.extra.remove("structuredOutput");
                         }
                         validate(&value)?;
+                        if leading_output == LeadingToolOutput::ReplacedWithMetadata
+                            && (leading_block_replaced(
+                                result.output.first(),
+                                value.output.first(),
+                                OutputProvenance::Infer,
+                            ) || result.extra.get("structuredOutput")
+                                != value.extra.get("structuredOutput")
+                                || result.extra.get("attachments")
+                                    != value.extra.get("attachments"))
+                        {
+                            leading_output = LeadingToolOutput::Replaced;
+                        }
                         result = value;
                     }
                     Ok(None) => (),
@@ -1851,7 +1886,7 @@ impl Resolved {
                 }
             }
         }
-        Ok(result)
+        Ok((result, leading_output))
     }
     pub(crate) async fn runtime_after_tool_blocks_with_derived(
         &self,
