@@ -4566,6 +4566,12 @@ failed fork keeps the draft and any pending confirmation in the source
 conversation. The companion removes each restored input or the whole draft
 after the TUI confirms receipt.
 
+Once the companion accepts a deferred input, the original text is available in
+the submitting terminal's prompt history while compaction continues. When that
+same submission reaches the transcript, it keeps its existing place in prompt
+history. On reconnect, pending previews leave prompt history unchanged.
+Committed messages populate history as usual. [Upstream compaction queue history](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5105-L5110)
+
 As in upstream Pi, sending a draft starts a new undo history. This applies to
 ordinary prompts, queued inputs and restored drafts as soon as the TUI sends
 the request, including while it awaits acknowledgement. When the companion

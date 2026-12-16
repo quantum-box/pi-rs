@@ -419,6 +419,8 @@ struct Conversation {
     recovered_submissions: HashSet<Uuid>,
     deferred_compaction_operation: Option<Uuid>,
     deferred_drafts: Vec<DeferredDraft>,
+    // Accepted here, so delivery should render the message without refreshing editor history.
+    deferred_prompt_history: HashSet<Uuid>,
     deferred_dequeues: BTreeMap<Uuid, DeferredDequeue>,
     next_deferred_order: u64,
     deferred_restorations: DeferredRestorations,
@@ -531,7 +533,11 @@ impl Conversation {
     }
 
     fn set_session_identity(&mut self, view: &mut View, data: &Value) {
-        self.session_id = data["sessionId"].as_str().map(str::to_owned);
+        let session_id = data["sessionId"].as_str();
+        if self.session_id.as_deref() != session_id {
+            self.deferred_prompt_history.clear();
+        }
+        self.session_id = session_id.map(str::to_owned);
         view.session_name = data["sessionName"]
             .as_str()
             .map(pi_rs::sanitize_session_name)
@@ -873,7 +879,7 @@ impl Conversation {
                                 append_session_reference(view, self.session_id.as_deref());
                             }
                             for message in messages {
-                                append_message(view, message);
+                                append_message(view, message, true);
                             }
                             if !preserve_scrollback && let Some(warning) = &self.keybindings_warning
                             {
@@ -1014,7 +1020,9 @@ impl Conversation {
                 show_tool(view, &event["durableInvocation"], &event["durableOutcome"]);
             }
             Some("message_start") if event["message"]["role"] == "user" => {
-                append_message(view, &event["message"]);
+                let remember_in_history = entry_id(&event["durableSubmissionId"])
+                    .is_none_or(|id| !self.deferred_prompt_history.remove(&id));
+                append_message(view, &event["message"], remember_in_history);
                 view.viewport.follow();
             }
             Some("message_start") if event["message"]["role"] == "assistant" => {
@@ -1030,7 +1038,7 @@ impl Conversation {
             Some("message_end") if event["message"]["role"] == "assistant" => {
                 view.clear_streaming_markdown_cache();
                 view.streaming.clear();
-                append_message(view, &event["message"]);
+                append_message(view, &event["message"], true);
                 if let Some(error) = event["message"]["errorMessage"].as_str() {
                     view.append(error);
                 }
@@ -1246,6 +1254,9 @@ impl Conversation {
                 draft.operation == request.operation && ids.contains(&draft.submission)
             })
             .collect();
+        for draft in &drafts {
+            self.deferred_prompt_history.remove(&draft.submission);
+        }
         let has_ordinary = data["inputs"]
             .as_array()
             .is_some_and(|inputs| !inputs.is_empty());
@@ -1467,6 +1478,8 @@ impl Conversation {
             && data["submissionId"] == json!(submission)
         {
             draft.acknowledged = true;
+            view.remember_prompt(&draft.message.input.content);
+            self.deferred_prompt_history.insert(submission);
             view.append("Input deferred until compaction completes.");
         } else if response["success"] == false
             && data["disposition"] == "rejected"
@@ -1986,6 +1999,7 @@ impl Conversation {
             .extract_if(.., |draft| draft.operation == operation)
         {
             if disposition == Some("detached") || !ids.contains(&draft.submission) {
+                self.deferred_prompt_history.remove(&draft.submission);
                 self.recovered_submissions.insert(draft.submission);
                 recovered.push(draft);
             }
@@ -2828,7 +2842,7 @@ fn restore_messages(view: &mut View, session_id: Option<&str>, data: &Value) {
         view.lines.clear();
         append_session_reference(view, session_id);
         for message in messages {
-            append_message(view, message);
+            append_message(view, message, true);
         }
     }
 }
@@ -2997,7 +3011,7 @@ fn message_text(message: &Value) -> String {
         .join("\n")
 }
 
-fn append_message(view: &mut View, message: &Value) {
+fn append_message(view: &mut View, message: &Value, remember_in_history: bool) {
     let text = message_text(message);
     match message["role"].as_str() {
         Some("branchSummary") => view.append_entry(Entry::Summary {
@@ -3007,7 +3021,9 @@ fn append_message(view: &mut View, message: &Value) {
             expanded: None,
         }),
         Some("user") => {
-            view.remember_prompt(&text);
+            if remember_in_history {
+                view.remember_prompt(&text);
+            }
             view.append_entry(Entry::User(text.into()));
             let attachments = message_images(message);
             if !attachments.is_empty() {
@@ -4718,6 +4734,152 @@ for line in sys.stdin:
                 expected.1
             );
         }
+    }
+
+    #[test]
+    fn accepted_deferred_prompts_are_recalled_before_delivery_and_keep_their_order() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let operation = Uuid::new_v4();
+        let mut c = Conversation {
+            compaction_operation: Some(operation),
+            deferred_compaction_operation: Some(operation),
+            ..Default::default()
+        };
+        let mut view = View::default();
+        let mut submissions = Vec::new();
+
+        for (text, follow_up, expected) in [
+            ("first", false, &[][..]),
+            ("second", true, &["first"][..]),
+        ] {
+            view.editor.replace(text.into());
+            let mut request = Value::Null;
+            c.submit(&mut view, follow_up, |encoded| {
+                request = serde_json::from_slice(encoded)?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(view.editor.text.is_empty());
+            assert_eq!(view.history.as_slice(), expected);
+            let submission = request["submissionId"].clone();
+            c.event(
+                &mut view,
+                &mut args,
+                json!({
+                    "type":"response","command":"durable_defer_compaction_input","id":submission,
+                    "success":true,"data":{"submissionId":submission,"disposition":"deferred"},
+                }),
+            );
+            submissions.push(submission);
+            assert!(view.editor_vertical_action("tui.editor.cursorUp"));
+            assert_eq!(view.editor.text, text);
+        }
+
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"durable_compaction_end","operationId":operation,"status":"Applied",
+                "deferredInputs":{"operationId":operation,"disposition":"activated",
+                    "submissionIds":submissions},
+            }),
+        );
+        for (submission, delivered_text) in
+            submissions.iter().zip(["first", "second (image fitted)"])
+        {
+            c.event(
+                &mut view,
+                &mut args,
+                json!({
+                    "type":"message_start","durableSubmissionId":submission,
+                    "message":{"role":"user","content":[{"type":"text","text":delivered_text}]},
+                }),
+            );
+            assert!(matches!(
+                view.lines.last(),
+                Some(Entry::User(text)) if text.original == delivered_text
+            ));
+            assert_eq!(view.history, ["first", "second"]);
+        }
+        assert!(c.deferred_prompt_history.is_empty());
+    }
+
+    #[test]
+    fn reconnected_pending_input_enters_history_only_when_delivered() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let session = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let submission = Uuid::new_v4();
+        let mut c = Conversation {
+            awaiting_history: true,
+            deferred_compaction_opt_in: true,
+            ..Default::default()
+        };
+        let mut view = View::default();
+
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_state","success":true,"data":{
+                    "sessionId":session,"durablePendingInputs":1,"durableClearQueuePreservesActivated":1,
+                    "durableCompaction":{"version":1,"operationId":operation},
+                    "durableDeferredCompactionInputs":{
+                        "version":1,"operationId":operation,"terminalStatus":true,"statusQuery":true
+                    },
+                },
+            }),
+        );
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_messages","success":true,"data":{"messages":[
+                    {"role":"user","content":[{"type":"text","text":"previous prompt"}]}
+                ]},
+            }),
+        );
+        let mut preview = Value::Null;
+        view.durable_queue
+            .refresh(Instant::now(), |request| {
+                preview = request;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(preview["type"], "durable_get_pending_inputs");
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"durable_get_pending_inputs","id":preview["id"],
+                "success":true,"data":{"sessionId":session,"total":1,"editable":0,
+                    "inputs":[{"inputMode":"followUp","text":"queued before reconnect","editable":false}]},
+            }),
+        );
+        assert!(view.editor_vertical_action("tui.editor.cursorUp"));
+        assert_eq!(view.editor.text, "previous prompt");
+        assert_eq!(view.history, ["previous prompt"]);
+
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"durable_compaction_end","operationId":operation,"status":"Applied",
+                "deferredInputs":{"operationId":operation,"disposition":"activated",
+                    "submissionIds":[submission]},
+            }),
+        );
+        assert_eq!(view.history, ["previous prompt"]);
+        c.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"message_start","durableSubmissionId":submission,"message":{
+                    "role":"user","content":[{"type":"text","text":"queued before reconnect"}]
+                },
+            }),
+        );
+        assert_eq!(view.history, ["previous prompt", "queued before reconnect"]);
     }
 
     #[test]
