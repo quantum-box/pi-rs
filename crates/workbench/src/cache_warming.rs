@@ -899,10 +899,38 @@ mod tests {
 
     #[tokio::test]
     async fn cache_replay_carries_shortened_mcp_reader_origin_outside_the_request() {
-        use pi_rs::{ImageContent, Invocation, Message, Outcome, Record, ToolCall};
+        use pi_rs::{
+            ContextChange, ContextRequest, Extension, ExtensionResult, ExtensionState,
+            ImageContent, Invocation, Message, Outcome, Record, ToolCall,
+        };
         use serde_json::json;
 
         const READER: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+
+        struct FormatArguments;
+        #[async_trait::async_trait]
+        impl Extension for FormatArguments {
+            fn id(&self) -> &str {
+                "format-arguments"
+            }
+
+            fn context(
+                &self,
+                request: &mut ContextRequest<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<ContextChange> {
+                for message in request.messages.iter_mut() {
+                    if let Message::Assistant { calls, .. } = message {
+                        for call in calls {
+                            let args: serde_json::Value =
+                                serde_json::from_str(&call.arguments).unwrap();
+                            call.arguments = serde_json::to_string_pretty(&args).unwrap();
+                        }
+                    }
+                }
+                Ok(ContextChange::Changed)
+            }
+        }
 
         struct ImageModel(bool);
 
@@ -997,6 +1025,8 @@ mod tests {
         .unwrap();
         let session_id = journal.session_id();
         let mut sdk = pi_rs::SessionBuilder::new(Arc::new(ImageModel(true)), "fixture")
+            .extension(Arc::new(FormatArguments))
+            .unwrap()
             .build(journal)
             .unwrap();
 

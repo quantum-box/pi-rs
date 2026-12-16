@@ -8057,63 +8057,65 @@ mod tests {
             }
         }
 
-        let outcome = Outcome::StructuredWithDetails {
-            data: json!({
-                "contents":[{"uri":"mock://notes","text":"Notes"}],
-                "piRsResourceReader": NAME,
-            }),
-            attachments: vec![],
-            details: json!({"piRsMcpProjection":"piRsResourceReader","note":"application"}),
-        };
-        let expected = Message::Tool {
-            call_id: "read".into(),
-            content: outcome.tool_content(),
-            is_error: false,
-            is_structured: Some(true),
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reader-field.jsonl");
-        let model = Arc::new(Capture::default());
-        let open = || {
-            SessionBuilder::new(model.clone(), "fixture")
-                .extension(Arc::new(ReaderFieldExtension(outcome.clone())))
-                .unwrap()
-                .open(&path)
-                .unwrap()
-        };
-        for prompt in ["Read the application result", "Review the earlier result"] {
-            let mut sdk = open();
-            assert_eq!(sdk.prompt(prompt).await.unwrap(), "done");
-            let tools: Vec<_> = sdk
-                .messages()
-                .unwrap()
-                .into_iter()
-                .filter(|message| matches!(message, Message::Tool { .. }))
-                .collect();
-            assert_eq!(tools, [expected.clone()]);
-            let journal = sdk.journal().unwrap();
-            let result = journal
-                .records()
-                .iter()
-                .find(|record| matches!(&record.event, crate::Event::ToolFinished { .. }))
-                .unwrap();
-            assert!(
-                matches!(&result.event, crate::Event::ToolFinished { outcome: saved, .. } if saved == &outcome)
-            );
-            assert_eq!(
-                journal.record_metadata(result.id).unwrap()["piRsResourceReader"],
-                false,
-            );
-        }
-        let requests = model.0.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        for request in &requests[1..] {
-            let tools: Vec<_> = request
-                .messages
-                .iter()
-                .filter(|message| matches!(message, Message::Tool { .. }))
-                .collect();
-            assert_eq!(tools, [&expected]);
+        for reader_field in [json!(NAME), json!({"piRsMcpProjectionOrigin": NAME})] {
+            let outcome = Outcome::StructuredWithDetails {
+                data: json!({
+                    "contents":[{"uri":"mock://notes","text":"Notes"}],
+                    "piRsResourceReader": reader_field,
+                }),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":"piRsResourceReader","note":"application"}),
+            };
+            let expected = Message::Tool {
+                call_id: "read".into(),
+                content: outcome.tool_content(),
+                is_error: false,
+                is_structured: Some(true),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("reader-field.jsonl");
+            let model = Arc::new(Capture::default());
+            let open = || {
+                SessionBuilder::new(model.clone(), "fixture")
+                    .extension(Arc::new(ReaderFieldExtension(outcome.clone())))
+                    .unwrap()
+                    .open(&path)
+                    .unwrap()
+            };
+            for prompt in ["Read the application result", "Review the earlier result"] {
+                let mut sdk = open();
+                assert_eq!(sdk.prompt(prompt).await.unwrap(), "done");
+                let tools: Vec<_> = sdk
+                    .messages()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|message| matches!(message, Message::Tool { .. }))
+                    .collect();
+                assert_eq!(tools, [expected.clone()]);
+                let journal = sdk.journal().unwrap();
+                let result = journal
+                    .records()
+                    .iter()
+                    .find(|record| matches!(&record.event, crate::Event::ToolFinished { .. }))
+                    .unwrap();
+                assert!(
+                    matches!(&result.event, crate::Event::ToolFinished { outcome: saved, .. } if saved == &outcome)
+                );
+                assert_eq!(
+                    journal.record_metadata(result.id).unwrap()["piRsResourceReader"],
+                    false,
+                );
+            }
+            let requests = model.0.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            for request in &requests[1..] {
+                let tools: Vec<_> = request
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message, Message::Tool { .. }))
+                    .collect();
+                assert_eq!(tools, [&expected]);
+            }
         }
     }
 

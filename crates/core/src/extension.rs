@@ -1121,6 +1121,11 @@ pub trait Tool: Send + Sync {
     fn is_mcp_tool(&self) -> bool {
         false
     }
+    /// Whether this registered implementation is the MCP resource-read adapter.
+    #[doc(hidden)]
+    fn is_mcp_resource_reader(&self) -> bool {
+        false
+    }
     /// Whether this tool can reach other registered tools.
     fn reaches_tools(&self) -> bool {
         false

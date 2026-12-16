@@ -3942,10 +3942,6 @@ mod tests {
             "structuredContent":{"piRsLinkSource":"application data"},
             "piRsResourceReader":"mcp__application__read_resource",
         });
-        let read = json!({
-            "contents":[{"uri":"mock://notes","text":"Notes"}],
-            "piRsLinkSource":["application","lookup"],
-        });
         let cases = [
             (
                 "mcp__fixture__lookup",
@@ -3962,12 +3958,6 @@ mod tests {
                 }),
                 "piRsLinkSource",
                 json!(["fixture", "lookup"]),
-            ),
-            (
-                "mcp__fixture__read_resource_abcd1234",
-                read,
-                "piRsResourceReader",
-                json!("mcp__fixture__read_resource_abcd1234"),
             ),
         ];
         for (name, expected, field, origin) in cases {
@@ -3987,11 +3977,7 @@ mod tests {
                     "{name}",
                 );
             }
-            let other_field = if field == "piRsLinkSource" {
-                "piRsResourceReader"
-            } else {
-                "piRsLinkSource"
-            };
+            let other_field = "piRsResourceReader";
             for details in [
                 json!({"tag":"review"}),
                 json!(["tag", "review"]),
@@ -4049,6 +4035,34 @@ mod tests {
                     nested_tool_value(name, outcome),
                     json!({"ok":true,"value":recorded}),
                     "{name}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codemode_keeps_extension_reader_fields_even_when_they_look_like_provenance() {
+        let name = "mcp__fixture__read_resource_abcd1234";
+        for reader_field in [json!(name), json!({"piRsMcpProjectionOrigin":name})] {
+            let data = json!({
+                "contents":[{"uri":"mock://notes","text":"Notes"}],
+                "piRsResourceReader":reader_field,
+            });
+            let outcome = Outcome::StructuredWithDetails {
+                data: data.clone(),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":"piRsResourceReader"}),
+            };
+            let patched = ToolResultPatchV2 {
+                details: Some(Value::Null),
+                ..Default::default()
+            }
+            .apply(&outcome)
+            .unwrap();
+            for result in [outcome, patched] {
+                assert_eq!(
+                    nested_tool_value(name, result),
+                    json!({"ok":true,"value":data})
                 );
             }
         }

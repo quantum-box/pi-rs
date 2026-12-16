@@ -3208,51 +3208,36 @@ When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
 image policy. Saved resource reads and tools with embedded image resources
 retain their images after a server is removed or a public name changes owner.
-For any collision alias or a 64-byte name, the client records
-`piRsResourceReader` on a successful read because shortening may remove the
-entire member name. A server cannot choose this field. An older result whose
-name no longer identifies a reader and whose assignment is unavailable stays
-in its original structured form. Unrecognized results with extra fields, such
-as an extension's pagination cursor, retain those fields.
-For a reused name, a saved resource
-request with a URI and a matching resource response shape take precedence
-over the current tool kind. If the saved result predates the structured flag,
-a legacy resource-read name and matching response shape restore its contents.
+The runtime records the published reader name in journal metadata for a
+structured result from the registered MCP resource reader, including short
+names and collision aliases. The result and hook details retain their ordinary
+byte limit. The MCP adapter discards server-supplied values in the reserved
+reader field. Extension results keep their application fields, including
+objects that resemble older reader origins. Public SDK messages and model
+requests keep the existing message format.
+
+Workbench uses recorded reader provenance in live requests, resumed sessions,
+and cache warming replays. Context hooks can reserialize equivalent arguments,
+including reordering JSON object keys, without losing the origin of an unchanged
+result. Call IDs, tool names, arguments, and results identify the matching
+occurrence. Identical pairs with conflicting origins retain their original
+payload.
+
+Earlier journals with reader metadata still project their saved reads. A result
+that predates the structured flag can use its legacy reader name and matching
+response shape to restore its contents. For native structured results with no
+recorded reader provenance, Workbench retains the original resource payload,
+including any nested origin wrapper or bare reader field. For stores without
+record metadata, the origin is available until the session is reopened. A
+current tool's name may have belonged to an extension when the historical result
+was produced.
+
 For results containing resource links the native client reserves
 `piRsLinkSource` on the result envelope for the original server and member.
 It replaces any value supplied by the server and leaves `content` and
-`structuredContent` unchanged. The journal retains the resource-reader and
-link-source fields for model projection. For new calls and during replay,
-Codemode omits only the field identified by the MCP adapter's recorded
-`piRsMcpProjection` marker or the origin wrapper on the field itself. A
-link result uses a server/member pair. New aliased reader results store
-the published reader name in the wrapper, so they do not need adapter
-details. Older results can have a bare origin and a single-key details
-marker. Extra keys make the details object application data. A result
-patch replacing details preserves the adapter's origin in the wrapper.
-The runtime validates the origin against the response shape. A hashed
-reader alias must retain its reader member unless the name reaches the
-64-byte limit and the member may have been shortened.
-
-If a wrapped reader name pushes the result over its byte limit, the runtime
-can omit it and measure the complete result again. At that boundary,
-a journal that supports record metadata saves the name alongside the
-result. Workbench uses reader provenance in live requests, resumed sessions
-and cache warming replays to restore images after catalog changes. Cache
-warming captures it separately from the request. After a context hook
-edits the message list, Workbench uses the recorded provenance of a
-matching call and unchanged result even if its call ID was reused.
-Identical calls and results with conflicting provenance retain their
-payload without automatic projection.
-
-Record metadata can identify an unmarked reader field as application data.
-Public session messages and ordinary SDK model requests retain application
-fields. They omit the adapter's wrapped origin and older origins with the
-single-key details marker when the origin matches the recorded call name.
-Hook details, including explicit null or a key named like the adapter's
-marker, retain their original size accounting. Older bare origins without
-a details marker remain in history. A store without record metadata
-falls back to the older reader recognition rules.
+`structuredContent` unchanged. The journal retains the link source for model
+projection. Codemode omits a link source identified by the adapter's recorded
+`piRsMcpProjection` marker or by the origin wrapper on the field itself.
 Omitting a link origin can remove a suggested reader. Codemode keeps fields
 without a valid marker, including application fields in namespaces beginning with
 `mcp__`. The model sees a read command only when the recorded pair matches

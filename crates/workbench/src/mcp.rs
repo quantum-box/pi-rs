@@ -1691,20 +1691,15 @@ fn relocate_mcp_output_refs(schema: &mut Value) {
     }
 }
 
-fn with_reader_origin(mut data: Value, name: &str, logical: &str) -> Value {
-    // A shortened name can lose even the server/member separator. Keep
-    // enough evidence to recognize a saved read if the server disappears.
+fn resource_read_outcome(mut data: Value) -> Outcome {
     if let Some(fields) = data.as_object_mut() {
         fields.shift_remove("piRsLinkSource");
         fields.shift_remove("piRsResourceReader");
-        if name != logical || name.len() == MAX_MCP_TOOL_NAME_LENGTH {
-            fields.insert(
-                "piRsResourceReader".to_owned(),
-                json!({"piRsMcpProjectionOrigin": name}),
-            );
-        }
     }
-    data
+    Outcome::Structured {
+        data,
+        attachments: vec![],
+    }
 }
 
 fn mcp_tool_outcome(mut data: Value, server: &str, member: &str) -> Outcome {
@@ -2129,10 +2124,7 @@ impl McpTool {
                         Err(error) => return Outcome::Failed(error.to_string()),
                     }
                 } else if self.remote_name == "read_resource" {
-                    return Outcome::Structured {
-                        data: with_reader_origin(data, &self.spec.name, &self.logical_name),
-                        attachments: vec![],
-                    };
+                    return resource_read_outcome(data);
                 } else {
                     data
                 };
@@ -2663,6 +2655,9 @@ impl Tool for McpTool {
     }
     fn is_mcp_tool(&self) -> bool {
         !self.resource
+    }
+    fn is_mcp_resource_reader(&self) -> bool {
+        self.resource && self.remote_name == "read_resource"
     }
     async fn invoke(&self, arguments: Value, context: ToolContext) -> Outcome {
         self.invoke_call(arguments, context, None).await
@@ -4518,48 +4513,19 @@ for line in sys.stdin:
         assert_eq!(relative, absolute);
     }
     #[test]
-    fn shortened_reader_records_the_published_alias_without_trusting_server_fields() {
-        let server = "s".repeat(90);
-        let name = shortened_mcp_tool_name(&server, "read_resource", |_| false);
-        let body = json!({"contents":[{"uri":"mock://notes","text":"notes"}]});
+    fn mcp_resource_read_keeps_origin_out_of_the_server_payload() {
+        let body =
+            json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
         let mut supplied = body.clone();
-        supplied["piRsResourceReader"] = json!("other");
-        supplied["piRsLinkSource"] = json!(["wrong", "lookup"]);
-        let recorded = with_reader_origin(
-            supplied.clone(),
-            &name,
-            &format!("mcp__{server}__read_resource"),
-        );
-        let alias = shortened_mcp_tool_name("docs", "read_resource", |_| false);
-        let renamed = with_reader_origin(supplied.clone(), &alias, "mcp__docs__read_resource");
+        supplied["piRsResourceReader"] = json!({"piRsMcpProjectionOrigin":"other"});
+        supplied["piRsLinkSource"] = json!(["other", "member"]);
         assert_eq!(
-            renamed["piRsResourceReader"]["piRsMcpProjectionOrigin"],
-            alias
+            resource_read_outcome(supplied),
+            Outcome::Structured {
+                data: body,
+                attachments: vec![],
+            }
         );
-        assert_eq!(
-            recorded["piRsResourceReader"]["piRsMcpProjectionOrigin"],
-            name
-        );
-        assert_eq!(recorded["contents"], body["contents"]);
-        assert!(recorded.get("piRsLinkSource").is_none());
-        let reader = Outcome::Structured {
-            data: recorded,
-            attachments: vec![],
-        };
-        assert_eq!(reader.mcp_projection_field(), Some("piRsResourceReader"));
-        assert_eq!(
-            with_reader_origin(
-                supplied.clone(),
-                "mcp__example__read_resource",
-                "mcp__example__read_resource"
-            ),
-            body
-        );
-        let Outcome::Structured { data, .. } = mcp_tool_outcome(supplied, "example", "lookup")
-        else {
-            unreachable!()
-        };
-        assert_eq!(data, body);
     }
 
     #[test]

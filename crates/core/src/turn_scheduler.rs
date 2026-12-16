@@ -2530,6 +2530,7 @@ struct TurnCall {
     parallel: bool,
     polled: bool,
     argument_rejected: bool,
+    origin: ToolResultOrigin,
     phase: TurnPhase,
 }
 enum TurnPhase {
@@ -2775,6 +2776,7 @@ impl Agent<'_> {
                     .is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead),
                 polled: false,
                 argument_rejected: false,
+                origin: ToolResultOrigin::default(),
                 phase: TurnPhase::Queued,
             });
             lanes.entry(None).or_default().calls.push_back(index);
@@ -3137,6 +3139,7 @@ impl Agent<'_> {
                     "recovered_tool_result",
                 );
                 let output_limit = self.tool_output_limit(session, &invocation);
+                let origin = calls[index].origin;
                 let message_hooks = if calls[index].lane.is_none() && !cancel.is_cancelled() {
                     crate::message_hooks::MessageHooks::for_states(
                         &registry,
@@ -3170,7 +3173,7 @@ impl Agent<'_> {
                             Some(hook_host),
                         )
                         .await;
-                    let result = match BoundedToolReply::new(reply, output_limit) {
+                    let result = match BoundedToolReply::new(reply, output_limit, origin) {
                         Ok(mut bounded) => {
                             if let Some(mut hooks) = message_hooks
                                 && !cancel.is_cancelled()
@@ -3205,7 +3208,7 @@ impl Agent<'_> {
                         let index = calls.len();
                         positions.insert(invocation.operation_id, index);
                         snapshots.insert(invocation.operation_id, request.snapshot);
-                        calls.push(TurnCall { parallel: self.registry.tool(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
+                        calls.push(TurnCall { parallel: self.registry.tool(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, origin: ToolResultOrigin::default(), invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
                         lanes.entry(lane).or_default().calls.push_back(index);
                         group_indices.push(index);
                     }
@@ -3266,6 +3269,7 @@ impl Agent<'_> {
                                 let ran = matches!(&prepared, TurnPreparation::Ready { .. });
                                 calls[index].argument_rejected = matches!(&prepared, TurnPreparation::ArgumentRejected(_));
                                 if let TurnPreparation::Ready { tool, args, .. } = &prepared {
+                                    calls[index].origin = ToolResultOrigin::for_tool(tool.tool.as_ref());
                                     let strict_decision = if calls[index].lane.is_none() {
                                         match turn_decision.as_ref() {
                                             Some(decision) if turn_is_strict(decision, &tool.spec.name)? => Some(decision),
@@ -3461,6 +3465,7 @@ impl Agent<'_> {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension,event,message }); }
                         match result {
                             Ok((tool, args)) => {
+                                calls[index].origin = ToolResultOrigin::for_tool(tool.tool.as_ref());
                                 let registry = self.registry.clone(); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
