@@ -788,7 +788,7 @@ async fn ordinary_child_cancel_retries_busy_commit_without_recomputing_subject()
         }),
         "root",
         1,
-        vec![child],
+        vec![child.clone()],
         ReplaySafeAuthorization::host_attests_replay_safe(),
     )
     .unwrap();
@@ -798,7 +798,7 @@ async fn ordinary_child_cancel_retries_busy_commit_without_recomputing_subject()
             model: Arc::new(ModelStub {
                 arguments: json!({"child_arguments": {"path": "from-intent"}}).to_string(),
             }),
-            tools: vec![parent.register()],
+            tools: vec![parent.register(), child.register()],
             restart_limit: 4,
             max_turns: 4,
             uncertain_policy: UncertainPolicy::RequireReconciliation,
