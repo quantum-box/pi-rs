@@ -404,7 +404,7 @@ pub enum BeforeCompact {
     Summary(String),
 }
 
-// Leave room for the enclosing history and RPC objects within serde_json's reader limit.
+// Leave room for storage and flat history envelopes within serde_json's reader limit.
 const BRANCH_SUMMARY_DETAILS_MAX_DEPTH: usize = 80;
 
 fn branch_summary_details_fit(value: &serde_json::Value) -> bool {

@@ -260,7 +260,10 @@ fn project_message(
 mod tests {
     use pi_rs_durable::{
         observer::Cursor,
-        runtime::{SessionInfoEntry, SessionLabelEntry},
+        runtime::{
+            MessageHistory, SessionBranchSummary, SessionBranchSummarySource, SessionInfoEntry,
+            SessionLabelEntry,
+        },
     };
 
     use super::*;
@@ -312,22 +315,7 @@ mod tests {
 
     #[test]
     fn serializes_deep_trees_without_recursive_values() {
-        let mut tree = SessionTree {
-            entries: Vec::new(),
-            leaf_id: None,
-        };
-        for sequence in 1..=4096 {
-            let id = Uuid::from_u128(sequence);
-            tree.entries.push(SessionTreeEntry {
-                entry: SessionEntry::SessionInfo {
-                    entry: SessionInfoEntry { id, name: None },
-                    origin: Uuid::from_u128(1),
-                    observation: Cursor(sequence as u64),
-                },
-                parent_id: tree.leaf_id.replace(id),
-                label: None,
-            });
-        }
+        let tree = session_info_chain(4096);
         let entries = tree
             .entries
             .iter()
@@ -340,5 +328,105 @@ mod tests {
             ",\"leafId\":\"{}\"}}",
             snapshot.tree.leaf_id.unwrap()
         )));
+    }
+
+    #[test]
+    fn deep_tree_summary_can_be_read_node_by_node_or_through_flat_entries() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TreeBody<'a> {
+            #[serde(borrow)]
+            tree: Vec<&'a RawValue>,
+            leaf_id: Uuid,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Node<'a> {
+            entry: Value,
+            #[serde(borrow)]
+            children: Vec<&'a RawValue>,
+        }
+
+        let details = (0..80).fold(json!("summary details"), |child, _| {
+            Value::Array(vec![child])
+        });
+        let mut tree = session_info_chain(40);
+        let id = Uuid::from_u128(41);
+        let parent_id = tree.leaf_id.replace(id);
+        tree.entries.push(SessionTreeEntry {
+            entry: SessionEntry::Message(SessionMessageEntry {
+                history: MessageHistory {
+                    id,
+                    commit: 41,
+                    origin: Uuid::from_u128(1),
+                    commit_boundary: true,
+                },
+                message: Message::User {
+                    content: "The abandoned branch".into(),
+                },
+                blocks: None,
+                context_replacement: true,
+                compaction: None,
+                branch_summary: Some(Box::new(SessionBranchSummary {
+                    id,
+                    from_id: SessionBranchSummarySource::Entry(Uuid::from_u128(39)),
+                    summary: "The abandoned branch".into(),
+                    from_extension: true,
+                    details: Some(details.clone()),
+                    usage: None,
+                    usage_metadata: None,
+                })),
+            }),
+            parent_id,
+            label: None,
+        });
+        let entries = tree
+            .entries
+            .iter()
+            .map(|node| project(node, None, &mut HashMap::new()))
+            .collect();
+        let snapshot = Snapshot { tree, entries };
+        let nested = snapshot.nested().unwrap();
+        let body: TreeBody<'_> = serde_json::from_str(nested.get()).unwrap();
+        assert_eq!(body.leaf_id, id);
+        assert_eq!(body.tree.len(), 1);
+        let mut next = body.tree[0];
+        for sequence in 1..=40 {
+            let node: Node<'_> = serde_json::from_str(next.get()).unwrap();
+            assert_eq!(node.entry["id"], json!(Uuid::from_u128(sequence)));
+            assert_eq!(node.children.len(), 1);
+            next = node.children[0];
+        }
+        let summary: Node<'_> = serde_json::from_str(next.get()).unwrap();
+        assert!(summary.children.is_empty());
+        assert_eq!(summary.entry["id"], json!(id));
+        assert_eq!(summary.entry["parentId"], json!(parent_id));
+        assert_eq!(summary.entry["type"], "branch_summary");
+        assert_eq!(summary.entry["details"], details);
+
+        let flat = snapshot.entries_after(None).unwrap();
+        let flat: Value = serde_json::from_str(&flat.to_string()).unwrap();
+        assert_eq!(flat["leafId"], json!(id));
+        assert_eq!(flat["entries"][40], summary.entry);
+    }
+
+    fn session_info_chain(length: u128) -> SessionTree {
+        let mut tree = SessionTree {
+            entries: Vec::new(),
+            leaf_id: None,
+        };
+        for sequence in 1..=length {
+            let id = Uuid::from_u128(sequence);
+            tree.entries.push(SessionTreeEntry {
+                entry: SessionEntry::SessionInfo {
+                    entry: SessionInfoEntry { id, name: None },
+                    origin: Uuid::from_u128(1),
+                    observation: Cursor(sequence as u64),
+                },
+                parent_id: tree.leaf_id.replace(id),
+                label: None,
+            });
+        }
+        tree
     }
 }

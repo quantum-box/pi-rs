@@ -1,9 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pi_rs_core::{CancellationToken, Message, Model, ModelRequest, estimate_message_tokens};
+use pi_rs_core::{
+    CancellationToken, ChatPrice, Message, Model, ModelMetadata, ModelRequest, Usage,
+    estimate_message_tokens,
+};
 use pi_rs_durable::model;
 use pi_rs_durable::runtime::{GeneratedBranchSummary, SessionMessageEntry};
+use pi_rs_workbench::model_factory::builtin_openai_chat_price;
 
 pub(super) struct Options {
     pub model_name: String,
@@ -85,7 +89,8 @@ pub(super) async fn generate(
         ),
     });
     let allowance = request.max_output_tokens;
-    let result = tokio::time::timeout(
+    let price = builtin_openai_chat_price(&request.model);
+    let mut result = tokio::time::timeout(
         Duration::from_secs(120),
         model::generate(client.as_ref(), request, cancel, |_| {}),
     )
@@ -102,10 +107,26 @@ pub(super) async fn generate(
     {
         return Err("Branch summary reached the output token limit".into());
     }
+    if let (Some(price), Some(usage)) = (price, result.usage) {
+        estimate_summary_cost(price, usage, &mut result.metadata);
+    }
     Ok(Some(GeneratedBranchSummary {
         summary: files.finish(result.content, result.usage)?,
         model_metadata: result.metadata,
     }))
+}
+
+fn estimate_summary_cost(price: &ChatPrice, usage: Usage, metadata: &mut ModelMetadata) {
+    if metadata.cost_breakdown.is_none()
+        && let Some(breakdown) = price.estimate(usage, metadata)
+        && let Some(total) = breakdown.total()
+    {
+        metadata.cost_breakdown = Some(breakdown);
+        if metadata.cost_usd.is_none() {
+            metadata.cost_usd = Some(total);
+            metadata.cost_from_provider = Some(false);
+        }
+    }
 }
 
 // Match prepareBranchEntries in pi's branch-summarization.ts. Previous summary
@@ -231,7 +252,7 @@ impl SummaryFiles {
     fn finish(
         self,
         mut summary: String,
-        usage: Option<pi_rs_core::Usage>,
+        usage: Option<Usage>,
     ) -> Result<pi_rs_core::TreeSummary, String> {
         if summary.trim().is_empty() {
             return Err("Invalid branch summary".into());
@@ -267,6 +288,52 @@ mod tests {
     use pi_rs_durable::runtime::{SessionBranchSummary, SessionBranchSummarySource};
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn summary_pricing_separates_cache_charges_and_preserves_provider_cost() {
+        let price: ChatPrice = serde_json::from_value(json!({
+            "input": 2.0, "output": 8.0, "cacheRead": 0.5, "cacheWrite": 3.0
+        }))
+        .unwrap();
+        let usage = Usage {
+            input_tokens: 17,
+            output_tokens: 3,
+        };
+        let mut metadata = ModelMetadata {
+            cached_input_tokens: Some(5),
+            cache_creation_input_tokens: Some(2),
+            reasoning_output_tokens: Some(1),
+            ..Default::default()
+        };
+        estimate_summary_cost(&price, usage, &mut metadata);
+        let estimated = metadata.cost_breakdown.take().unwrap();
+        for (actual, expected) in [
+            (&estimated.input, 20e-6),
+            (&estimated.output, 24e-6),
+            (&estimated.cache_read, 2.5e-6),
+            (&estimated.cache_write, 6e-6),
+            (metadata.cost_usd.as_ref().unwrap(), 52.5e-6),
+        ] {
+            assert!((actual.as_f64().unwrap() - expected).abs() < 1e-12);
+        }
+        assert_eq!(metadata.cost_from_provider, Some(false));
+
+        let reported = serde_json::Number::from_f64(0.01).unwrap();
+        metadata.cost_usd = Some(reported.clone());
+        metadata.cost_from_provider = Some(true);
+        estimate_summary_cost(&price, usage, &mut metadata);
+        assert_eq!(metadata.cost_breakdown.as_ref(), Some(&estimated));
+        assert_eq!(metadata.cost_usd.as_ref(), Some(&reported));
+        assert_eq!(metadata.cost_from_provider, Some(true));
+
+        let provider_breakdown =
+            pi_rs_core::UsageCostBreakdown::new(0.002, 0.008, 0.0, 0.0).unwrap();
+        metadata.cost_breakdown = Some(provider_breakdown.clone());
+        estimate_summary_cost(&price, usage, &mut metadata);
+        assert_eq!(metadata.cost_breakdown, Some(provider_breakdown));
+        assert_eq!(metadata.cost_usd, Some(reported));
+        assert_eq!(metadata.cost_from_provider, Some(true));
+    }
 
     #[test]
     fn generated_summary_tracks_paths_without_consuming_extension_details() {

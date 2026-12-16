@@ -1071,7 +1071,7 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     };
     let events = frames(rpc(
         dir.path(),
-        &["--model", "fixture"],
+        &["--model", "gpt-5"],
         &[
             json!({"type":"get_state"}),
             json!({"type":"prompt", "message":"Read the fixture"}),
@@ -1276,6 +1276,20 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     assert_eq!(saved_summary["usage"]["cacheWrite"], 2);
     assert_eq!(saved_summary["usage"]["reasoning"], 1);
     assert_eq!(saved_summary["usage"]["totalTokens"], 20);
+    let cost = &saved_summary["usage"]["cost"];
+    // The bundled gpt-5 rates per million tokens are 1.25 / 10 / 0.125 / 0.
+    // Cache writes and reads are already in the 17 input tokens, and the
+    // reasoning token is already in the 3 output tokens.
+    for (component, expected) in [
+        ("input", 12.5e-6),
+        ("output", 30e-6),
+        ("cacheRead", 0.625e-6),
+        ("cacheWrite", 0.0),
+        ("total", 43.125e-6),
+    ] {
+        assert!((cost[component].as_f64().unwrap() - expected).abs() < 1e-12);
+    }
+    assert_eq!(cost["totalFromProvider"], false);
     let tree_summary = saved[2]["data"]["tree"]
         .as_array()
         .unwrap()
