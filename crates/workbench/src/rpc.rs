@@ -168,15 +168,32 @@ pub(super) fn run(
         // Drain accepted input before committing a completed transition. This
         // lets cancellation controls overtake commands queued during preparation.
         if transition.is_some() {
+            // Startup can queue shutdown behind a switch before the switch
+            // reserves its place and starts waiting for the catalog.
+            let mut queued_shutdown = None;
+            if matches!(
+                &transition,
+                Some((_, TransitionPreparation::WaitingForCatalog))
+            ) && let Some(index) = deferred
+                .iter()
+                .position(|request| request["type"] == "shutdown")
+            {
+                queued_shutdown = deferred.remove(index);
+            }
+
             let boundary = accepted.load(Ordering::Acquire);
-            while received < boundary {
-                let Ok(line) = receiver.recv() else { break; };
-                received += 1;
-                let request = match parse_request(&line?) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        response(&json!({"type":"parse"}), Err(error))?;
-                        continue;
+            while queued_shutdown.is_some() || received < boundary {
+                let request = if let Some(request) = queued_shutdown.take() {
+                    request
+                } else {
+                    let Ok(line) = receiver.recv() else { break; };
+                    received += 1;
+                    match parse_request(&line?) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            response(&json!({"type":"parse"}), Err(error))?;
+                            continue;
+                        }
                     }
                 };
                 if matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
@@ -268,7 +285,19 @@ pub(super) fn run(
                 }
             }
         }
-        if !model_queries.is_empty() {
+        // A listing may finish while startup still holds the switch. Keep it
+        // pending so the queued shutdown can cancel the switch before its hook.
+        let shutdown_behind_switch = shutdown_waiting
+            && deferred.front().is_some_and(|request| {
+                matches!(
+                    request["type"].as_str(),
+                    Some("switch_session" | "new_session")
+                )
+            });
+        if !model_queries.is_empty()
+            && pending_shutdown.is_none()
+            && !(shutdown_behind_switch && transition_uses_model_catalog(&args))
+        {
             let configuration = ModelListingConfiguration::capture(&args);
             let mut index = 0;
             while index < model_queries.len() {

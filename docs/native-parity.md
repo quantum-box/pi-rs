@@ -7206,8 +7206,10 @@ configuration changes is retried against the current configuration under the
 same request ID. An idle session transition can wait for a pending listing
 before running its `session_before_switch` hook and resolving its model
 selection. RPC `abort` and `shutdown` can cancel the transition during that
-wait. RPC rejects session switches during active operations even while a
-listing is pending.
+wait. This includes a shutdown queued behind the transition during startup.
+Explicit shutdown can exit with an unanswered model listing. Stdin EOF drains
+accepted listings. RPC rejects session switches during active operations even
+while a listing is pending.
 Account-backed routes use configured and cached catalog data and retain
 models discovered at startup. GitHub Copilot listings reread
 the saved subscription or API key. Concurrent listings serialize reads and

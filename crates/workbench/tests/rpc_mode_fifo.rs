@@ -7410,6 +7410,102 @@ else:
 
 #[cfg(unix)]
 #[test]
+fn rpc_shutdown_queued_at_startup_cancels_switch_waiting_for_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source.jsonl");
+    let target = root.join("target.jsonl");
+    pi_rs::Session::open(&target)
+        .unwrap()
+        .set_working_directory(root)
+        .unwrap();
+    let extension = startup_gate_extension(root);
+    std::fs::write(root.join("hold"), "export_usage").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (send_listing, listing_ready) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        loop {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() != 0 && header != "\r\n" {
+                header.clear();
+            }
+            let socket = reader.into_inner();
+            if request.starts_with("GET /v1/models ") {
+                send_listing.send(socket).unwrap();
+                break;
+            }
+            assert!(request.starts_with("GET /api/ps "), "{request}");
+            write_loopback_response(socket, "404 Not Found", "text/plain", "");
+        }
+    });
+
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--session",
+            source.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture-model",
+            "--thinking",
+            "off",
+            "--endpoint",
+            &endpoint,
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    wait_for_callback_file(root, "startup", "waiting", Duration::from_secs(20));
+    rpc.send(json!({"type":"get_available_models","id":"list"}));
+    let listing = listing_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    rpc.send(json!({"type":"switch_session","id":"switch","sessionPath":target}));
+    rpc.send(json!({"type":"abort_bash","id":"switch-barrier"}));
+    assert_eq!(rpc.response("switch-barrier")["success"], true);
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"shutdown-barrier"}));
+    assert_eq!(rpc.response("shutdown-barrier")["success"], true);
+    std::fs::write(root.join("release"), "").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for id in ["switch", "stop"] {
+        let reply = loop {
+            let event = rpc
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("shutdown waited for model discovery");
+            if event["type"] == "response" {
+                break event;
+            }
+        };
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        if id == "switch" {
+            assert_eq!(reply["data"]["cancelled"], true, "{reply}");
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    drop(listing);
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_first_html_export_waits_for_startup_usage() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.jsonl");

@@ -8719,9 +8719,18 @@ async fn rpc_model_listing_preserves_switch_rejection_and_shutdown() {
 #[cfg(unix)]
 #[tokio::test]
 async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+    const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(20);
+
     for shutdown_while_listing in [false, true] {
+        let case = if shutdown_while_listing {
+            "shutdown while listing"
+        } else {
+            "switch after listing"
+        };
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("target.jsonl");
         Session::open(&target)
@@ -8729,35 +8738,69 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
             .set_working_directory(root.path())
             .unwrap();
         let hook_entered = root.path().join("hook-entered");
+        let release_hook = root.path().join("release-hook");
+        let stderr_path = root.path().join("stderr");
         let extension = write_selection_usage_extension(root.path());
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
         let (list_socket, list_ready) = tokio::sync::oneshot::channel();
-        let server = std::thread::spawn(move || {
-            let socket = handle_proxy_requests(listener, |mut socket, mut reader, first| {
+        let last_http_request = std::cell::RefCell::new(String::new());
+        let server = {
+            let last_http_request = &last_http_request;
+            async move {
+                // Read connections concurrently so an idle peer cannot hold up discovery.
+                let mut peers = FuturesUnordered::new();
                 loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
+                    let (first, mut socket) = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (socket, _) = accepted.map_err(|error| format!("HTTP accept failed: {error}"))?;
+                            peers.push(async move {
+                                let mut reader = tokio::io::BufReader::new(socket);
+                                let mut first = String::new();
+                                if reader.read_line(&mut first).await.ok()? == 0 {
+                                    return None;
+                                }
+                                let mut line = String::new();
+                                loop {
+                                    line.clear();
+                                    if reader.read_line(&mut line).await.ok()? == 0 || line == "\r\n" {
+                                        break;
+                                    }
+                                }
+                                Some((first, reader.into_inner()))
+                            });
+                            continue;
+                        }
+                        request = peers.next(), if !peers.is_empty() => {
+                            let Some(request) = request.flatten() else {
+                                continue;
+                            };
+                            request
+                        }
+                    };
+                    *last_http_request.borrow_mut() = first.trim_end().to_owned();
+                    if first.starts_with("GET /v1/models ") {
+                        drop(listener);
+                        return list_socket
+                            .send(socket)
+                            .map_err(|_| "RPC list HTTP receiver closed".to_owned());
                     }
+                    if !first.starts_with("GET /api/ps ") {
+                        return Err(format!("unexpected HTTP request: {first:?}"));
+                    }
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .map_err(|error| format!("HTTP /api/ps reply failed: {error}"))?;
                 }
-                if first.starts_with("GET /v1/models ") {
-                    return Some(socket);
-                }
-                assert!(first.starts_with("GET /api/ps "), "{first}");
-                socket
-                    .write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .unwrap();
-                None
-            });
-            list_socket.send(socket).unwrap();
-        });
+            }
+        };
 
         let mut child = tokio::process::Command::from(relay_fixture_cli(root.path(), false))
             .env("PI_RS_TEST_SESSION_TRANSITION_GATE", root.path())
@@ -8777,94 +8820,160 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
             .arg(extension)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let mut group = CliFixtureGroup::new(&child);
         let mut input = child.stdin.take().unwrap();
         let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut next_reply = async || -> Value {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let line = lines.next_line().await.unwrap().expect("RPC stdout closed");
-                    let event: Value = serde_json::from_str(&line).unwrap();
-                    if event["type"] == "response" {
-                        return event;
+        let mut last_event = String::new();
+        let exchange = async {
+            let mut next_reply = async |id: &str, phase: &str, budget: Duration| {
+                let context = format!("RPC {id} ({phase})");
+                let reply = tokio::time::timeout(budget, async {
+                    loop {
+                        last_event = lines
+                            .next_line()
+                            .await
+                            .map_err(|error| format!("{context}: stdout read failed: {error}"))?
+                            .ok_or_else(|| format!("{context}: stdout closed"))?;
+                        let event: Value = serde_json::from_str(&last_event)
+                            .map_err(|error| format!("{context}: invalid JSON: {error}"))?;
+                        if event["type"] == "response" {
+                            return Ok::<_, String>(event);
+                        }
                     }
-                }
-            })
-            .await
-            .expect("RPC response timed out")
-        };
-
-        input
-            .write_all(b"{\"type\":\"get_state\",\"id\":\"ready\"}\n")
-            .await
-            .unwrap();
-        let ready = next_reply().await;
-        assert_eq!(ready["id"], "ready", "{ready}");
-        assert_eq!(ready["success"], true, "{ready}");
-
-        input
-            .write_all(b"{\"type\":\"get_available_models\",\"id\":\"list\"}\n")
-            .await
-            .unwrap();
-        let mut listing = tokio::time::timeout(Duration::from_secs(5), list_ready)
-            .await
-            .expect("model listing request timed out")
-            .unwrap();
-        let switch = json!({"type":"switch_session","id":"switch","sessionPath":target});
-        // The abort_bash reply acknowledges that RPC has routed the earlier switch.
-        input
-            .write_all(
-                format!("{switch}\n{{\"type\":\"abort_bash\",\"id\":\"barrier\"}}\n").as_bytes(),
-            )
-            .await
-            .unwrap();
-        let barrier = next_reply().await;
-        assert_eq!(barrier["id"], "barrier", "{barrier}");
-        assert_eq!(barrier["success"], true, "{barrier}");
-        assert!(!hook_entered.exists());
-
-        let shutdown = b"{\"type\":\"shutdown\",\"id\":\"stop\"}\n";
-        if shutdown_while_listing {
-            input.write_all(shutdown).await.unwrap();
-        } else {
-            let body = r#"{"data":[]}"#;
-            write!(
-                listing,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            let list = next_reply().await;
-            assert_eq!(list["id"], "list", "{list}");
-            assert_eq!(list["success"], true, "{list}");
-            std::fs::write(root.path().join("release-hook"), "").unwrap();
-        }
-
-        let switched = next_reply().await;
-        assert_eq!(switched["id"], "switch", "{switched}");
-        assert_eq!(switched["success"], true, "{switched}");
-        assert_eq!(switched["data"]["cancelled"], shutdown_while_listing);
-        assert_eq!(hook_entered.exists(), !shutdown_while_listing);
-
-        if !shutdown_while_listing {
-            input.write_all(shutdown).await.unwrap();
-        }
-        let stopped = next_reply().await;
-        assert_eq!(stopped["id"], "stop", "{stopped}");
-        assert_eq!(stopped["success"], true, "{stopped}");
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                })
                 .await
-                .expect("explicit shutdown waited for the model listing or the switch hook")
-                .unwrap()
-                .success()
-        );
-        assert_eq!(hook_entered.exists(), !shutdown_while_listing);
-        drop(input);
-        drop(listing);
-        server.join().unwrap();
+                .map_err(|_| format!("{context}: response timed out after {budget:?}"))??;
+                if reply["id"] != id || reply["success"] != true {
+                    return Err(format!("{context}: unexpected response: {reply}"));
+                }
+                Ok(reply)
+            };
+
+            input
+                .write_all(b"{\"type\":\"get_state\",\"id\":\"ready\"}\n")
+                .await
+                .map_err(|error| format!("RPC ready (initial worker startup): stdin: {error}"))?;
+            next_reply("ready", "initial worker startup", WORKER_TIMEOUT).await?;
+
+            input
+                .write_all(b"{\"type\":\"get_available_models\",\"id\":\"list\"}\n")
+                .await
+                .map_err(|error| format!("RPC list (start discovery): stdin: {error}"))?;
+            let mut listing = tokio::time::timeout(RPC_TIMEOUT, list_ready)
+                .await
+                .map_err(|_| "RPC list (start discovery): GET /v1/models timed out".to_owned())?
+                .map_err(|_| "RPC list (start discovery): HTTP fixture closed".to_owned())?;
+            let switch = json!({"type":"switch_session","id":"switch","sessionPath":target});
+            // The abort_bash reply acknowledges that RPC has routed the earlier switch.
+            input
+                .write_all(
+                    format!("{switch}\n{{\"type\":\"abort_bash\",\"id\":\"barrier\"}}\n")
+                        .as_bytes(),
+                )
+                .await
+                .map_err(|error| {
+                    format!("RPC switch and barrier (listing pending): stdin: {error}")
+                })?;
+            next_reply(
+                "barrier",
+                "switch routed while listing is pending",
+                RPC_TIMEOUT,
+            )
+            .await?;
+            if hook_entered.exists() {
+                return Err("RPC barrier: switch hook entered while listing was pending".to_owned());
+            }
+
+            let shutdown = b"{\"type\":\"shutdown\",\"id\":\"stop\"}\n";
+            let switched = if shutdown_while_listing {
+                input
+                    .write_all(shutdown)
+                    .await
+                    .map_err(|error| format!("RPC stop (cancel pending switch): stdin: {error}"))?;
+                next_reply(
+                    "switch",
+                    "cancel switch while listing is pending",
+                    RPC_TIMEOUT,
+                )
+                .await?
+            } else {
+                let body = r#"{"data":[]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                listing
+                    .write_all(reply.as_bytes())
+                    .await
+                    .map_err(|error| format!("RPC list (finish discovery): HTTP reply: {error}"))?;
+                next_reply("list", "catalog returned before switch", RPC_TIMEOUT).await?;
+                tokio::time::timeout(RPC_TIMEOUT, async {
+                    while !hook_entered.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    "RPC switch (after listing): hook did not enter within 5s".to_owned()
+                })?;
+                std::fs::write(&release_hook, "")
+                    .map_err(|error| format!("RPC switch (release hook): {error}"))?;
+                next_reply("switch", "replacement worker startup", WORKER_TIMEOUT).await?
+            };
+            if switched["data"]["cancelled"] != shutdown_while_listing {
+                return Err(format!(
+                    "RPC switch ({case}): unexpected cancellation: {switched}"
+                ));
+            }
+            if hook_entered.exists() == shutdown_while_listing {
+                return Err(format!("RPC switch ({case}): unexpected hook-entry state"));
+            }
+
+            let stop_phase = if shutdown_while_listing {
+                "shutdown after cancelling pending switch"
+            } else {
+                input
+                    .write_all(shutdown)
+                    .await
+                    .map_err(|error| format!("RPC stop (after switch): stdin: {error}"))?;
+                "shutdown after completed switch"
+            };
+            next_reply("stop", stop_phase, RPC_TIMEOUT).await?;
+            // Keep stdin and the listing socket open through explicit shutdown.
+            let status = tokio::time::timeout(RPC_TIMEOUT, child.wait())
+                .await
+                .map_err(|_| format!("RPC stop ({stop_phase}): process did not exit within 5s"))?
+                .map_err(|error| format!("RPC stop ({stop_phase}): process wait: {error}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "RPC stop ({stop_phase}): process exited with {status}"
+                ));
+            }
+            if hook_entered.exists() == shutdown_while_listing {
+                return Err(format!(
+                    "RPC stop ({stop_phase}): unexpected hook-entry state"
+                ));
+            }
+            drop(listing);
+            Ok(())
+        };
+        // Dropping the HTTP future also closes its listener and pending peers.
+        if let Err(error) = tokio::try_join!(server, exchange) {
+            drop(input);
+            let _ = std::fs::write(&release_hook, "");
+            let cleanup = group.reap_after_failure(&mut child).await;
+            panic!(
+                "{case}: {error}; {cleanup}; last HTTP request: {:?}; last RPC event: {}",
+                last_http_request.borrow(),
+                cli_fixture_diagnostics(last_event.as_bytes(), &stderr_path)
+            );
+        }
+        group.disarm();
     }
 }
 
