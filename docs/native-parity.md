@@ -3023,6 +3023,18 @@ provider supplies them, including explicit zero. Local cost estimates use
 the separate image output rate when the model declares one.
 [Pinned Pi Decision protocol](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/ai/src/api/pi-decision.ts#L16-L46)
 
+In `models.json`, `imageModelOverrides` and `classifierModelOverrides` apply
+after `models` definitions and match the provider, model type, and ID.
+`modelOverrides` continues to apply to chat. A definition adds or replaces the
+entry of its type and ID. Overrides merge partial cost rates and nested input
+limits, and support image `output` or classifier `contextWindow` and `compat`.
+Model override headers take precedence at the configured endpoint. Pi-only
+provider defaults and override headers stay off the remaining bundled routes.
+Automatically discovered Radius and llama.cpp models receive override metadata
+with their existing routing and authentication. Account-specific Copilot
+classifier hosts receive the bundled client headers.
+[Pi provider composition](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/core/provider-composer.ts)
+
 Codemode supports OpenAI Decisions classifier models, including the pinned
 GPT-6 Luna catalog, image input, named answer conversion, usage pricing tiers,
 and the Decisions-specific 504 retry exclusion. Native image validation and

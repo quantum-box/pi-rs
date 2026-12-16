@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Cli,
     model_auth::{Credential, Keys},
+    model_profiles::{InputLimits, validate_headers},
     pi_messages::{PiMessages, RadiusCatalogCache},
     providers::{Client, Provider},
     radius_catalog,
@@ -473,17 +474,13 @@ impl Configured {
     }
 
     fn normalize_image_request_limit(&mut self) {
-        if let Some(Value::Number(limit)) = self
+        if let Some(limit) = self
             .input_limits
             .as_mut()
             .and_then(|limits| limits.get_mut("images"))
             .and_then(|images| images.get_mut("maxPerRequest"))
-            && limit.is_f64()
-            && let Some(number) = limit.as_f64()
-            && number.fract() == 0.0
-            && (0.0..u64::MAX as f64).contains(&number)
         {
-            *limit = (number as u64).into();
+            normalize_integer(limit);
         }
     }
 
@@ -506,6 +503,173 @@ impl Configured {
     }
 }
 
+fn normalize_integer(value: &mut Value) {
+    if let Value::Number(number) = value
+        && number.is_f64()
+        && let Some(integer) = number.as_f64()
+        && integer.fract() == 0.0
+        && (0.0..u64::MAX as f64).contains(&integer)
+    {
+        *number = (integer as u64).into();
+    }
+}
+
+// JSON Schema treats numbers such as 2.0 as integers.
+fn normalize_limit_numbers(limits: &mut Map<String, Value>) {
+    for value in limits.values_mut() {
+        if let Value::Object(nested) = value {
+            normalize_limit_numbers(nested);
+        } else {
+            normalize_integer(value);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CostOverride {
+    input: Option<f64>,
+    output: Option<f64>,
+    image_output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+    tiers: Option<Vec<CostTier>>,
+}
+
+impl CostOverride {
+    fn apply(&self, cost: &mut Cost) {
+        cost.input = self.input.unwrap_or(cost.input);
+        cost.output = self.output.unwrap_or(cost.output);
+        cost.image_output = self.image_output.or(cost.image_output);
+        cost.cache_read = self.cache_read.unwrap_or(cost.cache_read);
+        cost.cache_write = self.cache_write.unwrap_or(cost.cache_write);
+        if let Some(tiers) = &self.tiers {
+            cost.tiers.clone_from(tiers);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationOverride {
+    name: Option<String>,
+    input: Option<Vec<String>>,
+    input_limits: Option<Map<String, Value>>,
+    cost: Option<CostOverride>,
+    output: Option<Vec<String>>,
+    context_window: Option<u32>,
+    #[serde(default)]
+    compat: Compat,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+impl OperationOverride {
+    fn parse(provider: &str, kind: Kind, id: &str, raw: &Value) -> Result<Self> {
+        let invalid = || {
+            Error::Config(format!(
+                "invalid {kind:?} model override for {provider}/{id}"
+            ))
+        };
+        let mut fields = raw.as_object().ok_or_else(invalid)?.clone();
+        // Each map accepts only the fields owned by its model type.
+        if kind == Kind::Image {
+            fields.remove("contextWindow");
+            fields.remove("compat");
+        } else {
+            fields.remove("output");
+        }
+        if let Some(Value::Object(limits)) = fields.get_mut("inputLimits") {
+            normalize_limit_numbers(limits);
+        }
+        if let Some(window) = fields.get_mut("contextWindow") {
+            normalize_integer(window);
+        }
+        let mut patch: Self =
+            serde_json::from_value(Value::Object(fields)).map_err(|_| invalid())?;
+        let mut cost = Cost::default();
+        if let Some(prices) = &patch.cost {
+            prices.apply(&mut cost);
+        }
+        let valid_limits = patch.input_limits.as_ref().is_none_or(|limits| {
+            serde_json::from_value::<InputLimits>(Value::Object(limits.clone()))
+                .is_ok_and(InputLimits::valid)
+        });
+        let valid_modalities = |values: &[String]| {
+            values
+                .iter()
+                .all(|value| matches!(value.as_str(), "text" | "image"))
+        };
+        if !cost.valid()
+            || !valid_limits
+            || patch.name.as_ref().is_some_and(String::is_empty)
+            || patch.context_window == Some(0)
+            || patch
+                .input
+                .as_deref()
+                .is_some_and(|input| !valid_modalities(input))
+            || patch.output.as_deref().is_some_and(|output| {
+                !valid_modalities(output) || !output.iter().any(|value| value == "image")
+            })
+        {
+            return Err(invalid());
+        }
+        patch.headers = validate_headers(patch.headers).map_err(|_| invalid())?;
+        Ok(patch)
+    }
+
+    fn apply_metadata(&self, model: &mut Configured) {
+        if let Some(name) = &self.name {
+            model.name = Some(name.clone());
+        }
+        if let Some(input) = &self.input {
+            model.input = Some(input.clone());
+        }
+        if let Some(limits) = &self.input_limits {
+            merge_input_limits(
+                model.input_limits.get_or_insert(Value::Null),
+                limits,
+                &["images", "resize"],
+            );
+        }
+        if let Some(cost) = &self.cost {
+            cost.apply(&mut model.cost);
+        }
+        if let Some(output) = &self.output {
+            model.output = Some(output.clone());
+        }
+        model.context_window = self.context_window.or(model.context_window);
+        model.compat.image_input = self.compat.image_input.or(model.compat.image_input);
+        model.compat.send_image_opt_in_header = self
+            .compat
+            .send_image_opt_in_header
+            .or(model.compat.send_image_opt_in_header);
+    }
+}
+
+// Pi merges input limits at the top level, in images, and in images.resize.
+fn merge_input_limits(base: &mut Value, patch: &Map<String, Value>, nested: &[&str]) {
+    if !base.is_object() {
+        *base = Value::Object(Map::new());
+    }
+    let base = base.as_object_mut().expect("input limits object");
+    for (field, value) in patch {
+        if let Some((child, rest)) = nested.split_first()
+            && field.as_str() == *child
+        {
+            if let Some(value) = value.as_object() {
+                merge_input_limits(
+                    base.entry(field.clone()).or_insert(Value::Null),
+                    value,
+                    rest,
+                );
+            }
+        } else {
+            base.insert(field.clone(), value.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     provider: String,
@@ -514,12 +678,15 @@ struct Entry {
     base: Url,
     endpoint: Url,
     api_key: Option<String>,
+    bundled_headers: BTreeMap<String, String>,
     cloudflare_default: bool,
     llama_root: Option<Url>,
 }
 
+type OperationOverrides = BTreeMap<String, BTreeMap<(Kind, String), OperationOverride>>;
+
 #[derive(Clone, Default)]
-pub(super) struct Catalogue(Vec<Entry>);
+pub(super) struct Catalogue(Vec<Entry>, Arc<OperationOverrides>);
 
 /// Whether the provider defaults describe operations rather than chat routes.
 pub(super) fn pi_operation_defaults(provider: &Value) -> bool {
@@ -539,13 +706,73 @@ pub(super) fn pi_operation_defaults(provider: &Value) -> bool {
     })
 }
 
+// A declaration replaces an entry in place, or appends to the provider's list.
+fn model_definitions(bundled: &Value, profile: &Value, isolated: bool) -> Vec<(Value, bool)> {
+    let mut models: Vec<_> = bundled["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .cloned()
+        .map(|model| (model, false))
+        .collect();
+    for definition in profile["models"].as_array().into_iter().flatten() {
+        if !matches!(definition["type"].as_str(), Some("classifier" | "image")) {
+            continue;
+        }
+        let mut model = definition.clone();
+        if let Some((previous, declared)) = models.iter_mut().find(|(previous, _)| {
+            previous["type"] == definition["type"] && previous["id"] == definition["id"]
+        }) {
+            // The isolated Pi profile keeps its explicit API and endpoint rules.
+            if !isolated || *declared {
+                if model["api"].is_null() {
+                    model["api"] = previous["api"].clone();
+                }
+                if model["baseUrl"].is_null() && profile["baseUrl"].is_null() {
+                    model["baseUrl"] = previous["baseUrl"].clone();
+                }
+            }
+            *previous = model;
+            *declared = true;
+        } else {
+            models.push((model, true));
+        }
+    }
+    models
+}
+
 impl Catalogue {
+    fn apply_discovered_overrides(&self, entry: &mut Entry) {
+        if let Some(patch) = self
+            .1
+            .get(&entry.provider)
+            .and_then(|patches| patches.get(&(entry.api.kind(), entry.model.id.clone())))
+        {
+            // Discovered endpoints keep their existing credential and header policy.
+            patch.apply_metadata(&mut entry.model);
+            if matches!(entry.api, Api::SystemOne) && entry.model.accepts_images() {
+                entry.model.normalize_image_request_limit();
+                entry
+                    .model
+                    .apply_image_request_cap(wire::MAX_LOCAL_INPUT_IMAGES);
+            }
+        }
+    }
+
+    fn radius_entries(&self, catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
+        let mut entries = radius_entries(catalog, kind);
+        for entry in &mut entries {
+            self.apply_discovered_overrides(entry);
+        }
+        entries
+    }
+
     pub fn parse(providers: &Map<String, Value>) -> Result<Self> {
-        let mut combined: Map<String, Value> =
+        let bundled: Map<String, Value> =
             serde_json::from_str(include_str!("../assets/operation-models-v1.6.0.json"))
                 .expect("pinned Pi model operation catalogue");
         // Save the service limits before configured models replace bundled entries.
-        let workers_ai_image_caps: BTreeMap<_, _> = combined
+        let workers_ai_image_caps: BTreeMap<_, _> = bundled
             .get("cloudflare-workers-ai")
             .and_then(|provider| provider["models"].as_array())
             .into_iter()
@@ -556,88 +783,65 @@ impl Catalogue {
                 Some((model["id"].as_str()?.to_owned(), cap))
             })
             .collect();
-        let mut decision_profiles = Vec::new();
-        for (provider, configured) in providers {
-            let name = provider.to_ascii_lowercase();
-            let operation_defaults = pi_operation_defaults(configured);
-            let Some(configured) = configured.as_object() else {
-                continue;
-            };
-            let mut entry = combined
-                .remove(&name)
-                .and_then(|entry| entry.as_object().cloned())
-                .unwrap_or_default();
-            let mut models = entry
-                .remove("models")
-                .and_then(|models| models.as_array().cloned())
-                .unwrap_or_default();
-            for model in configured
-                .get("models")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if matches!(model["type"].as_str(), Some("image" | "classifier"))
-                    && let Some(index) = models.iter().position(|built_in| {
-                        built_in["type"] == model["type"] && built_in["id"] == model["id"]
-                    })
-                {
-                    models.remove(index);
-                }
-            }
-            if operation_defaults {
-                // Keep the decision configuration off the remaining bundled
-                // operations, even when the provider name is built in.
-                let mut decision = configured.clone();
-                if let Some(models) = decision.get_mut("models").and_then(Value::as_array_mut) {
-                    models.retain(|model| {
-                        matches!(model["type"].as_str(), Some("classifier" | "image"))
-                    });
-                }
-                decision_profiles.push((name.clone(), Value::Object(decision)));
-            } else {
-                models.extend(
-                    configured
-                        .get("models")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
-                entry.extend(configured.clone());
-            }
-            entry.insert("models".into(), json!(models));
-            combined.insert(name, json!(entry));
-        }
+        let profiles: BTreeMap<_, _> = providers
+            .iter()
+            .filter(|(_, profile)| profile.is_object())
+            .map(|(name, profile)| (name.to_ascii_lowercase(), profile))
+            .collect();
+        let names: BTreeSet<_> = bundled.keys().chain(profiles.keys()).collect();
+        let mut overrides = OperationOverrides::new();
         let mut result = Vec::new();
         let mut seen = BTreeSet::new();
-        for (name, provider, operation_defaults) in combined
-            .iter()
-            .map(|(name, provider)| (name, provider, false))
-            .chain(
-                decision_profiles
-                    .iter()
-                    .map(|(name, provider)| (name, provider, true)),
-            )
-        {
-            let name = name.to_ascii_lowercase();
-            // Bind configured credentials only to an unambiguous user-declared base.
-            let configured_binding = if provider["baseUrl"].as_str().is_none() {
-                providers
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-                    .and_then(|(_, configured)| configured_model_binding(&name, configured))
-            } else {
-                None
-            };
-            let inferred_base = if provider["baseUrl"].as_str().is_none()
-                && (operation_defaults || official_base(&name).is_none())
+        for name in names {
+            let bundled = bundled.get(name).unwrap_or(&Value::Null);
+            let user_profile = profiles.get(name).copied().unwrap_or(&Value::Null);
+            let profile = profiles.get(name).copied().unwrap_or(bundled);
+            let isolated = pi_operation_defaults(profile);
+            let mut patches = BTreeMap::new();
+            for (kind, field) in [
+                (Kind::Image, "imageModelOverrides"),
+                (Kind::Classifier, "classifierModelOverrides"),
+            ] {
+                if let Some(raw) = profile.get(field) {
+                    let raw = raw
+                        .as_object()
+                        .ok_or_else(|| Error::Config(format!("invalid {field} for {name}")))?;
+                    for (id, raw) in raw {
+                        patches.insert(
+                            (kind, id.clone()),
+                            OperationOverride::parse(name, kind, id, raw)?,
+                        );
+                    }
+                }
+            }
+
+            // Credential binding uses the original profile, including superseded
+            // declarations, so model upserts do not widen the credential scope.
+            let configured_binding = configured_model_binding(name, profile);
+            let mut inferred_profile = profile.clone();
+            if isolated
+                && let Some(models) = inferred_profile
+                    .get_mut("models")
+                    .and_then(Value::as_array_mut)
             {
-                unambiguous_model_base(provider)
+                models
+                    .retain(|model| matches!(model["type"].as_str(), Some("classifier" | "image")));
+            }
+            let inferred_base = if profile["baseUrl"].as_str().is_none()
+                && (isolated || official_base(name).is_none())
+            {
+                unambiguous_model_base(&inferred_profile)
             } else {
                 None
             };
-            for model in provider["models"].as_array().into_iter().flatten() {
+
+            for (model, declared) in model_definitions(bundled, user_profile, isolated) {
+                let separate_bundled_route = isolated && !declared;
+                let provider = if separate_bundled_route {
+                    bundled
+                } else {
+                    profile
+                };
                 let kind = match model["type"].as_str() {
                     Some("classifier") => Kind::Classifier,
                     Some("image") => Kind::Image,
@@ -684,11 +888,15 @@ impl Catalogue {
                         configured.id
                     )));
                 }
+                let patch = patches.get(&(kind, configured.id.clone()));
+                if let Some(patch) = patch {
+                    patch.apply_metadata(&mut configured);
+                }
                 // Pi Decision is an explicitly configured route. A known
                 // provider name does not establish an official decision endpoint.
                 let default_base = match api {
                     Api::PiDecision | Api::PiImage => None,
-                    _ => official_base(&name),
+                    _ => official_base(name),
                 };
                 let base = configured
                     .base_url
@@ -739,7 +947,7 @@ impl Catalogue {
                     None => provider["baseUrl"]
                         .as_str()
                         .or(default_base)
-                        .or(inferred_base.as_deref()),
+                        .or(inferred_base.as_deref().filter(|_| !separate_bundled_route)),
                 };
                 let key_endpoint = key_base
                     .map(endpoint_for)
@@ -753,6 +961,7 @@ impl Catalogue {
                     })?
                 };
                 let mut headers = BTreeMap::new();
+                let mut bundled_headers = BTreeMap::new();
                 // Provider headers can carry credentials under arbitrary names. Bind
                 // all of them to the provider's resolved endpoint, just like its key.
                 let inherit_headers = key_endpoint.as_ref() == Some(&endpoint);
@@ -768,9 +977,15 @@ impl Catalogue {
                     let header = HeaderName::from_bytes(header.as_bytes()).map_err(|_| {
                         Error::Config(format!("invalid operation provider header name for {name}"))
                     })?;
+                    if !inherited && !declared {
+                        bundled_headers.insert(header.as_str().to_owned(), value.clone());
+                    }
                     if !inherited || inherit_headers {
                         headers.insert(header.as_str().to_owned(), value);
                     }
+                }
+                if let Some(patch) = patch.filter(|_| !separate_bundled_route) {
+                    headers.extend(patch.headers.clone());
                 }
                 configured.headers = headers;
                 let inherited: Compat = if provider["compat"].is_null() {
@@ -796,12 +1011,16 @@ impl Catalogue {
                     base,
                     endpoint,
                     api_key,
+                    bundled_headers,
                     cloudflare_default,
                     llama_root: None,
                 });
             }
+            if !patches.is_empty() {
+                overrides.insert(name.clone(), patches);
+            }
         }
-        Ok(Self(result))
+        Ok(Self(result, Arc::new(overrides)))
     }
     async fn list(
         &self,
@@ -1043,6 +1262,16 @@ async fn resolve_header(value: &str, env: Option<&Map<String, Value>>) -> Option
 }
 
 impl Entry {
+    fn configured_headers(&self, endpoint: &Url) -> &BTreeMap<String, String> {
+        if endpoint == &self.endpoint {
+            &self.model.headers
+        } else {
+            // Copilot can route to an account-specific host. Its bundled client
+            // headers can follow that route, while user headers are endpoint-bound.
+            &self.bundled_headers
+        }
+    }
+
     fn allows_keyless(&self, keys: &Keys) -> bool {
         self.llama_root.is_some()
             || matches!(self.api, Api::LlamaCppClassifier)
@@ -1345,7 +1574,10 @@ impl Operations {
             let Ok(Some(catalog)) = catalog else {
                 return Vec::new();
             };
-            radius_entries(&catalog, kind)
+            self.args
+                .model_profiles
+                .operations()
+                .radius_entries(&catalog, kind)
         };
         tokio::select! {
             biased;
@@ -1365,7 +1597,11 @@ impl Operations {
         let Some((catalog, token)) = radius.operation_catalog_with_token().await? else {
             return Ok(None);
         };
-        Ok(radius_entries(&catalog, kind)
+        Ok(self
+            .args
+            .model_profiles
+            .operations()
+            .radius_entries(&catalog, kind)
             .into_iter()
             .find(|entry| Some(entry.model.id.as_str()) == model_id)
             .map(|entry| (entry, token, radius.context_headers())))
@@ -1433,14 +1669,15 @@ impl Operations {
         };
         let discovered =
             llama_discovery::catalogue(client.as_ref(), &root, key.as_deref(), cache).await;
-        let configured = &mut self.args.model_profiles.operations_mut().0;
-        for entry in discovered {
-            if !configured.iter().any(|model| {
+        let catalogue = self.args.model_profiles.operations_mut();
+        for mut entry in discovered {
+            if !catalogue.0.iter().any(|model| {
                 model.provider == entry.provider
                     && model.api.kind() == entry.api.kind()
                     && model.model.id == entry.model.id
             }) {
-                configured.push(entry);
+                catalogue.apply_discovered_overrides(&mut entry);
+                catalogue.0.push(entry);
             }
         }
     }
@@ -1787,6 +2024,7 @@ fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
             base: base.clone(),
             endpoint: endpoint.clone(),
             api_key: None,
+            bundled_headers: BTreeMap::new(),
             cloudflare_default: false,
             llama_root: None,
         };
@@ -2379,7 +2617,7 @@ impl Operations {
                 entry.provider
             )));
         }
-        for (name, value) in &entry.model.headers {
+        for (name, value) in entry.configured_headers(&endpoint) {
             let value = resolve_header(value, credential_env).await.ok_or_else(|| {
                 Error::Config(format!("could not resolve operation model header {name}"))
             })?;
@@ -6142,6 +6380,384 @@ mod tests {
                             | "openai/gpt-image-1"
                     ))
         );
+    }
+
+    #[test]
+    fn operation_overrides_follow_model_type_after_definitions() {
+        let config = json!({"providers":{"fixture":{
+            "api":"openai-completions",
+            "baseUrl":"https://fixture.example/v1",
+            "apiKey":"provider-key",
+            "headers":{"X-Provider":"provider-secret","X-Shared":"provider"},
+            "models":[
+                {"id":"shared","name":"Chat definition"},
+                {"type":"image","id":"shared","api":"openrouter-images",
+                 "headers":{"x-shared":"model","x-image":"image-secret"},
+                 "cost":{"input":1,"output":2,"tiers":[{"inputTokensAbove":100,"input":3}]}},
+                {"type":"classifier","id":"shared","api":"typesafe-system-one",
+                 "baseUrl":"https://classifier.example/v2",
+                 "compat":{"imageInput":"assets","sendImageOptInHeader":true},
+                 "headers":{"x-shared":"model","x-classifier":"classifier-secret"}}
+            ],
+            "modelOverrides":{"shared":{"name":"Chat override","headers":{"X-Chat":"chat-secret"}}},
+            "imageModelOverrides":{
+                "shared":{"name":"Image override","input":["image"],"output":["image","text"],
+                          "headers":{"X-Shared":"image-override"}, "contextWindow":5,
+                          "cost":{"input":0,"tiers":[]}},
+                "missing":{"name":"Does not create a model"}
+            },
+            "classifierModelOverrides":{"shared":{
+                "name":"Classifier override","input":["text","image"],"contextWindow":2048,
+                "compat":{"sendImageOptInHeader":false},"output":["image"],
+                "headers":{"X-Shared":"classifier-override"},
+                "api":"pi-decision","baseUrl":"https://ignored.example"
+            }}
+        }}});
+        let profiles = super::super::model_profiles::Profiles::parse(&config).unwrap();
+        let provider = profiles.provider("fixture").unwrap();
+        assert_eq!(
+            profiles.model(&provider, "shared").unwrap().name.as_deref(),
+            Some("Chat override")
+        );
+        let chat_headers = profiles
+            .header_settings(&provider, profiles.endpoint(&provider), Some("shared"))
+            .static_headers(&provider, None)
+            .unwrap();
+        assert_eq!(chat_headers["x-chat"], "chat-secret");
+        for header in ["x-image", "x-classifier"] {
+            assert!(!chat_headers.contains_key(header));
+        }
+
+        let entries: Vec<_> = profiles
+            .operations()
+            .0
+            .iter()
+            .filter(|entry| entry.provider == "fixture")
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let image = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Image)
+            .unwrap();
+        let classifier = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Classifier)
+            .unwrap();
+        let image_meta = image.descriptor();
+        assert_eq!(image_meta["name"], "Image override");
+        assert_eq!(image_meta["input"], json!(["image"]));
+        assert_eq!(image_meta["output"], json!(["image", "text"]));
+        assert!(image_meta.get("contextWindow").is_none());
+        assert_eq!(image.model.cost.input, 0.0);
+        assert_eq!(image.model.cost.output, 2.0);
+        assert!(image.model.cost.tiers.is_empty());
+        assert_eq!(
+            image.endpoint.as_str(),
+            "https://fixture.example/v1/chat/completions"
+        );
+        assert_eq!(image.api_key.as_deref(), Some("provider-key"));
+
+        let classifier_meta = classifier.descriptor();
+        assert_eq!(classifier_meta["name"], "Classifier override");
+        assert_eq!(classifier_meta["input"], json!(["text", "image"]));
+        assert_eq!(classifier_meta["contextWindow"], 2048);
+        assert_eq!(
+            classifier_meta["compat"],
+            json!({
+                "imageInput":"assets","sendImageOptInHeader":false
+            })
+        );
+        assert!(classifier_meta.get("output").is_none());
+        assert_eq!(
+            classifier.endpoint.as_str(),
+            "https://classifier.example/v2/systemone"
+        );
+        assert!(classifier.api_key.is_none());
+
+        let image_headers = image.configured_headers(&image.endpoint);
+        assert_eq!(image_headers["x-shared"], "image-override");
+        assert_eq!(image_headers["x-image"], "image-secret");
+        assert_eq!(image_headers["x-provider"], "provider-secret");
+        let classifier_headers = classifier.configured_headers(&classifier.endpoint);
+        assert_eq!(classifier_headers["x-shared"], "classifier-override");
+        assert_eq!(classifier_headers["x-classifier"], "classifier-secret");
+        for name in ["x-image", "x-provider", "x-chat"] {
+            assert!(!classifier_headers.contains_key(name));
+        }
+        for name in ["x-classifier", "x-chat"] {
+            assert!(!image_headers.contains_key(name));
+        }
+        assert!(image_meta.get("headers").is_none());
+        assert!(classifier_meta.get("headers").is_none());
+    }
+
+    #[test]
+    fn operation_overrides_merge_bundled_prices_and_nested_limits() {
+        let config = json!({
+            "openai":{"classifierModelOverrides":{"gpt-6-luna":{"cost":{"input":0,"output":0.5}}}},
+            "openrouter":{"imageModelOverrides":{"black-forest-labs/flux-3-image":{
+                "cost":{"imageOutput":2},
+                "inputLimits":{"maxRequestBytes":12345,"images":{"resize":{"maxWidth":1000.0}}}
+            }}},
+            "cloudflare-workers-ai":{"classifierModelOverrides":{"@cf/cloudflare/clef":{
+                "inputLimits":{"images":{"maxPerRequest":10000}},
+                "compat":{"sendImageOptInHeader":false}
+            }}}
+        });
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let model = |provider: &str, id: &str| {
+            catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == id)
+                .unwrap()
+        };
+        let decision = model("openai", "gpt-6-luna");
+        let cost = &decision.model.cost;
+        assert_eq!(cost.input, 0.0);
+        assert_eq!(cost.output, 0.5);
+        assert_eq!(cost.cache_read, 0.1);
+        assert_eq!(cost.cache_write, 0.1);
+        assert_eq!(cost.tiers[0].input_tokens_above, 272_000);
+        assert!(matches!(decision.api, Api::OpenAiDecisions));
+
+        let image = model("openrouter", "black-forest-labs/flux-3-image").descriptor();
+        assert_eq!(image["cost"]["imageOutput"], 2.0);
+        assert_eq!(
+            image["inputLimits"],
+            json!({
+                "maxRequestBytes":12345,
+                "images":{"resize":{"maxWidth":1000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}
+            })
+        );
+        let worker = model("cloudflare-workers-ai", "@cf/cloudflare/clef").descriptor();
+        assert_eq!(worker["inputLimits"]["images"]["maxPerRequest"], 4);
+        assert_eq!(
+            worker["compat"],
+            json!({"imageInput":"images","sendImageOptInHeader":false})
+        );
+    }
+
+    #[test]
+    fn operation_definitions_replace_only_the_same_type_and_id() {
+        let config = json!({"openrouter":{
+            "apiKey":"ambiguous-key",
+            "headers":{"X-Provider":"ambiguous-header"},
+            "models":[
+                {"type":"image","id":"black-forest-labs/flux-3-image","name":"Replacement"},
+                {"type":"classifier","id":"black-forest-labs/flux-3-image",
+                 "api":"pi-decision","baseUrl":"https://first.example/v1",
+                 "headers":{"X-First":"discarded"}},
+                {"type":"classifier","id":"black-forest-labs/flux-3-image",
+                 "baseUrl":"https://last.example/v1"},
+                {"type":"classifier","id":"black-forest-labs/flux-3-image",
+                 "headers":{"X-Last":"retained"}}
+            ],
+            "classifierModelOverrides":{"black-forest-labs/flux-3-image":{"name":"Last classifier"}}
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entries: Vec<_> = catalogue
+            .0
+            .iter()
+            .filter(|entry| {
+                entry.provider == "openrouter" && entry.model.id == "black-forest-labs/flux-3-image"
+            })
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let image = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Image)
+            .unwrap();
+        assert!(matches!(image.api, Api::OpenRouterImageGeneration));
+        assert_eq!(
+            image.endpoint.as_str(),
+            "https://openrouter.ai/api/v1/images"
+        );
+        assert_eq!(image.descriptor()["name"], "Replacement");
+        let classifier = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Classifier)
+            .unwrap();
+        assert!(matches!(classifier.api, Api::PiDecision));
+        assert_eq!(
+            classifier.endpoint.as_str(),
+            "https://last.example/v1/decision"
+        );
+        assert_eq!(classifier.descriptor()["name"], "Last classifier");
+        let headers = classifier.configured_headers(&classifier.endpoint);
+        assert_eq!(headers["x-last"], "retained");
+        assert!(!headers.contains_key("x-first"));
+        assert!(!headers.contains_key("x-provider"));
+        assert!(classifier.api_key.is_none());
+    }
+
+    #[test]
+    fn replacing_a_decision_definition_keeps_ambiguous_credentials_unbound() {
+        let config = json!({"relay":{
+            "api":"pi-decision",
+            "apiKey":"ambiguous-key",
+            "headers":{"X-Private":"ambiguous-header"},
+            "models":[
+                {"type":"classifier","id":"judge","baseUrl":"https://first.example/v1"},
+                {"type":"classifier","id":"judge","baseUrl":"https://last.example/v1"}
+            ]
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "relay" && entry.model.id == "judge")
+            .unwrap();
+        assert_eq!(entry.endpoint.as_str(), "https://last.example/v1/decision");
+        assert!(entry.api_key.is_none());
+        assert!(entry.configured_headers(&entry.endpoint).is_empty());
+    }
+
+    #[test]
+    fn decision_profile_override_headers_stay_on_declared_routes() {
+        let config = json!({"openai":{
+            "api":"pi-decision",
+            "baseUrl":"https://decision.example/v2",
+            "apiKey":"decision-key",
+            "headers":{"X-Private":"provider-secret"},
+            "models":[{"type":"classifier","id":"judge"}],
+            "classifierModelOverrides":{
+                "judge":{"headers":{"X-Private":"override-secret"}},
+                "gpt-6-luna":{"name":"Bundled Decision","headers":{"X-Private":"isolated-secret"}}
+            }
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let lookup = |id: &str| {
+            catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == "openai" && entry.model.id == id)
+                .unwrap()
+        };
+        let custom = lookup("judge");
+        assert!(matches!(custom.api, Api::PiDecision));
+        assert_eq!(
+            custom.endpoint.as_str(),
+            "https://decision.example/v2/decision"
+        );
+        assert_eq!(custom.api_key.as_deref(), Some("decision-key"));
+        assert_eq!(
+            custom.configured_headers(&custom.endpoint)["x-private"],
+            "override-secret"
+        );
+        let other = Url::parse("https://other.example/v2/decision").unwrap();
+        assert!(custom.configured_headers(&other).is_empty());
+        let bundled = lookup("gpt-6-luna");
+        assert_eq!(bundled.descriptor()["name"], "Bundled Decision");
+        assert_eq!(
+            bundled.endpoint.as_str(),
+            "https://api.openai.com/v1/decisions"
+        );
+        assert!(bundled.api_key.is_none());
+        assert!(
+            !bundled
+                .configured_headers(&bundled.endpoint)
+                .contains_key("x-private")
+        );
+    }
+
+    #[test]
+    fn copilot_subscriber_routing_keeps_bundled_client_headers() {
+        let config = json!({"github-copilot":{
+            "headers":{"X-Private":"provider-secret"},
+            "classifierModelOverrides":{"microsoft-decision-1":{
+                "headers":{"X-Override":"model-secret","User-Agent":"user-agent-override"}
+            }}
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = catalogue
+            .0
+            .iter()
+            .find(|entry| {
+                entry.provider == "github-copilot" && entry.model.id == "microsoft-decision-1"
+            })
+            .unwrap();
+        let configured = entry.configured_headers(&entry.endpoint);
+        assert_eq!(configured["x-private"], "provider-secret");
+        assert_eq!(configured["x-override"], "model-secret");
+        assert_eq!(configured["user-agent"], "user-agent-override");
+        let subscriber = Url::parse("https://api.business.githubcopilot.com/v1/systemone").unwrap();
+        let bundled = entry.configured_headers(&subscriber);
+        assert_eq!(bundled["user-agent"], "GitHubCopilotChat/0.35.0");
+        assert!(!bundled.contains_key("x-private"));
+        assert!(!bundled.contains_key("x-override"));
+    }
+
+    #[test]
+    fn radius_discovery_applies_only_typed_metadata() {
+        let config = json!({"radius":{
+            "classifierModelOverrides":{"shared":{
+                "name":"Judge override","contextWindow":16384,"cost":{"input":2},
+                "headers":{"X-Private":"classifier-secret"}
+            }},
+            "imageModelOverrides":{"shared":{
+                "name":"Image override","output":["image","text"],"cost":{"imageOutput":3},
+                "headers":{"X-Private":"image-secret"}
+            }}
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let base = Url::parse("https://radius.example/relay/v1").unwrap();
+        let catalog = radius_catalog::Catalog {
+            endpoint: base.clone(),
+            base,
+            models: vec![],
+            classifiers: vec![radius_catalog::Classifier {
+                id: "shared".into(),
+                name: "Judge".into(),
+                input: vec!["text".into()],
+                context_window: 8192,
+                cost: Cost {
+                    output: 4.0,
+                    ..Cost::default()
+                },
+            }],
+            images: vec![radius_catalog::ImageModel {
+                id: "shared".into(),
+                name: "Image".into(),
+                input: vec!["text".into()],
+                output: vec!["image".into()],
+                cost: Cost::default(),
+            }],
+        };
+        let classifiers = catalogue.radius_entries(&catalog, Kind::Classifier);
+        let images = catalogue.radius_entries(&catalog, Kind::Image);
+        let classifier = &classifiers[0];
+        assert_eq!(classifier.descriptor()["name"], "Judge override");
+        assert_eq!(classifier.model.context_window, Some(16384));
+        assert_eq!(classifier.model.cost.input, 2.0);
+        assert_eq!(classifier.model.cost.output, 4.0);
+        assert_eq!(classifier.endpoint.path(), "/relay/v1/decision");
+        let image = &images[0];
+        assert_eq!(image.descriptor()["name"], "Image override");
+        assert_eq!(image.descriptor()["output"], json!(["image", "text"]));
+        assert_eq!(image.model.cost.image_output, Some(3.0));
+        assert_eq!(image.endpoint.path(), "/relay/v1/image");
+        for entry in [classifier, image] {
+            assert!(entry.configured_headers(&entry.endpoint).is_empty());
+            assert!(entry.api_key.is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_operation_overrides_are_reported_without_values() {
+        for invalid in [
+            json!({"imageModelOverrides":[]}),
+            json!({"imageModelOverrides":{"fixture":{"output":["text"]}}}),
+            json!({"classifierModelOverrides":{"fixture":{"contextWindow":0}}}),
+            json!({"classifierModelOverrides":{"fixture":{"cost":{"input":-1}}}}),
+            json!({"classifierModelOverrides":{"fixture":{"inputLimits":{"images":{"resize":{"jpegQuality":101}}}}}}),
+            json!({"classifierModelOverrides":{"fixture":{"headers":{"Host":"private-value"}}}}),
+        ] {
+            let config = json!({"fixture":invalid});
+            assert!(matches!(Catalogue::parse(config.as_object().unwrap()),
+                Err(Error::Config(message)) if message.contains("fixture") && !message.contains("private-value")
+            ));
+        }
     }
 
     #[test]

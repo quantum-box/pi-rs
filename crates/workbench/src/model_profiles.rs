@@ -2646,7 +2646,7 @@ pub(super) fn expand_value_with_env(
     .flatten()
 }
 
-fn validate_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+pub(super) fn validate_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for (key, value) in headers {
         let key = HeaderName::from_bytes(key.as_bytes())
