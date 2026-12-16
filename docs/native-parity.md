@@ -3058,6 +3058,11 @@ takes precedence over a loosely matching tool here. For example,
 `up_date` is callable in the same group.
 [Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
 
+Durable Code Mode retains the JavaScript bootstrap used to fingerprint existing
+scripts. On resume, discovery uses the namespace declarations saved with the
+script, including server names that contain `__`. Connecting or reconnecting
+a live MCP server cannot replace those recorded declarations.
+
 Exact tool and namespace names take precedence over normalized names. Selectors
 with an explicit `mcp__` prefix stay within MCP. A selector such as
 `api("mcp.docs_v2.Lookup")` searches for the member within the selected server.

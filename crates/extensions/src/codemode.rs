@@ -27,7 +27,10 @@ use crate::tool_search::{SearchDocument, rank};
 const ID: &str = "codemode";
 // Bump when the native Rust VM protocol or global host calling convention changes.
 const REPLAY_VM_PROTOCOL: &[u8] = b"pi-rs native Code Mode replay v1";
-const BOOTSTRAP: &str = include_str!("codemode-bootstrap.js");
+// The admitted bootstrap is part of the on-disk VM fingerprint. Live tool
+// discovery can change independently of journalled executions.
+const BOOTSTRAP: &str = include_str!("codemode-replay-bootstrap.js");
+const LIVE_BOOTSTRAP: &str = include_str!("codemode-bootstrap.js");
 const REPLAY_CLOCK: &str = include_str!("codemode-replay-clock.js");
 const REPLAY_CALLS: &str = include_str!("codemode-replay-calls.js");
 const REPLAY_NAMESPACE_CALLS: &str = include_str!("codemode-replay-namespace-calls.js");
@@ -1150,9 +1153,14 @@ impl ModelQueue {
     }
 }
 
+enum ScriptCatalog {
+    Live(BTreeMap<String, String>),
+    Recorded(BTreeMap<String, String>),
+}
+
 struct ScriptEnvironment {
     store: Value,
-    live_namespaces: BTreeMap<String, String>,
+    catalog: ScriptCatalog,
     output_schemas: BTreeMap<String, Arc<Value>>,
     rounds: bool,
     model_queue: Option<ModelQueue>,
@@ -1197,7 +1205,7 @@ async fn evaluate(
             visible_script_tools(host.as_ref()),
             ScriptEnvironment {
                 store,
-                live_namespaces: host.script_tool_namespaces(),
+                catalog: ScriptCatalog::Live(host.script_tool_namespaces()),
                 output_schemas: host.script_output_schemas(),
                 rounds: false,
                 model_queue: None,
@@ -1209,6 +1217,14 @@ async fn evaluate(
             let model_queue = (rounds
                 && start.tools.iter().any(|tool| tool.name == MODEL_OPERATION))
             .then(|| ModelQueue::from_start(&start));
+            let mut recorded = BTreeMap::new();
+            for namespace in &start.namespaces {
+                for tool in &namespace.tools {
+                    recorded
+                        .entry(tool.name.clone())
+                        .or_insert_with(|| namespace.name.clone());
+                }
+            }
             let tools = start
                 .tools
                 .into_iter()
@@ -1218,8 +1234,7 @@ async fn evaluate(
                 tools,
                 ScriptEnvironment {
                     store: start.store,
-                    // Replay must only observe the catalog captured at admission.
-                    live_namespaces: BTreeMap::new(),
+                    catalog: ScriptCatalog::Recorded(recorded),
                     output_schemas: start
                         .output_schemas
                         .into_iter()
@@ -1516,11 +1531,15 @@ fn install_globals(
 ) -> rquickjs::Result<()> {
     let ScriptEnvironment {
         store,
-        live_namespaces: namespaces,
+        catalog,
         output_schemas,
         rounds,
         model_queue,
     } = environment;
+    let (live, namespaces) = match catalog {
+        ScriptCatalog::Live(namespaces) => (true, namespaces),
+        ScriptCatalog::Recorded(namespaces) => (false, namespaces),
+    };
     let output_schemas = Arc::new(output_schemas);
     let globals = ctx.globals();
     let documents: Arc<Vec<_>> = Arc::new(
@@ -1787,7 +1806,7 @@ fn install_globals(
             }),
         )?;
     }
-    ctx.eval::<(), _>(BOOTSTRAP)?;
+    ctx.eval::<(), _>(if live { LIVE_BOOTSTRAP } else { BOOTSTRAP })?;
     Ok(())
 }
 fn model_image_subject(arguments: &Value) -> String {
@@ -4222,6 +4241,10 @@ mod tests {
                 panic!("namespace calls must use the Durable rounds")
             }
 
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                panic!("Durable discovery must use the saved namespace declarations")
+            }
+
             async fn advance_code_mode(
                 &self,
                 round: CodeModeRound,
@@ -4292,6 +4315,13 @@ mod tests {
         let sink = Arc::new(Mutex::new(Output::default()));
         let code = r#"
             if (tools.other) throw new Error("undeclared namespace was exposed");
+            const scope = "mcp__files__share";
+            const results = await searchTools("find_known", {namespace: scope});
+            if (results.length !== 1 || results[0].name !== scope + "__find_known")
+                throw new Error("saved namespace missing from search");
+            const description = await describeNamespace(scope);
+            if (description?.name !== scope || description.tools.length !== 1)
+                throw new Error("saved namespace missing from description");
             const a = await tools.MCP.Files['Search-Files']({n:1});
             const b = await tools.mcp__Files.share.Find({n:2});
             const c = await tools.mcp.Files.listDocs({n:3});
