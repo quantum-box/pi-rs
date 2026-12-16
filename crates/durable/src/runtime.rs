@@ -7526,12 +7526,11 @@ impl Harness {
         metadata.content_block_id = Some(message_id);
         let position = c.messages.len();
         append_tool(c, calls, index, String::new(), is_structured)?;
+        let mut blocks = vec![serde_json::json!({"type":"text","text":content})];
+        crate::tool_projection::expand_bound_tool_images(&mut blocks, is_structured);
         c.content_blocks.insert(
             position,
-            crate::transcript::MessageContentBlocks {
-                message_id,
-                blocks: vec![serde_json::json!({"type":"text","text":content})],
-            },
+            crate::transcript::MessageContentBlocks { message_id, blocks },
         );
         Ok(())
     }
@@ -7761,6 +7760,10 @@ impl Harness {
             )?;
             let message_id = Uuid::new_v4();
             metadata.content_block_id = Some(message_id);
+            crate::tool_projection::expand_bound_tool_images(
+                &mut result.output,
+                output_type_known.then_some(is_structured),
+            );
             c.content_blocks.insert(
                 position,
                 crate::transcript::MessageContentBlocks {
@@ -28698,13 +28701,57 @@ impl Harness {
                             .unwrap_or_default(),
                         extra,
                     };
+                    let finalize_metadata = |blocks: &crate::extension::ToolBlockResult,
+                                             metadata_replaced|
+                     -> Result<_, Error> {
+                        let Some(mut metadata) = metadata.clone() else {
+                            return Ok(None);
+                        };
+                        if metadata_replaced {
+                            metadata.is_error = blocks.extra["isError"] == true;
+                            metadata.details = blocks.extra.get("details").cloned();
+                            metadata.structured_output =
+                                blocks.extra.get("structuredOutput").cloned();
+                            metadata.attachments = blocks
+                                .extra
+                                .get("attachments")
+                                .cloned()
+                                .map(serde_json::from_value)
+                                .transpose()?
+                                .unwrap_or_default();
+                            metadata.redacted = false;
+                            metadata.metadata_truncated = false;
+                            metadata.schema_validated = false;
+                        }
+                        metadata.diagnostics.clone_from(&blocks.diagnostics);
+                        Ok(Some(metadata))
+                    };
+                    let schema = c.tool_filters.output_schemas.get(&call.name);
+                    let fits_mask = |candidate: &crate::extension::ToolBlockResult, _| {
+                        !schema.is_some_and(|schema| {
+                            tool_output_schema_rejects(
+                                schema,
+                                candidate.extra.get("structuredOutput"),
+                                candidate
+                                    .extra
+                                    .get("isError")
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true),
+                            )
+                        }) && finalize_metadata(candidate, true).is_ok_and(|metadata| {
+                            metadata.is_none_or(|metadata| {
+                                tool_metadata_size(&metadata).is_ok_and(|size| size <= 65_536)
+                            })
+                        })
+                    };
                     let mut result = fenced_poll(
                         selected.runtime_after_conversation_tool(
                             &hook_call,
                             initial.clone(),
                             &context,
-                            c.tool_filters.output_schemas.get(&call.name),
+                            schema,
                             &derived,
+                            &fits_mask,
                         ),
                         self.execution_gate.as_ref(),
                         cancel,
@@ -28736,32 +28783,8 @@ impl Harness {
                         )?;
                         return Err(Error::Invalid("block-aware after-tool hook failed".into()));
                     }
-                    let finalize_metadata =
-                        |result: &crate::extension::OrderedToolResult| -> Result<_, Error> {
-                            let Some(mut metadata) = metadata.clone() else {
-                                return Ok(None);
-                            };
-                            let blocks = &result.result;
-                            if result.metadata_replaced {
-                                metadata.is_error = blocks.extra["isError"] == true;
-                                metadata.details = blocks.extra.get("details").cloned();
-                                metadata.structured_output =
-                                    blocks.extra.get("structuredOutput").cloned();
-                                metadata.attachments = blocks
-                                    .extra
-                                    .get("attachments")
-                                    .cloned()
-                                    .map(serde_json::from_value)
-                                    .transpose()?
-                                    .unwrap_or_default();
-                                metadata.redacted = false;
-                                metadata.metadata_truncated = false;
-                                metadata.schema_validated = false;
-                            }
-                            metadata.diagnostics.clone_from(&blocks.diagnostics);
-                            Ok(Some(metadata))
-                        };
-                    let mut final_metadata = finalize_metadata(&result)?;
+                    let mut final_metadata =
+                        finalize_metadata(&result.result, result.metadata_replaced)?;
                     let oversized_metadata = if let Some(metadata) = &mut final_metadata {
                         if result.blocks_changed || result.metadata_replaced {
                             // Measure the hook result after discarding invalid data, while
@@ -28783,7 +28806,8 @@ impl Harness {
                         // Settle the already completed tool with the pre-chain result.
                         // Discard the rejected output and its provenance together.
                         result = crate::extension::OrderedToolResult::retained(initial, &derived);
-                        final_metadata = finalize_metadata(&result)?;
+                        final_metadata =
+                            finalize_metadata(&result.result, result.metadata_replaced)?;
                         if let Some(metadata) = &mut final_metadata {
                             validate_tool_metadata(&c.tool_filters, metadata, false);
                         }
@@ -28919,6 +28943,10 @@ impl Harness {
                         {
                             metadata.content_block_id = Some(message_id);
                         }
+                        crate::tool_projection::expand_bound_tool_images(
+                            &mut block_result.output,
+                            is_structured,
+                        );
                         c.content_blocks.insert(
                             position,
                             crate::transcript::MessageContentBlocks {
@@ -46675,6 +46703,8 @@ mod scheduler_tests {
             RepairLargeData,
             PublishOversizedData { schema_valid: bool },
             PublishInvalidDataWithOversizedDetails,
+            PublishInvalidSchema,
+            PublishInvalidBlockMetadata,
             DropStructuredOutput { is_error: bool },
             AppendBlock,
             AppendDiagnostics(usize),
@@ -46788,6 +46818,12 @@ mod scheduler_tests {
                         result.output = "hook replacement".into();
                         OutputProvenance::Replaced
                     }
+                    Self::PublishInvalidSchema => {
+                        result.structured_output = Some(json!({"value": "not an integer"}));
+                        result.attachments.clear();
+                        result.output = "rejected hook output".into();
+                        OutputProvenance::Replaced
+                    }
                     Self::DropStructuredOutput { is_error } => {
                         result.structured_output = None;
                         result.attachments = attachments(2);
@@ -46830,6 +46866,7 @@ mod scheduler_tests {
                     | Self::ProjectBlocks(_)
                     | Self::PublishBlockAttachments(_)
                     | Self::RepairBlockData
+                    | Self::PublishInvalidBlockMetadata
                     | Self::AppendBlock
                     | Self::AppendDiagnostics(_)
                     | Self::LegacyNote
@@ -46848,6 +46885,7 @@ mod scheduler_tests {
                         | Self::ProjectBlocks(_)
                         | Self::PublishBlockAttachments(_)
                         | Self::RepairBlockData
+                        | Self::PublishInvalidBlockMetadata
                         | Self::AppendBlock
                         | Self::AppendDiagnostics(_)
                         | Self::LegacyNote
@@ -46861,6 +46899,7 @@ mod scheduler_tests {
                     Self::PublishBlockMetadata(_)
                         | Self::ProjectBlocks(_)
                         | Self::PublishBlockAttachments(_)
+                        | Self::PublishInvalidBlockMetadata
                         | Self::RepairBlockData
                 )
             }
@@ -46919,6 +46958,14 @@ mod scheduler_tests {
                         Self::AppendBlock => {
                             rewritten.output.push(json!({"type":"text", "text":"note"}));
                             OutputProvenance::Retained
+                        }
+                        Self::PublishInvalidBlockMetadata => {
+                            rewritten.output =
+                                vec![json!({"type":"text", "text":"rejected hook output"})];
+                            rewritten
+                                .extra
+                                .insert("attachments".into(), json!("not an array"));
+                            OutputProvenance::Replaced
                         }
                         Self::AppendDiagnostics(count) => {
                             rewritten
@@ -47032,6 +47079,33 @@ mod scheduler_tests {
                 projected_value: Some(2),
                 ..projected
             },
+            Case {
+                name: "provenance_keep_mask_on_oversized_metadata",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                    Edit::PublishOversizedData { schema_valid: true },
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_invalid_metadata_type",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                    Edit::PublishInvalidBlockMetadata,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_invalid_metadata_schema",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                    Edit::PublishInvalidSchema,
+                ],
+                ..projected
+            },
             repaired,
             Case {
                 name: "provenance_block_repair",
@@ -47104,6 +47178,15 @@ mod scheduler_tests {
                 ],
                 invalid_data_bytes: LARGE_INVALID_DATA_BYTES,
                 projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_later_hook_runs_after_rejected_replacement",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::PublishOversizedData { schema_valid: true },
+                    Edit::AppendNote,
+                ],
                 ..projected
             },
             Case {

@@ -736,7 +736,10 @@ pub fn project_nonvision_request(
     for binding in blocks.values_mut() {
         project_blocks(&mut binding.blocks, USER_IMAGE_OMITTED);
     }
-    for binding in tool_blocks.values_mut() {
+    for (&index, binding) in tool_blocks {
+        if let Some(pi_rs_core::Message::Tool { is_structured, .. }) = request.messages.get(index) {
+            crate::tool_projection::expand_bound_tool_images(&mut binding.blocks, *is_structured);
+        }
         project_blocks(&mut binding.blocks, TOOL_IMAGE_OMITTED);
     }
     for message in &mut request.messages {
@@ -754,8 +757,24 @@ pub fn project_nonvision_request(
                 is_structured,
                 ..
             } if *is_structured != Some(false) => {
-                // Legacy tools can embed images in data.content, which core adapters extract.
-                // Replace only images core would otherwise extract; keep the JSON envelope.
+                let envelope = pi_rs_core::tool_output_envelope(content);
+                if let Some(mut blocks) = envelope.as_ref().and_then(|(outcome, note)| {
+                    crate::tool_projection::ordered_image_blocks(outcome, note)
+                }) {
+                    project_blocks(&mut blocks, TOOL_IMAGE_OMITTED);
+                    *content = blocks
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    *is_structured = Some(false);
+                    continue;
+                }
+                if is_structured.is_none() && envelope.is_none() {
+                    continue;
+                }
+                // A structured result can contain other data or attachments.
+                // Keep that envelope and replace only the images core would extract.
                 if let Ok(mut value) = serde_json::from_str::<Value>(content)
                     && let Some(items) = value
                         .get_mut("data")
@@ -818,12 +837,22 @@ mod model_profile_tests {
                     is_error: false,
                     is_structured: None,
                     call_id: "1".into(),
-                    content: json!({"data":{"content":[image.clone()]}}).to_string(),
+                    content: pi_rs_core::Outcome::Structured {
+                        data: json!({"content":[image.clone()]}),
+                        attachments: vec![],
+                    }
+                    .tool_content(),
                 },
                 Message::Tool {
                     is_error: false,
                     is_structured: Some(false),
                     call_id: "2".into(),
+                    content: json!({"data":{"content":[image.clone()]}}).to_string(),
+                },
+                Message::Tool {
+                    is_error: false,
+                    is_structured: None,
+                    call_id: "3".into(),
                     content: json!({"data":{"content":[image.clone()]}}).to_string(),
                 },
             ],
@@ -845,6 +874,7 @@ mod model_profile_tests {
             matches!(&request.messages[1], Message::Tool { content, .. } if content.contains(TOOL_IMAGE_OMITTED) && !content.contains("aGk="))
         );
         assert_eq!(request.messages[2], original.messages[2]);
+        assert_eq!(request.messages[3], original.messages[3]);
         assert_eq!(blocks[&0].blocks.len(), 1);
         assert_eq!(binding.blocks.len(), 2);
         assert!(matches!(
