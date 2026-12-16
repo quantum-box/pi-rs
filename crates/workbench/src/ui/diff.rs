@@ -179,7 +179,18 @@ pub(super) fn render_numbered_preview(
                 .grapheme_indices(true)
                 .find(|(_, glyph)| !glyph.trim().is_empty())
                 .map_or(0, |(offset, _)| offset);
-            focus_wrapped_changes(&[(row, &lines[start])], first_text, width)
+            // A one-sided diff has room for height - 1 lines before the gap.
+            // Keep that window when the wrapped text is already visible so
+            // later edits and context retain all of their available rows.
+            let continuation_visible = lines[start + 1..]
+                .iter()
+                .take(height.saturating_sub(2))
+                .any(|line| line.spans.iter().any(|span| !span.text.trim().is_empty()));
+            if continuation_visible {
+                None
+            } else {
+                focus_wrapped_changes(&[(row, &lines[start])], first_text, width)
+            }
         }
         _ => None,
     };
@@ -532,6 +543,23 @@ mod tests {
                 let narrow = render_numbered_preview(&diff, &theme, 4, 1);
                 assert_eq!(text(&narrow[0]), format!("{gutter} {}", &start[..1]));
             }
+        }
+    }
+
+    #[test]
+    fn one_sided_preview_keeps_edits_after_a_wrapped_line() {
+        let theme = Theme::system();
+        let text =
+            |row: &Line| -> String { row.spans.iter().map(|span| span.text.as_str()).collect() };
+        for sign in ['+', '-'] {
+            let long = "x".repeat(75);
+            let diff = format!(" 1 anchor\n{sign}2 {long}\n{sign}3 important\n 4 tail");
+            let preview = render_numbered_preview(&diff, &theme, 77, 4);
+            assert_eq!(preview.len(), 4);
+            assert_eq!(text(&preview[0]), format!("{sign}2"));
+            assert_eq!(text(&preview[1]).trim(), long);
+            assert_eq!(text(&preview[2]), format!("{sign}3 important"));
+            assert_eq!(text(&preview[3]), "...");
         }
     }
 
