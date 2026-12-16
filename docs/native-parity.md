@@ -3229,16 +3229,22 @@ reader alias must retain its reader member unless the name reaches the
 If a wrapped reader name pushes the result over its byte limit, the runtime
 can omit it and measure the complete result again. At that boundary,
 a journal that supports record metadata saves the name alongside the
-result. Workbench uses that name in live requests and resumed sessions to
-restore images even after a catalog change. A new unmarked reader field can
-also be identified as application data through record metadata. Workbench
-gets this provenance separately from the result. Public session messages
-and ordinary SDK model requests retain application fields and omit the
-adapter's wrapped reader origin. Hook details, including explicit null
-or a key named like the adapter's marker, retain their original size
-accounting. Older journals can still
-identify reads by a bare name in the result. A store without record
-metadata falls back to the older reader recognition rules.
+result. Workbench uses reader provenance in live requests, resumed sessions
+and cache warming replays to restore images after catalog changes. Cache
+warming captures it separately from the request. After a context hook
+edits the message list, Workbench uses the recorded provenance of a
+matching call and unchanged result even if its call ID was reused.
+Identical calls and results with conflicting provenance retain their
+payload without automatic projection.
+
+Record metadata can identify an unmarked reader field as application data.
+Public session messages and ordinary SDK model requests retain application
+fields. They omit the adapter's wrapped origin and older origins with the
+single-key details marker when the origin matches the recorded call name.
+Hook details, including explicit null or a key named like the adapter's
+marker, retain their original size accounting. Older bare origins without
+a details marker remain in history. A store without record metadata
+falls back to the older reader recognition rules.
 Omitting a link origin can remove a suggested reader. Codemode keeps fields
 without a valid marker, including application fields in namespaces beginning with
 `mcp__`. The model sees a read command only when the recorded pair matches

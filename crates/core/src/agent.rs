@@ -4910,6 +4910,7 @@ impl<'agent> Agent<'agent> {
             });
         }
         let reader_origins = ModelResourceReaderOrigins::from_entries(session, &conversation);
+        let mut tool_context_accessed = false;
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
             return Err(Error::Session("there is no conversation to resume".into()));
@@ -4998,6 +4999,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access
@@ -5101,6 +5103,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access.system_content_append_only(request.messages.first(), guarded.first());
@@ -5147,6 +5150,11 @@ impl<'agent> Agent<'agent> {
         if let Some(transcript) = &mut transcript {
             transcript.empty_leading_append_only = empty_leading_append_only;
         }
+        let reader_origins = if tool_context_accessed {
+            reader_origins.after_context_hooks(&original.messages, &request.messages)
+        } else {
+            reader_origins
+        };
         Ok((
             request,
             transformed,

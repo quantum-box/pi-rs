@@ -1186,8 +1186,10 @@ pub enum ModelResourceReaderOrigin {
     Application,
 }
 
+/// Opaque MCP reader provenance for a model request and its replays.
+#[doc(hidden)]
 #[derive(Clone, Default)]
-pub(crate) struct ModelResourceReaderOrigins(std::sync::Arc<[RecordedResourceReaderOrigin]>);
+pub struct ModelResourceReaderOrigins(std::sync::Arc<[RecordedResourceReaderOrigin]>);
 
 struct RecordedResourceReaderOrigin {
     call_id: String,
@@ -1201,7 +1203,17 @@ tokio::task_local! {
 }
 
 impl ModelResourceReaderOrigins {
-    pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+    /// Capture the provenance of the request being observed for later replay.
+    #[doc(hidden)]
+    pub fn capture() -> Self {
+        MODEL_RESOURCE_READER_ORIGINS
+            .try_with(Clone::clone)
+            .unwrap_or_default()
+    }
+
+    /// Apply the captured provenance while preparing or sending a replay.
+    #[doc(hidden)]
+    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         MODEL_RESOURCE_READER_ORIGINS
             .scope(self.clone(), future)
             .await
@@ -1249,7 +1261,7 @@ impl ModelResourceReaderOrigins {
                                 _ => return None,
                             };
                             ModelResourceReaderOrigin::Adapter(
-                                outcome.wrapped_mcp_reader_name()?.to_owned(),
+                                outcome.marked_mcp_reader_name()?.to_owned(),
                             )
                         }
                     };
@@ -1263,6 +1275,102 @@ impl ModelResourceReaderOrigins {
                 .collect(),
         )
     }
+
+    fn entry(&self, call_id: &str, occurrence: usize) -> Option<&RecordedResourceReaderOrigin> {
+        self.0
+            .iter()
+            .find(|entry| entry.call_id == call_id && entry.occurrence == occurrence)
+    }
+
+    pub(crate) fn after_context_hooks(self, before: &[Message], after: &[Message]) -> Self {
+        if self.0.is_empty() {
+            return self;
+        }
+
+        let mut origins = std::collections::BTreeMap::new();
+        let mut tracked_calls = std::collections::BTreeSet::new();
+        for (result, occurrence) in reader_results(before) {
+            let origin = self
+                .entry(result.call.0, occurrence)
+                .map(|entry| &entry.origin);
+            if origin.is_some() {
+                tracked_calls.insert(result.call);
+            }
+            // Two identical call/result pairs may have different owners. A
+            // hook can remove either one, so preserve the remaining payload.
+            origins
+                .entry(result)
+                .and_modify(|saved| {
+                    if *saved != origin {
+                        *saved = Some(&ModelResourceReaderOrigin::Application);
+                    }
+                })
+                .or_insert(origin);
+        }
+
+        Self(
+            reader_results(after)
+                .filter_map(|(result, occurrence)| {
+                    let origin = match origins.get(&result) {
+                        Some(origin) => (*origin)?,
+                        // A hook replaced the result. Do not infer a reader
+                        // from application fields in the replacement.
+                        None if tracked_calls.contains(&result.call) => {
+                            &ModelResourceReaderOrigin::Application
+                        }
+                        None => return None,
+                    };
+                    Some(RecordedResourceReaderOrigin {
+                        call_id: result.call.0.to_owned(),
+                        occurrence,
+                        content_hash: Sha256::digest(result.content.as_bytes()).into(),
+                        origin: origin.clone(),
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ReaderResult<'a> {
+    // Call ID, published name and arguments.
+    call: (&'a str, &'a str, &'a str),
+    content: &'a str,
+    is_error: bool,
+}
+
+fn reader_results(messages: &[Message]) -> impl Iterator<Item = (ReaderResult<'_>, usize)> {
+    let mut calls = std::collections::BTreeMap::new();
+    let mut occurrences = std::collections::BTreeMap::new();
+    messages.iter().filter_map(move |message| match message {
+        Message::Assistant { calls: items, .. } => {
+            calls.clear();
+            calls.extend(items.iter().map(|call| (call.id.as_str(), call)));
+            None
+        }
+        Message::Tool {
+            call_id,
+            content,
+            is_error,
+            is_structured,
+        } => {
+            let call_id = call_id.as_str();
+            let next = occurrences.entry(call_id).or_insert(0);
+            let occurrence = *next;
+            *next += 1;
+            let call = calls.remove(call_id)?;
+            (*is_structured == Some(true) && call.name.starts_with("mcp__")).then_some((
+                ReaderResult {
+                    call: (call_id, &call.name, &call.arguments),
+                    content,
+                    is_error: *is_error,
+                },
+                occurrence,
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// Opt in to journal provenance when projecting a model's tool result.
@@ -1275,10 +1383,7 @@ pub fn model_resource_reader_origin(
 ) -> Option<ModelResourceReaderOrigin> {
     MODEL_RESOURCE_READER_ORIGINS
         .try_with(|origins| {
-            let entry = origins
-                .0
-                .iter()
-                .find(|entry| entry.call_id == call_id && entry.occurrence == occurrence)?;
+            let entry = origins.entry(call_id, occurrence)?;
             let hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
             (entry.content_hash == hash).then(|| entry.origin.clone())
         })
@@ -2145,18 +2250,19 @@ impl Outcome {
         }
     }
 
-    fn wrapped_mcp_reader_name(&self) -> Option<&str> {
+    fn marked_mcp_reader_name(&self) -> Option<&str> {
         let data = match self {
             Self::Structured { data, .. } | Self::StructuredWithDetails { data, .. } => data,
             _ => return None,
         };
-        let name = marked_mcp_projection_origin(data.get(MCP_RESOURCE_READER)?)?.as_str()?;
-        let (field, _) = Self::mcp_projection_origin_in(data)?;
-        (field == MCP_RESOURCE_READER).then_some(name)
+        if self.mcp_projection_field() != Some(MCP_RESOURCE_READER) {
+            return None;
+        }
+        Self::mcp_projection_origin(data.get(MCP_RESOURCE_READER)?).as_str()
     }
 
-    pub(crate) fn conversation_tool_content(&self) -> String {
-        self.render_tool_content(self.wrapped_mcp_reader_name().is_some())
+    pub(crate) fn conversation_tool_content(&self, tool_name: &str) -> String {
+        self.render_tool_content(self.marked_mcp_reader_name() == Some(tool_name))
     }
 
     pub fn tool_content(&self) -> String {

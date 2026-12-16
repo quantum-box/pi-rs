@@ -6160,7 +6160,7 @@ fn conversation_entries_since_inner<'a>(
             Event::Assistant { invocations, .. } => invocations.as_slice(),
             _ => &[],
         })
-        .map(|invocation| (invocation.operation_id, &invocation.call.id))
+        .map(|invocation| (invocation.operation_id, &invocation.call))
         .collect();
     let results: BTreeMap<_, _> = operations
         .into_iter()
@@ -6386,7 +6386,7 @@ fn conversation_entries_since_inner<'a>(
                             *result_sources.get(&inv.operation_id).unwrap_or(&record.id),
                             Message::Tool {
                                 call_id: inv.call.id.clone(),
-                                content: outcome.conversation_tool_content(),
+                                content: outcome.conversation_tool_content(&inv.call.name),
                                 is_error: outcome.is_error(),
                                 is_structured: Some(outcome.is_structured()),
                             },
@@ -6396,9 +6396,9 @@ fn conversation_entries_since_inner<'a>(
             }
             Event::ToolFinished { operation_id, .. } | Event::ToolReconciled { operation_id, .. } if !repair => {
                 if result_sources.get(operation_id) == Some(&record.id)
-                    && let (Some(call_id), Some(outcome)) = (invocations.get(operation_id), results.get(operation_id)) {
+                    && let (Some(call), Some(outcome)) = (invocations.get(operation_id), results.get(operation_id)) {
                     messages.push((record.id, Message::Tool {
-                        call_id: (*call_id).clone(), content: outcome.conversation_tool_content(),
+                        call_id: call.id.clone(), content: outcome.conversation_tool_content(&call.name),
                         is_error: outcome.is_error(), is_structured: Some(outcome.is_structured()),
                     }));
                 }

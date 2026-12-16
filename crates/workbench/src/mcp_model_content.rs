@@ -1169,6 +1169,7 @@ mod tests {
                 json!({"contents":[image]})
             };
             let wrapped = name == short && !embedded && !reused && !application_field;
+            let marked_legacy = name == "mcp__docs__read_resource_05b6ccda" && !reused;
             let outcome = if application_field {
                 Outcome::StructuredWithDetails {
                     data,
@@ -1181,6 +1182,12 @@ mod tests {
                 Outcome::Structured {
                     data,
                     attachments: vec![],
+                }
+            } else if marked_legacy {
+                Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!({"piRsMcpProjection":"piRsResourceReader"}),
                 }
             } else if name == short && !embedded {
                 patch_mcp_details(data, "piRsResourceReader")
@@ -1276,7 +1283,7 @@ mod tests {
             let reopened = Session::open_existing(&file).unwrap();
             let public_messages = session.current_messages();
             assert_eq!(reopened.current_messages(), public_messages);
-            if wrapped {
+            if wrapped || marked_legacy {
                 let Some(Message::Tool { content, .. }) = public_messages.last() else {
                     panic!("expected a public tool message")
                 };
@@ -1315,6 +1322,166 @@ mod tests {
                     assert_eq!(&contents[1], &raw);
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_reader_projection_after_context_hook_handles_reused_call_ids() {
+        use pi_rs::{
+            ContextChange, ContextRequest, Event, Extension, ExtensionResult, ExtensionState,
+            Invocation, Model, ModelEvent, ModelStream, Record, Result, Session,
+        };
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        const READER: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+
+        struct TrimFirstResult;
+
+        #[async_trait::async_trait]
+        impl Extension for TrimFirstResult {
+            fn id(&self) -> &str {
+                "trim-first-result"
+            }
+
+            fn context(
+                &self,
+                request: &mut ContextRequest<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<ContextChange> {
+                let start = request
+                    .messages
+                    .iter()
+                    .position(|message| matches!(message, Message::Assistant { .. }))
+                    .unwrap();
+                assert!(matches!(request.messages[start + 1], Message::Tool { .. }));
+                drop(request.messages.drain(start..start + 2));
+                Ok(ContextChange::Changed)
+            }
+        }
+
+        struct CheckProjection {
+            body: String,
+            ambiguous: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for CheckProjection {
+            async fn stream(&self, mut request: ModelRequest) -> Result<ModelStream> {
+                project_tool_results(&mut request, [], &McpToolNames::default());
+                let mut tools = request.messages.iter().filter_map(|message| match message {
+                    Message::Tool { content, .. } => Some(content),
+                    _ => None,
+                });
+                let content = tools.next().unwrap();
+                assert!(tools.next().is_none());
+                if self.ambiguous {
+                    assert_eq!(content, &self.body);
+                } else {
+                    assert_eq!(
+                        pi_rs::extract_tool_images(content.clone()).1,
+                        [ImageContent {
+                            data: "YQ==".into(),
+                            mime_type: "image/png".into(),
+                        }]
+                    );
+                }
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let payload =
+            json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
+        for ambiguous in [false, true] {
+            let mut events = vec![Event::Created {
+                session_id: Uuid::new_v4(),
+            }];
+            for arguments in [
+                if ambiguous {
+                    "mock://image"
+                } else {
+                    "mock://previous"
+                },
+                "mock://image",
+            ] {
+                let operation_id = Uuid::new_v4();
+                events.extend([
+                    Event::Assistant {
+                        content: String::new(),
+                        invocations: vec![Invocation {
+                            operation_id,
+                            call: ToolCall {
+                                id: "read".into(),
+                                name: READER.into(),
+                                arguments: json!({"uri": arguments}).to_string(),
+                            },
+                        }],
+                        request_id: None,
+                        usage: None,
+                    },
+                    Event::ToolStarted {
+                        operation_id,
+                        tool_execution: None,
+                    },
+                    Event::ToolFinished {
+                        operation_id,
+                        outcome: Outcome::Structured {
+                            data: payload.clone(),
+                            attachments: vec![],
+                        },
+                        states: Default::default(),
+                    },
+                ]);
+            }
+            let records = events
+                .into_iter()
+                .enumerate()
+                .map(|(index, event)| Record {
+                    timestamp: None,
+                    run_id: None,
+                    version: 3,
+                    id: index as u64 + 1,
+                    parent: (index > 0).then_some(index as u64),
+                    event,
+                })
+                .collect::<Vec<_>>();
+            let result_id = records.last().unwrap().id;
+            let mut metadata = std::collections::BTreeMap::new();
+            if ambiguous {
+                // The first tool call came from the adapter using this alias.
+                // The second was an application result with identical bytes.
+                metadata.insert(result_id - 3, json!({"piRsResourceReader":READER}));
+                metadata.insert(result_id, json!({"piRsResourceReader":false}));
+            } else {
+                metadata.insert(result_id, json!({"piRsResourceReader":READER}));
+            }
+            let journal = Session::from_records_with_metadata(records, metadata).unwrap();
+            let mut sdk = pi_rs::SessionBuilder::new(
+                Arc::new(CheckProjection {
+                    body: tool_content(payload.clone()),
+                    ambiguous,
+                }),
+                "fixture",
+            )
+            .extension(Arc::new(TrimFirstResult))
+            .unwrap()
+            .build(journal)
+            .unwrap();
+            assert_eq!(sdk.prompt("Review the result").await.unwrap(), "done");
+            assert_eq!(
+                sdk.messages()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| matches!(message, Message::Tool { .. }))
+                    .count(),
+                2
+            );
         }
     }
 
