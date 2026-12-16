@@ -1158,7 +1158,7 @@ async fn respond(
                             let data = json!({"operationId":operation});
                             #[cfg(feature = "experimental-compaction-deferred")]
                             let data = if operation.is_some() && matches!(inputs.deferred, DeferredInputs::Ready(_)) {
-                                json!({"operationId":operation,"deferredInputAdmission":true,"withdrawalRecovery":1})
+                                json!({"operationId":operation,"deferredInputAdmission":true,"withdrawalRecovery":1,"parkedRecovery":1})
                             } else {
                                 data
                             };
@@ -1182,26 +1182,50 @@ async fn respond(
         "set_steering_mode" | "set_follow_up_mode" => {
             set_queue_mode(scheduler, id, command, &request)
         }
-        "abort" => match scheduler.abort(id) {
-            Ok(()) => {
-                let settled = scheduler.wait(id).await;
-                let state = scheduler.conversation(id).map_err(io::Error::other)?;
-                publish_compaction_and_turns(
-                    scheduler, &state, inputs, active, seen, tools, retries, None, false,
-                    settled.as_ref().err().map(ToString::to_string), &mut output,
-                )?;
-                settled.and_then(|_| {
-                    if request["restoreQueue"] == true {
-                        // RPC inputs survive abort. Once the scheduler is stopped,
-                        // the same RPC handler can withdraw them before another admission.
-                        let withdrawn = scheduler.clear_ordinary_input_queue(id)?;
-                        Ok(Some(queue_response(withdrawn, seen, true)))
-                    } else {
-                        Ok(None)
+        "abort" => {
+            #[cfg(feature = "experimental-compaction-deferred")]
+            let parked = if request["restoreQueue"] == true && request["recoverParkedDeferred"] == 1 {
+                let withdrawal = parse_non_nil_uuid(&request["id"]);
+                match (inputs.deferred.authority(), withdrawal) {
+                    (Ok(authority), Some(withdrawal)) => {
+                        let state = scheduler.conversation(id).map_err(io::Error::other)?;
+                        state.active_deferred_compaction_operation().map(|operation| {
+                            (authority, operation, withdrawal)
+                        })
                     }
-                }).map_err(|error| error.to_string())
+                    _ => {
+                        output(&response(&request, Err("Parked recovery requires opt-in and a non-nil withdrawal ID".into())))?;
+                        return Ok(false);
+                    }
+                }
+            } else {
+                None
+            };
+            match scheduler.abort(id) {
+                Ok(()) => {
+                    let settled = scheduler.wait(id).await;
+                    let state = scheduler.conversation(id).map_err(io::Error::other)?;
+                    publish_compaction_and_turns(
+                        scheduler, &state, inputs, active, seen, tools, retries, None, false,
+                        settled.as_ref().err().map(ToString::to_string), &mut output,
+                    )?;
+                    settled.and_then(|_| {
+                        if request["restoreQueue"] == true {
+                            // RPC inputs survive abort. Once the scheduler is stopped,
+                            // the same RPC handler can withdraw them before another admission.
+                            #[cfg(feature = "experimental-compaction-deferred")]
+                            if let Some((authority, operation, withdrawal)) = parked {
+                                return recover_parked_queue(scheduler, authority, Some(operation), withdrawal, seen).map(Some);
+                            }
+                            let withdrawn = scheduler.clear_ordinary_input_queue(id)?;
+                            Ok(Some(queue_response(withdrawn, seen, true)))
+                        } else {
+                            Ok(None)
+                        }
+                    }).map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
             }
-            Err(error) => Err(error.to_string()),
         },
         "set_session_name" => match request["name"].as_str().map(pi_rs_core::sanitize_session_name) {
             Some(name) if !name.is_empty() => scheduler
@@ -1232,7 +1256,8 @@ async fn respond(
                 data["durableDeferredCompactionInputs"] = json!({
                     "version": 1, "operationId": state.deferred_input_compaction(),
                     "statusQuery": true, "terminalStatus": true, "detachedRecovery": true,
-                    "withdrawalRecovery": 1,
+                    "withdrawalRecovery": 1, "parkedRecovery": 1,
+                    "parkedInputs": state.parked_deferred_compaction_operation().is_some(),
                     "withdrawalDraftPending": scheduler.has_deferred_withdrawal_draft(authority).unwrap_or(false),
                 });
             }
@@ -1347,6 +1372,20 @@ fn clear_queue(
 ) -> Result<Value, String> {
     let include_content = request["includeContent"] == true;
     #[cfg(feature = "experimental-compaction-deferred")]
+    if request["recoverParkedDeferred"] == 1 {
+        if !include_content || request.get("deferredCompaction").is_some() {
+            return Err(
+                "Parked recovery requires content and a separate request from pending withdrawal"
+                    .into(),
+            );
+        }
+        let authority = _inputs.deferred.authority()?;
+        let withdrawal =
+            parse_non_nil_uuid(&request["id"]).ok_or("withdrawal id must be a non-nil UUID")?;
+        return recover_parked_queue(scheduler, authority, None, withdrawal, seen)
+            .map_err(|error| error.to_string());
+    }
+    #[cfg(feature = "experimental-compaction-deferred")]
     if let Some(scope) = request.get("deferredCompaction") {
         let authority = _inputs.deferred.authority()?;
         let operation = parse_non_nil_uuid(&scope["operationId"])
@@ -1394,6 +1433,50 @@ fn clear_queue(
         .clear_ordinary_input_queue(id)
         .map(|withdrawn| queue_response(withdrawn, seen, include_content))
         .map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn recover_parked_queue(
+    scheduler: &mut Scheduler,
+    authority: &pi_rs_durable::runtime::DeferredCompactionAuthority,
+    operation: Option<Uuid>,
+    withdrawal: Uuid,
+    seen: &mut HashSet<Uuid>,
+) -> Result<Value, Error> {
+    let (ordinary, parked) = scheduler
+        .clear_input_queue_with_parked_compaction_recovery(authority, operation, withdrawal)?;
+    let mut data = queue_response(ordinary, seen, true);
+    if let Some(parked) = parked {
+        let mut saved = serde_json::to_value(parked)?;
+        let inputs = saved["inputs"]
+            .as_array_mut()
+            .expect("serialized withdrawal inputs");
+        for input in inputs.drain(..) {
+            seen.extend(parse_non_nil_uuid(&input["submissionId"]));
+            let (mode, field) = if input["followUp"] == true {
+                ("followUp", "followUp")
+            } else {
+                ("steer", "steering")
+            };
+            let text = input["content"][0]["text"].as_str().unwrap_or_default();
+            data[field]
+                .as_array_mut()
+                .expect("queue response text")
+                .push(json!(text));
+            data["inputs"]
+                .as_array_mut()
+                .expect("queue response inputs")
+                .push(json!({
+                    "role": "user", "content": input["content"], "inputMode": mode,
+                }));
+        }
+        data["parkedWithdrawal"] = json!({
+            "sessionId": saved["conversationId"],
+            "operationId": saved["operationId"],
+            "withdrawalId": saved["withdrawalId"],
+        });
+    }
+    Ok(data)
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -3551,17 +3634,23 @@ mod compaction_publication_tests {
     #[cfg(feature = "experimental-compaction-deferred")]
     #[tokio::test]
     async fn clear_queue_withdraws_only_selected_pending_receipts_from_the_foreground_grant() {
-        assert_activated_queue_is_preserved(false).await;
+        assert_activated_queue_is_preserved(None).await;
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
     #[tokio::test]
     async fn abort_restores_ordinary_inputs_and_preserves_activated_follow_ups() {
-        assert_activated_queue_is_preserved(true).await;
+        assert_activated_queue_is_preserved(Some(false)).await;
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
-    async fn assert_activated_queue_is_preserved(abort: bool) {
+    #[tokio::test]
+    async fn esc_recovers_only_unplaced_activated_follow_ups() {
+        assert_activated_queue_is_preserved(Some(true)).await;
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    async fn assert_activated_queue_is_preserved(abort: Option<bool>) {
         let dir = tempfile::tempdir().unwrap();
         let model = Arc::new(ModelStub {
             pause_deferred: true,
@@ -3728,8 +3817,13 @@ mod compaction_publication_tests {
         let mut active = None;
         let mut tools = None;
         let mut retries = RetryEvents::default();
-        if abort {
+        if let Some(recover_on_abort) = abort {
             let mut reply = Value::Null;
+            let withdrawal = Uuid::new_v4();
+            let mut request = json!({"type":"abort","id":withdrawal,"restoreQueue":true});
+            if recover_on_abort {
+                request["recoverParkedDeferred"] = json!(1);
+            }
             respond(
                 &mut scheduler,
                 id,
@@ -3739,9 +3833,9 @@ mod compaction_publication_tests {
                 &mut seen,
                 &mut tools,
                 &mut retries,
-                Ok(json!({"type":"abort","id":"interrupt","restoreQueue":true})),
+                Ok(request),
                 |frame| {
-                    if frame["id"] == "interrupt" {
+                    if frame["id"] == json!(withdrawal) {
                         reply = frame.clone();
                     }
                     Ok(())
@@ -3751,19 +3845,119 @@ mod compaction_publication_tests {
             .unwrap();
             assert_eq!(reply["success"], true, "{reply}");
             assert_eq!(reply["data"]["steering"], json!(["ordinary queued input"]));
-            assert_eq!(reply["data"]["followUp"], json!([]));
-            assert!(seen.contains(&queued));
             let state = scheduler.conversation(id).unwrap();
             assert!(state.running_submission().is_none());
-            for id in [later, kept] {
-                assert!(
-                    state
-                        .submissions
-                        .iter()
-                        .any(|input| { input.id == id && input.status == Status::Queued })
+            assert!(!state.has_runnable_input());
+            assert!(seen.contains(&queued));
+            let expected = json!(["input from the prior grant", "keep me"]);
+            if recover_on_abort {
+                assert_eq!(reply["data"]["followUp"], expected);
+                assert_eq!(
+                    reply["data"]["parkedWithdrawal"]["operationId"],
+                    json!(operation)
                 );
+                assert_eq!(state.parked_deferred_compaction_operation(), None);
+            } else {
+                assert_eq!(reply["data"]["followUp"], json!([]));
+                assert_eq!(
+                    state.parked_deferred_compaction_operation(),
+                    Some(operation)
+                );
+                for id in [later, kept] {
+                    assert!(
+                        state
+                            .submissions
+                            .iter()
+                            .any(|input| { input.id == id && input.status == Status::Queued })
+                    );
+                }
             }
+
+            // Lose the Esc reply or leave the queue parked, then reconnect.
             scheduler.shutdown().await.unwrap();
+            let mut reopened = open();
+            let authority = reopened
+                .deferred_compaction_authority(id, |_| Ok(()))
+                .unwrap();
+            reopened
+                .arm_foreground_compaction_inputs(authority.clone())
+                .unwrap();
+            let inputs = RpcInputContext {
+                has_image_adapter: true,
+                deferred: DeferredInputs::Ready(authority.clone()),
+            };
+            assert!(!reopened.conversation(id).unwrap().has_runnable_input());
+            let clear = json!({"type":"clear_queue","id":withdrawal,"includeContent":true,
+                "recoverParkedDeferred":1});
+            if !recover_on_abort {
+                let stale = recover_parked_queue(
+                    &mut reopened,
+                    &authority,
+                    Some(Uuid::new_v4()),
+                    Uuid::new_v4(),
+                    &mut seen,
+                )
+                .unwrap();
+                assert_eq!(stale["inputs"], json!([]));
+                let reply = clear_queue(&mut reopened, id, &inputs, &mut seen, &clear).unwrap();
+                assert_eq!(reply["followUp"], expected);
+                assert_eq!(reply["parkedWithdrawal"]["withdrawalId"], json!(withdrawal));
+            }
+            let saved =
+                serde_json::to_value(reopened.deferred_withdrawal_draft(&authority).unwrap())
+                    .unwrap();
+            assert_eq!(saved["operationId"], json!(operation));
+            assert_eq!(saved["withdrawalId"], json!(withdrawal));
+            let saved_inputs = saved["inputs"].as_array().unwrap();
+            let saved_ids: Vec<_> = saved_inputs
+                .iter()
+                .filter(|input| input["followUp"] == true)
+                .map(|input| input["submissionId"].clone())
+                .collect();
+            assert_eq!(saved_ids, [json!(later), json!(kept)]);
+            assert!(
+                saved_inputs
+                    .iter()
+                    .all(|input| input["submissionId"] != json!(earlier))
+            );
+            let repeated = clear_queue(&mut reopened, id, &inputs, &mut seen, &clear).unwrap();
+            assert_eq!(repeated["inputs"], json!([]));
+            assert!(repeated.get("parkedWithdrawal").is_none());
+
+            let tree = session_history::snapshot(&reopened, id)
+                .unwrap()
+                .entries_after(None)
+                .unwrap();
+            let entry = parse_non_nil_uuid(&tree["entries"][0]["id"]).unwrap();
+            assert!(reopened.plan_session_branch_summary(id, entry).is_ok());
+            reopened
+                .acknowledge_deferred_withdrawal_draft(&authority, operation, withdrawal)
+                .unwrap();
+            assert!(!reopened.has_deferred_withdrawal_draft(&authority).unwrap());
+
+            let content = "input from the prior grant\n\nkeep me";
+            let replay = reopened.submit(id, None, content.into()).unwrap();
+            reopened.wait(id).await.unwrap();
+            let state = reopened.conversation(id).unwrap();
+            assert_eq!(
+                state
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        matches!(message, Message::User { content: text } if text == content)
+                    })
+                    .count(),
+                1
+            );
+            assert!(state.submissions.iter().any(|input| {
+                input.id == replay && matches!(input.status, Status::Done { .. })
+            }));
+            for id in [later, kept] {
+                assert!(state.submissions.iter().any(|input| {
+                    input.id == id && matches!(input.status, Status::Unanswered { .. })
+                }));
+            }
+            reopened.shutdown().await.unwrap();
             return;
         }
 
@@ -3824,6 +4018,11 @@ mod compaction_publication_tests {
         assert_eq!(reply["inputs"].as_array().unwrap().len(), 1);
         assert!(seen.contains(&new_ordinary));
         assert!(!seen.contains(&kept));
+        let parked = json!({"type":"clear_queue","id":Uuid::new_v4(),"includeContent":true,
+            "recoverParkedDeferred":1});
+        let reply = clear_queue(&mut scheduler, id, &inputs, &mut seen, &parked).unwrap();
+        assert_eq!(reply["inputs"], json!([]));
+        assert!(reply.get("parkedWithdrawal").is_none());
         let state = scheduler.conversation(id).unwrap();
         assert_eq!(state.running_submission().unwrap().id, earlier);
         assert!(state.submissions.iter().any(|input| {
@@ -4263,6 +4462,221 @@ mod occurrence_tests {
             #[cfg(feature = "experimental-compaction-deferred")]
             resume_deferred_compaction_inputs: false,
         }
+    }
+
+    #[tokio::test]
+    async fn branch_summary_hook_sees_ordered_tool_results_excluded_from_model_request() {
+        use futures_util::{StreamExt, stream};
+        use pi_rs_core::{
+            Model, ModelEvent, ModelRequest, ModelStream, Tool, ToolContext, ToolSpec,
+        };
+        use pi_rs_durable::{
+            extension::{BranchSummaryRequest, Extension, Hook},
+            recovery::ReplayPolicy,
+            runtime::{Config, RegisteredTool, SessionMessageEntry},
+        };
+        use std::sync::Mutex;
+
+        const IMAGE: &str = "aGk=";
+        const TOOL_TEXT: &str = "Fixture image description";
+        const TOOL_ERROR: &str = "Fixture read failure";
+
+        #[derive(Default)]
+        struct FixtureModel(Mutex<Vec<ModelRequest>>);
+
+        #[async_trait::async_trait]
+        impl Model for FixtureModel {
+            async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                let mut requests = self.0.lock().unwrap();
+                requests.push(request);
+                let (text, calls) = match requests.len() {
+                    1 => (
+                        "Inspecting",
+                        [("image", true), ("failure", false)]
+                            .map(|(id, image)| ToolCall {
+                                id: id.into(),
+                                name: "inspect".into(),
+                                arguments: json!({"image":image}).to_string(),
+                            })
+                            .to_vec(),
+                    ),
+                    2 => ("Inspection finished", Vec::new()),
+                    3 => ("Generated summary", Vec::new()),
+                    other => panic!("unexpected model request {other}"),
+                };
+                Ok(stream::iter([
+                    Ok(ModelEvent::Text(text.into())),
+                    Ok(ModelEvent::Complete { calls, usage: None }),
+                ])
+                .boxed())
+            }
+        }
+
+        struct FixtureTool;
+
+        #[async_trait::async_trait]
+        impl Tool for FixtureTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "inspect".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object","properties":{"image":{"type":"boolean"}}}),
+                }
+            }
+
+            async fn invoke(&self, args: Value, _: ToolContext) -> Outcome {
+                if args["image"] == true {
+                    Outcome::Structured {
+                        data: json!({"content":[
+                            {"type":"text","text":TOOL_TEXT},
+                            {"type":"image","mimeType":"image/png","data":IMAGE}
+                        ]}),
+                        attachments: Vec::new(),
+                    }
+                } else {
+                    Outcome::Failed(TOOL_ERROR.into())
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct CaptureBranch(Mutex<Vec<SessionMessageEntry>>);
+
+        #[async_trait::async_trait]
+        impl Hook for CaptureBranch {
+            async fn before_branch_summary(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<Option<pi_rs_core::TreeDecision>, String> {
+                self.0.lock().unwrap().extend_from_slice(request.messages);
+                Ok(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let client = Arc::new(FixtureModel::default());
+        let options = || Options {
+            model: client.clone(),
+            tools: vec![RegisteredTool {
+                tool: Arc::new(FixtureTool),
+                replay: ReplayPolicy::Safe,
+            }],
+            ..branch_summary_options()
+        };
+        let mut harness = Harness::open_paused(&db, options()).unwrap();
+        let id = harness
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        harness
+            .submit_and_run(
+                id,
+                None,
+                "Inspect the branch".into(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let tree = harness
+            .session_tree(&harness.session_entries_start(id).unwrap())
+            .unwrap();
+        let ids: Vec<_> = tree.entries.iter().map(|node| node.entry.id()).collect();
+        let target = ids[0];
+        drop(harness);
+
+        let mut scheduler = Scheduler::open_paused(&db, options()).unwrap();
+        let hook = Arc::new(CaptureBranch::default());
+        scheduler
+            .install_extension(Extension {
+                name: "capture-branch".into(),
+                hooks: vec![hook.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        scheduler
+            .select_extensions(id, vec!["capture-branch".into()])
+            .unwrap();
+
+        let route = RoutedModel {
+            client: client.clone(),
+            ..branch_summary_fixture_route()
+        };
+        let request = json!({"type":"navigate_entry","entryId":target,"summarize":true});
+        let mut pending = start_summary(&scheduler, &route, id, false, &request).unwrap();
+        let (plan, result) = (&mut pending.task).await.unwrap();
+        let (decision, generated) = result.unwrap();
+
+        {
+            let seen = hook.0.lock().unwrap();
+            let [_, _, image, failure, _] = seen.as_slice() else {
+                panic!("expected the full abandoned branch with both tool results");
+            };
+            assert_eq!(
+                seen.iter()
+                    .map(|entry| entry.history.id)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            let Message::Tool {
+                call_id,
+                content,
+                is_error: false,
+                ..
+            } = &image.message
+            else {
+                panic!("expected the successful image result");
+            };
+            assert_eq!(call_id, "image");
+            let blocks = match &image.blocks {
+                Some(blocks) => json!(blocks),
+                None => serde_json::from_str::<Value>(content).unwrap()["data"]["content"].clone(),
+            };
+            assert_eq!(
+                blocks,
+                json!([
+                    {"type":"text","text":TOOL_TEXT},
+                    {"type":"image","mimeType":"image/png","data":IMAGE}
+                ])
+            );
+            assert!(matches!(
+                &failure.message,
+                Message::Tool { call_id, content, is_error: true, .. }
+                    if call_id == "failure" && content.contains(TOOL_ERROR)
+            ));
+        }
+
+        {
+            let requests = client.0.lock().unwrap();
+            let [_, _, summary_request] = requests.as_slice() else {
+                panic!("expected a model request for the branch summary");
+            };
+            let [Message::System { .. }, Message::User { content }] =
+                summary_request.messages.as_slice()
+            else {
+                panic!("expected only the summary instructions and conversation excerpt");
+            };
+            let (excerpt, _) = content.split_once("</conversation>").unwrap();
+            assert_eq!(
+                excerpt,
+                concat!(
+                    "<conversation>\nUser: Inspect the branch\n\nAssistant: Inspecting\n",
+                    "Tool call inspect: {\"image\":true}\nTool call inspect: {\"image\":false}\n\n",
+                    "Assistant: Inspection finished\n"
+                )
+            );
+        }
+
+        let draft = scheduler
+            .finish_session_branch_summary_with_accounting(plan, generated, decision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft.history.id, target);
+        scheduler.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -1032,17 +1032,21 @@ struct DeferredWithdrawalInput {
 
 #[cfg(feature = "experimental-compaction-deferred")]
 impl DeferredWithdrawalInput {
-    fn from_ordinary(submission: &Submission, mode: InputMode) -> Self {
-        let content = submission.input_blocks.as_ref().map_or_else(
-            || vec![serde_json::json!({"type":"text", "text":submission.content})],
-            |value| value.blocks.clone(),
-        );
+    fn from_submission(submission: &Submission, mode: InputMode) -> Self {
         Self {
             submission_id: submission.id,
             follow_up: mode == InputMode::FollowUp,
-            content,
+            content: submission_content_blocks(submission),
         }
     }
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn submission_content_blocks(submission: &Submission) -> Vec<serde_json::Value> {
+    submission.input_blocks.as_ref().map_or_else(
+        || vec![serde_json::json!({"type":"text", "text":submission.content})],
+        |value| value.blocks.clone(),
+    )
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -3321,6 +3325,34 @@ impl Conversation {
         })
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn active_deferred_compaction_operation(&self) -> Option<Uuid> {
+        self.selective_run.as_ref().map(|scope| scope.operation)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn parked_deferred_operation(&self, input: &Submission) -> Option<Uuid> {
+        let SubmissionKind::DeferredCompactionInputV1 { run, operation } = input.kind else {
+            return None;
+        };
+        (input.status == Status::Queued
+            && self.held_inputs.contains(&input.id)
+            && self
+                .selective_run
+                .as_ref()
+                .is_none_or(|scope| scope.run != run))
+        .then_some(operation)
+    }
+
+    /// The newest activated batch with unplaced input held after its run stopped.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn parked_deferred_compaction_operation(&self) -> Option<Uuid> {
+        self.submissions
+            .iter()
+            .rev()
+            .find_map(|input| self.parked_deferred_operation(input))
+    }
+
     /// Ordinary prompts still waiting for delivery, including held prompts.
     /// Keep admission order within each mode. A legacy input without a saved
     /// mode is a follow-up, just as it is when withdrawing the queue.
@@ -3886,6 +3918,8 @@ pub struct SessionBranchSummaryPlan {
     common_ancestor: Option<Uuid>,
     config: Config,
     messages: Vec<SessionMessageEntry>,
+    // Present when the selected hooks can see tool results omitted from messages().
+    hook_messages: Option<Vec<SessionMessageEntry>>,
     user_wants_summary: bool,
     // A selection that stays at the current entry needs no extension decision.
     extensions: Option<crate::extension::Resolved>,
@@ -3900,6 +3934,8 @@ struct SessionBranchTransition {
 }
 
 impl SessionBranchSummaryPlan {
+    /// The abandoned messages used for model summarization, in transcript order.
+    /// Tool results are omitted.
     pub fn messages(&self) -> &[SessionMessageEntry] {
         &self.messages
     }
@@ -3940,7 +3976,7 @@ impl SessionBranchSummaryPlan {
                     target: self.target,
                     old_leaf: self.leaf,
                     common_ancestor: self.common_ancestor,
-                    messages: &self.messages,
+                    messages: self.hook_messages.as_deref().unwrap_or(self.messages()),
                     instructions,
                     replace_instructions,
                 },
@@ -7980,6 +8016,22 @@ impl Harness {
             .and_then(|id| self.provider_adapter.as_ref().filter(|a| a.id() == id))
             .is_some_and(|a| a.supports_tool_result_metadata())
     }
+    fn expand_tool_result_images(
+        &self,
+        c: &Conversation,
+        blocks: &mut Vec<serde_json::Value>,
+        is_structured: Option<bool>,
+    ) {
+        let adapter = self
+            .provider_adapter
+            .as_deref()
+            .filter(|adapter| c.provider_adapter.as_deref() == Some(adapter.id()));
+        crate::tool_projection::expand_bound_tool_images(blocks, is_structured, |mime_type| {
+            adapter.is_none_or(|adapter| {
+                adapter.supports_inferred_tool_image(&c.config.model, mime_type)
+            })
+        });
+    }
     /// Append a finalized result and bind the operation identity when the
     /// selected provider consumes result metadata.
     fn append_tool_with_status(
@@ -8020,7 +8072,7 @@ impl Harness {
         let position = c.messages.len();
         append_tool(c, calls, index, String::new(), is_structured)?;
         let mut blocks = vec![serde_json::json!({"type":"text","text":content})];
-        crate::tool_projection::expand_bound_tool_images(&mut blocks, is_structured);
+        self.expand_tool_result_images(c, &mut blocks, is_structured);
         c.content_blocks.insert(
             position,
             crate::transcript::MessageContentBlocks { message_id, blocks },
@@ -8253,7 +8305,8 @@ impl Harness {
             )?;
             let message_id = Uuid::new_v4();
             metadata.content_block_id = Some(message_id);
-            crate::tool_projection::expand_bound_tool_images(
+            self.expand_tool_result_images(
+                c,
                 &mut result.output,
                 output_type_known.then_some(is_structured),
             );
@@ -13495,17 +13548,39 @@ impl Harness {
             current = nodes.get(&entry).ok_or(InvalidCursor)?.parent_id;
         }
         current = tree.leaf_id;
-        let mut messages = Vec::new();
+        let mut abandoned = Vec::new();
         while let Some(entry) = current.filter(|entry| !retained_path.contains(entry)) {
             let node = nodes.get(&entry).ok_or(InvalidCursor)?;
-            if let SessionEntry::Message(message) = &node.entry
-                && !matches!(message.message, Message::Tool { .. })
-            {
-                messages.push(message.clone());
+            if let SessionEntry::Message(message) = &node.entry {
+                abandoned.push(message);
             }
             current = node.parent_id;
         }
-        messages.reverse();
+        abandoned.reverse();
+        let messages: Vec<_> = abandoned
+            .iter()
+            .copied()
+            .filter(|entry| !matches!(entry.message, Message::Tool { .. }))
+            .cloned()
+            .collect();
+        let hook_messages = if messages.len() != abandoned.len()
+            && extensions
+                .as_ref()
+                .is_some_and(crate::extension::Resolved::has_hooks)
+        {
+            let errors = self.session_tool_errors(abandoned.iter().copied())?;
+            let mut entries: Vec<_> = abandoned.into_iter().cloned().collect();
+            for entry in &mut entries {
+                if let Message::Tool { is_error, .. } = &mut entry.message
+                    && let Some(error) = errors.get(&entry.history.id)
+                {
+                    *is_error = *error;
+                }
+            }
+            Some(entries)
+        } else {
+            None
+        };
         Ok(SessionBranchSummaryPlan {
             conversation: id,
             target: entry_id,
@@ -13516,6 +13591,7 @@ impl Harness {
             extensions,
             config: state.config,
             messages,
+            hook_messages,
             report_owner: Arc::downgrade(&self.owner),
             storage_failed: self.storage_failed.clone(),
         })
@@ -14168,13 +14244,13 @@ impl Harness {
 
     /// Read result statuses at their original observations, even when the
     /// active conversation no longer contains those entries after compaction.
-    fn session_tree_tool_errors(&self, tree: &SessionTree) -> Result<HashMap<Uuid, bool>, Error> {
+    fn session_tool_errors<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a SessionMessageEntry>,
+    ) -> Result<HashMap<Uuid, bool>, Error> {
         let mut visited = HashSet::new();
         let mut errors = HashMap::new();
-        for node in &tree.entries {
-            let SessionEntry::Message(entry) = &node.entry else {
-                continue;
-            };
+        for entry in entries {
             let history = &entry.history;
             if !matches!(&entry.message, Message::Tool { .. })
                 || !visited.insert((history.origin, history.commit))
@@ -21525,6 +21601,121 @@ impl Harness {
         })
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn prepare_parked_compaction_withdrawal(
+        &self,
+        state: &mut Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+        ordinary: &[WithdrawnInput],
+    ) -> Result<
+        (
+            Option<DeferredWithdrawalDraft>,
+            Option<crate::task_store::OwnedBatch>,
+        ),
+        Error,
+    > {
+        if !self.owns_compaction_authority(authority)
+            || state.id != authority.conversation
+            || state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        let Some(operation) = operation.or_else(|| state.parked_deferred_compaction_operation())
+        else {
+            return Ok((None, None));
+        };
+        if !state
+            .submissions
+            .iter()
+            .any(|input| state.parked_deferred_operation(input) == Some(operation))
+        {
+            return Ok((None, None));
+        }
+        if !state.manual_compactions.iter().any(|record| {
+            record.id == operation
+                && record.status.has_deferred_fence()
+                && *record.status.outcome() == ManualCompactionStatus::Applied
+        }) {
+            return Err(Error::Invalid(
+                "parked input has no applied compaction".into(),
+            ));
+        }
+        self.owner.store().with_read_snapshot(|snapshot| {
+            let key = deferred_withdrawal_draft_key(state.id);
+            if snapshot.key_version(&key)?.is_some() {
+                return Err(Error::Invalid(
+                    "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more inputs.".into(),
+                ));
+            }
+            let mut draft = DeferredWithdrawalDraft {
+                conversation_id: state.id,
+                operation_id: operation,
+                withdrawal_id,
+                inputs: Vec::new(),
+                ordinary_submission_ids: ordinary.iter().map(|input| input.submission.id).collect(),
+            };
+            let mut bytes = serde_json::to_vec(&draft)?.len();
+            let mut checks = vec![Check { key: key.clone(), expected: Expected::Missing }];
+            for index in 0..state.submissions.len() {
+                if state.parked_deferred_operation(&state.submissions[index]) != Some(operation) {
+                    continue;
+                }
+                let input = &mut state.submissions[index];
+                let mode = state.input_modes.get(&input.id).copied().unwrap_or(InputMode::FollowUp);
+                let receipt_key = deferred_compaction_key(input.id);
+                let entry = snapshot
+                    .get_bounded(&receipt_key, MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("parked deferred receipt missing".into()))?;
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
+                let receipt = record.receipt();
+                if receipt.id != input.id
+                    || receipt.conversation != state.id
+                    || receipt.operation != operation
+                    || receipt.mode != mode
+                    || receipt.model != authority.model
+                    || receipt.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+                    || receipt.host_route != FOREGROUND_COMPACTION_ROUTE
+                {
+                    return Err(Error::Invalid("parked deferred receipt mismatch".into()));
+                }
+                let content = match record.into_original_payload()? {
+                    DetachedCompactionPayload::Text(text) => {
+                        vec![serde_json::json!({"type":"text", "text":text})]
+                    }
+                    DetachedCompactionPayload::Blocks(blocks) => blocks,
+                    DetachedCompactionPayload::OriginalUnavailable => {
+                        submission_content_blocks(input)
+                    }
+                };
+                let saved = DeferredWithdrawalInput {
+                    submission_id: input.id,
+                    follow_up: mode == InputMode::FollowUp,
+                    content,
+                };
+                bytes += serde_json::to_vec(&saved)?.len() + usize::from(!draft.inputs.is_empty());
+                if bytes > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
+                    break;
+                }
+                checks.push(Check { key: receipt_key, expected: Expected::Version(entry.version) });
+                state.held_inputs.remove(&input.id);
+                input.status = Status::Unanswered { reason: "aborted".into() };
+                draft.inputs.push(saved);
+            }
+            if draft.inputs.is_empty() {
+                return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+            }
+            let value = serde_json::to_vec(&draft)?;
+            let batch = crate::task_store::OwnedBatch {
+                checks,
+                mutations: vec![Mutation::Put { key, value }],
+            };
+            Ok((Some(draft), Some(batch)))
+        })
+    }
+
     // The exact seal, the optional selected queue and Applied are committed
     // in one transaction. Without a live foreground grant the receipts remain detached.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -22124,7 +22315,7 @@ impl Harness {
                         .get(&submission.id)
                         .copied()
                         .unwrap_or(InputMode::FollowUp);
-                    ordinary.push(DeferredWithdrawalInput::from_ordinary(submission, mode));
+                    ordinary.push(DeferredWithdrawalInput::from_submission(submission, mode));
                 }
                 if !ids.is_empty() {
                     return Err(Error::Invalid("ordinary withdrawal input is missing".into()));
@@ -23209,21 +23400,20 @@ impl Harness {
     /// Withdraw all queued inputs in one commit and return them in admission order.
     /// Inputs that have already entered a run remain part of that run.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
-        self.clear_input_queue_with(id, true, |_, _, _| Ok((Vec::new(), None)))
+        self.clear_input_queue_with(id, true, |_, _, _| Ok(((), None)))
             .map(|(ordinary, _)| ordinary)
     }
 
-    fn clear_input_queue_with(
+    fn clear_input_queue_with<T>(
         &mut self,
         id: Uuid,
         include_activated_deferred: bool,
         prepare_deferred: impl Fn(
             &Self,
-            &Conversation,
+            &mut Conversation,
             &[WithdrawnInput],
-        )
-            -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error>,
-    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        ) -> Result<(T, Option<crate::task_store::OwnedBatch>), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, T), Error> {
         self.load(id)?;
         let gate = self.owner.conversation_controls().get(id).callback_start;
         let _start_lease = gate.try_enter().ok_or(Error::TaskPublicationBusy)?;
@@ -23250,9 +23440,9 @@ impl Harness {
                     };
                 }
             }
-            let (deferred_ids, deferred_batch) = prepare_deferred(self, &state, &withdrawn)?;
+            let (deferred, deferred_batch) = prepare_deferred(self, &mut state, &withdrawn)?;
             if withdrawn.is_empty() && deferred_batch.is_none() {
-                return Ok((withdrawn, deferred_ids));
+                return Ok((withdrawn, deferred));
             }
             #[cfg(feature = "experimental-compaction-deferred")]
             clear_exhausted_selective_run(&mut state);
@@ -23268,7 +23458,7 @@ impl Harness {
             );
             self.merge_admissions = merge;
             match result {
-                Ok(()) => return Ok((withdrawn, deferred_ids)),
+                Ok(()) => return Ok((withdrawn, deferred)),
                 Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
                 Err(error) => return Err(error),
             }
@@ -29729,10 +29919,7 @@ impl Harness {
                         {
                             metadata.content_block_id = Some(message_id);
                         }
-                        crate::tool_projection::expand_bound_tool_images(
-                            &mut block_result.output,
-                            is_structured,
-                        );
+                        self.expand_tool_result_images(&c, &mut block_result.output, is_structured);
                         c.content_blocks.insert(
                             position,
                             crate::transcript::MessageContentBlocks {
@@ -31833,7 +32020,12 @@ impl Scheduler {
         capture: &SessionEntryCursor,
     ) -> Result<(SessionTree, HashMap<Uuid, bool>), Error> {
         let tree = self.harness.session_tree(capture)?;
-        let errors = self.harness.session_tree_tool_errors(&tree)?;
+        let errors = self
+            .harness
+            .session_tool_errors(tree.entries.iter().filter_map(|node| match &node.entry {
+                SessionEntry::Message(entry) => Some(entry),
+                _ => None,
+            }))?;
         Ok((tree, errors))
     }
 
@@ -33028,8 +33220,35 @@ impl Scheduler {
     /// Withdraw ordinary queued inputs while preserving activated compaction inputs.
     pub fn clear_ordinary_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
         self.harness
-            .clear_input_queue_with(id, false, |_, _, _| Ok((Vec::new(), None)))
+            .clear_input_queue_with(id, false, |_, _, _| Ok(((), None)))
             .map(|(ordinary, _)| ordinary)
+    }
+
+    /// Withdraw ordinary inputs and one batch parked by an ended selective run.
+    /// A scoped abort supplies its operation so it cannot take older parked work.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_parked_compaction_recovery(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+    ) -> Result<(Vec<WithdrawnInput>, Option<DeferredWithdrawalDraft>), Error> {
+        if withdrawal_id.is_nil() {
+            return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
+        }
+        self.harness.clear_input_queue_with(
+            authority.conversation,
+            false,
+            |harness, state, ordinary| {
+                harness.prepare_parked_compaction_withdrawal(
+                    state,
+                    authority,
+                    operation,
+                    withdrawal_id,
+                    ordinary,
+                )
+            },
+        )
     }
 
     /// Clear ordinary queued inputs and selectively withdraw pending compaction

@@ -4797,11 +4797,18 @@ whose withdrawal the companion confirms for the current connection. With
 deferred inputs enabled, queue editing requires a companion that advertises
 protection for activated deferred inputs. After a reconnect, companions that
 preview deferred inputs show those pending inputs as read-only. The current
-companion preserves activated deferred inputs when clearing the queue or when
-restoring ordinary queued input after Esc. With deferred inputs enabled,
-the TUI restores the ordinary queue on Esc only if the companion advertises
-`durableAbortRestorePreservesActivated: 1`. Esc still interrupts the run on
-older companions and leaves queued input in the conversation.
+companion leaves activated inputs queued while their run can still place them.
+If Esc ends that run, its activated inputs that were still waiting are moved
+into the editor with the ordinary queue. Any parked batch left by an earlier
+interrupt can be recovered with the dequeue shortcut, including after
+reopening the same conversation. Each dequeue takes at most one parked batch.
+The companion saves the withdrawal until the terminal confirms receipt, so a
+lost reply can be recovered with `/recover-withdrawn`. The editor waits for an
+explicit send. After clearing the queue, the same conversation can navigate
+its tree and generate a branch summary. With deferred inputs enabled, the TUI
+restores the ordinary queue on Esc only if the companion advertises
+`durableAbortRestorePreservesActivated: 1`. Earlier companions without parked
+recovery leave activated inputs in the conversation.
 The TUI and companion reject a mixed withdrawal if its combined draft would
 exceed the 4 MiB RPC request limit, preserving the queue and editor draft. When
 an older client omits the draft size, the companion checks the inputs it would save.
