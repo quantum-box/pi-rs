@@ -3685,16 +3685,22 @@ leaves the picker open and Tab switches to the all-model list. In
 `/scoped-models`, catalog updates preserve the search, caret, highlighted model
 when it remains visible, and session-only toggles. Account refreshes resolve
 the current scope patterns again, so newly available matches join the scope.
-A scope with zero available matches stays active. Ctrl+S retains the patterns
-and IDs, including unavailable entries, until the user changes the scope.
-Ctrl+P cycles through scoped models that are still available in the refreshed
-OpenRouter catalog, even if the scope picker was never opened.
+A scope with zero available matches stays active. The scope picker displays
+unavailable entries with strikethrough and an `[unavailable]` label. Enter removes
+the highlighted unavailable entry from the session scope. Ctrl+S saves the
+remaining patterns and IDs. Enabling every model clears the scope restriction
+when the selection consists of exactly the available catalog. Saving that
+selection removes the user-level `enabledModels` setting. A bulk action with
+no search matches leaves the scope intact. Ctrl+P cycles through scoped models
+that are still available in the refreshed OpenRouter catalog, even if the
+scope picker was never opened.
 In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
 thinking levels. Tab after `/model ` completes provider-qualified IDs from
-the current scope or, when unrestricted, the available catalog. Completion
-uses the current snapshot and does not trigger discovery. Native model
+the current scope or, when unrestricted, the available catalog, including IDs
+discovered at startup. Completion uses the current snapshot and does not
+trigger discovery. Native model
 suggestions are also available when an extension delegates to the combined
 autocomplete provider.
 [Pi cached model picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L157-L162)

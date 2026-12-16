@@ -237,6 +237,16 @@ struct ModelScope {
     enabled: Vec<String>,
     explicitly_empty: bool,
 }
+impl ModelScope {
+    fn all_enabled(&self) -> bool {
+        if self.catalog.is_empty() || self.enabled.len() != self.catalog.len() {
+            return false;
+        }
+        let enabled: std::collections::HashSet<_> = self.enabled.iter().collect();
+        self.catalog.iter().all(|model| enabled.contains(model))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum SessionSort {
     Threaded,
@@ -256,7 +266,7 @@ pub enum Input {
     Save(Selection),
     CopyTreeRecord(u64),
     SetTreeLabel(u64, String),
-    UpdateModelScope { save: bool, clear_all: bool },
+    UpdateModelScope { save: bool },
 }
 pub enum MouseInput {
     Ignored,
@@ -724,9 +734,6 @@ impl Picker {
         let scope = self.model_scope.as_mut().expect("model scope picker");
         if scope.explicitly_empty && !has_scope {
             enabled.clear();
-        } else {
-            let available: std::collections::HashSet<_> = catalog.iter().collect();
-            enabled.retain(|model| available.contains(model));
         }
         scope.catalog = catalog;
         scope.enabled = enabled;
@@ -739,6 +746,18 @@ impl Picker {
         self.model_scope
             .as_ref()
             .map(|scope| (scope.catalog.as_slice(), scope.enabled.as_slice()))
+    }
+
+    pub(crate) fn model_scope_all_enabled(&self) -> bool {
+        self.model_scope
+            .as_ref()
+            .is_some_and(ModelScope::all_enabled)
+    }
+
+    pub(crate) fn model_scope_cleared(&self) -> bool {
+        self.model_scope
+            .as_ref()
+            .is_some_and(|scope| scope.explicitly_empty)
     }
 
     fn refresh_model_scope(&mut self, selected: Option<&str>) {
@@ -779,10 +798,7 @@ impl Picker {
             return Some(Input::Continue);
         }
         if keys.matches("app.models.save", key) {
-            return Some(Input::UpdateModelScope {
-                save: true,
-                clear_all: false,
-            });
+            return Some(Input::UpdateModelScope { save: true });
         }
         let toggle = activate || keys.matches("tui.select.confirm", key);
         let enable = keys.matches("app.models.enableAll", key);
@@ -803,7 +819,7 @@ impl Picker {
             .collect();
         let selected = visible.get(self.selected);
         let scope = self.model_scope.as_mut().expect("model scope picker");
-        let had_enabled = !scope.enabled.is_empty();
+        let previous = scope.enabled.clone();
         if up || down {
             if let Some(index) =
                 selected.and_then(|model| scope.enabled.iter().position(|id| id == model))
@@ -821,22 +837,26 @@ impl Picker {
             let targets = if toggle {
                 selected.into_iter().cloned().collect()
             } else if provider {
-                selected.map_or_else(Vec::new, |model| {
-                    let selected_provider = model
-                        .split_once('/')
-                        .map_or(scope.provider.as_str(), |(provider, _)| provider);
-                    scope
-                        .catalog
-                        .iter()
-                        .filter(|model| {
-                            model
-                                .split_once('/')
-                                .map_or(scope.provider.as_str(), |(provider, _)| provider)
-                                == selected_provider
-                        })
-                        .cloned()
-                        .collect()
-                })
+                selected
+                    .filter(|model| scope.catalog.contains(model))
+                    .map_or_else(Vec::new, |model| {
+                        let selected_provider = model
+                            .split_once('/')
+                            .map_or(scope.provider.as_str(), |(provider, _)| provider);
+                        scope
+                            .catalog
+                            .iter()
+                            .filter(|model| {
+                                model
+                                    .split_once('/')
+                                    .map_or(scope.provider.as_str(), |(provider, _)| provider)
+                                    == selected_provider
+                            })
+                            .cloned()
+                            .collect()
+                    })
+            } else if enable && self.query.text.is_empty() {
+                scope.catalog.clone()
             } else {
                 visible.clone()
             };
@@ -854,15 +874,13 @@ impl Picker {
                 );
             }
         }
-        // The session falls back to all models when the picker is cleared.
-        scope.explicitly_empty =
-            scope.enabled.is_empty() && (scope.explicitly_empty || had_enabled || clear);
-        let clear_all = clear && self.query.text.is_empty();
+        if scope.enabled == previous && !(enable && !visible.is_empty() && scope.all_enabled()) {
+            return Some(Input::Continue);
+        }
+        // A cleared picker stays empty while the session falls back to all models.
+        scope.explicitly_empty = scope.enabled.is_empty();
         self.refresh_model_scope(selected.map(String::as_str));
-        Some(Input::UpdateModelScope {
-            save: false,
-            clear_all,
-        })
+        Some(Input::UpdateModelScope { save: false })
     }
 
     pub fn show_feedback(&mut self, feedback: Result<String, String>) {
@@ -1932,10 +1950,19 @@ impl Picker {
                 (&self.model_presentation, &item.selection)
             {
                 let (provider, id) = self.model_parts(model);
+                let unavailable = self
+                    .model_scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.catalog.contains(model));
                 let enabled = self
                     .model_scope
                     .as_ref()
-                    .map(|scope| scope.enabled.contains(model));
+                    .map(|scope| !unavailable && scope.enabled.contains(model));
+                let (provider, id) = if unavailable {
+                    ("unavailable", model.as_str())
+                } else {
+                    (provider, id)
+                };
                 lines.push(render_model_row(
                     theme,
                     index == self.selected,
@@ -1943,6 +1970,7 @@ impl Picker {
                     provider,
                     id,
                     presentation.get(model),
+                    unavailable,
                 ));
                 continue;
             }
@@ -2960,6 +2988,7 @@ fn render_model_row(
     provider: &str,
     id: &str,
     metadata: Option<&ModelPickerMetadata>,
+    unavailable: bool,
 ) -> Line {
     let mut spans = vec![Span::themed(
         if selected { "› " } else { "  " },
@@ -2973,11 +3002,9 @@ fn render_model_row(
             "accent",
         ));
     }
-    spans.push(Span::themed(
-        id,
-        theme,
-        if selected { "accent" } else { "text" },
-    ));
+    let mut id_span = Span::themed(id, theme, if selected { "accent" } else { "text" });
+    id_span.strikethrough = unavailable;
+    spans.push(id_span);
     if let Some(name) = metadata
         .and_then(|metadata| metadata.name.as_deref())
         .and_then(|name| distinct_model_name(id, name))
@@ -3568,7 +3595,7 @@ mod tests {
         ));
         assert!(matches!(
             picker.activate_mouse_selection(&keys),
-            Input::UpdateModelScope { save: false, .. }
+            Input::UpdateModelScope { save: false }
         ));
         assert!(picker.model_scope().unwrap().1.is_empty());
     }
@@ -4629,7 +4656,7 @@ mod tests {
         assert!(picker.query.text.is_empty());
         assert!(matches!(
             picker.input(keys::parse("enter").unwrap(), &keys),
-            Input::UpdateModelScope { save: false, .. }
+            Input::UpdateModelScope { save: false }
         ));
         assert_eq!(picker.model_scope().unwrap().1, ["ollama/chat-a"]);
         assert!(matches!(
@@ -4655,10 +4682,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
                 &keys
             ),
-            Input::UpdateModelScope {
-                save: true,
-                clear_all: false
-            }
+            Input::UpdateModelScope { save: true }
         ));
         picker.input(
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),

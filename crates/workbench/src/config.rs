@@ -701,28 +701,35 @@ impl Settings {
     pub fn set_user(&mut self, key: &str, value: Value) -> Result<()> {
         self.set_user_at(&agent_dir().join("settings.json"), key, value)
     }
-    fn set_user_at(&mut self, path: &Path, key: &str, value: Value) -> Result<()> {
+    pub(super) fn set_user_at(&mut self, path: &Path, key: &str, value: Value) -> Result<()> {
+        self.write_user_at(path, key, Some(value))
+    }
+
+    pub(super) fn remove_user_at(&mut self, path: &Path, key: &str) -> Result<()> {
+        self.write_user_at(path, key, None)
+    }
+
+    fn write_user_at(&mut self, path: &Path, key: &str, value: Option<Value>) -> Result<()> {
+        let update = |settings: &mut Map<String, Value>| {
+            if let Some(value) = &value {
+                settings.insert(key.into(), value.clone());
+            } else {
+                settings.remove(key);
+            }
+        };
         update_user_settings(path, |settings| {
-            settings.insert(key.into(), value.clone());
+            update(settings);
             Ok(())
         })?;
         if !self.value.is_object() {
             self.value = Value::Object(Map::new());
         }
-        self.value
-            .as_object_mut()
-            .expect("settings object")
-            .insert(key.into(), value.clone());
+        update(self.value.as_object_mut().expect("settings object"));
         if let Some((_, layer)) = self.resource_layers.first_mut() {
-            layer
-                .as_object_mut()
-                .expect("settings layer")
-                .insert(key.into(), value.clone());
+            update(layer.as_object_mut().expect("settings layer"));
         }
         self.refresh_effective();
-        self.update_remembered_user(path, |settings| {
-            settings.insert(key.into(), value);
-        });
+        self.update_remembered_user(path, update);
         Ok(())
     }
 }

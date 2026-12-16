@@ -1420,6 +1420,32 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     #[test]
+    fn model_argument_completion_includes_startup_discovery_before_opening_a_picker() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.provider = crate::Provider::Ollama;
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        args.discovered_models = vec![("ollama".into(), "startup-only-fixture".into())];
+        let mut view = View::default();
+        view.editor.replace("/model ollama/startup-only".into());
+        let call = AutocompleteCall::GetSuggestions {
+            draft: view.autocomplete_draft(),
+            force: true,
+        };
+        let (reply, files) = view.delegated_fallback(&args, &call).unwrap();
+        assert!(files.is_none());
+        let AutocompleteReply::Suggestions { items, .. } = reply else {
+            panic!("expected a discovered model suggestion");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, "ollama/startup-only-fixture");
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/model ollama/startup-only-fixture");
+        assert!(view.model_list.is_none());
+    }
+
+    #[test]
     fn model_argument_tab_and_extension_fallback_use_the_refreshed_scope() {
         use clap::Parser;
 
