@@ -2251,9 +2251,16 @@ and must stop work when cancelled or dropped. Scoped `CodingTools::new` rejects
 custom operations. User-shell extension operations remain separate.
 
 `create_local_bash_operations` exposes the local execution backend for hosts
-that wrap shell operations. Backend injection and factories for grep, find and ls are still incomplete.
+that wrap shell operations.
 The local model-facing bash paths report Pi's missing-working-directory
 diagnostic before attempting to spawn a command.
+
+Native hosts can inject backends with the standalone `create_grep_tool`,
+`create_find_tool`, and `create_ls_tool` factories in the corresponding
+`pi_rs_remote_*` crates, or use `create_remote_read_only_tools` for one shared
+backend. Rust's `GrepOperations` delegates the search to the injected backend.
+Pi's `GrepOperations` customizes path probing. Remote search in Pi requires an
+execution override.
 
 When both operations are installed on one `CodingTools`, its read tool can page
 the host-side full-output transcripts produced by its shell tool. Independent
@@ -2406,10 +2413,13 @@ rotating credential provider can supply their own AWS SDK configuration through
 
 
 `/thinking`, Shift+Tab and `--thinking` select a reasoning effort. Selection is
-persisted with the active session branch alongside the model. The local Ollama
-adapter maps off to `reasoning_effort: none`, and maps higher Pi-only levels to
-Ollama's accepted range. Providers still decide which efforts their models
-support; capability-aware filtering awaits the provider catalog.
+persisted with the active session branch alongside the model. The picker and
+cycling use the selected model's levels from its catalog, configuration, or
+provider discovery when available, with adapter-specific defaults as a
+fallback. At startup the CLI clamps to known levels and preserves the requested
+effort for Chat Completions when levels are unknown. The default local Ollama
+mapping sends off as `reasoning_effort: none` and maps `xhigh` and `max`
+to `high`.
 
 The model and thinking selectors accept Ctrl+S to save a startup default.
 `/settings` currently edits tool-output and thinking-block visibility and saves
@@ -2700,8 +2710,8 @@ without a configured home, home-relative file paths fail. Its read and shell
 tools share a host-side transcript capability, as in the standalone factories.
 `coding_tools_from_with_local_shell` explicitly adds a host-local, unsandboxed
 shell to injected file tools and rejects a separately injected shell. Partial or
-independently allocated injected backends are rejected. The read-only set rejects
-custom read operations because grep, find and ls still access the local filesystem.
+independently allocated injected backends are rejected. `read_only_tools_from`
+rejects custom read operations because it selects local grep, find, and ls.
 To use all four tools on one remote workspace, `create_remote_read_only_tools`
 accepts one `Arc` whose backend implements read, grep, find, and ls operations.
 Its working directory and optional backend home are absolute paths in that
@@ -3573,12 +3583,11 @@ attachment notices in the terminal.
 `--list-models [search]` lists models from available providers, with fuzzy
 filtering and JSON output support. Account-backed listings use configured and
 cached catalog data without refreshing or saving sign-in credentials.
-`--models` selects an ordered, deduplicated scope using exact IDs,
-case-insensitive globs or fuzzy matches. The terminal picker and cycling use
-that scope. Known thinking suffixes such as `:high` are
-separated from the model ID, while Ollama tags such as `:4b` remain intact.
-An explicit `--thinking` overrides the startup suffix. Cross-provider lookup
-and capability-aware thinking still await the provider catalog.
+`--models` selects an ordered, deduplicated scope across available providers
+using exact IDs, case-insensitive globs or fuzzy matches. Patterns can qualify
+the provider. The terminal picker and cycling use that scope. Known thinking
+suffixes such as `:high` can set a model's thinking level, and Ollama tags such
+as `:4b` remain intact. An explicit `--thinking` overrides the startup suffix.
 
 ### Context editing checkpoint
 
@@ -3982,8 +3991,9 @@ level, even if the router's capabilities changed during selection.
 RPC selection leaves the global default alone and retains native validation
 for invalid input and model-specific clamping.
 
-The reported thinking levels are the native selectable levels. Provider-specific
-capability filtering and full upstream RPC message/event schemas remain open.
+`get_available_thinking_levels` reports the same model-aware levels as the
+terminal controls, including adapter defaults where needed. Full upstream
+RPC message and event schema parity remains open.
 
 ### Session reference checkpoint
 
@@ -6867,16 +6877,17 @@ metadata. The journal test checks the summary's parent and branch replay.
 
 ### Interactive model scope checkpoint
 
-`/scoped-models` opens the Ollama catalog and lets the user search, toggle and
-reorder the models used by Ctrl+P. Enter toggles a model. Ctrl+A and Ctrl+X
-operate on the current search results, and Ctrl+P within the picker toggles
-the provider. Changes apply immediately for the running session. Ctrl+S
+`/scoped-models` opens the available provider catalogs and lets the user search,
+toggle and reorder the models used by Ctrl+P. Enter toggles a model. Ctrl+A
+and Ctrl+X operate on the current search results, and Ctrl+P within the picker
+toggles the provider. Changes apply immediately for the running session. Ctrl+S
 persists the ordered selection in `enabledModels`.
 
 The PTY fixture verified that changing the scope leaves the settings file
 alone until saving, preserves the chosen order for cycling, and selects the
-first configured model after restarting. Unavailable catalog entries and
-cross-provider selection remain separate work.
+first configured model after restarting. The native picker lists models present
+in the available catalog. Pi can also show configured entries that have no
+catalog match.
 
 ### Startup visibility checkpoint
 
@@ -7511,17 +7522,26 @@ assignment can drop the field.
 ### Session sharing destinations
 
 `/share` and `pi share` honor `sessionShareDestination`. The default
-`auto` uses Radius when a Radius API key is available and otherwise
-creates a secret Gist. Explicit `radius` requires a Radius credential,
-and a failed upload never sends the session to the other destination.
+`auto` uses Radius with a nonblank `RADIUS_API_KEY` or with saved OAuth
+for the configured gateway when the share endpoint has the same origin.
+If credential lookup succeeds but finds no applicable credential, `auto`
+selects a secret Gist. A cross-origin `PI_RS_RADIUS_SHARE_URL` override
+skips the OAuth lookup and also selects Gist when no API key is set.
+If the same-origin OAuth lookup reports an unresolved token refresh,
+sharing stops and asks for a new sign-in. Credential lookup errors and
+failed uploads never trigger a second destination. Set `radius` to
+require Radius and receive an error if no credential applies.
 Radius receives the current branch as Pi v3 JSONL with organization
 visibility. Gist returns both the Pi viewer link and the Gist URL. The
 terminal shows upload progress and accepts Escape to cancel.
 
 Radius accepts `RADIUS_API_KEY` and a saved OAuth credential for the
 gateway. The `PI_RS_RADIUS_SHARE_URL` environment override can point to a
-configured artifact endpoint. Native journals do not yet record the complete
-system prompt and tool schemas for the viewer's `pi.share` metadata.
+configured artifact endpoint. Radius exports append the runtime system prompt
+and active tool schemas in a trailing `pi.share` JSONL entry when presentation
+metadata is available. Sharing leaves this metadata out of the journal.
+Interactive `/share` can upload without it. Standalone `pi share` requires
+successful runtime reconstruction for Radius.
 
 ### Streamed tool call arguments
 
