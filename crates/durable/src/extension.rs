@@ -269,8 +269,42 @@ pub enum OutputProvenance {
     Infer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeadingToolOutput {
+    Retained,
+    Replaced,
+    ReplacedWithMetadata,
+}
+
 fn output_replaced<T: PartialEq>(before: &T, after: &T, provenance: OutputProvenance) -> bool {
     before != after || provenance == OutputProvenance::Replaced
+}
+
+fn appends_output_note(before: &str, after: &str) -> bool {
+    !before.is_empty()
+        && after
+            .strip_prefix(before)
+            .is_some_and(|suffix| suffix.starts_with('\n'))
+}
+
+fn leading_block_replaced(
+    before: Option<&Value>,
+    after: Option<&Value>,
+    provenance: OutputProvenance,
+) -> bool {
+    if provenance == OutputProvenance::Replaced {
+        return true;
+    }
+    match (before, after) {
+        (Some(before), Some(after)) if before["type"] == "text" && after["type"] == "text" => {
+            before != after
+                && !before["text"]
+                    .as_str()
+                    .zip(after["text"].as_str())
+                    .is_some_and(|(before, after)| appends_output_note(before, after))
+        }
+        _ => before != after,
+    }
 }
 
 fn remove_cloned_derived_diagnostics(
@@ -1577,12 +1611,12 @@ impl Resolved {
         mut result: ToolResult,
         ctx: &Context<'_>,
         derived: &[crate::runtime::ToolDiagnostic],
-    ) -> (ToolResult, bool, bool, bool, Vec<Report>) {
+    ) -> (ToolResult, bool, bool, LeadingToolOutput, Vec<Report>) {
         let mut remaining_derived = derived.to_vec();
         let mut reports = Vec::new();
         let mut replaced = false;
         let mut output_changed = false;
-        let mut replaced_with_structured_metadata = false;
+        let mut leading_output = LeadingToolOutput::Retained;
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 match protect(async {
@@ -1623,14 +1657,23 @@ impl Resolved {
                                     &remaining_derived,
                                 );
                             }
-                            // A replacement can claim structured output only
-                            // when the same hook also updates its metadata.
                             let metadata_changed = value.structured_output
                                 != result.structured_output
                                 || value.attachments != result.attachments;
-                            if output_is_replaced || metadata_changed {
-                                replaced_with_structured_metadata =
-                                    output_is_replaced && metadata_changed;
+                            let leading_replaced = output_is_replaced
+                                && (provenance == OutputProvenance::Replaced
+                                    || !appends_output_note(&result.output, &value.output));
+                            if leading_replaced {
+                                leading_output = if metadata_changed {
+                                    LeadingToolOutput::ReplacedWithMetadata
+                                } else {
+                                    LeadingToolOutput::Replaced
+                                };
+                            } else if metadata_changed
+                                && leading_output == LeadingToolOutput::ReplacedWithMetadata
+                            {
+                                // The replacement's metadata must come from the same hook.
+                                leading_output = LeadingToolOutput::Replaced;
                             }
                             output_changed |= output_is_replaced;
                             result = value;
@@ -1650,13 +1693,7 @@ impl Resolved {
                 }
             }
         }
-        (
-            result,
-            replaced,
-            output_changed,
-            replaced_with_structured_metadata,
-            reports,
-        )
+        (result, replaced, output_changed, leading_output, reports)
     }
     /// Run ordered block-aware hooks. The caller must durably persist the returned
     /// result before exposing it to a model. Harness uses its own opt-in chain
@@ -1829,7 +1866,7 @@ impl Resolved {
         let mut remaining_derived = derived.to_vec();
         let mut reports = vec![];
         let mut replaced = false;
-        let mut leading_block_replaced = false;
+        let mut leading_replaced = false;
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 match protect(async {
@@ -1863,9 +1900,9 @@ impl Resolved {
                                 &remaining_derived,
                             );
                         }
-                        leading_block_replaced |= output_replaced(
-                            &result.output.first(),
-                            &value.output.first(),
+                        leading_replaced |= leading_block_replaced(
+                            result.output.first(),
+                            value.output.first(),
                             provenance,
                         );
                         result = value;
@@ -1883,7 +1920,7 @@ impl Resolved {
                 }
             }
         }
-        Ok((result, replaced, leading_block_replaced, reports))
+        Ok((result, replaced, leading_replaced, reports))
     }
     /// Request replacements pass down the chain; the first onYield decision wins.
     /// Returned task requests are only collected, never scheduled here.

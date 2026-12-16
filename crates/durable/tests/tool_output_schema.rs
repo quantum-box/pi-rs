@@ -278,16 +278,9 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BlockEdit {
-    AppendNote,
-    Replace,
-}
-
 struct ReplaceResult {
     output: String,
     structured_output: Option<Value>,
-    block_edit: Option<BlockEdit>,
 }
 
 #[async_trait::async_trait]
@@ -305,9 +298,41 @@ impl Hook for ReplaceResult {
         }
         Ok((replacement != *result).then_some(replacement))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FollowUp {
+    AppendBlock,
+    AppendBlockText,
+    AppendResultText,
+    ReplaceBlocks,
+    ReplaceResult,
+}
+
+#[async_trait::async_trait]
+impl Hook for FollowUp {
+    async fn after_tool_result_with_provenance(
+        &self,
+        _: &HookCall,
+        result: &ToolResult,
+        _: &Context<'_>,
+    ) -> Result<Option<(ToolResult, OutputProvenance)>, String> {
+        match self {
+            Self::AppendResultText => {
+                let mut result = result.clone();
+                result.output.push_str("\nnote");
+                Ok(Some((result, OutputProvenance::Infer)))
+            }
+            Self::ReplaceResult => Ok(Some((result.clone(), OutputProvenance::Replaced))),
+            _ => Ok(None),
+        }
+    }
 
     fn supports_runtime_tool_blocks(&self) -> bool {
-        self.block_edit.is_some()
+        matches!(
+            self,
+            Self::AppendBlock | Self::AppendBlockText | Self::ReplaceBlocks
+        )
     }
 
     async fn after_tool_blocks_with_provenance(
@@ -318,75 +343,172 @@ impl Hook for ReplaceResult {
         _: &Context<'_>,
     ) -> Result<Option<(ToolBlockResult, OutputProvenance)>, String> {
         let mut result = result.clone();
-        let provenance = match self.block_edit {
-            Some(BlockEdit::AppendNote) => {
+        let provenance = match self {
+            Self::AppendBlock => {
                 result.output.push(json!({"type":"text","text":"note"}));
                 OutputProvenance::Retained
             }
-            Some(BlockEdit::Replace) => OutputProvenance::Replaced,
-            None => return Ok(None),
+            Self::AppendBlockText => {
+                let text = result.output[0]["text"].as_str().unwrap();
+                result.output[0]["text"] = json!(format!("{text}\nnote"));
+                OutputProvenance::Infer
+            }
+            Self::ReplaceBlocks => OutputProvenance::Replaced,
+            _ => return Ok(None),
         };
         Ok(Some((result, provenance)))
     }
 }
 
 #[tokio::test]
-async fn block_backed_hooks_preserve_leading_output_type_and_verify_replacements() {
+async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
     let data = image_shaped_data();
     let output = image_shaped_outcome().tool_content();
     let old_data = json!({"value":7, "secret":"schema-secret"});
-    for (mode, new_data, saved_data, block_edit, structured) in [
-        (2, Some(data.clone()), Some(data.clone()), None, true),
-        (2, None, None, None, false),
-        (0, None, Some(old_data.clone()), None, false),
-        (2, Some(old_data.clone()), Some(old_data), None, false),
+    for (mode, new_data, saved_data, follow_up, structured, block_backed) in [
+        (2, Some(data.clone()), Some(data.clone()), None, true, true),
+        (2, None, None, None, false, true),
+        (0, None, Some(old_data.clone()), None, false, true),
+        (
+            2,
+            Some(old_data.clone()),
+            Some(old_data.clone()),
+            None,
+            false,
+            true,
+        ),
         // A metadata-only update and a trailing note leave the original text plain.
         (
             9,
             Some(data.clone()),
             Some(data.clone()),
-            Some(BlockEdit::AppendNote),
+            Some(FollowUp::AppendBlock),
             false,
+            true,
         ),
         // A trailing note also preserves the leading block's structured type.
         (
             10,
             None,
             Some(data.clone()),
-            Some(BlockEdit::AppendNote),
+            Some(FollowUp::AppendBlock),
+            true,
             true,
         ),
-        // An explicit replacement counts even when the returned blocks compare equal.
-        (10, None, Some(data), Some(BlockEdit::Replace), false),
+        // An inline note preserves the projection from the first hook in both storage forms.
+        (
+            2,
+            Some(data.clone()),
+            Some(data.clone()),
+            Some(FollowUp::AppendResultText),
+            true,
+            true,
+        ),
+        (
+            2,
+            Some(data.clone()),
+            Some(data.clone()),
+            Some(FollowUp::AppendResultText),
+            true,
+            false,
+        ),
+        (
+            2,
+            Some(data.clone()),
+            Some(data.clone()),
+            Some(FollowUp::AppendBlockText),
+            true,
+            true,
+        ),
+        // Updating metadata and adding an inline note never promotes plain text.
+        (
+            9,
+            Some(data.clone()),
+            Some(data.clone()),
+            Some(FollowUp::AppendResultText),
+            false,
+            true,
+        ),
+        (
+            9,
+            Some(data.clone()),
+            Some(data.clone()),
+            Some(FollowUp::AppendBlockText),
+            false,
+            true,
+        ),
+        // A metadata-only update can leave the original structured output intact.
+        (
+            10,
+            Some(old_data.clone()),
+            Some(old_data),
+            Some(FollowUp::AppendResultText),
+            true,
+            true,
+        ),
+        (
+            10,
+            None,
+            Some(data.clone()),
+            Some(FollowUp::AppendBlockText),
+            true,
+            true,
+        ),
+        // An explicit replacement counts even when the returned output compares equal.
+        (
+            10,
+            None,
+            Some(data.clone()),
+            Some(FollowUp::ReplaceBlocks),
+            false,
+            true,
+        ),
+        (
+            2,
+            Some(data.clone()),
+            Some(data),
+            Some(FollowUp::ReplaceResult),
+            false,
+            true,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let model = model("job");
         let calls = Arc::new(AtomicUsize::new(0));
-        let adapter = Arc::new(ResultMetadataAdapter(model.clone()));
+        let adapter = block_backed.then(|| Arc::new(ResultMetadataAdapter(model.clone())));
         let mut h = Harness::open_paused(&path, opts(model.clone(), mode, calls.clone())).unwrap();
-        h.install_provider_adapter(adapter.clone()).unwrap();
+        if let Some(adapter) = &adapter {
+            h.install_provider_adapter(adapter.clone()).unwrap();
+        }
+        let mut hooks: Vec<Arc<dyn Hook>> = vec![Arc::new(ReplaceResult {
+            output: output.clone(),
+            structured_output: new_data,
+        })];
+        if let Some(follow_up) = follow_up {
+            hooks.push(Arc::new(follow_up));
+        }
         h.install_extension(Extension {
             name: "replace-result".into(),
-            hooks: vec![Arc::new(ReplaceResult {
-                output: output.clone(),
-                structured_output: new_data,
-                block_edit,
-            })],
+            hooks,
             ..Default::default()
         })
         .unwrap();
         let id = h.create_conversation(config()).unwrap();
         h.select_extensions(id, vec!["replace-result".into()])
             .unwrap();
-        h.select_provider_adapter(id, true).unwrap();
+        if block_backed {
+            h.select_provider_adapter(id, true).unwrap();
+        }
         h.submit_and_run(id, None, "go".into(), &CancellationToken::new())
             .await
             .unwrap();
         drop(h);
 
         let mut h = Harness::open_paused(&path, opts(model, mode, calls.clone())).unwrap();
-        h.install_provider_adapter(adapter).unwrap();
+        if let Some(adapter) = adapter {
+            h.install_provider_adapter(adapter).unwrap();
+        }
         let view = h.view(id, std::num::NonZeroUsize::new(8).unwrap()).unwrap();
         let (index, message) = view
             .entries
@@ -395,15 +517,31 @@ async fn block_backed_hooks_preserve_leading_output_type_and_verify_replacements
             .find(|(_, message)| matches!(message, Message::Tool { .. }))
             .unwrap();
         let result = &view.state.tool_results[0];
-        let binding = &view.entry_blocks[&index];
         assert_eq!(result.structured_output, saved_data);
-        assert_eq!(Some(binding.message_id), result.content_block_id);
-        let mut expected = vec![json!({"type":"text","text":output})];
-        if matches!(block_edit, Some(BlockEdit::AppendNote)) {
-            expected.push(json!({"type":"text","text":"note"}));
+        let expected_text = match follow_up {
+            Some(FollowUp::AppendBlockText | FollowUp::AppendResultText) => {
+                format!("{output}\nnote")
+            }
+            _ => output.clone(),
+        };
+        if block_backed {
+            let binding = &view.entry_blocks[&index];
+            assert_eq!(Some(binding.message_id), result.content_block_id);
+            let mut expected = vec![json!({"type":"text","text":expected_text})];
+            if matches!(follow_up, Some(FollowUp::AppendBlock)) {
+                expected.push(json!({"type":"text","text":"note"}));
+            }
+            assert_eq!(binding.blocks, expected);
+        } else {
+            assert!(result.content_block_id.is_none());
+            assert!(!view.entry_blocks.contains_key(&index));
+            assert_eq!(json!(message)["content"], expected_text);
         }
-        assert_eq!(binding.blocks, expected);
-        assert_eq!(json!(message)["is_structured"], structured, "mode {mode}");
+        assert_eq!(
+            json!(message)["is_structured"],
+            structured,
+            "mode {mode}, follow-up {follow_up:?}, block-backed {block_backed}",
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
