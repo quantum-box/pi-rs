@@ -705,6 +705,10 @@ pub struct CodeModeStart {
     /// Discovery behavior selected at admission, independently of the VM fingerprint.
     #[serde(default)]
     pub registered_discovery: bool,
+    /// Registered MCP names mapped to their unshortened search names. A missing
+    /// field selects the original search and result handling for saved scripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_search_names: Option<BTreeMap<String, String>>,
     pub started_at_millis: i64,
     pub random_seed: u32,
     pub timeout_millis: Option<u64>,

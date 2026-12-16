@@ -2841,7 +2841,10 @@ before UTF-16 normalization and their earlier collision suffixes.
 `tool_search` ranks shortened names using their normalized unshortened names as
 additional search terms, including the shared spelling of colliding tools. Exact
 MCP name queries use Pi's UTF-16 normalization and return the registered name
-for the next model call.
+for the next model call. Codemode uses the same normalization for registered
+MCP tools in new runs. Durable runs save their MCP search names at admission
+and reuse them on replay. Startup snapshots from earlier versions retain their
+original search behavior.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
@@ -3209,10 +3212,13 @@ For results containing resource links the native client reserves
 It replaces any value supplied by the server and leaves `content` and
 `structuredContent` unchanged. The journal retains the resource-reader and
 link-source fields for model projection and records which field the MCP adapter
-added. Codemode uses that evidence to omit the internal field from live and
-replayed responses. For older saved results it requires a registered MCP
-namespace and a matching result shape. Extension response fields are preserved
-when there is no evidence of MCP provenance. The model sees a read command
+added. New Codemode runs use that evidence to omit the internal field from
+script responses. Untagged responses need a registered MCP namespace and a
+matching result shape before Codemode removes those fields. This preserves
+application fields from local extensions that use MCP-like tool names. When a
+durable startup snapshot predates the MCP search-name field, Codemode reuses
+the original tool-prefix and array-field checks, including for tools saved
+outside a namespace. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting
