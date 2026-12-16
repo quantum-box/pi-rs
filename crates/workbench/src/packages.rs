@@ -574,6 +574,7 @@ fn resolve_package_resources(
                 &mut extensions.entries[extension_start..],
                 &package.root,
                 &patterns,
+                declaration.value["extensions"].is_array(),
                 filter_home_dir,
                 |vote| &vote.path,
             );

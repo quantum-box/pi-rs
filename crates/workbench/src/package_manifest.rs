@@ -320,6 +320,7 @@ pub fn order_manifest_extensions<T>(
     entries: &mut [T],
     root: &Path,
     patterns: &[String],
+    settings_filtered: bool,
     home: impl Fn() -> Option<PathBuf>,
     path_of: impl Fn(&T) -> &Path,
 ) {
@@ -346,15 +347,53 @@ pub fn order_manifest_extensions<T>(
         })
         .collect();
 
+    // Settings filters consume the manifest list with force-included entries
+    // restored at the end. Default loading walks the source list.
+    let override_patterns = if settings_filtered { patterns } else { &[] };
+    let overrides: Vec<_> = override_patterns
+        .iter()
+        .filter_map(|rule| {
+            let (pattern, exact) = if let Some(pattern) = rule.strip_prefix('!') {
+                (pattern, false)
+            } else {
+                (rule.strip_prefix('+')?, true)
+            };
+            let (resolved, _) = resolve_filter_pattern(pattern, exact, &home).ok()?;
+            Some((pattern, exact, resolved))
+        })
+        .collect();
+    let override_matchers: Vec<_> = overrides
+        .iter()
+        .map(|(pattern, exact, resolved)| {
+            (
+                *pattern,
+                *exact,
+                ResourceMatcher::new(resolved, *exact, true),
+            )
+        })
+        .collect();
+    let lexical_root = normalize_filter_path(root);
+
     entries.sort_by_cached_key(|entry| {
         let path = path_of(entry);
         let lexical = normalize_filter_path(path);
+        // Glob expansion skips hidden paths. An exact source can still place
+        // a hidden executable at its declared position.
+        let visible = lexical
+            .strip_prefix(&lexical_root)
+            .ok()
+            .is_none_or(|relative| {
+                relative
+                    .components()
+                    .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            });
         // Prefer actual manifest sources before the native basename and stem
         // fallbacks, so a root file does not claim an explicitly listed namesake.
         let position = matchers
             .iter()
             .position(|(_, literal, full_match, matcher)| match literal {
                 Some(literal) => lexical.starts_with(literal),
+                None if !visible => false,
                 None if *full_match => matcher.matches(path, root),
                 None => lexical
                     .ancestors()
@@ -366,9 +405,18 @@ pub fn order_manifest_extensions<T>(
                     matcher.matches(path, root) || extension_stem_matches(path, pattern)
                 })
             });
-        // Glob matches have lexical order. Preserve the existing order for
-        // candidates that were selected only by native overrides.
+        let matches_override = |exact| {
+            override_matchers
+                .iter()
+                .any(|(pattern, is_exact, matcher)| {
+                    *is_exact == exact
+                        && (matcher.matches(path, root) || extension_stem_matches(path, pattern))
+                })
+        };
+        // Keep source order within both groups, including lexical order
+        // within each glob and the existing order of native-only candidates.
         (
+            matches_override(true) && matches_override(false),
             position.unwrap_or(sources.len()),
             position.map(|_| path.as_os_str().to_owned()),
         )

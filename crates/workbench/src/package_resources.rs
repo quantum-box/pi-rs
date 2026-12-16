@@ -394,9 +394,10 @@ impl PackageResourcePaths {
                         }
                     };
                 let autoload = filters.is_none_or(|filters| filters.autoload);
+                let settings_patterns = filters.and_then(|filters| filters.patterns(kind));
                 let states = package_filter::states(
                     candidates,
-                    filters.and_then(|filters| filters.patterns(kind)),
+                    settings_patterns,
                     autoload,
                     |path, pattern, exact| {
                         matches_setting_filter(path, grant, pattern, exact, home)
@@ -430,6 +431,7 @@ impl PackageResourcePaths {
                         &mut output[output_start..],
                         root,
                         &patterns,
+                        settings_patterns.is_some(),
                         || None,
                         |entry| &entry.path,
                     );

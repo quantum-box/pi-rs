@@ -391,6 +391,7 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
     let cache = root.join("cache");
     fs::create_dir_all(&project).unwrap();
     fs::create_dir_all(package.join("extensions")).unwrap();
+    fs::create_dir(package.join("bin")).unwrap();
     fs::create_dir(&agent).unwrap();
     fs::create_dir(&cache).unwrap();
 
@@ -403,35 +404,18 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
         ("extensions/a-1", "a-one"),
         ("extensions/a-skip", "excluded"),
         ("extensions/forced", "forced"),
+        ("bin/visible", "visible"),
+        ("bin/.hidden", "hidden"),
+        ("middle", "middle"),
     ] {
         executable(&package.join(path), id);
     }
 
     let configured_source = "../package";
-    let packages = [json!(configured_source)];
     let user_settings = PackageSettingsLayer {
         base: &agent,
         packages: &[],
     };
-    let project_settings = PackageSettingsLayer {
-        base: &project,
-        packages: &packages,
-    };
-    let plan = plan_configured_packages(
-        user_settings,
-        Some(project_settings),
-        None,
-        &[],
-        &[ConfiguredPackageApproval {
-            scope: PackageSettingsScope::Project,
-            configured_source: configured_source.into(),
-            source: PackageSource::Local(package.clone()),
-        }],
-    )
-    .unwrap();
-    assert_eq!(plan.slots.len(), 1);
-    assert!(plan.excluded.is_empty());
-
     let literals = ["entry", "extensions/entry"];
     let mixed = [
         "extensions/z-*",
@@ -451,10 +435,35 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
         "extensions/entry",
         "extensions/forced",
     ];
-    for (id, manifest, expected) in [
-        ("literals", &literals[..], &literals[..]),
-        ("mixed", &mixed[..], &mixed_order[..]),
+    let hidden = ["bin/visible", "bin/*", "middle", "bin/.hidden"];
+    let hidden_order = ["bin/visible", "middle", "bin/.hidden"];
+    let reinclude = [
+        "bin/visible",
+        "extensions/z-1",
+        "!bin/visible",
+        "+bin/visible",
+    ];
+    let reinclude_filtered = ["extensions/z-1", "bin/visible"];
+    for (id, manifest, settings_patterns, expected) in [
+        ("literals", &literals[..], None, &literals[..]),
+        ("mixed", &mixed[..], None, &mixed_order[..]),
+        ("hidden", &hidden[..], None, &hidden_order[..]),
+        ("reinclude-default", &reinclude[..], None, &reinclude[..2]),
+        (
+            "reinclude-filtered",
+            &reinclude[..],
+            Some(&reinclude[..2]),
+            &reinclude_filtered[..],
+        ),
     ] {
+        let packages = [match settings_patterns {
+            Some(patterns) => json!({"source": configured_source, "extensions": patterns}),
+            None => json!(configured_source),
+        }];
+        let project_settings = PackageSettingsLayer {
+            base: &project,
+            packages: &packages,
+        };
         fs::write(
             package.join("pi-package.json"),
             json!({"pi": {"extensions": manifest}}).to_string(),
@@ -472,6 +481,21 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
             json!({"packages": packages, "extensions": top_level}).to_string(),
         )
         .unwrap();
+
+        let plan = plan_configured_packages(
+            user_settings,
+            Some(project_settings),
+            None,
+            &[],
+            &[ConfiguredPackageApproval {
+                scope: PackageSettingsScope::Project,
+                configured_source: configured_source.into(),
+                source: PackageSource::Local(package.clone()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(plan.slots.len(), 1);
+        assert!(plan.excluded.is_empty());
 
         let generation_cache = cache.join(id);
         fs::create_dir(&generation_cache).unwrap();
