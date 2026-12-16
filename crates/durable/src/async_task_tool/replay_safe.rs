@@ -2458,9 +2458,11 @@ impl Executor {
             let schema_rejected_output = selected_conversation
                 && host_error.is_none()
                 && schema.is_some_and(|schema| {
-                    result.extra.get("structuredOutput").is_some_and(|data| {
-                        !crate::runtime::tool_output_schema_matches(schema, data)
-                    })
+                    crate::runtime::tool_output_schema_rejects(
+                        schema,
+                        result.extra.get("structuredOutput"),
+                        result.extra["isError"] == true,
+                    )
                 });
             if schema_rejected_output {
                 result.extra.remove("structuredOutput");

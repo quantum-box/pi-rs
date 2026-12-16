@@ -2120,6 +2120,17 @@ fn tool_error_bindings(c: &Conversation) -> Result<std::collections::BTreeMap<us
             Some(*exact[0])
         } else if candidates.is_empty() {
             None
+        } else if let [legacy] = candidates.as_slice()
+            && block_id.is_none()
+            && legacy.content_block_id.is_none()
+            && !c.messages.iter().enumerate().any(|(other_index, message)| {
+                other_index != index
+                    && matches!(message, Message::Tool { call_id: other, .. } if other == call_id)
+            })
+        {
+            // An inline result from before adapter selection has no occurrence
+            // binding. Keep its status unknown instead of joining it by call ID.
+            None
         } else {
             return Err(Error::Invalid(
                 "ambiguous durable tool result metadata".into(),
@@ -2156,53 +2167,76 @@ pub(crate) fn tool_output_schema_matches(
         && jsonschema::validator_for(schema).is_ok_and(|validator| validator.is_valid(value))
 }
 
+pub(crate) fn tool_output_schema_rejects(
+    schema: &serde_json::Value,
+    structured_output: Option<&serde_json::Value>,
+    is_error: bool,
+) -> bool {
+    structured_output.map_or(!is_error, |value| {
+        !tool_output_schema_matches(schema, value)
+    })
+}
+
+fn tool_metadata_size(metadata: &ToolResultMetadata) -> serde_json::Result<usize> {
+    serde_json::to_vec(&(
+        &metadata.details,
+        &metadata.structured_output,
+        &metadata.attachments,
+        &metadata.diagnostics,
+    ))
+    .map(|bytes| bytes.len())
+}
+
+fn apply_tool_metadata_schema(
+    filters: &ToolFilters,
+    metadata: &mut ToolResultMetadata,
+    schema_rejected_output: bool,
+) -> bool {
+    if metadata.schema_validated {
+        return false;
+    }
+    metadata.schema_validated = true;
+    if metadata.redacted || metadata.metadata_truncated {
+        return false;
+    }
+    let Some(schema) = filters.output_schemas.get(&metadata.tool) else {
+        return false;
+    };
+    if !schema_rejected_output
+        && !tool_output_schema_rejects(
+            schema,
+            metadata.structured_output.as_ref(),
+            metadata.is_error,
+        )
+    {
+        return false;
+    }
+
+    metadata.structured_output = None;
+    metadata.attachments.clear();
+    metadata.diagnostics.push(ToolDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        code: Some("invalid_structured_output".into()),
+        message: "structured output missing or does not match the configured schema".into(),
+    });
+    true
+}
+
 fn validate_tool_metadata(
     filters: &ToolFilters,
     metadata: &mut ToolResultMetadata,
     schema_rejected_output: bool,
 ) {
-    if metadata.schema_validated {
-        return;
-    }
-    metadata.schema_validated = true;
-    if metadata.redacted || metadata.metadata_truncated {
-        return;
-    }
-    let Some(schema) = filters.output_schemas.get(&metadata.tool) else {
-        return;
-    };
-    let broken = schema_rejected_output
-        || match &metadata.structured_output {
-            None if metadata.is_error => false,
-            None => true,
-            Some(value) => !tool_output_schema_matches(schema, value),
-        };
-    if broken {
-        metadata.structured_output = None;
-        metadata.attachments.clear();
-        metadata.diagnostics.push(ToolDiagnostic {
-            severity: DiagnosticSeverity::Error,
-            code: Some("invalid_structured_output".into()),
-            message: "structured output missing or does not match the configured schema".into(),
-        });
-        if serde_json::to_vec(&(
-            &metadata.details,
-            &metadata.structured_output,
-            &metadata.attachments,
-            &metadata.diagnostics,
-        ))
-        .map_or(true, |bytes| bytes.len() > 65_536)
-        {
-            metadata.details = None;
-            metadata.structured_output = None;
-            metadata.attachments.clear();
-            metadata.diagnostics = vec![ToolDiagnostic {
-                severity: DiagnosticSeverity::Warn,
-                code: Some("metadata_truncated".into()),
-                message: "tool result metadata exceeded 65536 bytes".into(),
-            }];
-            metadata.metadata_truncated = true;
-        }
+    if apply_tool_metadata_schema(filters, metadata, schema_rejected_output)
+        && tool_metadata_size(metadata).map_or(true, |size| size > 65_536)
+    {
+        metadata.details = None;
+        metadata.diagnostics = vec![ToolDiagnostic {
+            severity: DiagnosticSeverity::Warn,
+            code: Some("metadata_truncated".into()),
+            message: "tool result metadata exceeded 65536 bytes".into(),
+        }];
+        metadata.metadata_truncated = true;
     }
 }
 
@@ -28194,21 +28228,19 @@ impl Harness {
                                 metadata.schema_validated = false;
                             }
                             metadata.diagnostics.clone_from(&blocks.diagnostics);
-                            validate_tool_metadata(&c.tool_filters, &mut metadata, false);
                             Ok(Some(metadata))
                         };
                     let mut final_metadata = finalize_metadata(&result)?;
-                    let oversized_metadata = if (result.blocks_changed || result.metadata_replaced)
-                        && let Some(metadata) = &final_metadata
-                    {
-                        serde_json::to_vec(&(
-                            &metadata.details,
-                            &metadata.structured_output,
-                            &metadata.attachments,
-                            &metadata.diagnostics,
-                        ))?
-                        .len()
-                            > 65_536
+                    let oversized_metadata = if let Some(metadata) = &mut final_metadata {
+                        if result.blocks_changed || result.metadata_replaced {
+                            // Measure the hook result after discarding invalid data, while
+                            // its remaining metadata is still intact.
+                            apply_tool_metadata_schema(&c.tool_filters, metadata, false);
+                            tool_metadata_size(metadata)? > 65_536
+                        } else {
+                            validate_tool_metadata(&c.tool_filters, metadata, false);
+                            false
+                        }
                     } else {
                         false
                     };
@@ -28221,6 +28253,9 @@ impl Harness {
                         // Discard the rejected output and its provenance together.
                         result = crate::extension::OrderedToolResult::retained(initial, &derived);
                         final_metadata = finalize_metadata(&result)?;
+                        if let Some(metadata) = &mut final_metadata {
+                            validate_tool_metadata(&c.tool_filters, metadata, false);
+                        }
                     }
                     let mut block_result = result.result;
                     let leading_output = result.leading;
@@ -36262,8 +36297,20 @@ mod scheduler_tests {
         c.messages.truncate(1);
         c.tool_results.truncate(1);
         c.content_blocks.clear();
+        c.tool_results[0].content_block_id = Some(first);
         assert!(tool_error_bindings(&c).is_err());
         c.context_generation = Some(Uuid::new_v4());
+        assert!(tool_error_bindings(&c).is_err());
+
+        c.tool_results[0].content_block_id = None;
+        assert!(tool_error_bindings(&c).unwrap().is_empty());
+
+        c.messages.push(c.messages[0].clone());
+        assert!(tool_error_bindings(&c).is_err());
+        c.messages.pop();
+        let mut reused = c.tool_results[0].clone();
+        reused.operation_id = Uuid::new_v4();
+        c.tool_results.push(reused);
         assert!(tool_error_bindings(&c).is_err());
         c.tool_results.clear();
         assert!(tool_error_bindings(&c).unwrap().is_empty());
@@ -45909,6 +45956,8 @@ mod scheduler_tests {
             RepairBlockData,
             RepairLargeData,
             PublishOversizedData { schema_valid: bool },
+            PublishInvalidDataWithOversizedDetails,
+            DropStructuredOutput { is_error: bool },
             AppendBlock,
             AppendDiagnostics(usize),
             RewritePlainText,
@@ -46013,6 +46062,26 @@ mod scheduler_tests {
                         result.attachments = attachments(2);
                         result.output = "hook replacement".into();
                         OutputProvenance::Replaced
+                    }
+                    Self::PublishInvalidDataWithOversizedDetails => {
+                        result.structured_output = Some(json!("invalid"));
+                        result.details = Some(json!("x".repeat(66_000)));
+                        result.is_error = true;
+                        result.output = "hook replacement".into();
+                        OutputProvenance::Replaced
+                    }
+                    Self::DropStructuredOutput { is_error } => {
+                        result.structured_output = None;
+                        result.attachments = attachments(2);
+                        if is_error {
+                            assert!(result.is_error);
+                            OutputProvenance::Retained
+                        } else {
+                            assert!(!result.is_error);
+                            result.attachments[0].id = "x".repeat(66_000);
+                            result.output = "hook replacement".into();
+                            OutputProvenance::Replaced
+                        }
                     }
                     Self::ProjectText(value) => {
                         result.output = projection(value);
@@ -46350,6 +46419,33 @@ mod scheduler_tests {
                 ..projected
             },
             Case {
+                name: "provenance_oversized_details_after_schema_rejection",
+                edits: &[Edit::PublishInvalidDataWithOversizedDetails],
+                initial_structured_value: Some(1),
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_missing_schema_output_with_oversized_attachments",
+                edits: &[Edit::DropStructuredOutput { is_error: false }],
+                initial_structured_value: Some(0),
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_missing_schema_output_on_failure",
+                edits: &[Edit::DropStructuredOutput { is_error: true }],
+                initial_error: true,
+                final_error: true,
+                projected_value: None,
+                attachment_value: Some(2),
+                is_structured: false,
+                ..projected
+            },
+            Case {
                 name: "provenance_final_block_invalid",
                 edits: &[Edit::ProjectBlocks(1), Edit::AppendNote],
                 schema_rejects: true,
@@ -46379,7 +46475,12 @@ mod scheduler_tests {
             },
         ] {
             let name = case.name;
-            let oversized_hook = matches!(case.edits, [Edit::PublishOversizedData { .. }]);
+            let oversized_hook = matches!(
+                case.edits,
+                [Edit::PublishOversizedData { .. }
+                    | Edit::PublishInvalidDataWithOversizedDetails
+                    | Edit::DropStructuredOutput { is_error: false }]
+            );
             let paths = [(false, false), (true, false), (true, true)];
             for (checkpointable, reopen) in paths
                 .into_iter()
@@ -46545,6 +46646,11 @@ mod scheduler_tests {
                             receipt[crate::async_task_tool::SCHEMA_REJECTED_OUTPUT_FIELD] == true,
                             case.schema_rejects,
                         );
+                        if case.schema_rejects {
+                            let saved = &receipt["task_content_v1"];
+                            assert!(saved.get("structuredOutput").is_none(), "{name}");
+                            assert!(saved.get("attachments").is_none(), "{name}");
+                        }
                     }
                     assert_eq!(reply.calls.load(Ordering::SeqCst), 1);
                     assert_eq!(task.checkpoint().phase, "replay-safe-async-after");
@@ -46629,6 +46735,7 @@ mod scheduler_tests {
                 assert_eq!(result.is_error, case.final_error, "{context}");
                 if oversized_hook {
                     assert!(!result.metadata_truncated, "{context}");
+                    assert_eq!(result.details, None, "{context}");
                 }
                 let expected_data = case
                     .projected_value
