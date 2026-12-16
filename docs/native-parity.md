@@ -1991,8 +1991,10 @@ members appended to a flat tool prefix use the same comparison. A folded
 member match across competing pending server boundaries requires an exact
 flat key. If `docs` exposes `v2__up_date` and `docs__v2` exposes `update`,
 `tools.mcp__docs__v2__upDate()` reports an ambiguous namespace. Each exact
-flat key calls its registered owner. Crossing an embedded `__` in a server
-name through a flat tool prefix requires the server's exact spelling.
+flat key calls its registered owner. If only one server has a folded match,
+the absent exact key remains unavailable. This also keeps a withdrawn key
+distinct from a surviving case variant. Crossing an embedded `__` in a
+server name through a flat tool prefix requires the server's exact spelling.
 When `docs__v2` is the only candidate,
 `tools.mcp__docs__v2.update()` can call its
 `update` tool while the server is connecting or after it has published.

@@ -182,7 +182,7 @@ impl Discovery {
         };
         let mut registered_owner = None;
         let mut matching_owners = 0;
-        let mut folded_match = false;
+        let mut folded_owners = 0;
         for (&owner, catalog) in owners.iter().zip(catalogs) {
             let catalog = catalog?;
             let exact = catalog.tools.iter().any(|tool| tool.name == name);
@@ -202,23 +202,23 @@ impl Discovery {
                 registered_owner = Some(owner);
             }
             if matching_owners == 0
-                && !folded_match
+                && folded_owners < 2
                 && let Some(member) = tool_member(name, &owner.name)
             {
-                // Folded matches explain a rejection at this boundary.
-                // Only an exact registered name can authorize a route.
+                // Only competing live owners make a folded spelling ambiguous.
+                // A single case variant cannot replace a withdrawn flat key.
                 let tools = catalog.tools.iter().filter_map(|tool| {
                     tool_member(&tool.name, &owner.name)?;
                     Some((tool.name.as_str(), None, tool))
                 });
-                folded_match = !matches!(
+                folded_owners += usize::from(!matches!(
                     resolve_script_tool_member(&owner.name, member, tools),
                     Ok(None)
-                );
+                ));
             }
         }
         registered_owner.ok_or_else(|| {
-            if matching_owners > 0 || folded_match {
+            if matching_owners > 0 || folded_owners > 1 {
                 format!("ambiguous namespace for {name}: use an exact flat tool name")
             } else {
                 format!("no callable tool named {name}")
@@ -1608,7 +1608,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_shorter_pending_owner_keeps_its_exact_flat_tool_over_a_longer_alias() {
-        let host = Late::with_servers(&["docs", "docs__v2", "stalled"]);
+        let mut host = Late::with_servers(&["docs", "docs__v2", "stalled"]);
+        Arc::get_mut(&mut host).unwrap().extra_tool =
+            Some(("mcp__docs", "mcp__docs__v2__Only_here"));
         host.run(
             r#"
             const key = "mcp__docs__v2__up_date";
@@ -1630,8 +1632,9 @@ mod tests {
             await rejects(folded, "ambiguous namespace for " + folded);
             if (await tools[longer]({source:2}) !== "arrived") throw Error("longer owner");
 
-            const missing = "mcp__docs__v2__missing";
-            await rejects(missing, "no callable tool named " + missing);
+            for (const missing of ["mcp__docs__v2__missing", "mcp__docs__v2__only_here"]) {
+                await rejects(missing, "no callable tool named " + missing);
+            }
         "#,
         )
         .await;
