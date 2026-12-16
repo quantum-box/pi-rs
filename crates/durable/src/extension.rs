@@ -1566,19 +1566,10 @@ impl Resolved {
         result: ToolResult,
         ctx: &Context<'_>,
     ) -> (ToolResult, bool, Vec<Report>) {
-        let (result, changed, _, reports) = self
-            .after_tool_result_with_provenance(call, result, ctx)
+        let (result, changed, _, _, reports) = self
+            .after_tool_result_with_derived(call, result, ctx, &[])
             .await;
         (result, changed, reports)
-    }
-    pub(crate) async fn after_tool_result_with_provenance(
-        &self,
-        call: &ToolCall,
-        result: ToolResult,
-        ctx: &Context<'_>,
-    ) -> (ToolResult, bool, bool, Vec<Report>) {
-        self.after_tool_result_with_derived(call, result, ctx, &[])
-            .await
     }
     pub(crate) async fn after_tool_result_with_derived(
         &self,
@@ -1586,11 +1577,12 @@ impl Resolved {
         mut result: ToolResult,
         ctx: &Context<'_>,
         derived: &[crate::runtime::ToolDiagnostic],
-    ) -> (ToolResult, bool, bool, Vec<Report>) {
+    ) -> (ToolResult, bool, bool, bool, Vec<Report>) {
         let mut remaining_derived = derived.to_vec();
         let mut reports = Vec::new();
         let mut replaced = false;
         let mut output_changed = false;
+        let mut replaced_with_structured_metadata = false;
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 match protect(async {
@@ -1631,6 +1623,15 @@ impl Resolved {
                                     &remaining_derived,
                                 );
                             }
+                            // A replacement can claim structured output only
+                            // when the same hook also updates its metadata.
+                            let metadata_changed = value.structured_output
+                                != result.structured_output
+                                || value.attachments != result.attachments;
+                            if output_is_replaced || metadata_changed {
+                                replaced_with_structured_metadata =
+                                    output_is_replaced && metadata_changed;
+                            }
                             output_changed |= output_is_replaced;
                             result = value;
                             replaced = true;
@@ -1649,7 +1650,13 @@ impl Resolved {
                 }
             }
         }
-        (result, replaced, output_changed, reports)
+        (
+            result,
+            replaced,
+            output_changed,
+            replaced_with_structured_metadata,
+            reports,
+        )
     }
     /// Run ordered block-aware hooks. The caller must durably persist the returned
     /// result before exposing it to a model. Harness uses its own opt-in chain
@@ -1815,13 +1822,14 @@ impl Resolved {
         nested: bool,
         ctx: &Context<'_>,
         derived: &[crate::runtime::ToolDiagnostic],
-    ) -> Result<(ToolBlockResult, bool, Vec<Report>), String> {
+    ) -> Result<(ToolBlockResult, bool, bool, Vec<Report>), String> {
         if !result.valid() {
             return Err("invalid tool output blocks".into());
         }
         let mut remaining_derived = derived.to_vec();
         let mut reports = vec![];
         let mut replaced = false;
+        let mut leading_block_replaced = false;
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 match protect(async {
@@ -1855,6 +1863,11 @@ impl Resolved {
                                 &remaining_derived,
                             );
                         }
+                        leading_block_replaced |= output_replaced(
+                            &result.output.first(),
+                            &value.output.first(),
+                            provenance,
+                        );
                         result = value;
                         replaced |= output_is_replaced;
                     }
@@ -1870,7 +1883,7 @@ impl Resolved {
                 }
             }
         }
-        Ok((result, replaced, reports))
+        Ok((result, replaced, leading_block_replaced, reports))
     }
     /// Request replacements pass down the chain; the first onYield decision wins.
     /// Returned task requests are only collected, never scheduled here.
