@@ -960,10 +960,7 @@ mod tests {
             spec: codemode.tools().pop().unwrap().spec(),
             requests: requests.clone(),
         };
-        let search = ToolSearch::new(vec![document(
-            "mcp__tickets__read",
-            "Read support tickets",
-        )]);
+        let search = ToolSearch::new(vec![document("mcp__tickets__read", "Read support tickets")]);
         let model = SameReplyDiscoveryModel {
             real_codemode: true,
             script_only_after_search: false,
