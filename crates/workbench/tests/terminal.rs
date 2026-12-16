@@ -3673,8 +3673,11 @@ fn durable_real_companion_tree_fork(with_image: bool) {
     output_until(&mut master, |text| {
         text.contains("ANSWER_2") && (!with_image || text.contains(KITTY_IMAGE))
     });
-    master.write_all(b"/tree\r").unwrap();
-    output_until(&mut master, |text| text.contains("Session tree"));
+    master.write_all(b"/fork\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Session tree (Enter to fork)")
+    });
+    let fork_session = std::cell::OnceCell::new();
     master.write_all(b"\x1b[A\r").unwrap();
     output_until(&mut master, |text| {
         assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
@@ -3685,6 +3688,13 @@ fn durable_real_companion_tree_fork(with_image: bool) {
             .rfind("Durable session ID")
             .expect("fork session boundary");
         let fork = &text[boundary..];
+        let child = fork
+            .strip_prefix("Durable session ID ")
+            .and_then(|rest| rest.get(..session.len()))
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .expect("forked session ID");
+        assert_ne!(child.to_string(), session);
+        fork_session.set(child).unwrap();
         for value in ["COMMON_ANCESTOR", "ANSWER_1", "SECOND_PROMPT"] {
             assert_eq!(fork.matches(value).count(), 1, "{value}: {fork:?}");
         }
@@ -3700,6 +3710,40 @@ fn durable_real_companion_tree_fork(with_image: bool) {
                 fork.contains(KITTY_IMAGE),
                 "kitty payload missing from fork: {fork:?}"
             );
+        }
+        true
+    });
+
+    // Move back one more entry inside the child, without starting another session.
+    let child = fork_session.into_inner().unwrap();
+    master.write_all(b"/tree\r").unwrap();
+    output_until(&mut master, |text| text.contains("Session tree"));
+    master.write_all(b"\x1b[A\r").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
+        text.contains("No summary")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
+        if !text.contains("Moved to selected entry") || (with_image && !text.contains(KITTY_IMAGE))
+        {
+            return false;
+        }
+        let boundary = text
+            .rfind("Durable session ID")
+            .expect("checkout session boundary");
+        let checkout = &text[boundary..];
+        assert!(checkout.starts_with(&format!("Durable session ID {child}")));
+        for value in ["COMMON_ANCESTOR", "ANSWER_1"] {
+            assert_eq!(checkout.matches(value).count(), 1, "{value}: {checkout:?}");
+        }
+        assert!(checkout.find("COMMON_ANCESTOR") < checkout.find("ANSWER_1"));
+        assert!(!checkout.contains("SECOND_PROMPT"));
+        assert!(!checkout.contains("ANSWER_2"));
+        if with_image {
+            assert!(checkout.contains("1 attached image(s)"));
+            assert!(checkout.contains(KITTY_IMAGE));
         }
         true
     });
@@ -8013,7 +8057,7 @@ if event['type'] == 'session_start':
         output_until(&mut master, |text| text.contains("report draft.md"));
         master.write_all(b"\t").unwrap();
         output_until(&mut master, |text| {
-            completion_terminal_text(text).contains("(@\"report draft.md\"")
+            completion_terminal_text(text).contains("(\"report draft.md\" ")
         });
     }
 }
@@ -8082,6 +8126,15 @@ fn start_gated_autocomplete(
     mode: &str,
     deadlines: &str,
 ) -> (File, Process, std::net::TcpListener) {
+    start_gated_autocomplete_fixture(root, mode, "gated", deadlines)
+}
+
+fn start_gated_autocomplete_fixture(
+    root: &std::path::Path,
+    mode: &str,
+    scenario: &str,
+    deadlines: &str,
+) -> (File, Process, std::net::TcpListener) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     std::fs::write(
@@ -8089,7 +8142,7 @@ fn start_gated_autocomplete(
         listener.local_addr().unwrap().port().to_string(),
     )
     .unwrap();
-    let (mut master, process) = start_autocomplete_fixture(root, mode, "gated", deadlines);
+    let (mut master, process) = start_autocomplete_fixture(root, mode, scenario, deadlines);
     wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
     (master, process, listener)
 }
@@ -8164,6 +8217,469 @@ fn native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal
     }
 }
 
+fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["report.txt", "reporting.txt"] {
+            std::fs::write(root.path().join(name), "").unwrap();
+        }
+        let (mut master, _process, gate) =
+            start_gated_autocomplete_fixture(root.path(), mode, "file-refresh", "success");
+        master.write_all(b"\x1b[200~@r\x1b[201~e").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                frame.contains("report.txt") && frame.contains("reporting.txt")
+            })
+        });
+
+        master.write_all(b"p").unwrap();
+        let _stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        master.write_all(b"\t").unwrap();
+        let _forced = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        // The next gated Tab proves Enter and Alt+Enter left the draft intact.
+        master.write_all(b"\r\x1b\r\t").unwrap();
+        let mut latest = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        latest.write_all(b"R").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                frame.contains("report.txt") && frame.contains("reporting.txt")
+            })
+        });
+        master.write_all(b"\r!").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "report.txt !");
+    }
+}
+
+fn slash_path_refresh_blocks_quit_in_both_modes() {
+    for (scenario, path, custom_confirm) in [
+        ("slash-file-refresh", "/quit", false),
+        ("slash-catalog-refresh", "/quit notes.txt", false),
+        ("slash-file-refresh", "/quit", true),
+        ("slash-catalog-refresh", "/quit notes.txt", true),
+    ] {
+        for mode in ["regular", "fullscreen"] {
+            let root = tempfile::tempdir().unwrap();
+            if custom_confirm {
+                let home = root.path().join("home");
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::write(
+                    home.join("keybindings.json"),
+                    br#"{"tui.select.confirm":"f8"}"#,
+                )
+                .unwrap();
+            }
+            let (mut master, _process, gate) =
+                start_gated_autocomplete_fixture(root.path(), mode, scenario, "success");
+            master.write_all(b"\x1b[200~/qu\x1b[201~i").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Quit path");
+
+            master.write_all(b"t").unwrap();
+            let _stale = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            // The next lookup reaches the gate only if Enter and Alt+Enter leave /quit in the editor.
+            master.write_all(b"\r\x1b\r\t").unwrap();
+            let mut latest = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            latest.write_all(b"R").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Refreshed quit path");
+            if custom_confirm {
+                master.write_all(b"\x1b[19~X").unwrap();
+            } else {
+                master.write_all(b"\rX").unwrap();
+            }
+            wait_for_fixture_frame(&mut master, root.path(), mode, &format!("{path}X"));
+        }
+    }
+}
+
+fn nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let report = root.path().join("report.txt");
+        std::fs::write(&report, "").unwrap();
+        // The delegate searches for `rep*`. Keep its path metadata out of the results.
+        std::fs::write(root.path().join("target-path"), report.to_str().unwrap()).unwrap();
+        let journal = root.path().join("session.jsonl");
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &["--tui-mode", mode, "--session", journal.to_str().unwrap()],
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+report = Path("target-path").read_text()
+request = json.loads(sys.stdin.readline())
+if "--pi-rs-extension-v1" in sys.argv:
+    kind = request["type"]
+    result = None
+    if kind == "describe":
+        result = {"id":"path-collision","dependencies":[],"commands":[report[1:]],"tools":[],
+                  "lifecycle_hook":True,"lifecycle_host_calls":True,"session_lifecycle_hook":True,
+                  "autocomplete_hook":True,"command_effects":True}
+    elif kind == "autocomplete":
+        call = request["call"]
+        if call["method"] == "getSuggestions" and call["draft"]["text"] == "/rep":
+            assert not call["force"]
+            query = str(Path(report).with_name("rep"))
+            result = {"type":"delegate", "call":{"method":"getSuggestions",
+                      "draft":{"text":query,"cursor":len(query.encode("utf-8"))},"force":False}}
+        elif call["method"] == "afterDelegate":
+            result = call["result"]
+            assert result["items"] == [{"value":report}]
+            result["prefix"] = "/rep"
+            result["items"][0]["label"] = "Delegated absolute report"
+    elif kind == "command_effects":
+        assert request["name"] == report[1:]
+        with open("collision-invocations", "a") as trace:
+            print(request["arguments"], file=trace)
+        result = {"actions":[{"type":"message","message":{
+            "customType":"path-collision","content":"Explicit path command ran","display":True
+        }}]}
+    print(json.dumps({"version":1,"response":{"Ok":result}}))
+    sys.exit(0)
+
+def ui(method, **fields):
+    print(json.dumps({"type":"ui","request":{"method":method,**fields}}), flush=True)
+    return json.loads(sys.stdin.readline())["Ok"]
+
+if request["request"]["event"]["type"] == "session_start":
+    assert ui("setAutocompleteCallback", key="file", extension="path-collision", triggers=["/"]) is True
+    assert ui("notify", message="Path collision ready") is None
+print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Path collision ready");
+
+        // Paste the complete command so this submission has no completion menu.
+        write!(master, "\x1b[200~{} probe\x1b[201~\r", report.display()).unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Explicit path command ran");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("collision-invocations")).unwrap(),
+            "probe\n",
+        );
+
+        master.write_all(b"\x1b[200~/re\x1b[201~p").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Delegated absolute report");
+        master.write_all(b"\r\x01Read ").unwrap();
+        let prompt = format!("Read {}", report.display());
+        wait_for_fixture_frame(&mut master, root.path(), mode, &prompt);
+        master.write_all(b"\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("{mode} prompt containing the completed path"),
+            |_| {
+                pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+                    session.branch().iter().any(|record| {
+                        matches!(&record.event, pi_rs::Event::User { content, .. } if content == &prompt)
+                    })
+                })
+            },
+            String::new,
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("collision-invocations")).unwrap(),
+            "probe\n",
+        );
+    }
+}
+
+fn accepted_absolute_file_bypasses_a_matching_extension_command_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = root.path().join("reports");
+        std::fs::create_dir(&directory).unwrap();
+        let report = directory.join("report.txt");
+        std::fs::write(&report, "").unwrap();
+        std::fs::write(
+            root.path().join("collision-command"),
+            report.strip_prefix("/").unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let invocations = root.path().join("collision-invocations");
+        let journal = root.path().join("session.jsonl");
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &["--tui-mode", mode, "--session", journal.to_str().unwrap()],
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+command = Path("collision-command").read_text()
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"path-collision","dependencies":[],"commands":[command],"tools":[],
+              "command_effects":True}
+elif request["type"] == "command_effects":
+    assert request["name"] == command
+    with open("collision-invocations", "a") as trace:
+        print(request["arguments"], file=trace)
+    result = {"actions":[{"type":"message","message":{
+        "customType":"path-collision","content":"Matching extension command ran","display":True
+    }}]}
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+        // A deliberately typed command must still reach this same handler.
+        write!(master, "{} probe\r", report.display()).unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Matching extension command ran",
+        );
+        assert_eq!(std::fs::read_to_string(&invocations).unwrap(), "probe\n");
+
+        write!(master, "\x1b[200~@{}/rep\x1b[201~\t", directory.display()).unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, report.to_str().unwrap());
+        master.write_all(b"\r").unwrap();
+        let expected = format!("\"{}\" ", report.display());
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("{mode} committed absolute path prompt"),
+            |_| {
+                assert_eq!(std::fs::read_to_string(&invocations).unwrap(), "probe\n");
+                pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+                    session.branch().iter().any(|record| {
+                        matches!(&record.event, pi_rs::Event::User { content, .. } if content == &expected)
+                    })
+                })
+            },
+            String::new,
+        );
+    }
+}
+
+fn matching_extension_literal_and_wrapped_native_file_keep_their_own_triggers_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.txt"), "").unwrap();
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "file-provenance", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
+        master.write_all(b"\x1b[200~@re\x1b[201~p").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Mention report");
+        master.write_all(b"\rL").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "@report.txt L");
+
+        master.write_all(b"\x15\x1b[200~@r\x1b[201~e").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Wrapped report");
+        master.write_all(b"\rW").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("report.txt W") && !plain.contains("@report.txt W")
+            })
+        });
+    }
+}
+
+fn force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.txt"), "").unwrap();
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "file-provenance", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
+
+        master.write_all(b"\x1b[200~force @r\x1b[201~e").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "report.txt");
+        master.write_all(b"\rF").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "force report.txt F");
+
+        master
+            .write_all(b"\x15\x1b[200~mixed @r\x1b[201~e")
+            .unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Mention report");
+        master.write_all(b"\rL").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "mixed @report.txt L");
+
+        master
+            .write_all(b"\x15\x1b[200~mixed @r\x1b[201~e")
+            .unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Mention report");
+        master.write_all(b"\x1b[B\rN").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "mixed report.txt N");
+    }
+}
+
+fn repeated_delegate_keeps_the_original_native_file_row_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.txt"), "").unwrap();
+        let (mut master, _process) =
+            start_autocomplete_fixture(root.path(), mode, "file-provenance", "success");
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
+
+        for (selection, expected) in [
+            (&b"\rL"[..], "repeat @report.txt L"),
+            (&b"\x1b[B\rN"[..], "repeat report.txt N"),
+        ] {
+            master
+                .write_all(b"\x15\x1b[200~repeat @r\x1b[201~e")
+                .unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Mention report");
+            master.write_all(selection).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, expected);
+        }
+    }
+}
+
+fn nested_delegates_restore_native_file_completion_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.txt"), "").unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'outer'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('Nested file completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    key = request['key']
+    call = request['call']
+    if call['method'] == 'getSuggestions':
+        text = call['draft']['text']
+        if key == 'outer' and text == 'use @rep':
+            forwarded = 'probe ' + text
+        elif key == 'inner' and text == 'probe use @rep':
+            forwarded = 'use @rep'
+        else:
+            return None
+        draft = {'text':forwarded, 'cursor':len(forwarded)}
+        return {'type':'delegate', 'call':dict(call, draft=draft), 'state':None}
+    if call['method'] == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '@rep'
+        assert result['items'][0]['value'] == '@report.txt'
+        if key == 'outer':
+            result['items'][0]['label'] = 'Restored native candidate'
+        return result
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Nested file completion ready",
+        );
+        master.write_all(b"\x1b[200~use @re\x1b[201~p").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Restored native candidate");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "use report.txt X");
+    }
+}
+
+fn next_replaces_discarded_file_origins_with_fresh_nested_origins_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.txt"), "").unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'outer'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('File lookup restart ready')
+"#,
+            r#"
+def autocomplete(request):
+    key = request['key']
+    call = request['call']
+    method = call['method']
+    if method == 'getSuggestions' and call['draft']['text'] in ('@re', 'use @re'):
+        if key == 'outer':
+            assert not call['force']
+            return {'type':'delegate', 'call':dict(call, force=True)}
+        if call['force'] or call['draft']['text'] == 'use @re':
+            return {'type':'next'}
+        return {'type':'suggestions', 'prefix':'@re', 'items':[
+            {'value':'@report.txt', 'label':'Literal report mention'},
+        ]}
+    if method == 'afterDelegate':
+        assert key == 'outer' and call['delegatedCall']['force']
+        assert call['result']['prefix'] == '@re'
+        assert call['result']['items'][0]['value'] == '@report.txt'
+        return {'type':'next'}
+    if method == 'afterNext':
+        result = call['result']
+        if key == 'inner' and not call['call']['force']:
+            assert result['items'][0]['value'] == '@report.txt'
+            result['items'][0]['label'] = 'Fresh native report'
+        return result
+    return None
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "File lookup restart ready");
+        master.write_all(b"\x1b[200~@r\x1b[201~e").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Literal report mention");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "@report.txt X");
+
+        master.write_all(b"\x15\x1b[200~use @r\x1b[201~e").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Fresh native report");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "use report.txt X");
+    }
+}
+
+fn delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='late-file', extension='theme-extension') is True
+    notify('Delegated file completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '猫 "unfinished\nmode=@"annual n':
+        assert not call['force']
+        # The initial fallback was computed before this file existed.
+        Path('annual notes.md').touch()
+        return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+    if call['method'] == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '@"annual n'
+        assert result['items'][0]['value'] == '@"annual notes.md"'
+        result['items'][0]['label'] = 'Late native candidate'
+        return result
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Delegated file completion ready",
+        );
+        write!(
+            master,
+            "\x1b[200~猫 \"unfinished\nmode=@\"annual \x1b[201~n"
+        )
+        .unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Late native candidate");
+        master.write_all(b"\rX").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            r#"mode="annual notes.md" X"#,
+        );
+    }
+}
+
 fn native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -8199,6 +8715,574 @@ fn native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_
             "rewrite-apply-verified",
             "ok",
         );
+    }
+}
+
+fn same_input_next_completes_current_line_commands_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='slash-next', extension='theme-extension', triggers=['/']) is True
+    notify('Current-line completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] == '猫 "unfinished\n/mo':
+        assert not call['force']
+        return {'type':'next'}
+    if call['method'] == 'afterNext':
+        result = call['result']
+        assert result['prefix'] == '/mo'
+        assert result['items'][0]['value'] == 'model'
+        Path(__file__).with_name('slash-next.txt').write_text('model')
+    return None
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Current-line completion ready",
+        );
+        // Paste the first line and partial token, then trigger one natural lookup.
+        write!(master, "\x1b[200~猫 \"unfinished\n/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "<provider/model> — Select a model",
+        );
+        master.write_all(b"\tX").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/model X");
+        wait_for_fixture_record(&mut master, root.path(), mode, "slash-next.txt", "model");
+    }
+}
+
+fn slash_catalog_next_and_force_delegate_keep_one_slash_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash-catalog', provider={
+        'trigger':'/', 'items':[{'value':'/model', 'label':'Catalog model'}]
+    }) is None
+    assert ui('setAutocompleteCallback', key='slash-next', extension='theme-extension', triggers=['/']) is True
+    notify('Current-line completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'getSuggestions':
+        if call['draft']['text'] == '/mo':
+            assert not call['force']
+            return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+        if call['draft']['text'] == '猫 "unfinished\n/mo':
+            assert not call['force']
+            return {'type':'next'}
+    if call['method'] == 'afterDelegate':
+        result = call['result']
+        assert result['prefix'] == '/mo'
+        assert result['items'] == [{'value':'/model', 'label':'Catalog model'}]
+        Path(__file__).with_name('slash-force.txt').write_text(result['items'][0]['value'])
+    if call['method'] == 'afterNext':
+        result = call['result']
+        assert result['prefix'] == '/mo'
+        assert result['items'] == [{'value':'model', 'label':'Catalog model'}]
+        Path(__file__).with_name('slash-next.txt').write_text(result['items'][0]['value'])
+    return None
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Current-line completion ready",
+        );
+        // Force changes only the lower lookup. Its catalog value is already complete.
+        master.write_all(b"\x1b[200~/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog model");
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//model"));
+            text.contains("/modelX")
+        });
+        wait_for_fixture_record(&mut master, root.path(), mode, "slash-force.txt", "/model");
+
+        // Enter leaves the forced literal in the draft even though /model is a command.
+        master.write_all(b"\x15\x1b[200~/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog model");
+        master.write_all(b"\rE").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "/modelE");
+
+        // Paste the first line and partial token, then trigger one natural lookup.
+        write!(master, "\x15\x1b[200~猫 \"unfinished\n/m\x1b[201~o").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog model");
+        master.write_all(b"\tX").unwrap();
+        output_until(&mut master, |text| {
+            let text = completion_terminal_text(text);
+            assert!(!text.contains("//model"));
+            text.contains("/model X")
+        });
+        wait_for_fixture_record(&mut master, root.path(), mode, "slash-next.txt", "model");
+    }
+}
+
+fn slash_catalog_next_keeps_absolute_paths_editable_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &["--tui-mode", mode, "--session", journal.to_str().unwrap()],
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+if '--pi-rs-extension-v1' in sys.argv:
+    request = json.load(sys.stdin)
+    reply = None
+    if request['type'] == 'describe':
+        reply = {'id':'slash-catalog','dependencies':[],'commands':['nested/status','fixture.command'],
+                 'tools':[],'lifecycle_hook':True,'lifecycle_host_calls':True,'session_lifecycle_hook':True,
+                 'autocomplete_hook':True,'command_effects':True}
+    elif request['type'] == 'autocomplete':
+        call = request['call']
+        if call['method'] in ('getSuggestions', 'applyCompletion'):
+            reply = {'type':'next'}
+        if call['method'] == 'getSuggestions' and call['draft']['text'] == '/hot':
+            assert not call['force']
+            reply = {'type':'suggestions', 'prefix':'/hot', 'items':[
+                {'value':'/hotkeys', 'label':'Callback hotkeys'}
+            ]}
+        if call['method'] == 'afterNext' and call['result'] and call['call']['method'] == 'getSuggestions':
+            prefix = call['result']['prefix']
+            paths = {
+                '/rep': ('/report.txt', 'Catalog root report'),
+                '/repo': ('/report.txt', 'Catalog root report'),
+                '/rea': ('/readme', 'Catalog readme'),
+                '/tm': ('/tmp/report.txt', 'Catalog report'),
+                '/tmp': ('/tmp/report.txt', 'Catalog report'),
+            }
+            if prefix in paths:
+                value, label = paths[prefix]
+                row = call['result']['items'][0]
+                assert row == {'value':value,'label':label}
+                if prefix in ('/repo', '/tmp'):
+                    row['label'] = 'Returned ' + label
+                    reply = call['result']
+        if call['method'] == 'applyCompletion':
+            Path(__file__).with_name('selected-value').write_text(call['item']['value'])
+            if call['prefix'] == '/hot':
+                assert call['draft'] == {'text':'/hot', 'cursor':4}
+                assert call['item']['value'] == '/hotkeys'
+                reply = {'type':'edit', 'start':0, 'end':4, 'text':'/hotkeys', 'cursor':8}
+    elif request['type'] == 'command_effects':
+        assert request['name'] in ('nested/status', 'fixture.command')
+        reply = {'actions':[{'type':'message','message':{
+            'customType':'slash-catalog','content':'Ran ' + request['name'],'display':True
+        }}]}
+    print(json.dumps({'version':1,'response':{'Ok':reply}}))
+    sys.exit(0)
+
+def ui(method, **fields):
+    print(json.dumps({'type':'ui','request':{'method':method,**fields}}), flush=True)
+    return json.loads(sys.stdin.readline())['Ok']
+
+event = json.loads(sys.stdin.readline())['request']['event']
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash', provider={'trigger':'/', 'items':[
+        {'value':'/report.txt', 'label':'Catalog root report'},
+        {'value':'/readme', 'label':'Catalog readme'},
+        {'value':'/tmp/report.txt', 'label':'Catalog report'},
+        {'value':'/quit notes.txt', 'label':'Catalog quit file'},
+        {'value':'/nested/status', 'label':'Catalog command'},
+        {'value':'/fixture.command', 'label':'Catalog dotted command'},
+        {'value':'/name Review Q4', 'label':'Catalog review name'},
+        {'value':'/compact Keep decisions', 'label':'Catalog compact instructions'},
+    ]}) is None
+    assert ui('setAutocompleteCallback', key='next', extension='slash-catalog', triggers=['/']) is True
+    assert ui('notify', message='Slash catalog ready') is None
+print(json.dumps({'type':'complete','response':{'Ok':None}}), flush=True)
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Slash catalog ready");
+        for (input, label, confirm, path, suffix) in [
+            (
+                b"/re\x1b[201~p".as_slice(),
+                "Catalog root report",
+                b"\rE".as_slice(),
+                "/report.txt",
+                "E",
+            ),
+            (
+                b"/rep\x1b[201~o".as_slice(),
+                "Returned Catalog root report",
+                b"\x1b\rF".as_slice(),
+                "/report.txt",
+                "F",
+            ),
+            (
+                b"/re\x1b[201~a".as_slice(),
+                "Catalog readme",
+                b"\rR".as_slice(),
+                "/readme",
+                "R",
+            ),
+            (
+                b"/t\x1b[201~m".as_slice(),
+                "Catalog report",
+                b"\rE".as_slice(),
+                "/tmp/report.txt",
+                "E",
+            ),
+            (
+                b"/q\x1b[201~u".as_slice(),
+                "Catalog quit file",
+                b"\rQ".as_slice(),
+                "/quit notes.txt",
+                "Q",
+            ),
+            (
+                b"/tm\x1b[201~p".as_slice(),
+                "Returned Catalog report",
+                b"\x1b\rF".as_slice(),
+                "/tmp/report.txt",
+                "F",
+            ),
+            (
+                b"/t\x1b[201~m".as_slice(),
+                "Catalog report",
+                b"\tT".as_slice(),
+                "/tmp/report.txt",
+                "T",
+            ),
+        ] {
+            master.write_all(b"\x15\x1b[200~").unwrap();
+            master.write_all(input).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, label);
+            master.write_all(confirm).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, &format!("{path}{suffix}"));
+            wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", path);
+        }
+
+        for (input, label, name) in [
+            (
+                b"/n\x1b[201~e".as_slice(),
+                "Catalog command",
+                "nested/status",
+            ),
+            (
+                b"/f\x1b[201~i".as_slice(),
+                "Catalog dotted command",
+                "fixture.command",
+            ),
+        ] {
+            master.write_all(b"\x15\x1b[200~").unwrap();
+            master.write_all(input).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, label);
+            master.write_all(b"\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, &format!("Ran {name}"));
+            wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", name);
+        }
+
+        master.write_all(b"\x1b[200~/n\x1b[201~a").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog review name");
+        master.write_all(b"\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("{mode} session renamed by completion"),
+            |_| {
+                pi_rs::Session::snapshot(&journal)
+                    .is_ok_and(|session| session.name() == Some("Review Q4"))
+            },
+            String::new,
+        );
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "selected-value",
+            "name Review Q4",
+        );
+
+        master.write_all(b"\x1b[200~/ho\x1b[201~t").unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Callback hotkeys");
+        master.write_all(b"\r").unwrap();
+        // The fullscreen viewport shows the end of the shortcuts listing.
+        let visible_binding = if mode == "fullscreen" {
+            "tui.select.confirm"
+        } else {
+            "Scroll to bottom"
+        };
+        wait_for_fixture_frame(&mut master, root.path(), mode, visible_binding);
+        wait_for_fixture_record(&mut master, root.path(), mode, "selected-value", "/hotkeys");
+
+        master.write_all(b"\x1b[200~/com\x1b[201~p").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Catalog compact instructions",
+        );
+        master.write_all(b"\r").unwrap();
+        // The empty session reaches the compaction handler without a model request.
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Nothing to compact");
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "selected-value",
+            "compact Keep decisions",
+        );
+    }
+}
+
+fn discarded_forced_slash_lookup_keeps_callback_command_executable_in_both_modes() {
+    for (mode, bare) in ["regular", "fullscreen"]
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash', provider={'trigger':'/', 'items':[
+        {'value':'/hotkeys', 'label':'Catalog hotkeys'},
+    ]}) is None
+    for key in ('inner', 'outer'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension', triggers=['/']) is True
+    notify('Forced probe ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+
+    call = request['call']
+    key = request['key']
+    trace = Path(__file__).with_name('slash-lookups')
+    if call['method'] == 'getSuggestions' and call['draft']['text'] in ('/hot', '/hotk'):
+        if key == 'outer':
+            assert not call['force']
+            return {'type':'delegate', 'call':dict(call, force=True), 'state':None}
+        if call['force']:
+            return {'type':'next'}
+        with trace.open('a') as output:
+            output.write('command /hotkeys\n')
+        prefix = call['draft']['text']
+        if prefix == '/hotk':
+            return {'type':'next'}
+        return {'type':'suggestions', 'prefix':prefix, 'items':[
+            {'value':'/hotkeys', 'label':'Catalog hotkeys'},
+        ]}
+    if key == 'outer' and call['method'] == 'afterDelegate':
+        assert call['delegatedCall']['force']
+        assert call['result'] == {'type':'suggestions', 'prefix':call['call']['draft']['text'], 'items':[
+            {'value':'/hotkeys', 'label':'Catalog hotkeys'},
+        ]}
+        trace.write_text('forced /hotkeys\n')
+        return {'type':'next'}
+    if key == 'outer' and call['method'] == 'afterNext':
+        if call['call']['draft']['text'] == '/hotk':
+            row = call['result']['items'][0]
+            assert row['value'] == 'hotkeys'
+            row['value'] = '/' + row['value']
+        return call['result']
+    return None
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Forced probe ready");
+        let draft: &[u8] = if bare {
+            b"\x1b[200~/hot\x1b[201~k"
+        } else {
+            b"\x1b[200~/ho\x1b[201~t"
+        };
+        master.write_all(draft).unwrap();
+        // Callbacks may restore the slash that the normal catalog strips.
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Catalog hotkeys");
+        wait_for_fixture_record(
+            &mut master,
+            root.path(),
+            mode,
+            "slash-lookups",
+            "forced /hotkeys\ncommand /hotkeys\n",
+        );
+        master.write_all(b"\r").unwrap();
+        let visible_binding = if mode == "fullscreen" {
+            "tui.select.confirm"
+        } else {
+            "Scroll to bottom"
+        };
+        wait_for_fixture_frame(&mut master, root.path(), mode, visible_binding);
+    }
+}
+
+fn retained_forced_slash_lookup_keeps_quit_editable_in_both_modes() {
+    for (mode, variant, selected_row, select_command) in
+        ["regular", "fullscreen"].into_iter().flat_map(|mode| {
+            [
+                (mode, "path-only", 0, false),
+                (mode, "bare", 0, false),
+                (mode, "bare", 1, true),
+                (mode, "distinct", 0, false),
+                (mode, "distinct", 1, false),
+                (mode, "identical", 0, false),
+                (mode, "identical", 1, false),
+                (mode, "identical-reversed", 0, false),
+                (mode, "identical-reversed", 1, false),
+                (mode, "saved-alone", 0, false),
+                (mode, "command-renamed", 0, false),
+                (mode, "command-renamed", 1, false),
+                (mode, "identical-extra", 1, false),
+                (mode, "normal-first:identical", 0, false),
+                (mode, "normal-first:identical", 1, false),
+                (mode, "normal-first:identical-reversed", 0, false),
+                (mode, "normal-first:identical-reversed", 1, false),
+                (mode, "normal-first:command-renamed", 1, false),
+                (mode, "normal-first:bare", 1, true),
+                (mode, "next-after-state", 0, true),
+                (mode, "command-first", 0, false),
+                (mode, "command-first", 1, false),
+            ]
+        })
+    {
+        let (order, variant) = variant.split_once(':').unwrap_or(("force-first", variant));
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, mut process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteProvider', key='slash', provider={'trigger':'/', 'items':[
+        {'value':'/quit', 'label':'Catalog quit path'},
+        {'value':'/help', 'label':'Catalog help command'},
+    ]}) is None
+    assert ui('setAutocompleteCallback', key='save-path', extension='theme-extension', triggers=['/']) is True
+    notify('Retained path ready')
+"#,
+            &format!(
+                "order = {order:?}\nvariant = {variant:?}\n{}",
+                r#"
+def autocomplete(request):
+    call = request['call']
+    if call['method'] == 'getSuggestions' and call['draft']['text'] in ('/qu', '/qui'):
+        assert not call['force']
+        return {'type':'delegate', 'call':dict(call, force=order == 'force-first'), 'state':None}
+    if call['method'] == 'afterDelegate':
+        prefix = call['call']['draft']['text']
+        force = call['delegatedCall']['force']
+        result = call['result']
+        if force:
+            assert result == {'type':'suggestions', 'prefix':prefix, 'items':[
+                {'value':'/quit', 'label':'Catalog quit path'},
+            ]}
+        if prefix == '/qui' and variant != 'next-after-state':
+            if call['state'] is None:
+                return {'type':'delegate', 'call':dict(call['call'], force=not force), 'state':result}
+            saved, commands = (result, call['state']) if force else (call['state'], result)
+            path = saved['items'][0]
+            command = commands['items'][0]
+            assert command['value'] == 'quit'
+            assert path['label'] == command['label'] == 'Catalog quit path'
+            if variant == 'saved-alone':
+                return saved
+            if variant != 'bare':
+                command['value'] = '/' + command['value']
+                assert path['value'] == command['value'] == '/quit'
+            if variant in ('distinct', 'command-first'):
+                path['label'] = 'Retained quit path'
+            if variant == 'command-renamed':
+                command['label'] = 'Renamed command'
+            if variant in ('command-first', 'identical-reversed', 'identical-extra'):
+                saved['items'].insert(0, command)
+            else:
+                saved['items'].append(command)
+            if variant == 'identical-extra':
+                saved['items'].append(dict(command, label='Extra row'))
+            return saved
+        if force:
+            return {
+                'type':'delegate',
+                'call':dict(call['call'], draft={'text':'/he', 'cursor':3}),
+                'state':result,
+            }
+        assert result == {'type':'suggestions', 'prefix':'/he', 'items':[
+            {'value':'help', 'label':'Catalog help command'},
+        ]}
+        if variant == 'next-after-state':
+            return {'type':'next'}
+        saved = call['state']
+        saved['items'][0]['label'] = 'Retained quit path'
+        return saved
+    if call['method'] == 'afterNext' and variant == 'next-after-state':
+        command = call['result']['items'][0]
+        assert command['value'] == 'quit'
+        command['value'] = '/quit'
+        return call['result']
+    return None
+"#,
+            ),
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Retained path ready");
+        let draft: &[u8] = if variant == "path-only" {
+            b"\x1b[200~/q\x1b[201~u"
+        } else {
+            b"\x1b[200~/qu\x1b[201~i"
+        };
+        master.write_all(draft).unwrap();
+        let label = if matches!(
+            variant,
+            "bare"
+                | "identical"
+                | "identical-reversed"
+                | "saved-alone"
+                | "next-after-state"
+                | "command-renamed"
+                | "identical-extra"
+        ) {
+            "Catalog quit path"
+        } else {
+            "Retained quit path"
+        };
+        wait_for_fixture_frame(&mut master, root.path(), mode, label);
+        if selected_row == 1 {
+            master.write_all(b"\x1b[B").unwrap();
+        }
+        if select_command {
+            master.write_all(b"\r").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = process.0.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "{mode} {order} {variant} quit failed: {status}"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode} {order} {variant} did not execute row {selected_row}"
+                );
+                let _ = master.read(&mut [0; 8192]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            master.write_all(b"\rX").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "/quitX");
+        }
     }
 }
 
@@ -8369,6 +9453,67 @@ def autocomplete(request):
             std::fs::read_to_string(root.path().join("paste-draft.txt")).unwrap(),
             format!("{}hotkeysX #w RIGHT", "A".repeat(1010)),
             "{mode}",
+        );
+    }
+}
+
+fn delegated_extension_at_completion_preserves_paste_inside_its_prefix_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    for key in ('inner', 'wrapper'):
+        assert ui('setAutocompleteCallback', key=key, extension='theme-extension') is True
+    notify('Extension at-paste ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    key = request['key']
+    call = request['call']
+    method = call['method']
+    prefix = '@' + 'x'*1002 + 'q'
+    value = prefix[:-1] + 'done'
+    full_edit = {'type':'edit','start':0,'end':len(prefix),'text':value,'cursor':len(value)}
+    if method == 'getSuggestions':
+        if key == 'wrapper':
+            return {'type':'next'}
+        if call['draft']['text'] == prefix:
+            return {'type':'suggestions','prefix':prefix,
+                    'items':[{'value':value,'label':'Extension choice'}]}
+        return {'type':'empty'}
+    if method == 'afterNext':
+        return call['result']
+    if method == 'applyCompletion':
+        assert call['draft'] == {'text':prefix,'cursor':len(prefix)}
+        assert call['prefix'] == prefix and call['item']['value'] == value
+        if key == 'wrapper':
+            call['item']['label'] = 'Decorated choice'
+            return {'type':'delegate','call':call,'state':None}
+        assert call['item']['label'] == 'Decorated choice'
+        return full_edit
+    if method == 'afterDelegate':
+        assert call['result'] == full_edit
+        Path('extension-at-paste.txt').write_text('passed through')
+        return None
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Extension at-paste ready");
+        write!(master, "@\x1b[200~{}\x1b[201~xq", "x".repeat(1001)).unwrap();
+        wait_for_fixture_frame(&mut master, root.path(), mode, "@[paste #1 1001 chars]xq");
+        master.write_all(b"\t").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "@[paste #1 1001 chars]xdone",
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("extension-at-paste.txt")).unwrap(),
+            "passed through"
         );
     }
 }
@@ -8580,7 +9725,7 @@ if event['type'] == 'session_start':
         output_until(&mut master, |text| {
             text.contains("Thinking completion ready")
         });
-        master.write_all(b"/think").unwrap();
+        master.write_all(b"/ThK").unwrap();
         wait_for_fixture_frame(
             &mut master,
             root.path(),
@@ -8589,6 +9734,741 @@ if event['type'] == 'session_start':
         );
         master.write_all(b"\r").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "Thinking level");
+    }
+}
+
+fn submitted_multi_component_extension_commands_reach_the_worker_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &[
+                "--tui-mode",
+                mode,
+                "--session",
+                journal.to_str().unwrap(),
+                "--endpoint",
+                "http://127.0.0.1:9",
+            ],
+            r#"#!/usr/bin/env python3
+import json, sys
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"nested-command","dependencies":[],"commands":["ops/status","status"],"tools":[],
+              "command_effects":True}
+elif request["type"] == "command_effects":
+    result = {"actions":[{"type":"message","message":{
+        "customType":"nested-command",
+        "content":"Extension received " + request["name"] + " " + request["arguments"],"display":True
+    }}]}
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        );
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+        for (prefix, command, argument, suffix) in [
+            ("", "ops/status", "plain", ""),
+            ("  \u{feff}\u{a0}", "ops/status", "normalized", "  "),
+            ("\u{feff}", "status", "single", "  "),
+        ] {
+            write!(
+                master,
+                "\x1b[200~{prefix}/{command} {argument}{suffix}\x1b[201~\r"
+            )
+            .unwrap();
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                &format!("Extension received {command} {argument}"),
+            );
+        }
+
+        master
+            .write_all(b"\x1b[200~/ops/stauts check\x1b[201~\r")
+            .unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Unknown command. Use /help.",
+        );
+        assert!(
+            pi_rs::Session::snapshot(&journal)
+                .unwrap()
+                .records()
+                .iter()
+                .all(|record| !matches!(&record.event, pi_rs::Event::User { .. })),
+            "{mode} must not submit a misspelled command as a prompt"
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageModelSwitch {
+    None,
+    BeforeAgentStart,
+    FollowUp,
+}
+
+fn extension_user_input_renders_and_preserves_active_drafts_in_both_modes() {
+    check_terminal_extension_images(ImageModelSwitch::None);
+}
+
+fn extension_initial_images_use_the_model_selected_during_preflight_in_both_modes() {
+    check_terminal_extension_images(ImageModelSwitch::BeforeAgentStart);
+}
+
+fn extension_followup_resizes_for_the_live_model_in_both_modes() {
+    check_terminal_extension_images(ImageModelSwitch::FollowUp);
+}
+
+fn check_terminal_extension_images(model_switch: ImageModelSwitch) {
+    use base64::Engine;
+
+    let switch_initial = model_switch == ImageModelSwitch::BeforeAgentStart;
+    let switch_model = model_switch != ImageModelSwitch::None;
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        // Leave room for the default auto-compaction reserve before image delivery.
+        std::fs::write(
+            home.join("models.json"),
+            br#"{"providers":{"ollama":{"models":[
+                {"id":"fixture","input":["text","image"],"contextWindow":128000,"inputLimits":{"images":{"resize":{"maxWidth":16}}}},
+                {"id":"wide","input":["text","image"],"contextWindow":128000,"inputLimits":{"images":{"resize":{"maxWidth":24}}}}
+            ]}}}"#,
+        )
+        .unwrap();
+        image::RgbImage::new(40, 20)
+            .save(root.path().join("fixture.png"))
+            .unwrap();
+        let extension = write_ui_extension_script(
+            root.path(),
+            r#"#!/usr/bin/env python3
+import base64, json, os, sys, time
+from pathlib import Path
+r = json.load(sys.stdin)
+root = Path(__file__).parent
+if r["type"] == "describe":
+    result = {"id":"terminal-input","dependencies":[],"tools":[],"commands":["ops/show","ops/followup"],
+              "command_effects":True,"input_hook":True,"active_input_commands":["ops/followup"],
+              "before_agent_start_hook":os.environ["PI_RS_TEST_SWITCH_BEFORE_AGENT_START"] == "1"}
+elif r["type"] == "command_effects":
+    message = {"content":r["arguments"]}
+    if r["name"] == "ops/followup":
+        message["deliverAs"] = "followUp"
+    result = {"actions":[{"type":"send_user_message","message":message}]}
+elif r["type"] == "input":
+    event = r["event"]
+    result = {"action":"continue"}
+    if event["source"] == "extension":
+        text = "Caption after input hook" if event["text"] == "raw-caption" else event["text"]
+        result = {"action":"transform","text":text,
+                  "images":[{"mimeType":"image/png","data":base64.b64encode(
+                      (root / "fixture.png").read_bytes()).decode()}]}
+        if os.environ["PI_RS_TEST_BROKEN_EXTENSION_IMAGE"] == "1":
+            result["images"].append({"mimeType":"image/png","data":"iVBORw0KGgo="})
+elif r["type"] == "before_agent_start":
+    event = r["event"]
+    assert event["prompt"] == "Caption after input hook", event
+    image, = event["images"]
+    assert base64.b64decode(image["data"]) == (root / "fixture.png").read_bytes()
+    (root / "before-agent-start").write_text("ready")
+    while not (root / "release-before-agent-start").exists():
+        time.sleep(0.01)
+    result = {}
+elif r["type"] in ("context", "before_request"):
+    result = r["request"]
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        listener.set_nonblocking(true).unwrap();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (requests, received) = std::sync::mpsc::channel::<serde_json::Value>();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut first = true;
+            loop {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if matches!(
+                            gate.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected)
+                        ) {
+                            return;
+                        }
+                        assert!(Instant::now() < deadline, "model request did not arrive");
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("model fixture accept failed: {error}"),
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(&socket);
+                let mut method = String::new();
+                reader.read_line(&mut method).unwrap();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                if method.starts_with("GET ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                requests
+                    .send(serde_json::from_slice(&body).unwrap())
+                    .unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Extension input stream marker\"}}]}\n\n").unwrap();
+                if first && gate.recv_timeout(Duration::from_secs(20)).is_err() {
+                    return;
+                }
+                socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").unwrap();
+                if !first {
+                    return;
+                }
+                first = false;
+            }
+        });
+        let mut command = terminal_fixture_command(root.path(), "success");
+        command
+            .env("PI_RS_HOME", &home)
+            .env("TERM", "xterm-256color")
+            .env(
+                "PI_RS_TEST_SWITCH_BEFORE_AGENT_START",
+                if switch_initial { "1" } else { "0" },
+            )
+            .env(
+                "PI_RS_TEST_BROKEN_EXTENSION_IMAGE",
+                if switch_model { "0" } else { "1" },
+            )
+            .args(["--offline", "--no-trust", "--no-mcp", "--model", "fixture"])
+            .args(["--tui-mode", mode, "--endpoint", &endpoint])
+            .arg("--session")
+            .arg(&journal)
+            .arg("--extension")
+            .arg(extension);
+        let (mut master, slave, mut process) = spawn_child_pty(&mut command);
+        send_primary_device_attributes(&mut master, &slave, || {
+            assert!(process.0.try_wait().unwrap().is_none());
+        });
+
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+        master
+            .write_all(b"\x1b[200~ /ops/show raw-caption \x1b[201~\r")
+            .unwrap();
+        if switch_initial {
+            wait_for_fixture_record(
+                &mut master,
+                root.path(),
+                mode,
+                "before-agent-start",
+                "ready",
+            );
+            let snapshot = pi_rs::Session::snapshot(&journal).unwrap();
+            assert!(
+                snapshot.records().iter().all(|record| {
+                    !matches!(&record.event, pi_rs::Event::UserWithImages { .. })
+                })
+            );
+            assert!(received.try_recv().is_err());
+            master.write_all(b"/model ollama/wide\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
+            std::fs::write(root.path().join("release-before-agent-start"), b"").unwrap();
+        }
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            "committed extension caption and model response",
+            |text| {
+                let text = completion_terminal_text(text);
+                text.contains("Caption after input hook")
+                    && (switch_model || text.contains("[Image omitted:"))
+                    && text.contains("Extension input stream marker")
+            },
+            String::new,
+        );
+        let snapshot = pi_rs::Session::snapshot(&journal).unwrap();
+        let users: Vec<_> = snapshot
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                pi_rs::Event::User { content, .. } => Some((content.as_str(), &[][..])),
+                pi_rs::Event::UserWithImages {
+                    content, images, ..
+                } => Some((content.as_str(), images.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let [(caption, images)] = users.as_slice() else {
+            panic!("expected exactly one user message");
+        };
+        let [image] = *images else {
+            panic!("expected exactly one user message with one image");
+        };
+        if switch_model {
+            assert_eq!(*caption, "Caption after input hook");
+        } else {
+            assert!(caption.starts_with("Caption after input hook\n\n[Image omitted: "));
+            assert!(caption.contains("cannot prepare model image"));
+        }
+        let image_width = |data: &str| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            image::load_from_memory(&bytes).unwrap().width()
+        };
+        let assert_request_image = |request: &serde_json::Value, model: &str, text: &str, width| {
+            assert_eq!(request["model"], model);
+            let messages = request["messages"].as_array().unwrap();
+            let user = messages
+                .iter()
+                .rfind(|message| message["role"] == "user")
+                .unwrap();
+            let parts = user["content"].as_array().unwrap();
+            let [caption, image] = parts.as_slice() else {
+                panic!("expected text and one image: {parts:?}");
+            };
+            assert_eq!(caption["text"], text);
+            let url = image["image_url"]["url"].as_str().unwrap();
+            assert_eq!(image_width(url.split_once(";base64,").unwrap().1), width);
+        };
+        let (first_model, first_width) = if switch_initial {
+            ("wide", 24)
+        } else {
+            ("fixture", 16)
+        };
+        assert_eq!(image_width(&image.data), first_width);
+        let first = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_request_image(&first, first_model, caption, first_width);
+
+        if !switch_model {
+            // Only ops/followup opts into active execution. A padded
+            // ops/show must not enter the queue via either submission key.
+            master
+                .write_all(b"\x1b[200~ /ops/show test \x1b[201~\r")
+                .unwrap();
+            write!(
+                master,
+                "\x1b[200~\u{feff}\u{a0}/ops/show\u{feff}\x1b[201~\x1b\r"
+            )
+            .unwrap();
+        }
+
+        let path = "  /tmp/a  b.txt  ";
+        let prose = "  indented  text  ";
+        let drafts = [" \u{feff}/ops/followup keep  two spaces  ", path, prose];
+        let count = if switch_model { 1 } else { drafts.len() };
+        for draft in &drafts[..count] {
+            write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
+        }
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            "active extension command and literal drafts queued",
+            |_| {
+                let Ok(session) = pi_rs::Session::snapshot(&journal) else {
+                    return false;
+                };
+                let messages = session.queued_inputs();
+                let expected = [
+                    (pi_rs::InputKind::FollowUp, "keep  two spaces"),
+                    (pi_rs::InputKind::Steer, path),
+                    (pi_rs::InputKind::Steer, prose),
+                ];
+                if !messages
+                    .iter()
+                    .map(|message| (message.input.kind, message.input.content.as_str()))
+                    .eq(expected[..count].iter().copied())
+                {
+                    return false;
+                }
+                assert_eq!(messages[0].images.len(), if switch_model { 1 } else { 2 });
+                assert_eq!(image_width(&messages[0].images[0].data), 40);
+                assert!(
+                    messages[1..]
+                        .iter()
+                        .all(|message| message.images.is_empty())
+                );
+                true
+            },
+            || "stream is held open by the model fixture".into(),
+        );
+        if model_switch == ImageModelSwitch::FollowUp {
+            master.write_all(b"/model ollama/wide\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
+        }
+        if switch_model {
+            release.send(()).unwrap();
+
+            let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_request_image(&second, "wide", "keep  two spaces", 24);
+            let initial_user = second["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "user")
+                .unwrap();
+            let url = initial_user["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap();
+            assert_eq!(url.split_once(";base64,").unwrap().1, image.data);
+            let session = pi_rs::Session::snapshot(&journal).unwrap();
+            let delivered = session
+                .records()
+                .iter()
+                .find_map(|record| match &record.event {
+                    pi_rs::Event::UserWithImages {
+                        content, images, ..
+                    } if content == "keep  two spaces" => Some(images),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(delivered.len(), 1);
+            assert_eq!(image_width(&delivered[0].data), 24);
+            assert!(session.queued_inputs().is_empty());
+        }
+        drop(release);
+        server.join().unwrap();
+        drop(process);
+    }
+}
+
+fn review_keeps_child_prompt_out_of_parent_transcript_in_both_modes() {
+    const PARENT_INPUT: &str = "Ordinary input after hook";
+    const PARENT_ANSWER: &str = "Ordinary model answer";
+    const REVIEW_ANSWER: &str = "Independent model answer";
+    const SNAPSHOT_HEADER: &str = "Parent conversation as data:";
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            for (review, answer) in [(false, PARENT_ANSWER), (true, REVIEW_ANSWER)] {
+                loop {
+                    let (mut socket, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("waiting for {mode} model request: {error}"),
+                    };
+                    prepare_gate(&socket);
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if !line.starts_with("POST /v1/chat/completions ") {
+                        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    let mut length = None;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = Some(value.trim().parse().unwrap());
+                        }
+                    }
+                    let mut body = vec![0; length.unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                    let body = String::from_utf8(body).unwrap();
+                    assert!(body.contains(PARENT_INPUT), "{mode}: {body}");
+                    assert_eq!(body.contains(SNAPSHOT_HEADER), review, "{mode}: {body}");
+                    if review {
+                        assert!(body.contains("Check this change"), "{mode}: {body}");
+                        assert!(body.contains(PARENT_ANSWER), "{mode}: {body}");
+                    }
+
+                    let chunk = serde_json::json!({
+                        "choices":[{"index":0,"delta":{"content":answer},"finish_reason":null}]
+                    });
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n",
+                    )
+                    .unwrap();
+                    socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").unwrap();
+                    break;
+                }
+            }
+        });
+
+        let (mut master, _process) = start_ui_extension_script(
+            root.path(),
+            &[
+                "--tui-mode",
+                mode,
+                "--provider",
+                "ollama",
+                "--endpoint",
+                &endpoint,
+                "--no-tools",
+                "--session",
+                journal.to_str().unwrap(),
+            ],
+            r#"#!/usr/bin/env python3
+import json, sys
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"review-input-fixture","dependencies":[],"commands":[],"tools":[],"input_hook":True}
+elif request["type"] == "input":
+    if request["event"]["text"] == "ordinary input draft":
+        result = {"action":"transform","text":"Ordinary input after hook"}
+    else:
+        result = {"action":"continue"}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        );
+
+        wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+        master
+            .write_all(b"\x1b[200~ordinary input draft\x1b[201~\r")
+            .unwrap();
+        let mut output = Vec::new();
+        let mut input_visible = false;
+        let mut parent_answer_visible = false;
+        wait_for_synchronized_frame(
+            &mut master,
+            &mut output,
+            "completed parent turn with the transformed user input",
+            |frame| {
+                let frame = completion_terminal_text(frame);
+                input_visible |= frame.contains(PARENT_INPUT);
+                parent_answer_visible |= frame.contains(PARENT_ANSWER);
+                input_visible && parent_answer_visible && !frame.contains("Escで取消")
+            },
+        );
+
+        master
+            .write_all(b"\x1b[200~/review Check this change\x1b[201~\r")
+            .unwrap();
+        wait_for_synchronized_frame(&mut master, &mut output, "review answer", |frame| {
+            let frame = completion_terminal_text(frame);
+            assert!(
+                !frame.contains("Review task:") && !frame.contains(SNAPSHOT_HEADER),
+                "{mode} displayed the child review prompt: {frame}",
+            );
+            frame.contains(REVIEW_ANSWER)
+        });
+        server.join().unwrap();
+    }
+}
+
+fn padded_slash_prompt_submission_in_both_terminal_modes() {
+    const SKILL: &str = "/skill:fixture  keep  two spaces";
+    const TEMPLATE: &str = r#"/fixture-template "two words" '' tail"#;
+
+    for mode in ["regular", "fullscreen"] {
+        for (draft, normalized) in [
+            (" /etc ", None),
+            ("\u{feff}/etc  ", None),
+            ("  /tmp/report.md  ", None),
+            ("\u{feff}\u{a0}/tmp/report.md  ", None),
+            (" /skill:missing  ", None),
+            ("/skill:missing  ", None),
+            ("\u{feff}/skill:missing  two words  ", None),
+            ("\u{a0}/skill:fixture  keep  two spaces  ", Some(SKILL)),
+            (
+                r#" /fixture-template "two words" '' tail  "#,
+                Some(TEMPLATE),
+            ),
+        ] {
+            let hook_input = normalized.unwrap_or(draft);
+            let root = tempfile::tempdir().unwrap();
+            let journal = root.path().join("session.jsonl");
+            let skill = root.path().join("fixture.md");
+            let template = root.path().join("fixture-template.md");
+            std::fs::write(
+                &skill,
+                "---\nname: fixture\ndescription: Fixture skill\n---\nskill body\n",
+            )
+            .unwrap();
+            std::fs::write(&template, "$1|$2|$3").unwrap();
+            let expected = match hook_input {
+                SKILL => format!(
+                    "<skill name=\"fixture\" location=\"{}\">\nReferences are relative to {}.\n\nskill body\n</skill>\n\nkeep  two spaces",
+                    skill.display(),
+                    root.path().display(),
+                ),
+                TEMPLATE => "two words||tail".into(),
+                _ => draft.to_owned(),
+            };
+            let (mut master, _process) = start_ui_extension_script(
+                root.path(),
+                &[
+                    "--tui-mode",
+                    mode,
+                    "--session",
+                    journal.to_str().unwrap(),
+                    "--endpoint",
+                    "http://127.0.0.1:9",
+                    "--skill",
+                    skill.to_str().unwrap(),
+                    "--prompt-template",
+                    template.to_str().unwrap(),
+                ],
+                r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id":"input-recorder","dependencies":[],"commands":[],"tools":[],"input_hook":True}
+elif request["type"] == "input":
+    Path(__file__).with_name("input.txt").write_text(request["event"]["text"], encoding="utf-8")
+    result = {"action":"continue"}
+else:
+    result = None
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+            );
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Enter to send");
+            write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
+            read_terminal_until(
+                &mut master,
+                Duration::from_secs(10),
+                &format!("{mode} committed padded slash prompt {draft:?}"),
+                |_| {
+                    pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+                        let prompts: Vec<_> = session
+                            .records()
+                            .iter()
+                            .filter_map(|record| match &record.event {
+                                pi_rs::Event::User { content, .. } => Some(content.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        prompts == [expected.as_str()]
+                    })
+                },
+                String::new,
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("input.txt")).unwrap(),
+                hook_input,
+                "{mode} input hook for {draft:?}",
+            );
+        }
+    }
+}
+
+fn bom_prefixed_slash_completion_submits_in_both_terminal_modes() {
+    for mode in ["regular", "fullscreen"] {
+        for wrapped in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let absolute_prefix = root.path().join("absolute-");
+            let first_file = root.path().join("absolute-a.txt");
+            std::fs::write(&first_file, "").unwrap();
+            std::fs::write(root.path().join("absolute-b.txt"), "").unwrap();
+            let handler = if wrapped {
+                r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='bom', extension='theme-extension') is True
+    notify('BOM completion ready')
+"#
+            } else {
+                r#"
+if event['type'] == 'session_start':
+    notify('BOM completion ready')
+"#
+            };
+            let (mut master, _process) = start_ui_extension(
+                root.path(),
+                &["--tui-mode", mode],
+                handler,
+                r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'applyCompletion' and call['prefix'] == '/mo':
+        text = '\ufeff/mo'
+        assert call['draft'] == {'text':text, 'cursor':len(text.encode('utf-8'))}
+        assert call['item']['value'] == 'model'
+        Path(__file__).with_name('bom-apply.txt').write_text('model')
+    if call['method'] == 'afterNext':
+        return call['result']
+    return {'type':'next'}
+"#,
+            );
+            wait_for_fixture_frame(&mut master, root.path(), mode, "BOM completion ready");
+            master
+                .write_all("\x1b[200~\u{feff}\x1b[201~/mo".as_bytes())
+                .unwrap();
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                "<provider/model> — Select a model",
+            );
+            master.write_all(b"\r").unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Select model");
+            if wrapped {
+                wait_for_fixture_record(&mut master, root.path(), mode, "bom-apply.txt", "model");
+            }
+
+            master.write_all(b"\x1b").unwrap();
+            // The editor draws its own cursor with the hardware cursor hidden.
+            // Wait for a complete editor frame after dismissing the picker.
+            wait_for_widget_frame(&mut master, |frame| {
+                !frame.contains("Select model")
+                    && completion_terminal_text(frame).contains("0 tokens")
+            });
+
+            master
+                .write_all(format!("\x1b[200~{}\x1b[201~\t", absolute_prefix.display()).as_bytes())
+                .unwrap();
+            output_until(&mut master, |text| {
+                text.contains("absolute-a.txt") && text.contains("absolute-b.txt")
+            });
+            master.write_all(b"\rX").unwrap();
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                &format!("{}X", first_file.display()),
+            );
+        }
     }
 }
 
@@ -8618,31 +10498,132 @@ if event['type'] == 'session_start':
 def autocomplete(request):
     call = request['call']
     if call['method'] == 'afterNext':
+        result = call['result']
+        if call['call']['method'] == 'getSuggestions' and result and result.get('prefix') == '@"rep':
+            for item in result['items']:
+                if item['value'] == '@"reports/"':
+                    item['label'] = 'Decorated directory'
+        return result
+    if call['method'] == 'applyCompletion' and call['item'].get('label') == 'Decorated directory':
+        call['item']['description'] = 'Forwarded description'
+        return {'type':'delegate', 'call':call, 'state':None}
+    if call['method'] == 'afterDelegate':
+        from pathlib import Path
+        Path('directory-apply.txt').write_text('forwarded')
         return call['result']
     return {'type':'next'}
 "#,
             );
             output_until(&mut master, |text| text.contains("Quoted completion ready"));
-            master.write_all(b"@\"re\" END").unwrap();
+            master.write_all(b"see @\"re\" END").unwrap();
             for _ in 0..5 {
                 master.write_all(b"\x1b[D").unwrap();
             }
             master.write_all(b"p").unwrap();
-            output_until(&mut master, |text| text.contains("reports/"));
+            let label = if wrapped {
+                "Decorated directory"
+            } else {
+                "reports/"
+            };
+            wait_for_fixture_frame(&mut master, root.path(), mode, label);
             master.write_all(b"\tan").unwrap();
             output_until(&mut master, |text| {
                 let text = completion_terminal_text(text);
-                text.contains(r#"@"reports/an" END"#) && text.contains("annual note.txt")
+                text.contains(r#"see "reports/an" END"#) && text.contains("annual note.txt")
             });
+            if wrapped {
+                wait_for_fixture_record(
+                    &mut master,
+                    root.path(),
+                    mode,
+                    "directory-apply.txt",
+                    "forwarded",
+                );
+            }
             master.write_all(b"\tX").unwrap();
-            let expected = if wrapped {
-                r#"@"reports/annual note.txt" X END"#
-            } else {
-                r#"@"reports/annual note.txt"X END"#
-            };
+            let expected = r#"see "reports/annual note.txt" X END"#;
             output_until(&mut master, |text| {
                 completion_terminal_text(text).contains(expected)
             });
+        }
+    }
+}
+
+fn quoted_file_completion_keeps_native_edits_through_presentation_delegation_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["report.txt", "@report.txt"] {
+            std::fs::write(root.path().join(name), "").unwrap();
+        }
+        let (mut master, _process) = start_ui_extension(
+            root.path(),
+            &["--tui-mode", mode],
+            r#"
+if event['type'] == 'session_start':
+    assert ui('setAutocompleteCallback', key='quoted-file', extension='theme-extension') is True
+    notify('Quoted file completion ready')
+"#,
+            r#"
+def autocomplete(request):
+    from pathlib import Path
+    call = request['call']
+    if call['method'] == 'afterNext':
+        result = call['result']
+        if call['call']['method'] == 'getSuggestions' and result and result['prefix'].startswith('@"'):
+            # Keep the exact native row when a second filename adds a leading @.
+            value = result['prefix'] + '"'
+            result['items'] = [item for item in result['items'] if item['value'] == value]
+        return result
+    if call['method'] == 'applyCompletion':
+        field = 'label' if call['item']['value'].startswith('@"@') else 'description'
+        call['item'][field] = 'Decorated report'
+        return {'type':'delegate', 'call':call, 'state':field}
+    if call['method'] == 'afterDelegate':
+        original = call['call']
+        draft = original['draft']
+        value = original['item']['value']
+        assert call['result'] == {
+            'type':'edit', 'start':4, 'end':draft['cursor'] + 1,
+            'text':value + ' ', 'cursor':4 + len(value) + 1,
+        }, call
+        reply = 'return' if draft['text'].endswith(' RETURN') else 'null'
+        Path('quoted-file-apply.txt').write_text(call['state'] + ' ' + reply)
+        return call['result'] if reply == 'return' else None
+    return {'type':'next'}
+"#,
+        );
+        wait_for_fixture_frame(
+            &mut master,
+            root.path(),
+            mode,
+            "Quoted file completion ready",
+        );
+        for (name, field) in [("report.txt", "description"), ("@report.txt", "label")] {
+            for (tail, reply) in [("END", "null"), ("RETURN", "return")] {
+                let draft = format!(r#"see @"{name}" {tail}"#);
+                write!(master, "\x05\x15\x1b[200~{draft}\x1b[201~").unwrap();
+                for _ in 0..tail.len() + 2 {
+                    master.write_all(b"\x1b[D").unwrap();
+                }
+                master.write_all(b"\t").unwrap();
+                wait_for_fixture_frame(
+                    &mut master,
+                    root.path(),
+                    mode,
+                    &format!(r#"see "{name}"  {tail}"#),
+                );
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("quoted-file-apply.txt")).unwrap(),
+                    format!("{field} {reply}"),
+                );
+                master.write_all(b"X").unwrap();
+                wait_for_fixture_frame(
+                    &mut master,
+                    root.path(),
+                    mode,
+                    &format!(r#"see "{name}" X {tail}"#),
+                );
+            }
         }
     }
 }
@@ -9370,7 +11351,8 @@ fn follow_up_submits_the_selected_command_with_a_remapped_key() {
     output_until(&mut master, |text| {
         text.contains("/reload") && text.contains("/resume")
     });
-    master.write_all(b"\x11").unwrap(); // Ctrl+Q
+    // Pi ranks /resume first and /reload second for /re.
+    master.write_all(b"\x1b[B\x11").unwrap(); // Down, Ctrl+Q
     output_until(&mut master, |text| text.contains("Reloaded settings"));
 }
 
@@ -9394,10 +11376,12 @@ fn follow_up_confirms_a_file_completion_and_leaves_the_draft_editable() {
     output_until(&mut master, |text| text.contains("Enter to send"));
     master.write_all(b"check @follow-up-").unwrap();
     output_until(&mut master, |text| {
-        text.contains("@follow-up-a.txt") && text.contains("@follow-up-b.txt")
+        text.contains("follow-up-a.txt") && text.contains("follow-up-b.txt")
     });
     master.write_all(b"\x1b\r!").unwrap(); // Alt+Enter, then keep typing
-    output_until(&mut master, |text| text.contains("check @follow-up-a.txt!"));
+    output_until(&mut master, |text| {
+        completion_terminal_text(text).contains("check follow-up-a.txt !")
+    });
 }
 
 fn autocomplete_settings_cycle_starts_at_first_preset_for_custom_value() {
@@ -9820,18 +11804,19 @@ fn check_setting_cycle(
     master.write_all(b"\r-draft").unwrap();
     output_until(&mut master, |text| text.contains("sample-a-draft"));
 
+    // Pi ranks /settings first for /se. Exercise both ways to accept it.
     master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
-        text.contains("Autocomplete") && text.contains("/settings")
+        text.contains("Autocomplete") && text.contains("/settings") && text.contains("/session")
     });
-    master.write_all(b"\x1b[B\t suffix").unwrap();
+    master.write_all(b"\t suffix").unwrap();
     output_until(&mut master, |text| text.contains("/settings suffix"));
 
     master.write_all(b"\x15/se").unwrap();
     output_until(&mut master, |text| {
-        text.contains("Autocomplete") && text.contains("/settings")
+        text.contains("Autocomplete") && text.contains("/settings") && text.contains("/session")
     });
-    master.write_all(b"\x1b[B\r").unwrap();
+    master.write_all(b"\r").unwrap();
     output_until(&mut master, |text| text.contains("Auto-compact"));
     master.write_all(label.as_bytes()).unwrap();
     output_until(&mut master, |text| {
@@ -14870,16 +16855,40 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes,
         native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
         native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
+        forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes,
+        slash_path_refresh_blocks_quit_in_both_modes,
+        nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes,
+        accepted_absolute_file_bypasses_a_matching_extension_command_in_both_modes,
+        matching_extension_literal_and_wrapped_native_file_keep_their_own_triggers_in_both_modes,
+        force_only_and_duplicate_value_wrappers_keep_file_triggers_per_row_in_both_modes,
+        repeated_delegate_keeps_the_original_native_file_row_in_both_modes,
+        nested_delegates_restore_native_file_completion_in_both_modes,
+        next_replaces_discarded_file_origins_with_fresh_nested_origins_in_both_modes,
+        delegated_file_completion_tracks_candidates_added_after_the_request_in_both_modes,
         native_dynamic_autocomplete_falls_back_when_apply_times_out_in_both_terminal_modes,
         native_autocomplete_rewrites_repeated_delegation_through_the_builtin_in_both_modes,
+        same_input_next_completes_current_line_commands_in_both_modes,
+        slash_catalog_next_and_force_delegate_keep_one_slash_in_both_modes,
+        slash_catalog_next_keeps_absolute_paths_editable_in_both_modes,
+        discarded_forced_slash_lookup_keeps_callback_command_executable_in_both_modes,
+        retained_forced_slash_lookup_keeps_quit_editable_in_both_modes,
         rewritten_autocomplete_default_edit_matches_pi_in_both_modes,
         autocomplete_and_dynamic_widget_preserve_collapsed_paste_during_resize_in_both_modes,
+        delegated_extension_at_completion_preserves_paste_inside_its_prefix_in_both_modes,
         autocomplete_delegated_apply_remaps_paste_while_dynamic_widget_resizes_in_both_modes,
         enter_applies_a_virtual_non_slash_prefix_without_submitting_in_both_modes,
         theme_requests_finish_during_selection_callbacks,
         mounted_header_and_footer_redraw_after_extension_theme_selection_in_both_modes,
         builtin_thinking_completion_opens_the_selector_in_both_terminal_modes,
+        submitted_multi_component_extension_commands_reach_the_worker_in_both_modes,
+        extension_user_input_renders_and_preserves_active_drafts_in_both_modes,
+        extension_initial_images_use_the_model_selected_during_preflight_in_both_modes,
+        extension_followup_resizes_for_the_live_model_in_both_modes,
+        review_keeps_child_prompt_out_of_parent_transcript_in_both_modes,
+        padded_slash_prompt_submission_in_both_terminal_modes,
+        bom_prefixed_slash_completion_submits_in_both_terminal_modes,
         quoted_attachment_directory_completion_continues_in_both_terminal_modes,
+        quoted_file_completion_keeps_native_edits_through_presentation_delegation_in_both_modes,
         native_dynamic_completion_and_widget_share_the_editor_in_both_modes,
         dynamic_widget_renders_through_native_host_at_current_width_and_theme,
         static_widget_overflow_keeps_executable_callback_running,
