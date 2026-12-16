@@ -747,6 +747,34 @@ pub struct SdkRegisteredCommand {
     pub source_kind: crate::ExtensionCommandSourceKind,
 }
 
+impl From<crate::RegisteredCommand> for SdkRegisteredCommand {
+    fn from(command: crate::RegisteredCommand) -> Self {
+        Self {
+            extension_id: command.extension_id,
+            name: command.name,
+            invocation_name: command.invocation_name,
+            description: command.description,
+            source_path: command
+                .source_path
+                .map(|path| path.to_string_lossy().into_owned()),
+            source_kind: command.source_kind,
+        }
+    }
+}
+
+/// A configured command with package provenance when supplied by the host.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SdkRegisteredCommandWithSourceInfo {
+    #[serde(flatten)]
+    pub command: SdkRegisteredCommand,
+    #[serde(
+        rename = "sourceInfo",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_info: Option<crate::ExtensionCommandSourceInfo>,
+}
+
 /// Result of navigating to a transcript entry through extension hooks.
 #[derive(Clone, Debug)]
 pub struct TreeNavigationResult {
@@ -4145,15 +4173,19 @@ impl AgentSession {
         self.registry
             .registered_commands()
             .into_iter()
-            .map(|command| SdkRegisteredCommand {
-                extension_id: command.extension_id,
-                name: command.name,
-                invocation_name: command.invocation_name,
-                description: command.description,
-                source_path: command
-                    .source_path
-                    .map(|path| path.to_string_lossy().into_owned()),
-                source_kind: command.source_kind,
+            .map(SdkRegisteredCommand::from)
+            .collect()
+    }
+
+    /// List the same configured commands with the selected package's source
+    /// information. Package metadata follows the registry installed at reload.
+    pub fn registered_commands_with_source_info(&self) -> Vec<SdkRegisteredCommandWithSourceInfo> {
+        self.registry
+            .registered_commands()
+            .into_iter()
+            .map(|command| SdkRegisteredCommandWithSourceInfo {
+                source_info: self.registry.command_source_info(&command.extension_id),
+                command: command.into(),
             })
             .collect()
     }

@@ -11054,7 +11054,13 @@ filters manifest and receipt candidates.
 the same prepared package resources with direct and approved extension grants
 and reports the winning grant of each loaded skill, template and theme.
 Package records identify the approved root that contributed the file.
-Executable candidates still require separate authorization. After comparing
+`ResourceFactory::load_with_prepared_package_command_origins` also tracks the
+winning declaration for each executable. Hosts pass the selected origins to
+`NativeExtensionLoader::load_with_package_origins` after authorizing execution.
+The SDK's `registered_commands_with_source_info` and RPC's `get_commands`
+report the declaration's source and scope and the executable path. See
+[Extension command provenance](extension-command-provenance.md).
+After comparing
 the session identity and settings revision, a host can use
 `AgentSession::reload_with_host_state` to apply its authorized registry and
 swap the snapshot and loaded-file records together at reload acceptance.

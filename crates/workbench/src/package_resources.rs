@@ -22,6 +22,7 @@ use crate::package_pattern::{
 mod prepared;
 mod settings;
 pub use prepared::{PreparedConfiguredPackages, PreparedPackageSlot, prepare_configured_packages};
+pub(crate) use settings::declaration_source;
 pub use settings::{
     ConfiguredPackageApproval, ConfiguredPackagePlan, ConfiguredPackageSlot,
     ConfiguredPackageTarget, ExcludedPackageSource, PackageSettingsLayer, PackageSettingsPlan,
@@ -239,6 +240,7 @@ impl PackageResourcePaths {
                 installed_extensions: None,
             }),
             None,
+            |_, _| Ok(()),
         )
     }
 
@@ -266,12 +268,14 @@ impl PackageResourcePaths {
                 installed_extensions: None,
             }),
             home,
+            |_, _| Ok(()),
         )
     }
 
     pub(crate) fn discover_prepared_with_provenance(
         prepared: &PreparedConfiguredPackages,
         home: Option<&Path>,
+        mut selected_extension: impl FnMut(&Path, &PreparedPackageSlot) -> Result<()>,
     ) -> Result<PackageResourceProvenance> {
         Self::discover_grants(
             prepared.slots.iter().map(|slot| DiscoveryGrant {
@@ -282,12 +286,14 @@ impl PackageResourcePaths {
                 installed_extensions: slot.extension_candidates.as_deref(),
             }),
             home,
+            |path, index| selected_extension(path, &prepared.slots[index]),
         )
     }
 
     fn discover_grants<'a>(
         grants: impl ExactSizeIterator<Item = DiscoveryGrant<'a>> + Clone,
         home: Option<&Path>,
+        mut selected_extension: impl FnMut(&Path, usize) -> Result<()>,
     ) -> Result<PackageResourceProvenance> {
         if grants.len() > MAX_PATHS {
             return Err(Error::Config("too many package directories".into()));
@@ -318,7 +324,7 @@ impl PackageResourcePaths {
         let mut examined = 0;
         let mut decided: [ResourceVotes; 4] = Default::default();
         let mut packages = BTreeMap::new();
-        for grant in grants {
+        for (grant_index, grant) in grants.enumerate() {
             let DiscoveryGrant {
                 root,
                 filters,
@@ -400,6 +406,9 @@ impl PackageResourcePaths {
                     if decided.record(path, grant, kind) && enabled {
                         if output.len() == MAX_PATHS {
                             return Err(Error::Config(format!("too many package {name}")));
+                        }
+                        if kind == Kind::Extension {
+                            selected_extension(path, grant_index)?;
                         }
                         output.push(ResourcePathSelection {
                             path: path.clone(),
