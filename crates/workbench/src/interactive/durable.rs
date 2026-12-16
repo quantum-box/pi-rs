@@ -2749,6 +2749,8 @@ fn foreground_transcript(data: &Value, images: &mut Vec<ForegroundImage>) -> Vec
             .and_then(VecDeque::pop_front);
         if let Some(index) = call_group {
             groups[index].append(&mut content);
+        } else if label == "Tool" && content.is_empty() {
+            groups.push(vec![foreground_line("Tool · no output", "toolTitle")]);
         } else if !content.is_empty() {
             let mut group = vec![foreground_line(label, "muted")];
             group.append(&mut content);
@@ -6841,6 +6843,37 @@ for line in sys.stdin:
             ]
         );
         assert_eq!(images.len(), 1);
+    }
+
+    #[test]
+    fn foreground_transcript_keeps_empty_results_without_their_calls() {
+        let lines = foreground_transcript(
+            &json!({
+                "messages": [
+                    {"role":"tool","call_id":"older-native-call","content":"","is_structured":false},
+                    {"role":"tool","call_id":"older-block-call","content":"",
+                        "contentBlocks":[{"type":"text","text":""}]},
+                    {"role":"assistant","content":"saved answer"}
+                ]
+            }),
+            &mut Vec::new(),
+        );
+        let text: Vec<_> = lines
+            .iter()
+            .map(|line| match line {
+                TranscriptLine::Text { text, color } => (text.as_str(), *color),
+                TranscriptLine::Image { .. } => panic!("unexpected image"),
+            })
+            .collect();
+        assert_eq!(
+            text,
+            [
+                ("Tool · no output", "toolTitle"),
+                ("Tool · no output", "toolTitle"),
+                ("Assistant", "muted"),
+                ("saved answer", "text"),
+            ]
+        );
     }
 
     #[test]

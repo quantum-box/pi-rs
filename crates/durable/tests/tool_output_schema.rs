@@ -6,6 +6,7 @@ use pi_rs_core::{
 use pi_rs_durable::{
     extension::{Context, Extension, Hook},
     keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
+    model::{ProviderAdapter, ProviderAttempt, ProviderResultRequest},
     recovery::{ReplayPolicy, UncertainPolicy},
     runtime::{Config, Harness, Options, RegisteredTool, Scheduler},
 };
@@ -53,6 +54,8 @@ fn spec(name: &str) -> ToolSpec {
         parameters: json!({"type":"object"}),
     }
 }
+const IMAGE_SHAPED_TEXT: &str = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"attachments":[]}"#;
+
 struct Reply {
     mode: u8,
     calls: Arc<AtomicUsize>,
@@ -82,6 +85,15 @@ impl Tool for Reply {
             6 => Outcome::Structured {
                 data: Value::Null,
                 attachments: vec![],
+            },
+            7 => Outcome::SucceededWithDetails {
+                output: IMAGE_SHAPED_TEXT.into(),
+                details: json!({"large":"x".repeat(70_000)}),
+            },
+            8 => Outcome::StructuredWithDetails {
+                data: serde_json::from_str::<Value>(IMAGE_SHAPED_TEXT).unwrap()["data"].clone(),
+                attachments: vec![],
+                details: json!({"large":"x".repeat(70_000)}),
             },
             _ => Outcome::SucceededWithDetails {
                 output: "private output".into(),
@@ -158,6 +170,98 @@ async fn oversized_structured_metadata_reports_limit_without_false_schema_failur
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     s.shutdown().await.unwrap();
 }
+struct ResultMetadataAdapter(Arc<OneModel>);
+
+#[async_trait::async_trait]
+impl ProviderAdapter for ResultMetadataAdapter {
+    fn id(&self) -> &str {
+        "test/result-metadata"
+    }
+
+    fn supports_durable_tool_blocks(&self) -> bool {
+        true
+    }
+
+    fn supports_tool_result_metadata(&self) -> bool {
+        true
+    }
+
+    async fn prepare(&self, _: &ProviderAttempt, _: &ModelRequest) -> pi_rs_core::Result<Value> {
+        Ok(json!({}))
+    }
+
+    fn validate(&self, _: &ProviderAttempt, _: &ModelRequest, _: &Value) -> pi_rs_core::Result<()> {
+        Ok(())
+    }
+
+    async fn prepare_with_result_metadata(
+        &self,
+        _: &ProviderAttempt,
+        request: &ProviderResultRequest,
+    ) -> pi_rs_core::Result<Value> {
+        request.validate_bindings()?;
+        Ok(json!({}))
+    }
+
+    fn validate_with_result_metadata(
+        &self,
+        _: &ProviderAttempt,
+        request: &ProviderResultRequest,
+        _: &Value,
+    ) -> pi_rs_core::Result<()> {
+        request.validate_bindings()
+    }
+
+    async fn dispatch(
+        &self,
+        _: &ProviderAttempt,
+        request: &ModelRequest,
+        _: Value,
+    ) -> pi_rs_core::Result<ModelStream> {
+        self.0.stream(request.clone()).await
+    }
+}
+
+#[tokio::test]
+async fn block_backed_output_type_survives_truncated_details_and_reopen() {
+    for (mode, structured) in [(7, false), (8, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = model("job");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let adapter = Arc::new(ResultMetadataAdapter(model.clone()));
+        let mut h = Harness::open_paused(&path, opts(model.clone(), mode, calls.clone())).unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        h.submit_and_run(id, None, "go".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, opts(model, mode, calls.clone())).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        let view = h.view(id, std::num::NonZeroUsize::new(8).unwrap()).unwrap();
+        let result = &view.state.tool_results[0];
+        assert!(result.metadata_truncated && result.details.is_none());
+        let (index, message) = view
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, message)| matches!(message, Message::Tool { .. }))
+            .unwrap();
+        assert_eq!(json!(message)["is_structured"], structured);
+        let binding = &view.entry_blocks[&index];
+        assert_eq!(Some(binding.message_id), result.content_block_id);
+        let text = binding.blocks[0]["text"].as_str().unwrap();
+        if !structured {
+            assert!(text.starts_with(IMAGE_SHAPED_TEXT), "{text}");
+        }
+        assert!(text.contains("metadata_truncated"), "{text}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
 fn opts(m: Arc<OneModel>, mode: u8, calls: Arc<AtomicUsize>) -> Options {
     Options {
         model: m,
