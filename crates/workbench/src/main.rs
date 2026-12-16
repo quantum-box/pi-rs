@@ -3429,15 +3429,27 @@ async fn execute(
             .and_then(|catalog| catalog.advertised_models.as_deref())
             .unwrap_or_default();
         let configured_ids = || args.model_profiles.configured_model_ids(&args.provider);
-        let exact = |value: &str| {
-            let named = model_selection::unqualified(value, provider);
-            // An explicitly named model can have its own settings on the same URL.
-            let configured = configured_ids().find(|id| *id == named).or_else(|| {
-                available.iter().map(String::as_str).find(|id| {
-                    *id == named && args.model_profiles.has_model_override(&args.provider, id)
+        let exact_spelling = |spelling: &str| {
+            configured_ids()
+                .find(|id| *id == spelling)
+                .or_else(|| {
+                    available.iter().map(String::as_str).find(|id| {
+                        *id == spelling
+                            && args.model_profiles.has_model_override(&args.provider, id)
+                    })
                 })
-            });
-            if let Some(id) = configured {
+                .or_else(|| {
+                    advertised
+                        .iter()
+                        .map(String::as_str)
+                        .find(|id| *id == spelling)
+                })
+        };
+        let resolve = |value: &str| {
+            let value = value.trim();
+            let named = model_selection::unqualified(value, provider);
+            // Both spellings can have distinct settings on the same URL.
+            if let Some(id) = exact_spelling(named).or_else(|| exact_spelling(value)) {
                 return Some(id);
             }
 
@@ -3450,9 +3462,9 @@ async fn execute(
                 });
             Some(configured.unwrap_or(id))
         };
-        let matched = exact(&reference).map(|id| (id, None)).or_else(|| {
+        let matched = resolve(&reference).map(|id| (id, None)).or_else(|| {
             let (base, thinking) = model_selection::thinking_suffix(&reference)?;
-            exact(base).map(|id| (id, Some(thinking)))
+            resolve(base).map(|id| (id, Some(thinking)))
         });
         let level = if let Some((id, thinking)) = matched {
             args.model = id.to_owned();

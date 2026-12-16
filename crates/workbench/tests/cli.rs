@@ -12542,6 +12542,108 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
 }
 
 #[test]
+fn qwen_relay_explicit_model_spelling_controls_request_headers() {
+    let provider = "qwen-token-plan-individual";
+    for (reference, advertised_ids, expected_id, expected_project) in [
+        ("QWEN4-MAX", &["QWEN4-MAX"][..], "QWEN4-MAX", None),
+        (
+            "qwen-token-plan-individual/QWEN4-MAX:high",
+            &["QWEN4-MAX"],
+            "QWEN4-MAX",
+            None,
+        ),
+        (
+            "qwen-token-plan-individual/QWEN4-MAX",
+            &["qwen4-Max", "qwen-token-plan-individual/QWEN4-MAX"],
+            "qwen-token-plan-individual/QWEN4-MAX",
+            None,
+        ),
+        ("qwen4-max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
+        ("Qwen4-Max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
+        ("relay-unlisted", &["QWEN4-MAX"], "relay-unlisted", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let models = json!({"providers":{
+            (provider):{
+                "baseUrl":base_url,
+                "models":[{"id":"qwen4-max","headers":{"X-Project":"selected"}}]
+            },
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"},
+        }});
+        std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
+
+        let advertised: Vec<_> = advertised_ids.iter().map(|id| json!({"id": id})).collect();
+        let catalog = json!({"data": advertised}).to_string();
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                let mut length = 0;
+                let mut project = None;
+                for line in reader.by_ref().lines().map(std::result::Result::unwrap) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("x-project") {
+                            assert!(project.replace(value.trim().to_owned()).is_none());
+                        }
+                    }
+                }
+                if first.starts_with("GET /v1/models ") {
+                    listed = true;
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{catalog}", catalog.len()).unwrap();
+                    return None;
+                }
+                if first.starts_with("GET ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return None;
+                }
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some((listed, request, project))
+            })
+        });
+
+        let output = relay_fixture_cli(root.path(), false)
+            .args([
+                "--provider",
+                provider,
+                "--api-key",
+                "fixture",
+                "--models",
+                "qwen4-max",
+                "--model",
+                reference,
+                "--print",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{reference}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (listed, request, project) = server.join().unwrap();
+        assert!(listed, "{reference}");
+        assert_eq!(request["model"], expected_id, "{reference}: {request}");
+        assert_eq!(project.as_deref(), expected_project, "{reference}");
+    }
+}
+
+#[test]
 fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";
