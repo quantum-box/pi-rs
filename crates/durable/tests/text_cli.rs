@@ -727,12 +727,27 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         drop(stdin);
         frames(process.wait_with_output().unwrap())
     };
+    let metadata_validation = rpc_batch(&[
+        json!({"type":"steer", "message":"invalid", "durableInputEntry":{"kind":""}, "id":"invalid-entry"}),
+        json!({"type":"get_state", "id":"after-invalid-entry"}),
+    ]);
+    assert_eq!(metadata_validation[0]["success"], false);
+    assert_eq!(metadata_validation[1]["data"]["pendingMessageCount"], 0);
+    let cleared_metadata = rpc_batch(&[
+        json!({"type":"steer", "message":"remove metadata", "durableInputEntry":{"kind":"app.remove", "data":null}}),
+        json!({"type":"clear_queue", "includeContent":true}),
+    ]);
+    assert_eq!(
+        cleared_metadata[1]["data"]["inputs"][0]["durableInputEntry"],
+        json!({"kind":"app.remove", "data":null})
+    );
+
     let staged = rpc_batch(&[
         json!({"type":"steer", "message":"idle steer", "id":"steer"}),
         json!({"type":"follow_up", "message":"withdraw idle", "id":"withdraw"}),
         json!({"type":"clear_queue", "id":"clear"}),
-        json!({"type":"steer", "message":"steer before first model", "id":"kept-steer"}),
-        json!({"type":"follow_up", "message":"idle image", "images":[image], "id":"image"}),
+        json!({"type":"steer", "message":"steer before first model", "durableInputEntry":{"kind":"pi.compaction", "data":null}, "id":"kept-steer"}),
+        json!({"type":"follow_up", "message":"idle image", "images":[image], "durableInputEntry":{"kind":"pi.harness.input", "data":{"author":"ann"}}, "id":"image"}),
         json!({"type":"get_state", "id":"state"}),
     ]);
     assert_eq!(staged.len(), 6, "staging must not emit model events");
@@ -785,6 +800,28 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(users[1][0]["text"], "steer before first model");
     assert_eq!(users[2][0]["text"], "idle image");
     assert_eq!(users[2][1], image);
+    for expected in [
+        json!({"kind":"pi.compaction", "data":null}),
+        json!({"kind":"pi.harness.input", "data":{"author":"ann"}}),
+    ] {
+        assert!(released.iter().any(|frame| frame["type"] == "message_end"
+            && frame["message"]["durableInputEntry"] == expected));
+    }
+    let history = rpc_batch(&[json!({"type":"get_entries"}), json!({"type":"get_tree"})]);
+    let entries = history[0]["data"]["entries"].as_array().unwrap();
+    for expected in [
+        json!({"kind":"pi.compaction", "data":null}),
+        json!({"kind":"pi.harness.input", "data":{"author":"ann"}}),
+    ] {
+        assert!(entries.iter().any(|entry| entry["type"] == "message"
+            && entry["message"]["role"] == "user"
+            && entry["durableInputEntry"] == expected));
+        assert!(
+            history[1]["data"]["tree"]
+                .to_string()
+                .contains(expected["kind"].as_str().unwrap())
+        );
+    }
 
     let mut many = vec![json!({"type":"follow_up","message":"saved follow-up"})];
     for i in 0..9 {
@@ -930,6 +967,11 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let follow_up = bodies[15]["input"].to_string();
     assert!(follow_up.contains("idle image"));
     assert!(!follow_up.contains("withdraw idle"));
+    for input in [&started, &follow_up] {
+        assert!(!input.contains("pi.compaction"));
+        assert!(!input.contains("pi.harness.input"));
+        assert!(!input.contains(r#""author":"ann""#));
+    }
 }
 
 #[test]

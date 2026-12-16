@@ -906,6 +906,7 @@ impl StoredDeferredCompactionInput {
             content: input.content,
             image_notes,
             input_blocks,
+            input_entry: None,
             on_abort: OnAbort::Keep,
             status: Status::Queued,
         }
@@ -1164,6 +1165,9 @@ pub struct Submission {
     /// Ordered fitted input, including its durable occurrence identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_blocks: Option<crate::transcript::MessageContentBlocks>,
+    /// Optional application metadata for the user entry when this input is placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_entry: Option<crate::input_entry::InputEntryBinding>,
     /// Policy for a conversation abort while this input is queued.
     #[serde(default, skip_serializing_if = "OnAbort::is_withdraw")]
     pub on_abort: OnAbort,
@@ -1610,10 +1614,9 @@ impl TranscriptChange {
         {
             let mut seen = std::collections::HashSet::new();
             if histories.len() != messages.len()
-                || histories.iter().any(|history| {
-                    history.as_ref().is_none_or(|h| {
-                        h.id.is_nil() || h.origin.is_nil() || h.commit == 0 || !seen.insert(h.id)
-                    })
+                || histories.last().is_none_or(Option::is_none)
+                || histories.iter().flatten().any(|h| {
+                    h.id.is_nil() || h.origin.is_nil() || h.commit == 0 || !seen.insert(h.id)
                 })
             {
                 return Err(Error::Invalid("invalid fork cut metadata".into()));
@@ -1781,11 +1784,14 @@ pub struct Conversation {
     /// Reconstructed from the transcript; never serialized in the snapshot.
     #[serde(skip)]
     pub content_blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
+    /// New input occurrences staged by this transition, keyed by message index.
+    #[serde(skip)]
+    pending_input_entry_ids: std::collections::BTreeMap<usize, Uuid>,
     /// In-memory proof of a reset placed in the current transaction; never persisted.
     #[serde(skip)]
     block_reset_proof: Option<BlockResetProof>,
     #[serde(skip)]
-    block_fork_cut: Option<usize>,
+    fork_projection_len: Option<usize>,
     /// Identity of the active context since its last reset or compaction.
     /// Older persisted conversations acquire one at the next compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3000,6 +3006,7 @@ impl Conversation {
             content: content.clone(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: None,
             on_abort: OnAbort::Withdraw,
             status: Status::Running,
         });
@@ -3581,6 +3588,8 @@ pub struct SessionMessageEntry {
     pub message: Message,
     /// The original ordered blocks for a block-aware message.
     pub blocks: Option<Vec<serde_json::Value>>,
+    /// Optional application metadata on this model-visible input entry.
+    pub input_entry: Option<crate::input_entry::InputEntry>,
     /// Posted as part of a context replacement instead of an ordinary append.
     pub context_replacement: bool,
     /// The summary and first retained identity for a recorded compaction.
@@ -3733,14 +3742,14 @@ pub struct SessionTree {
 enum SessionTreeEvent {
     ContextStart,
     Checkout(Option<Uuid>),
-    Entry(SessionEntry),
+    Entry(Box<SessionEntry>),
 }
 
 #[derive(Clone, Debug)]
 enum SessionCheckout {
     Root,
     Entry {
-        id: Uuid,
+        id: Option<Uuid>,
         source: crate::transcript::Cursor,
         prefix_histories: Option<Vec<Option<MessageHistory>>>,
     },
@@ -5833,6 +5842,32 @@ impl crate::session_transaction::SessionTransaction<'_> {
         options: AdmissionOptions,
         notify: Option<SubmissionNotify>,
     ) -> Result<Uuid, crate::document::Error> {
+        self.submit_input_inner(request_id, content, options, notify, None)
+    }
+
+    /// Admit an input with application metadata in the same transaction.
+    pub fn submit_input_with_entry(
+        &mut self,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, crate::document::Error> {
+        entry
+            .validate()
+            .map_err(|error| crate::document::Error::InvalidSessionAdmission(error.to_string()))?;
+        self.submit_input_inner(request_id, content, options, notify, Some(entry))
+    }
+
+    fn submit_input_inner(
+        &mut self,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
+    ) -> Result<Uuid, crate::document::Error> {
         use crate::document::Error as DError;
         if let Some(id) =
             self.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
@@ -5863,6 +5898,11 @@ impl crate::session_transaction::SessionTransaction<'_> {
             return Err(AdmissionError::Idle.into());
         }
         let id = Uuid::new_v4();
+        let mut entry_binding = input_entry.map(|entry| crate::input_entry::InputEntryBinding {
+            message_id: Uuid::new_v4(),
+            entry,
+            placed: false,
+        });
         let place_now = matches!(c.phase, Phase::Idle | Phase::FailedIdle)
             && !c.has_selective_run()
             && c.active.is_none()
@@ -5873,6 +5913,9 @@ impl crate::session_transaction::SessionTransaction<'_> {
                 .any(|w| !w.placed && !w.withdrawn)
             && c.pending_resets.is_empty()
             && !c.has_unheld_queued_input();
+        if let Some(binding) = &mut entry_binding {
+            binding.placed = place_now;
+        }
         if place_now {
             c.release_selective_held_for_explicit_run();
         }
@@ -5883,6 +5926,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             content: content.clone(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: entry_binding.clone(),
             on_abort: options.on_abort,
             status: if place_now {
                 Status::Running
@@ -5898,7 +5942,12 @@ impl crate::session_transaction::SessionTransaction<'_> {
             c.run_failure = None;
             c.failure_continuation_inputs.clear();
             c.active = Some(id);
+            let message_index = c.messages.len();
             c.messages.push(Message::User { content });
+            if let Some(binding) = &entry_binding {
+                c.pending_input_entry_ids
+                    .insert(message_index, binding.message_id);
+            }
             c.auto_compaction_attempted = false;
             c.retry_state = ConversationModelRetry::default();
             c.overflow_compaction_attempted = false;
@@ -5923,6 +5972,50 @@ impl crate::session_transaction::SessionTransaction<'_> {
         admission: &crate::images::UserImageAdmission,
         options: AdmissionOptions,
         notify: Option<SubmissionNotify>,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        self.submit_fitted_user_blocks_inner(
+            request_id, blocks, admission, options, notify, None, cancel,
+        )
+        .await
+    }
+
+    /// Fit user blocks with application entry metadata in this transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_with_entry(
+        &mut self,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        entry
+            .validate()
+            .map_err(|error| crate::document::Error::InvalidSessionAdmission(error.to_string()))?;
+        self.submit_fitted_user_blocks_inner(
+            request_id,
+            blocks,
+            admission,
+            options,
+            notify,
+            Some(entry),
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_fitted_user_blocks_inner(
+        &mut self,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
         cancel: &CancellationToken,
     ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
         use crate::document::Error as DError;
@@ -6014,7 +6107,8 @@ impl crate::session_transaction::SessionTransaction<'_> {
             ));
         }
         let prompt_index = self.state.messages.len();
-        let id = self.submit_input(request_id, "blocks".into(), options, notify)?;
+        let id =
+            self.submit_input_inner(request_id, "blocks".into(), options, notify, input_entry)?;
         let submission = self
             .state
             .submissions
@@ -6024,7 +6118,10 @@ impl crate::session_transaction::SessionTransaction<'_> {
         submission.content.clear();
         submission.image_notes = notes.clone();
         let binding = crate::transcript::MessageContentBlocks {
-            message_id: Uuid::new_v4(),
+            message_id: submission
+                .input_entry
+                .as_ref()
+                .map_or_else(Uuid::new_v4, |entry| entry.message_id),
             blocks: output,
         };
         submission.input_blocks = Some(binding.clone());
@@ -6090,6 +6187,7 @@ impl crate::session_transaction::SessionTransaction<'_> {
             content: String::new(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: None,
             on_abort: OnAbort::Withdraw,
             status: Status::Running,
         });
@@ -6172,12 +6270,25 @@ fn admit_task_draft(
         crate::document::TaskSubmissionDraft::Continue => {
             tx.submit_continue(request_id.map(str::to_owned), notify.clone())
         }
-        crate::document::TaskSubmissionDraft::Input { content, options } => tx.submit_input(
-            request_id.map(str::to_owned),
-            content.clone(),
-            *options,
-            notify.clone(),
-        ),
+        crate::document::TaskSubmissionDraft::Input {
+            content,
+            options,
+            entry,
+        } => match entry {
+            Some(entry) => tx.submit_input_with_entry(
+                request_id.map(str::to_owned),
+                content.clone(),
+                *options,
+                notify.clone(),
+                entry.clone(),
+            ),
+            None => tx.submit_input(
+                request_id.map(str::to_owned),
+                content.clone(),
+                *options,
+                notify.clone(),
+            ),
+        },
         crate::document::TaskSubmissionDraft::Write { kind, data } => tx.submit_write(
             request_id.map(str::to_owned),
             kind.clone(),
@@ -6591,6 +6702,80 @@ impl Harness {
         result
     }
 
+    fn compaction_hook_input(
+        &self,
+        state: &Conversation,
+        preparation: &crate::compact::Preparation,
+        reason: crate::extension::CompactionReason,
+        selected: &crate::extension::Resolved,
+    ) -> Result<crate::extension::CompactionInput, Error> {
+        let mut input = preparation.hook_input(reason);
+        let Some(cursor) = state.transcript.clone().filter(|_| selected.has_hooks()) else {
+            return Ok(input);
+        };
+        let occurrences = self.resolved_occurrences(state.id, cursor)?;
+        let target = occurrences
+            .get(preparation.summarized_range())
+            .ok_or(crate::transcript::Error::Corrupt)?;
+        if target
+            .iter()
+            .map(|(message, _)| message)
+            .ne(&input.messages)
+        {
+            return Err(crate::transcript::Error::Corrupt.into());
+        }
+
+        // Forks clear local submissions, so read each occurrence's original observation.
+        let mut by_commit = HashMap::<_, HashMap<_, _>>::new();
+        for (index, (message, history)) in target.iter().enumerate() {
+            if let (Message::User { .. }, Some(history)) = (message, history) {
+                by_commit
+                    .entry((history.origin, history.commit))
+                    .or_default()
+                    .insert(history.id, index);
+            }
+        }
+        let mut visited = HashSet::new();
+        while !by_commit.is_empty() {
+            for ((origin, commit), positions) in std::mem::take(&mut by_commit) {
+                for (&id, &index) in &positions {
+                    if !visited.insert((origin, commit, id, index)) {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                }
+                let entries = self.session_messages_in_observation(origin, commit)?;
+                if commit == 1
+                    && !entries.is_empty()
+                    && let Some(cut) = self.fork_parent(origin)?
+                    && matches!(cut.boundary, ForkBoundary::Message { .. })
+                {
+                    // Interior text forks recreate the prefix with local IDs.
+                    // Follow only selected positions in the authenticated seed.
+                    let histories = self.text_fork_seed_histories(&entries, &cut)?;
+                    for (entry, original) in entries.into_iter().zip(histories) {
+                        if let (Some(&index), Some(original)) =
+                            (positions.get(&entry.history.id), original)
+                        {
+                            by_commit
+                                .entry((original.origin, original.commit))
+                                .or_default()
+                                .insert(original.id, index);
+                        }
+                    }
+                } else {
+                    for entry in entries {
+                        if let (Some(&index), Some(metadata)) =
+                            (positions.get(&entry.history.id), entry.input_entry)
+                        {
+                            input.input_entries.insert(index, metadata);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(input)
+    }
+
     pub(crate) async fn run_independent_before_compact(
         &self,
         operation: Uuid,
@@ -6631,7 +6816,12 @@ impl Harness {
             snapshot: &checkpoint.snapshot,
             memo: &memo,
         };
-        let input = preparation.hook_input(crate::extension::CompactionReason::Manual);
+        let input = self.compaction_hook_input(
+            &state,
+            preparation,
+            crate::extension::CompactionReason::Manual,
+            &selected,
+        )?;
         let gate = self.owner.conversation_controls().get(conversation).gate;
         let (decision, reports) = fenced_poll(
             selected.before_compact(&input, &context),
@@ -7864,7 +8054,23 @@ impl Harness {
             }
         }
         let mut ids = std::collections::HashSet::new();
+        let mut input_entry_ids = std::collections::HashSet::new();
         for submission in &state.submissions {
+            if let Some(binding) = &submission.input_entry
+                && (submission.kind != SubmissionKind::Input
+                    || binding.message_id.is_nil()
+                    || !input_entry_ids.insert(binding.message_id)
+                    || (binding.placed && submission.status == Status::Queued)
+                    || (!binding.placed
+                        && matches!(submission.status, Status::Running | Status::Done { .. }))
+                    || binding.entry.validate().is_err()
+                    || submission
+                        .input_blocks
+                        .as_ref()
+                        .is_some_and(|blocks| blocks.message_id != binding.message_id))
+            {
+                return Err(Error::Invalid("invalid input entry metadata".into()));
+            }
             if let Some(binding) = &submission.input_blocks
                 && (!submission.kind.is_input()
                     || !submission.content.is_empty()
@@ -7877,6 +8083,16 @@ impl Harness {
                     .is_none())
             {
                 return Err(Error::Invalid("invalid fitted input binding".into()));
+            }
+        }
+        for submission in &state.submissions {
+            if submission.input_blocks.is_none()
+                && submission
+                    .input_entry
+                    .as_ref()
+                    .is_some_and(|binding| ids.contains(&binding.message_id))
+            {
+                return Err(Error::Invalid("input entry occurrence collision".into()));
             }
         }
         Ok(())
@@ -9186,12 +9402,28 @@ impl Harness {
                 _ => Some(TranscriptChange::Replace(state.messages.clone())),
             }
         };
+        let new_blocks: Vec<_> = state
+            .content_blocks
+            .range(if reset_proven { 0 } else { old_len }..)
+            .filter(|_| !block_compaction && checkout.is_none())
+            .map(|(&index, binding)| (index, binding.clone()))
+            .collect();
+        let legacy_entry_migration = create
+            && old.is_some()
+            && (!state.pending_input_entry_ids.is_empty() || !new_blocks.is_empty());
+        if legacy_entry_migration
+            && (checkout.is_some()
+                || !state.messages.starts_with(&old.unwrap().messages)
+                || state.resets != old.unwrap().resets)
+        {
+            return Err(crate::transcript::Error::UnsupportedContentBlocks.into());
+        }
         // An interior cut is provable only when every forked state field is
         // unchanged across the entire atomic append. Never infer this for old
         // batches or replacement snapshots.
         let stable_prefix = old
             .filter(|previous| {
-                !create
+                (!create || legacy_entry_migration)
                     && state.messages.starts_with(&previous.messages)
                     && matches!((serde_json::to_value((
                         &state.config,
@@ -9228,7 +9460,7 @@ impl Harness {
         // Upstream forks use the final state of the entry's commit. Excluding
         // tool-bearing batches avoids copying effects from beyond the cut.
         let config_prefix = old.filter(|previous| {
-            !create && state.messages.starts_with(&previous.messages)
+            (!create || legacy_entry_migration) && state.messages.starts_with(&previous.messages)
                 && state.messages[previous.messages.len()..].iter().all(|message| match message {
                     Message::Tool { .. } => false,
                     Message::Assistant { calls, .. } => calls.is_empty(),
@@ -9242,12 +9474,16 @@ impl Harness {
                     &previous.allowed_tools, &previous.model_tools, &previous.tool_filters, &previous.tool_results, &previous.occurrence_epoch_proven, &previous.resets, &previous.application_writes, &previous.tool_states,
                 ))), (Ok(a), Ok(b)) if a == b)
         }).map(|previous| previous.messages.len());
-        // Inline legacy messages predate this commit; their original identities and
-        // state cannot be reconstructed. Keep the migration batch unannotated.
+        // Keep the inline predecessor unnumbered and append new occurrences with
+        // IDs when the commit needs to bind blocks or input metadata.
         let change = change.map(|change| {
-            if create && old.is_some() {
+            let change = if legacy_entry_migration {
+                TranscriptChange::Append(state.messages[old_len..].to_vec())
+            } else if create && old.is_some() {
                 return change;
-            }
+            } else {
+                change
+            };
             match change {
                 TranscriptChange::Append(messages) if stable_prefix.is_some() => {
                     TranscriptChange::AppendV3 {
@@ -9284,12 +9520,6 @@ impl Harness {
             }
         });
         let mut change = change;
-        let new_blocks: Vec<_> = state
-            .content_blocks
-            .range(if reset_proven { 0 } else { old_len }..)
-            .filter(|_| !block_compaction && checkout.is_none())
-            .map(|(&index, binding)| (index, binding.clone()))
-            .collect();
         if !new_blocks.is_empty() {
             let (ids, offset) = match change.as_mut() {
                 Some(
@@ -9305,6 +9535,53 @@ impl Harness {
             for (index, binding) in &new_blocks {
                 *ids.get_mut(index - offset)
                     .ok_or(crate::transcript::Error::Corrupt)? = binding.message_id;
+            }
+            let mut unique = std::collections::HashSet::new();
+            if ids.iter().any(|id| !unique.insert(*id)) {
+                return Err(crate::transcript::Error::Corrupt.into());
+            }
+        }
+        if !state.pending_input_entry_ids.is_empty() {
+            let previously_created = match old.and_then(|previous| previous.transcript.clone()) {
+                Some(cursor) => self.resolved_occurrences_with_ids(state.id, cursor)?.1,
+                None => Default::default(),
+            };
+            let (ids, offset) = match change.as_mut() {
+                Some(
+                    TranscriptChange::AppendV2 { ids, .. }
+                    | TranscriptChange::AppendV3 { ids, .. }
+                    | TranscriptChange::AppendV4 { ids, .. },
+                ) => (ids, old_len),
+                Some(TranscriptChange::ReplaceV2 { ids, .. }) if old_len == 0 || reset_proven => {
+                    (ids, 0)
+                }
+                _ => return Err(crate::transcript::Error::UnsupportedContentBlocks.into()),
+            };
+            for (&index, &message_id) in &state.pending_input_entry_ids {
+                let submission = state
+                    .submissions
+                    .iter()
+                    .find(|submission| {
+                        submission
+                            .input_entry
+                            .as_ref()
+                            .is_some_and(|binding| binding.message_id == message_id)
+                    })
+                    .ok_or(crate::transcript::Error::Corrupt)?;
+                if previously_created.contains(&message_id)
+                    || !matches!(state.messages.get(index), Some(Message::User { content }) if *content == submission.content)
+                    || state
+                        .content_blocks
+                        .get(&index)
+                        .is_some_and(|blocks| blocks.message_id != message_id)
+                {
+                    return Err(crate::transcript::Error::Corrupt.into());
+                }
+                let position = index
+                    .checked_sub(offset)
+                    .ok_or(crate::transcript::Error::Corrupt)?;
+                *ids.get_mut(position)
+                    .ok_or(crate::transcript::Error::Corrupt)? = message_id;
             }
             let mut unique = std::collections::HashSet::new();
             if ids.iter().any(|id| !unique.insert(*id)) {
@@ -9479,6 +9756,13 @@ impl Harness {
                         binding.clone()
                     })
                     .collect();
+                for (&index, &message_id) in &state.pending_input_entry_ids {
+                    let position = index
+                        .checked_sub(last.messages.len())
+                        .ok_or(crate::transcript::Error::Corrupt)?;
+                    *ids.get_mut(position)
+                        .ok_or(crate::transcript::Error::Corrupt)? = message_id;
+                }
                 if ids.iter().any(|id| id.is_nil() || !seen.insert(*id)) {
                     return Err(crate::transcript::Error::Corrupt.into());
                 }
@@ -9664,7 +9948,7 @@ impl Harness {
             state.transcript = Some(cursor);
             Some(batch)
         } else if expected == Expected::Missing
-            && let Some(len) = state.block_fork_cut
+            && let Some(len) = state.fork_projection_len
         {
             let source = state
                 .transcript
@@ -9672,23 +9956,31 @@ impl Harness {
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
             let (messages, blocks) =
                 self.read_transcript_blocks(source.transcript_id(), source.clone())?;
+            let block_source = !blocks.is_empty();
             let occurrences = self.resolved_occurrences(source.transcript_id(), source.clone())?;
             let expected_blocks: std::collections::BTreeMap<_, _> = blocks
                 .into_iter()
                 .filter(|(index, _)| *index < len)
                 .collect();
-            if !state.occurrence_epoch_proven
-                || len >= messages.len()
+            let retained = occurrences
+                .get(..len)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let legacy = retained.iter().any(|(_, history)| history.is_none());
+            if len >= messages.len()
                 || messages.get(..len) != Some(state.messages.as_slice())
                 || expected_blocks != state.content_blocks
-                || occurrences.len() != messages.len()
-                || occurrences[..len].iter().any(|(_, h)| h.is_none())
+                || occurrences.iter().map(|(message, _)| message).ne(&messages)
+                || (block_source && !legacy && !state.occurrence_epoch_proven)
+                || retained.last().is_none_or(|(_, history)| history.is_none())
+                || expected_blocks.iter().any(|(&index, binding)| {
+                    retained[index].1.as_ref().map(|history| history.id) != Some(binding.message_id)
+                })
             {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
             let cut = TranscriptChange::ForkCut {
                 messages: state.messages.clone(),
-                histories: occurrences[..len]
+                histories: retained
                     .iter()
                     .map(|(_, history)| history.clone())
                     .collect(),
@@ -9731,6 +10023,24 @@ impl Harness {
                 crate::transcript::Transcript::new(self.owner.store(), source.transcript_id())
                     .prepare_fork_at(source, state.id)?;
             state.transcript = Some(cursor);
+            Some(batch)
+        } else if legacy_entry_migration {
+            let change = change.ok_or(crate::transcript::Error::Corrupt)?;
+            let records = [
+                (
+                    serde_json::to_value(TranscriptChange::Replace(old.unwrap().messages.clone()))?,
+                    None,
+                ),
+                (
+                    serde_json::to_value(change)?,
+                    (!new_blocks.is_empty())
+                        .then(|| new_blocks.into_iter().map(|(_, binding)| binding).collect()),
+                ),
+            ];
+            let (batch, mut cursors) =
+                crate::transcript::Transcript::new(self.owner.store(), state.id)
+                    .prepare_create_batch(&records)?;
+            state.transcript = cursors.pop();
             Some(batch)
         } else if let Some(change) = change {
             let (batch, cursor) = crate::transcript::Transcript::new(self.owner.store(), state.id)
@@ -10469,8 +10779,9 @@ impl Harness {
             pending_diagnostic_provenance: None,
             messages: vec![],
             content_blocks: Default::default(),
+            pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
-            block_fork_cut: None,
+            fork_projection_len: None,
             context_generation: Some(Uuid::new_v4()),
             occurrence_epoch_proven: true,
             transcript: None,
@@ -10953,7 +11264,7 @@ impl Harness {
             .transpose()?;
         // Capture source versions before expanding or validating the seed, so
         // a rewrite during either read cannot authorize a different child.
-        let source_checks = if display_cut.is_some() {
+        let mut source_checks = if display_cut.is_some() {
             let source = transcript
                 .as_ref()
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
@@ -11050,7 +11361,7 @@ impl Harness {
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
-        let block_fork_cut = prefix.filter(|_| !blocks.is_empty()).map(|(len, _)| len);
+        let mut fork_projection_len = None;
         if let Some((len, expected_len)) = prefix {
             let messages = value
                 .get_mut("messages")
@@ -11059,10 +11370,36 @@ impl Harness {
             if messages.len() != expected_len || len > messages.len() {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
-            messages.truncate(len);
-            if block_fork_cut.is_some() {
-                blocks.retain(|index, _| *index < len);
+            let source = transcript
+                .as_ref()
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let occurrences = self.resolved_occurrences(id, source.clone())?;
+            let retained = occurrences
+                .get(..len)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let legacy = retained.iter().any(|(_, history)| history.is_none());
+            if legacy {
+                // Anchor the source append and every predecessor before publishing
+                // a projection with unnumbered context, even when it retains blocks.
+                let anchor = self.fork_anchor_checks(id, cursor.0)?;
+                let previous_anchor = self.fork_anchor_checks(id, cursor.0 - 1)?;
+                if self.session_observation_transcript(id, cursor.0)?.as_ref() != Some(source) {
+                    return Err(crate::fork::Error::InvalidSnapshot.into());
+                }
+                let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
+                source_checks.extend(self.legacy_transcript_checks(
+                    &transcript,
+                    source,
+                    &anchor[1].key,
+                )?);
+                source_checks.extend(anchor);
+                source_checks.extend(previous_anchor);
             }
+            if legacy || !blocks.is_empty() {
+                fork_projection_len = Some(len);
+            }
+            messages.truncate(len);
+            blocks.retain(|index, _| *index < len);
         }
         let record = crate::observer::Record { cursor, value };
         let point = crate::fork::extract_cut(id, &record)?;
@@ -11137,8 +11474,9 @@ impl Harness {
             pending_diagnostic_provenance: None,
             messages: point.messages,
             content_blocks: blocks,
+            pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
-            block_fork_cut,
+            fork_projection_len,
             context_generation: Some(Uuid::new_v4()),
             occurrence_epoch_proven: point
                 .documents
@@ -11146,7 +11484,7 @@ impl Harness {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()?
                 .unwrap_or(false),
-            transcript: if prefix.is_some() && block_fork_cut.is_none() {
+            transcript: if prefix.is_some() && fork_projection_len.is_none() {
                 None
             } else {
                 transcript
@@ -12357,7 +12695,7 @@ impl Harness {
         let mut visited = HashSet::new();
         for event in events.into_iter().rev() {
             let entry = match event {
-                SessionTreeEvent::Entry(entry) => entry,
+                SessionTreeEvent::Entry(entry) => *entry,
                 SessionTreeEvent::ContextStart => {
                     tree.leaf_id = None;
                     continue;
@@ -12370,7 +12708,9 @@ impl Harness {
                     continue;
                 }
             };
-            visited.insert(entry.id());
+            if !visited.insert(entry.id()) {
+                return Err(crate::fork::Error::InvalidSnapshot.into());
+            }
             if let SessionEntry::Label { entry, .. } = &entry {
                 latest_labels.insert(entry.target_id, entry.clone());
             }
@@ -12397,7 +12737,8 @@ impl Harness {
     }
 
     /// Move to a recorded entry, or to the parent of a user input and return
-    /// that input as a draft. Selecting a root user input starts an empty path.
+    /// that input as a draft. A root user input retains any authenticated
+    /// unnumbered predecessor.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
@@ -12565,10 +12906,16 @@ impl Harness {
             (Some(entry_id), None)
         };
         let draft = draft.cloned();
-        if tree.leaf_id == target && summary.is_none() {
+        let legacy_root_checks = match (target, &draft) {
+            (None, Some(draft)) => self.load_checkout_legacy_root(&mut state, draft)?,
+            _ => None,
+        };
+        if legacy_root_checks.is_none() && tree.leaf_id == target && summary.is_none() {
             return Ok(draft);
         }
-        let checks = if let Some(target) = target {
+        let checks = if let Some(checks) = legacy_root_checks {
+            checks
+        } else if let Some(target) = target {
             let entry = &tree
                 .entries
                 .iter()
@@ -12608,6 +12955,68 @@ impl Harness {
         );
         self.merge_admissions = merge;
         result.map(|()| draft)
+    }
+
+    // The first numbered user input can have an unnumbered predecessor even
+    // when it has no parent ID in the session tree.
+    fn load_checkout_legacy_root(
+        &self,
+        state: &mut Conversation,
+        draft: &SessionMessageEntry,
+    ) -> Result<Option<Vec<Check>>, Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let history = &draft.history;
+        let ViewCursor { cursor, remaining } =
+            self.original_occurrence_position(history, &draft.message)?;
+        if remaining != Some(1) {
+            return Ok(None);
+        }
+        let store = self.owner.store();
+        let transcript = crate::transcript::Transcript::new(store, history.origin);
+        let page = transcript.read_with_blocks(&cursor, std::num::NonZeroUsize::MIN)?;
+        let record = page.records.first().ok_or(InvalidSnapshot)?;
+        let (_, is_replacement, _) =
+            serde_json::from_value::<TranscriptChange>(record.value.clone())?.parts()?;
+        if is_replacement || !page.has_more {
+            return Ok(None);
+        }
+        let root = transcript.read_with_blocks(&page.next, std::num::NonZeroUsize::MIN)?;
+        let record = root.records.first().ok_or(InvalidSnapshot)?;
+        let TranscriptChange::Replace(messages) = serde_json::from_value(record.value.clone())?
+        else {
+            return Ok(None);
+        };
+        if root.has_more || record.content_blocks.is_some() {
+            return Err(InvalidSnapshot.into());
+        }
+        let anchor = self.fork_anchor_checks(history.origin, history.commit)?;
+        let mut checks = self.legacy_transcript_checks(&transcript, &cursor, &anchor[1].key)?;
+        let snapshot = store.get(&anchor[1].key)?.ok_or(InvalidSnapshot)?;
+        let snapshot: serde_json::Value = serde_json::from_slice(&snapshot.value)?;
+        if snapshot.get("_transcript") != Some(&serde_json::to_value(&cursor)?)
+            || snapshot.get("conversation_id") != Some(&serde_json::to_value(history.origin)?)
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        // Re-read after capturing the versions used by the eventual checkout.
+        let append = transcript.read_with_blocks(&cursor, std::num::NonZeroUsize::MIN)?;
+        let base = transcript.read_with_blocks(&append.next, std::num::NonZeroUsize::MIN)?;
+        if append.next != page.next || base.records.first().map(|r| &r.value) != Some(&record.value)
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        crate::fork::validate_context(&messages)?;
+        Self::restore_checkout_metadata(state, &snapshot)?;
+        state.messages = messages;
+        state.content_blocks.clear();
+        state.session_checkout = Some(SessionCheckout::Entry {
+            id: None,
+            source: page.next,
+            prefix_histories: None,
+        });
+        checks.extend(anchor);
+        Ok(Some(checks))
     }
 
     fn load_failure_reset_checkout(
@@ -12658,7 +13067,7 @@ impl Harness {
         state.tool_results = cut.tool_results;
         state.occurrence_epoch_proven = cut.occurrence_epoch_proven;
         state.session_checkout = Some(SessionCheckout::Entry {
-            id: entry,
+            id: Some(entry),
             source: source.clone(),
             prefix_histories,
         });
@@ -12742,12 +13151,18 @@ impl Harness {
         let prefix_histories = if let Some((_, Some(count))) = position {
             let batch = self.checkout_batch(&source, observation.0, &mut checks)?;
             let (retain, batch_len) = batch.prefix_lengths(count)?;
-            if batch_len != messages.len()
-                || occurrences[..retain]
-                    .iter()
-                    .any(|(_, history)| history.is_none())
-            {
+            if batch_len != messages.len() {
                 return Err(InvalidSnapshot.into());
+            }
+            let retained = &occurrences[..retain];
+            if retained.last().is_none_or(|(_, history)| history.is_none()) {
+                return Err(InvalidSnapshot.into());
+            }
+            if retained.iter().any(|(_, history)| history.is_none()) {
+                if !matches!(batch, CheckoutBatch::Append { .. }) {
+                    return Err(InvalidSnapshot.into());
+                }
+                self.check_legacy_transcript_versions(&checks, &anchor[1].key)?;
             }
             let previous = observation.0.checked_sub(1).ok_or(InvalidSnapshot)?;
             let previous_anchor = self.fork_anchor_checks(origin, previous)?;
@@ -12783,8 +13198,21 @@ impl Harness {
             merge_reset_proof_checks(&mut checks, placement_checks);
         }
         crate::fork::validate_context(&messages)?;
+        Self::restore_checkout_metadata(state, &snapshot)?;
         state.messages = messages;
         state.content_blocks = blocks;
+        state.session_checkout = Some(SessionCheckout::Entry {
+            id: Some(entry.id()),
+            source,
+            prefix_histories,
+        });
+        Ok(checks)
+    }
+
+    fn restore_checkout_metadata(
+        state: &mut Conversation,
+        snapshot: &serde_json::Value,
+    ) -> Result<(), Error> {
         state.session_info = serde_json::from_value(
             snapshot
                 .pointer("/documents/pi-rs~1runtime~1session-info")
@@ -12800,12 +13228,7 @@ impl Harness {
             .pointer("/documents/pi-rs~1runtime~1occurrence-epoch-proven")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        state.session_checkout = Some(SessionCheckout::Entry {
-            id: entry.id(),
-            source,
-            prefix_histories,
-        });
-        Ok(checks)
+        Ok(())
     }
 
     fn checkout_batch(
@@ -13082,35 +13505,15 @@ impl Harness {
             if !visited.insert(cut.source) {
                 return Err(INVALID.into());
             }
-            let ForkBoundary::Message {
-                entry_id: prefix_end,
-            } = seed_cut.boundary
-            else {
-                return Err(INVALID.into());
-            };
             let seed = self.session_messages_in_observation(cut.source, 1)?;
             let index = seed
                 .iter()
                 .position(|entry| entry.history.id == entry_id)
                 .ok_or(INVALID)?;
-            self.authenticate_fork_anchor(seed_cut.source, seed_cut.source_observation)?;
-            let source = self
-                .session_observation_transcript(seed_cut.source, seed_cut.source_observation)?
-                .ok_or(INVALID)?;
-            let occurrences = self.resolved_occurrences(seed_cut.source, source)?;
-            let prefix = occurrences.get(..seed.len()).ok_or(INVALID)?;
-            if prefix
-                .last()
-                .and_then(|(_, history)| history.as_ref())
-                .map(|h| h.id)
-                != Some(prefix_end)
-                || !seed.iter().zip(prefix).all(|(seed, (message, history))| {
-                    seed.blocks.is_none() && &seed.message == message && history.is_some()
-                })
-            {
-                return Err(INVALID.into());
-            }
-            let original = prefix[index].1.as_ref().ok_or(INVALID)?;
+            let histories = self.text_fork_seed_histories(&seed, &seed_cut)?;
+            // The earlier unnumbered messages are context only. The selected
+            // seed entry itself still needs an authenticated original ID.
+            let original = histories[index].as_ref().ok_or(INVALID)?;
             cut.source = original.origin;
             cut.source_observation = original.commit;
             cut.boundary = ForkBoundary::Message {
@@ -13118,6 +13521,45 @@ impl Harness {
             };
         }
         Ok(cut)
+    }
+
+    // Match the recreated text seed to the exact parent prefix, including
+    // the terminal entry ID. Text equality alone cannot identify occurrences.
+    fn text_fork_seed_histories(
+        &self,
+        seed: &[SessionMessageEntry],
+        cut: &ForkParent,
+    ) -> Result<Vec<Option<MessageHistory>>, Error> {
+        const INVALID: crate::fork::Error = crate::fork::Error::InvalidSnapshot;
+        let ForkBoundary::Message { entry_id } = cut.boundary else {
+            return Err(INVALID.into());
+        };
+        let anchor = self.fork_anchor_checks(cut.source, cut.source_observation)?;
+        let source = self
+            .session_observation_transcript(cut.source, cut.source_observation)?
+            .ok_or(INVALID)?;
+        let occurrences = self.resolved_occurrences(cut.source, source.clone())?;
+        let prefix = occurrences.get(..seed.len()).ok_or(INVALID)?;
+        if prefix
+            .last()
+            .and_then(|(_, history)| history.as_ref())
+            .map(|history| history.id)
+            != Some(entry_id)
+            || !seed
+                .iter()
+                .zip(prefix)
+                .all(|(entry, (message, _))| entry.blocks.is_none() && &entry.message == message)
+        {
+            return Err(INVALID.into());
+        }
+        if prefix.iter().any(|(_, history)| history.is_none()) {
+            let store = self.owner.store();
+            let transcript = crate::transcript::Transcript::new(store, cut.source);
+            let mut checks = self.legacy_transcript_checks(&transcript, &source, &anchor[1].key)?;
+            checks.extend(anchor);
+            store.commit(&checks, &[])?;
+        }
+        Ok(prefix.iter().map(|(_, history)| history.clone()).collect())
     }
 
     fn session_observation(
@@ -13355,11 +13797,15 @@ impl Harness {
                 events.push(SessionTreeEvent::ContextStart);
             }
             for entry in messages.by_ref().take(len) {
-                events.push(SessionTreeEvent::Entry(entry));
+                events.push(SessionTreeEvent::Entry(Box::new(entry)));
             }
             if starts_context {
                 if let Some(writes) = writes_by_replacement.remove(&replacement_index) {
-                    events.extend(writes.into_iter().map(SessionTreeEvent::Entry));
+                    events.extend(
+                        writes
+                            .into_iter()
+                            .map(|entry| SessionTreeEvent::Entry(Box::new(entry))),
+                    );
                 }
                 replacement_index += 1;
             }
@@ -13370,7 +13816,10 @@ impl Harness {
         if messages.len() > 0 || !writes_by_replacement.is_empty() {
             return Err(crate::fork::Error::InvalidSnapshot.into());
         }
-        events.extend(tail.into_iter().map(SessionTreeEvent::Entry));
+        events.extend(
+            tail.into_iter()
+                .map(|entry| SessionTreeEvent::Entry(Box::new(entry))),
+        );
         Ok(events)
     }
 
@@ -13482,7 +13931,6 @@ impl Harness {
         source: Uuid,
         record: &crate::observer::Record,
     ) -> Result<Vec<SessionMessageBatch>, Error> {
-        let observation = record.cursor.0;
         let summary: Option<SessionBranchSummary> = serde_json::from_value(
             record
                 .value
@@ -13490,11 +13938,13 @@ impl Harness {
                 .cloned()
                 .unwrap_or_default(),
         )?;
+        // Observer streams also contain host records without a transcript cursor.
         let Some(mut position): Option<crate::transcript::Cursor> =
             serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?
         else {
             return Ok(Vec::new());
         };
+        let observation = record.cursor.0;
         let store = self.owner.store();
         let transcript = crate::transcript::Transcript::new(store, source);
         let mut batches = Vec::new();
@@ -13538,6 +13988,7 @@ impl Harness {
                         .ok_or(crate::fork::Error::InvalidSnapshot)?,
                     message: messages[*system_end].clone(),
                     blocks: blocks_for(*summary_id),
+                    input_entry: None,
                     context_replacement: true,
                     compaction: Some(SessionCompaction {
                         summary: crate::compact::summary_text(content)
@@ -13577,6 +14028,7 @@ impl Harness {
                             },
                             message,
                             blocks: blocks_for(id),
+                            input_entry: None,
                             context_replacement: base,
                             compaction: None,
                             branch_summary: branch_summary.cloned().map(Box::new),
@@ -13595,6 +14047,19 @@ impl Harness {
         }
         if !batches.is_empty() {
             self.authenticate_fork_anchor(source, observation)?;
+            // A host observation can refer to an earlier transcript commit.
+            // Only interpret submissions for records that own message batches.
+            let input_entries = Self::session_observation_input_entries(record)?;
+            for entry in batches.iter_mut().flat_map(|batch| &mut batch.entries) {
+                if entry.compaction.is_none()
+                    && let Some(metadata) = input_entries.get(&entry.history.id)
+                {
+                    if !matches!(&entry.message, Message::User { .. }) {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                    entry.input_entry = Some(metadata.clone());
+                }
+            }
         }
         if summary.is_some()
             && !batches
@@ -13606,6 +14071,42 @@ impl Harness {
         }
         batches.reverse();
         Ok(batches)
+    }
+
+    fn session_observation_input_entries(
+        record: &crate::observer::Record,
+    ) -> Result<HashMap<Uuid, crate::input_entry::InputEntry>, Error> {
+        let mut input_entries = HashMap::new();
+        let mut input_entry_ids = HashSet::new();
+        if let Some(value) = record.value.get("submissions") {
+            let submissions: Vec<Submission> = serde_json::from_value(value.clone())?;
+            for submission in submissions {
+                if let Some(binding) = submission.input_entry {
+                    if submission.kind != SubmissionKind::Input
+                        || binding.message_id.is_nil()
+                        || !input_entry_ids.insert(binding.message_id)
+                        || (binding.placed && submission.status == Status::Queued)
+                        || (!binding.placed
+                            && matches!(submission.status, Status::Running | Status::Done { .. }))
+                        || binding.entry.validate().is_err()
+                        || submission
+                            .input_blocks
+                            .as_ref()
+                            .is_some_and(|blocks| blocks.message_id != binding.message_id)
+                    {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                    if binding.placed
+                        && input_entries
+                            .insert(binding.message_id, binding.entry)
+                            .is_some()
+                    {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                }
+            }
+        }
+        Ok(input_entries)
     }
 
     /// Fork at a bookmark change, session-info entry, placed custom entry or original message.
@@ -13814,6 +14315,11 @@ impl Harness {
             }
             let (_, base, metadata) = change.parts()?;
             let Some((ids, _commit, origin)) = metadata else {
+                // An inline transcript migrated from an older store starts with
+                // an ID-less replacement. Only the later batches can name entries.
+                if base && !page.has_more {
+                    break;
+                }
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             };
             let mut matches = ids
@@ -14508,7 +15014,6 @@ impl Harness {
                     || messages.len() <= stable_prefix
                     || messages.len() >= active.len()
                     || histories.len() != messages.len()
-                    || histories.iter().any(Option::is_none)
                     || messages
                         .iter()
                         .zip(&active)
@@ -14520,6 +15025,22 @@ impl Harness {
                     || crate::fork::validate_context(&messages).is_err()
                 {
                     return Err(crate::fork::Error::InvalidSnapshot.into());
+                }
+                if histories.iter().any(Option::is_none) {
+                    let anchor = self.fork_anchor_checks(origin, commit)?;
+                    let source_anchor = self.fork_anchor_checks(source_origin, source_commit)?;
+                    let previous_anchor = self.fork_anchor_checks(source_origin, previous)?;
+                    let mut checks =
+                        self.legacy_transcript_checks(&transcript, &position, &anchor[1].key)?;
+                    self.check_legacy_transcript_versions(&checks[1..], &source_anchor[1].key)?;
+                    merge_reset_proof_checks(
+                        &mut checks,
+                        anchor
+                            .into_iter()
+                            .chain(source_anchor)
+                            .chain(previous_anchor),
+                    );
+                    self.owner.store().commit(&checks, &[])?;
                 }
                 active.truncate(messages.len());
             } else if let TranscriptChange::ReplaceCompacted {
@@ -15707,6 +16228,51 @@ impl Harness {
                 expected: Expected::Version(snapshot.version),
             },
         ])
+    }
+
+    // A legacy entry has no observation ID of its own. Require immutable
+    // versions along the chain anchored by the numbered entry's observation.
+    fn legacy_transcript_checks(
+        &self,
+        transcript: &crate::transcript::Transcript<'_>,
+        source: &crate::transcript::Cursor,
+        anchor: &[u8],
+    ) -> Result<Vec<Check>, Error> {
+        let checks = transcript.fork_source_checks(source)?;
+        self.check_legacy_transcript_versions(&checks, anchor)?;
+        Ok(checks)
+    }
+
+    fn check_legacy_transcript_versions(
+        &self,
+        checks: &[Check],
+        anchor: &[u8],
+    ) -> Result<(), Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let store = self.owner.store();
+        if checks.is_empty() {
+            return Err(InvalidSnapshot.into());
+        }
+        let snapshot = store.get(anchor)?.ok_or(InvalidSnapshot)?;
+        let commit = store
+            .commit_for_version(anchor, snapshot.version)?
+            .ok_or(InvalidSnapshot)?;
+        for (index, check) in checks.iter().enumerate() {
+            let &Expected::Version(version) = &check.expected else {
+                return Err(InvalidSnapshot.into());
+            };
+            let written = store
+                .commit_for_version(&check.key, version)?
+                .ok_or(InvalidSnapshot)?;
+            if written > commit
+                || (index == 0 && written != commit)
+                || store.first_commit_for_key(&check.key)? != Some(written)
+            {
+                return Err(InvalidSnapshot.into());
+            }
+        }
+        Ok(())
     }
 
     fn verify_occurrence_origin(
@@ -18920,7 +19486,7 @@ impl Harness {
         cancel: &CancellationToken,
     ) -> Result<crate::images::ImageAdmissionResult, Error> {
         self.submit_fitted_user_blocks_inner(
-            id, request_id, blocks, admission, options, None, false, cancel,
+            id, request_id, blocks, admission, options, None, false, None, cancel,
         )
         .await
     }
@@ -18944,6 +19510,35 @@ impl Harness {
             options,
             Some(notify),
             false,
+            None,
+            cancel,
+        )
+        .await
+    }
+    /// Fit and admit user blocks carrying application entry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        self.submit_fitted_user_blocks_inner(
+            id,
+            request_id,
+            blocks,
+            admission,
+            options,
+            None,
+            false,
+            Some(entry),
             cancel,
         )
         .await
@@ -18958,6 +19553,7 @@ impl Harness {
         options: AdmissionOptions,
         notify: Option<SubmissionNotify>,
         hold_if_idle: bool,
+        input_entry: Option<crate::input_entry::InputEntry>,
         cancel: &CancellationToken,
     ) -> Result<crate::images::ImageAdmissionResult, Error> {
         if request_id
@@ -19100,6 +19696,14 @@ impl Harness {
                     .chain(std::iter::once(("", Some(&input)))),
             )?;
             let sid = Uuid::new_v4();
+            let entry_binding =
+                input_entry
+                    .as_ref()
+                    .map(|entry| crate::input_entry::InputEntryBinding {
+                        message_id: input.message_id,
+                        entry: entry.clone(),
+                        placed: !hold_if_idle && place_now,
+                    });
             if place_now {
                 state.release_selective_held_for_explicit_run();
             }
@@ -19110,6 +19714,7 @@ impl Harness {
                 content: String::new(),
                 image_notes: notes.clone(),
                 input_blocks: Some(input),
+                input_entry: entry_binding.clone(),
                 on_abort: options.on_abort,
                 status: if place_now {
                     Status::Running
@@ -19138,6 +19743,11 @@ impl Harness {
                 state.messages.push(Message::User {
                     content: String::new(),
                 });
+                if let Some(entry) = &entry_binding {
+                    state
+                        .pending_input_entry_ids
+                        .insert(index, entry.message_id);
+                }
                 state.content_blocks.insert(index, binding);
                 state.auto_compaction_attempted = false;
                 state.retry_state = ConversationModelRetry::default();
@@ -20730,6 +21340,7 @@ impl Harness {
             &mut |_| Ok(()),
             None,
             None,
+            None,
         )
     }
     /// Admit an input whose eventual settlement signals a durable task.
@@ -20758,6 +21369,7 @@ impl Harness {
             &mut |_| Ok(()),
             None,
             Some(notify),
+            None,
         )
     }
     /// Atomically admit a new input with checked documents and registered tasks.
@@ -20790,6 +21402,7 @@ impl Harness {
             &mut change,
             None,
             None,
+            None,
         )
     }
     pub(crate) fn submit_reporter_input(
@@ -20812,6 +21425,7 @@ impl Harness {
             false,
             &mut |_| Ok(()),
             Some((parent, generation)),
+            None,
             None,
         )
     }
@@ -20844,6 +21458,39 @@ impl Harness {
             &mut change,
             None,
             Some(notify),
+            None,
+        )
+    }
+    /// Admit a user input carrying an application-defined entry kind and data.
+    pub fn submit_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        if request_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(crate::subagent::REPORT_REQUEST_PREFIX))
+        {
+            return Err(Error::Invalid(
+                "reserved subagent reporter request ID".into(),
+            ));
+        }
+        self.submit_internal_with_options(
+            id,
+            request_id,
+            content,
+            options,
+            false,
+            &mut |_| Ok(()),
+            None,
+            None,
+            Some(entry),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -20859,6 +21506,7 @@ impl Harness {
         ) -> Result<(), crate::document::Error>,
         fence: Option<(Uuid, u64)>,
         notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
     ) -> Result<Uuid, Error> {
         loop {
             let fence_check = if let Some((parent, generation)) = fence {
@@ -20927,6 +21575,14 @@ impl Harness {
                 return Err(Error::Invalid("abort in progress".into()));
             }
             let sid = Uuid::new_v4();
+            let mut entry_binding =
+                input_entry
+                    .as_ref()
+                    .map(|entry| crate::input_entry::InputEntryBinding {
+                        message_id: Uuid::new_v4(),
+                        entry: entry.clone(),
+                        placed: false,
+                    });
             let place_now = !hold_if_idle
                 && !c.has_selective_run()
                 && matches!(c.phase, Phase::Idle | Phase::FailedIdle)
@@ -20939,6 +21595,9 @@ impl Harness {
                     .any(|w| !w.placed && !w.withdrawn)
                 && c.pending_resets.is_empty()
                 && !c.has_unheld_queued_input();
+            if let Some(binding) = &mut entry_binding {
+                binding.placed = place_now;
+            }
             if place_now {
                 c.release_selective_held_for_explicit_run();
             }
@@ -20949,6 +21608,7 @@ impl Harness {
                 content: content.clone(),
                 image_notes: Vec::new(),
                 input_blocks: None,
+                input_entry: entry_binding.clone(),
                 on_abort: options.on_abort,
                 status: if place_now {
                     Status::Running
@@ -20966,9 +21626,14 @@ impl Harness {
                 c.run_failure = None;
                 c.failure_continuation_inputs.clear();
                 c.active = Some(sid);
+                let message_index = c.messages.len();
                 c.messages.push(Message::User {
                     content: content.clone(),
                 });
+                if let Some(binding) = &entry_binding {
+                    c.pending_input_entry_ids
+                        .insert(message_index, binding.message_id);
+                }
                 c.auto_compaction_attempted = false;
                 c.retry_state = ConversationModelRetry::default();
                 c.overflow_compaction_attempted = false;
@@ -21129,6 +21794,7 @@ impl Harness {
                 content: String::new(),
                 image_notes: Vec::new(),
                 input_blocks: None,
+                input_entry: None,
                 on_abort: OnAbort::Withdraw,
                 status: Status::Running,
             });
@@ -24465,7 +25131,7 @@ impl Harness {
                         snapshot: &snapshot,
                         memo: &memo,
                     };
-                    let input = preparation.hook_input(reason);
+                    let input = self.compaction_hook_input(&c, &preparation, reason, &selected)?;
                     let (decision, reports) = fenced_poll(
                         selected.before_compact(&input, &context),
                         self.execution_gate.as_ref(),
@@ -30649,6 +31315,27 @@ impl Scheduler {
         self.schedule(id);
         Ok(result)
     }
+    /// Fit and schedule user blocks carrying application entry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        let result = self
+            .harness
+            .submit_fitted_user_blocks_with_entry(
+                id, request_id, blocks, admission, options, entry, cancel,
+            )
+            .await?;
+        self.schedule(id);
+        Ok(result)
+    }
     /// Fit input blocks with a task notification and schedule the conversation.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_fitted_user_blocks_with_notification(
@@ -30704,6 +31391,35 @@ impl Scheduler {
             &mut |_| Ok(()),
             None,
             None,
+            None,
+        )
+    }
+
+    /// Persist an idle text input carrying application entry metadata.
+    pub fn stage_input_with_entry(
+        &mut self,
+        id: Uuid,
+        content: String,
+        mode: InputMode,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        self.harness.submit_internal_with_options(
+            id,
+            None,
+            content,
+            AdmissionOptions {
+                mode,
+                on_abort: OnAbort::Keep,
+                ..Default::default()
+            },
+            true,
+            &mut |_| Ok(()),
+            None,
+            None,
+            Some(entry),
         )
     }
 
@@ -30729,6 +31445,40 @@ impl Scheduler {
                 },
                 None,
                 true,
+                None,
+                cancel,
+            )
+            .await
+    }
+
+    /// Fit and persist an idle block input carrying application entry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_fitted_user_blocks_with_entry(
+        &mut self,
+        id: Uuid,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        mode: InputMode,
+        entry: crate::input_entry::InputEntry,
+        cancel: &CancellationToken,
+    ) -> Result<crate::images::ImageAdmissionResult, Error> {
+        entry
+            .validate()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        self.harness
+            .submit_fitted_user_blocks_inner(
+                id,
+                None,
+                blocks,
+                admission,
+                AdmissionOptions {
+                    mode,
+                    on_abort: OnAbort::Keep,
+                    ..Default::default()
+                },
+                None,
+                true,
+                Some(entry),
                 cancel,
             )
             .await
@@ -30745,6 +31495,21 @@ impl Scheduler {
         let submission = self
             .harness
             .submit_with_options(id, request_id, content, options)?;
+        self.schedule(id);
+        Ok(submission)
+    }
+    /// Admit an input carrying application entry metadata and schedule it.
+    pub fn submit_with_entry(
+        &mut self,
+        id: Uuid,
+        request_id: Option<String>,
+        content: String,
+        options: AdmissionOptions,
+        entry: crate::input_entry::InputEntry,
+    ) -> Result<Uuid, Error> {
+        let submission = self
+            .harness
+            .submit_with_entry(id, request_id, content, options, entry)?;
         self.schedule(id);
         Ok(submission)
     }
@@ -33522,6 +34287,7 @@ fn summary_progress_only(base: &Conversation, latest: &Conversation) -> Result<b
             || old.content != new.content
             || old.image_notes != new.image_notes
             || old.input_blocks != new.input_blocks
+            || old.input_entry != new.input_entry
             || base.input_modes.get(&old.id) != latest.input_modes.get(&old.id)
         {
             return Ok(false);
@@ -34107,6 +34873,10 @@ fn place_queued(c: &mut Conversation, final_boundary: bool) -> bool {
             };
             let index = c.messages.len();
             c.messages.push(message.clone());
+            if let Some(binding) = &mut submission.input_entry {
+                binding.placed = true;
+                c.pending_input_entry_ids.insert(index, binding.message_id);
+            }
             if let Some(binding) = &submission.input_blocks {
                 c.content_blocks.insert(index, binding.clone());
             }
@@ -34561,6 +35331,7 @@ mod scheduler_tests {
                 content: content.into(),
                 image_notes: vec![],
                 input_blocks: None,
+                input_entry: None,
                 on_abort: OnAbort::Withdraw,
                 status: Status::Queued,
             });
@@ -41032,6 +41803,244 @@ mod scheduler_tests {
         }
     }
     #[tokio::test]
+    async fn before_compact_receives_input_entries_from_the_selected_fork_prefix() {
+        use crate::extension::BeforeCompact;
+        use crate::input_entry::InputEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = Arc::new(AutoBlockModel {
+            window: None,
+            summaries: std::sync::Mutex::new(vec![]),
+        });
+        let adapter = Arc::new(AutoBlockAdapter {
+            calls: AtomicUsize::new(0),
+            overflow: false,
+            requests: std::sync::Mutex::new(vec![]),
+        });
+        let first = InputEntry {
+            kind: "app.first".into(),
+            data: Some(serde_json::json!({"private": "hook-only data"})),
+        };
+        let explicit_null = InputEntry {
+            kind: "app.null".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        let retained = InputEntry {
+            kind: "app.retained".into(),
+            data: None,
+        };
+        let cancel = CancellationToken::new();
+        let fork = {
+            let mut h = Harness::open_paused(&path, auto_options(model.clone())).unwrap();
+            h.install_provider_adapter(adapter.clone()).unwrap();
+            let parent = h.create_conversation(config()).unwrap();
+            h.select_provider_adapter(parent, true).unwrap();
+            for (text, metadata) in [
+                ("same body", Some(first.clone())),
+                ("same body", None),
+                ("same body", Some(explicit_null.clone())),
+                ("retained body", Some(retained)),
+            ] {
+                if let Some(entry) = metadata {
+                    h.submit_with_entry(
+                        parent,
+                        None,
+                        text.into(),
+                        AdmissionOptions::default(),
+                        entry,
+                    )
+                    .unwrap();
+                } else {
+                    h.submit(parent, None, text.into()).unwrap();
+                }
+                h.resume_conversation(parent, &cancel).await.unwrap();
+            }
+            let fork = h.fork(parent).unwrap();
+            h.install_extension(block_compact_extension(Arc::new(LegacyCompactHook)))
+                .unwrap();
+            h.select_extensions(fork, vec!["block-hook".into()])
+                .unwrap();
+            h.request_manual_compaction(fork, 0, None).unwrap().unwrap();
+            fork
+        };
+
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let mut h = Harness::open_paused(&path, auto_options(model.clone())).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        h.install_extension(block_compact_extension(block_hook(
+            BeforeCompact::Pass,
+            seen.clone(),
+            Arc::new(Semaphore::new(0)),
+            false,
+            "first",
+        )))
+        .unwrap();
+        h.resume_conversation(fork, &cancel).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        let [input] = seen.as_slice() else {
+            panic!("expected exactly one compaction hook");
+        };
+        assert_eq!(input.first_kept, 6);
+        assert_eq!(
+            input.input_entries,
+            [(0, first), (4, explicit_null)].into_iter().collect()
+        );
+        for index in [0, 2, 4] {
+            assert!(
+                matches!(&input.messages[index], Message::User { content } if content == "same body")
+            );
+        }
+        let summaries = model.summaries.lock().unwrap();
+        let [request] = summaries.as_slice() else {
+            panic!("expected exactly one model summary request");
+        };
+        let [Message::System { .. }, Message::User { content }] = request.messages.as_slice()
+        else {
+            panic!("expected a system prompt and a transcript");
+        };
+        assert_eq!(content.matches("[User]: same body").count(), 3);
+        for excluded in [
+            "app.first",
+            "app.null",
+            "app.retained",
+            "hook-only data",
+            "retained body",
+        ] {
+            assert!(!content.contains(excluded));
+        }
+    }
+
+    #[tokio::test]
+    async fn before_compact_preserves_input_entries_after_an_interior_fork() {
+        use crate::extension::BeforeCompact;
+        use crate::input_entry::InputEntry;
+        use serde_json::json;
+
+        for (with_image, with_legacy_root) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let model = Arc::new(AutoBlockModel {
+                window: None,
+                summaries: std::sync::Mutex::new(vec![]),
+            });
+            let mut scheduler =
+                Scheduler::open_paused(dir.path().join("db"), auto_options(model)).unwrap();
+            let h = &mut scheduler.harness;
+            h.install_provider_adapter(Arc::new(AutoBlockAdapter {
+                calls: AtomicUsize::new(0),
+                overflow: false,
+                requests: std::sync::Mutex::new(vec![]),
+            }))
+            .unwrap();
+            let parent = h.create_conversation(config()).unwrap();
+            h.select_provider_adapter(parent, true).unwrap();
+            if with_legacy_root {
+                install_inline_legacy_root(h, parent, "same body");
+            }
+            let image_id = with_image.then(|| {
+                h.append_user_blocks(
+                    parent,
+                    vec![json!({"type":"image","data":"aGk=","mimeType":"image/png"})],
+                )
+                .unwrap()
+            });
+            scheduler
+                .stage_input_with_entry(
+                    parent,
+                    "same body".into(),
+                    InputMode::Steer,
+                    InputEntry {
+                        kind: "app.excluded".into(),
+                        data: Some(json!({"origin": "steer"})),
+                    },
+                )
+                .unwrap();
+            let h = &mut scheduler.harness;
+            let explicit_null = InputEntry {
+                kind: "pi.example".into(),
+                data: Some(serde_json::Value::Null),
+            };
+            h.submit_with_entry(
+                parent,
+                None,
+                "same body".into(),
+                AdmissionOptions::default(),
+                explicit_null.clone(),
+            )
+            .unwrap();
+            let prompt_index = usize::from(with_image || with_legacy_root);
+            let parent_state = h.conversation(parent).unwrap();
+            let original = h
+                .resolved_occurrences(parent, parent_state.transcript.unwrap())
+                .unwrap();
+            assert_eq!(original.len(), prompt_index + 2);
+            let (prompt, prompt_history) = &original[prompt_index];
+            let (steer, steer_history) = &original[prompt_index + 1];
+            let prompt_history = prompt_history.as_ref().unwrap();
+            let steer_history = steer_history.as_ref().unwrap();
+            assert_eq!(prompt, steer);
+            assert_eq!(prompt_history.commit, steer_history.commit);
+            assert!(!prompt_history.commit_boundary);
+            assert_ne!(prompt_history.id, steer_history.id);
+
+            let child = h.fork_by_entry_id(parent, prompt_history.id).unwrap();
+            let child_state = h.conversation(child).unwrap();
+            let child_prefix = h
+                .resolved_occurrences(child, child_state.transcript.unwrap())
+                .unwrap();
+            assert_eq!(child_prefix.len(), prompt_index + 1);
+            let child_history = child_prefix[prompt_index].1.as_ref().unwrap();
+            assert_eq!(
+                child_history.id == prompt_history.id,
+                with_image || with_legacy_root
+            );
+            assert!(child_state.submissions.is_empty());
+
+            let cancel = CancellationToken::new();
+            for text in ["same body", "retained body"] {
+                h.submit(child, None, text.into()).unwrap();
+                h.resume_conversation(child, &cancel).await.unwrap();
+            }
+
+            let seen = Arc::new(std::sync::Mutex::new(vec![]));
+            h.install_extension(block_compact_extension(block_hook(
+                BeforeCompact::Pass,
+                seen.clone(),
+                Arc::new(Semaphore::new(0)),
+                false,
+                "first",
+            )))
+            .unwrap();
+            h.select_extensions(child, vec!["block-hook".into()])
+                .unwrap();
+            h.request_manual_compaction(child, 0, None)
+                .unwrap()
+                .unwrap();
+            h.resume_conversation(child, &cancel).await.unwrap();
+
+            let seen = seen.lock().unwrap();
+            let [input] = seen.as_slice() else {
+                panic!("expected exactly one compaction hook");
+            };
+            assert_eq!(input.first_kept, prompt_index + 3);
+            assert_eq!(&input.messages[prompt_index], prompt);
+            assert_eq!(&input.messages[prompt_index + 1], prompt);
+            assert_eq!(
+                input.input_entries,
+                [(prompt_index, explicit_null)].into_iter().collect()
+            );
+            assert_eq!(
+                input
+                    .content_blocks
+                    .get(&0)
+                    .map(|binding| binding.message_id),
+                image_id
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn block_before_compact_runs_for_threshold_and_overflow() {
         use crate::extension::{BeforeCompact, CompactionReason};
         use serde_json::json;
@@ -42682,6 +43691,7 @@ mod scheduler_tests {
                 content: content.into(),
                 image_notes: Vec::new(),
                 input_blocks: None,
+                input_entry: None,
                 on_abort: OnAbort::Withdraw,
                 status: Status::Queued,
             });
@@ -42766,8 +43776,9 @@ mod scheduler_tests {
             pending_diagnostic_provenance: None,
             messages: vec![],
             content_blocks: Default::default(),
+            pending_input_entry_ids: Default::default(),
             block_reset_proof: None,
-            block_fork_cut: None,
+            fork_projection_len: None,
             context_generation: Some(Uuid::new_v4()),
             occurrence_epoch_proven: true,
             transcript: None,
@@ -42818,6 +43829,7 @@ mod scheduler_tests {
             content: "queued".into(),
             image_notes: Vec::new(),
             input_blocks: None,
+            input_entry: None,
             on_abort: OnAbort::Withdraw,
             status: Status::Queued,
         });
@@ -45990,6 +47002,730 @@ mod scheduler_tests {
         assert_eq!(reopened.messages, state.messages);
         assert_eq!(h.message_render_ids(&reopened).unwrap(), render_ids);
     }
+    fn install_inline_legacy_root(h: &Harness, id: Uuid, content: &str) {
+        let mut legacy = h.conversation(id).unwrap();
+        legacy.transcript = None;
+        legacy.occurrence_epoch_proven = false;
+        legacy.messages.push(Message::User {
+            content: content.into(),
+        });
+        let store = h.owner.store();
+        let head = store
+            .list(b"durable/transcript/head/")
+            .unwrap()
+            .pop()
+            .unwrap()
+            .0;
+        store
+            .commit(
+                &[],
+                &[
+                    Mutation::Delete { key: head },
+                    Mutation::Put {
+                        key: Harness::key(id),
+                        value: serde_json::to_vec(&legacy).unwrap(),
+                    },
+                ],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrated_input_entry_can_be_forked_and_checked_out_by_id() {
+        use crate::fork::Error::{InvalidCursor, InvalidSnapshot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = placement_model();
+        model.release.add_permits(2);
+        let mut h = Harness::open_paused(&path, options(model.clone())).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        install_inline_legacy_root(&h, id, "same body");
+        let metadata = crate::input_entry::InputEntry {
+            kind: "app.migrated".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        h.submit_with_entry(
+            id,
+            None,
+            "same body".into(),
+            AdmissionOptions::default(),
+            metadata.clone(),
+        )
+        .unwrap();
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, options(model)).unwrap();
+        let limit = std::num::NonZeroUsize::new(16).unwrap();
+        let page = h
+            .session_messages(&h.session_messages_start(id).unwrap(), limit)
+            .unwrap();
+        let [entry] = page.entries.as_slice() else {
+            panic!("only the new input has a history ID");
+        };
+        assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+        let entry_id = entry.history.id;
+        let expected = vec![entry.message.clone(), entry.message.clone()];
+
+        let cancel = CancellationToken::new();
+        h.resume_conversation(id, &cancel).await.unwrap();
+        h.submit_and_run(id, None, "later".into(), &cancel)
+            .await
+            .unwrap();
+        assert!(h.conversation(id).unwrap().messages.len() > expected.len());
+
+        let child = h.fork_by_entry_id(id, entry_id).unwrap();
+        let grandchild = h.fork_by_entry_id(child, entry_id).unwrap();
+        h.checkout_session_entry(id, entry_id).unwrap();
+        for conversation in [id, child, grandchild] {
+            let state = h.conversation(conversation).unwrap();
+            assert_eq!(state.messages, expected);
+            let occurrences = h
+                .resolved_occurrences(conversation, state.transcript.unwrap())
+                .unwrap();
+            assert!(occurrences[0].1.is_none());
+            assert_eq!(occurrences[1].1.as_ref().unwrap().id, entry_id);
+            let tree = h
+                .session_tree(&h.session_entries_start(conversation).unwrap())
+                .unwrap();
+            assert_eq!(tree.leaf_id, Some(entry_id));
+            let node = tree
+                .entries
+                .iter()
+                .find(|node| node.entry.id() == entry_id)
+                .unwrap();
+            let SessionEntry::Message(entry) = &node.entry else {
+                panic!("expected an input entry");
+            };
+            assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+        }
+
+        let state = h.conversation(id).unwrap();
+        let legacy_render_id = h.message_render_ids(&state).unwrap()[0].unwrap();
+        for invalid in [Uuid::nil(), Uuid::new_v4(), legacy_render_id] {
+            assert!(matches!(
+                h.fork_by_entry_id(id, invalid),
+                Err(Error::Fork(InvalidCursor))
+            ));
+            assert!(matches!(
+                h.checkout_session_entry(id, invalid),
+                Err(Error::Fork(InvalidCursor))
+            ));
+        }
+
+        // Simulate two persisted batches claiming the same occurrence ID.
+        let (mut state, version) = h.load(id).unwrap();
+        let index = state.messages.len();
+        state.messages.push(Message::User {
+            content: String::new(),
+        });
+        state.content_blocks.insert(
+            index,
+            crate::transcript::MessageContentBlocks {
+                message_id: entry_id,
+                blocks: vec![serde_json::json!({"type":"text","text":"duplicate ID"})],
+            },
+        );
+        h.save(&state, Expected::Version(version)).unwrap();
+        assert!(matches!(
+            h.fork_by_entry_id(id, entry_id),
+            Err(Error::Fork(InvalidSnapshot))
+        ));
+        assert!(matches!(
+            h.checkout_session_entry(id, entry_id),
+            Err(Error::Fork(InvalidSnapshot))
+        ));
+    }
+
+    #[derive(Default)]
+    struct LegacyCheckoutModel(std::sync::Mutex<Vec<Vec<Message>>>);
+
+    #[async_trait::async_trait]
+    impl Model for LegacyCheckoutModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, pi_rs_core::Error> {
+            self.0.lock().unwrap().push(request.messages);
+            Ok(stream::iter(vec![
+                Ok(ModelEvent::Text("answer".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn reediting_the_first_numbered_input_keeps_the_authenticated_legacy_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = Arc::new(LegacyCheckoutModel::default());
+        let opts = || Options {
+            model: model.clone(),
+            ..options(placement_model())
+        };
+        let mut h = Harness::open_paused(&path, opts()).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        install_inline_legacy_root(&h, id, "legacy context");
+        let metadata = crate::input_entry::InputEntry {
+            kind: "app.first".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        h.submit_with_entry(
+            id,
+            None,
+            "first numbered input".into(),
+            AdmissionOptions::default(),
+            metadata.clone(),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        h.resume_conversation(id, &cancel).await.unwrap();
+        let tree = h
+            .session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap();
+        let first = tree.entries.first().unwrap();
+        let entry_id = first.entry.id();
+        assert_eq!(first.parent_id, None);
+
+        let draft = h.navigate_session_entry(id, entry_id).unwrap().unwrap();
+        assert_eq!(draft.history.id, entry_id);
+        assert_eq!(draft.input_entry.as_ref(), Some(&metadata));
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, opts()).unwrap();
+        let limit = std::num::NonZeroUsize::new(16).unwrap();
+        let root_view = h.view_positioned(id, limit).unwrap();
+        let [legacy] = root_view.entries.as_slice() else {
+            panic!("expected the unnumbered root");
+        };
+        assert!(legacy.history.is_none());
+        let tree = h
+            .session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap();
+        assert_eq!(tree.leaf_id, None);
+        assert!(tree.entries.iter().any(|node| node.entry.id() == entry_id));
+        h.submit_and_run(id, None, "edited input".into(), &cancel)
+            .await
+            .unwrap();
+        let seen = model.0.lock().unwrap();
+        let users: Vec<_> = seen
+            .last()
+            .unwrap()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["legacy context", "edited input"]);
+        drop(seen);
+
+        let (mut candidate, version) = h.load(id).unwrap();
+        let original_messages = candidate.messages.clone();
+        let checks = h
+            .load_checkout_legacy_root(&mut candidate, &draft)
+            .unwrap()
+            .unwrap();
+        let transcript = crate::transcript::Transcript::new(h.owner.store(), id);
+        let (key, _) = transcript.entry_evidence(&legacy.position.cursor).unwrap();
+        let store = h.owner.store();
+        let value = store.get(&key).unwrap().unwrap().value;
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: key.clone(),
+                    value,
+                }],
+            )
+            .unwrap();
+        let evidence = crate::task_store::OwnedBatch {
+            checks,
+            mutations: Vec::new(),
+        };
+        assert!(matches!(
+            h.save_composed_locked(
+                &candidate,
+                Expected::Version(version),
+                None,
+                &[],
+                &[],
+                Some(&evidence),
+            ),
+            Err(Error::Storage(durable_store::Error::Conflict { key: failed })) if failed == key
+        ));
+        assert!(matches!(
+            h.navigate_session_entry(id, entry_id),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+        assert_eq!(h.conversation(id).unwrap().messages, original_messages);
+    }
+
+    #[tokio::test]
+    async fn legacy_root_survives_repeated_forks_from_an_interior_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler =
+            Scheduler::open_paused(dir.path().join("db"), options(placement_model())).unwrap();
+        let id = scheduler.harness.create_conversation(config()).unwrap();
+        install_inline_legacy_root(&scheduler.harness, id, "same body");
+        scheduler
+            .stage_input_with_entry(
+                id,
+                "same body".into(),
+                InputMode::Steer,
+                crate::input_entry::InputEntry {
+                    kind: "app.excluded".into(),
+                    data: None,
+                },
+            )
+            .unwrap();
+        let h = &mut scheduler.harness;
+        let metadata = crate::input_entry::InputEntry {
+            kind: "app.selected".into(),
+            data: Some(serde_json::Value::Null),
+        };
+        h.submit_with_entry(
+            id,
+            None,
+            "same body".into(),
+            AdmissionOptions::default(),
+            metadata.clone(),
+        )
+        .unwrap();
+        let limit = std::num::NonZeroUsize::new(16).unwrap();
+        let root_view = h.view_positioned(id, limit).unwrap();
+        let [steer, prompt, legacy] = root_view.entries.as_slice() else {
+            panic!("expected two inputs after the unnumbered root");
+        };
+        let selected = prompt.history.as_ref().unwrap();
+        assert!(!selected.commit_boundary);
+        assert_eq!(steer.history.as_ref().unwrap().commit, selected.commit);
+        assert!(legacy.history.is_none());
+
+        let child = h.fork_by_entry_id(id, selected.id).unwrap();
+        let mut fork = child;
+        for _ in 0..3 {
+            let view = h.view_positioned(fork, limit).unwrap();
+            let [visible, root] = view.entries.as_slice() else {
+                panic!("fork should end at the selected prompt");
+            };
+            assert!(root.history.is_none());
+            assert_eq!(visible.history.as_ref(), Some(selected));
+            assert_eq!(root.message, visible.message);
+            let page = h
+                .session_messages(&h.session_messages_start(fork).unwrap(), limit)
+                .unwrap();
+            let [entry] = page.entries.as_slice() else {
+                panic!("only the original selected input belongs in history");
+            };
+            assert_eq!(&entry.history, selected);
+            assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+            let tree = h
+                .session_tree(&h.session_entries_start(fork).unwrap())
+                .unwrap();
+            assert_eq!(tree.leaf_id, Some(selected.id));
+            assert_eq!(tree.entries.len(), 1);
+            let next = h.fork_at_position(fork, visible.position.clone()).unwrap();
+            let cut = h.fork_parent(next).unwrap().unwrap();
+            assert_eq!(cut.conversation, fork);
+            assert_eq!(cut.source, id);
+            assert_eq!(cut.source_observation, selected.commit);
+            fork = next;
+        }
+
+        // Persist the older text seed format using the normal runtime commit
+        // so its provisional IDs have the same evidence as an existing fork.
+        let mut old_seed = h.conversation(child).unwrap();
+        old_seed.id = Uuid::new_v4();
+        old_seed.transcript = None;
+        let mut batch = crate::task_store::OwnedBatch {
+            checks: Vec::new(),
+            mutations: Vec::new(),
+        };
+        h.fork_parent(child)
+            .unwrap()
+            .unwrap()
+            .append_to(old_seed.id, &mut batch)
+            .unwrap();
+        h.fork_membership_proof(id)
+            .unwrap()
+            .append_to(old_seed.id, &mut batch)
+            .unwrap();
+        h.save_composed_locked(&old_seed, Expected::Missing, None, &[], &[], Some(&batch))
+            .unwrap();
+        let old_view = h.view_positioned(old_seed.id, limit).unwrap();
+        let [copied, old_legacy] = old_view.entries.as_slice() else {
+            panic!("expected the old full text seed");
+        };
+        assert_ne!(copied.history.as_ref().unwrap().id, selected.id);
+        assert!(matches!(
+            h.fork_at_position(old_seed.id, old_legacy.position.clone()),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+        let legacy_grandchild = h
+            .fork_at_position(old_seed.id, copied.position.clone())
+            .unwrap();
+        let history = h
+            .session_messages(&h.session_messages_start(legacy_grandchild).unwrap(), limit)
+            .unwrap();
+        let [entry] = history.entries.as_slice() else {
+            panic!("expected the original numbered input");
+        };
+        assert_eq!(&entry.history, selected);
+        assert_eq!(entry.input_entry.as_ref(), Some(&metadata));
+
+        // A validly encoded rewrite of the old predecessor must not be
+        // accepted by either fork publication or an existing projection.
+        let transcript = crate::transcript::Transcript::new(h.owner.store(), id);
+        let (key, _) = transcript.entry_evidence(&legacy.position.cursor).unwrap();
+        let store = h.owner.store();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&store.get(&key).unwrap().unwrap().value).unwrap();
+        stored["value"]["Replace"][0] = serde_json::to_value(Message::User {
+            content: "changed legacy root".into(),
+        })
+        .unwrap();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&stored).unwrap(),
+                }],
+            )
+            .unwrap();
+        assert!(matches!(
+            h.fork_by_entry_id(id, selected.id),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+        assert!(matches!(
+            h.view_positioned(child, limit),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+    }
+
+    struct ProjectionImageProcessor;
+
+    #[async_trait::async_trait]
+    impl crate::images::ImageProcessor for ProjectionImageProcessor {
+        async fn prepare(
+            &self,
+            bytes: &[u8],
+            mime_type: &str,
+            _: crate::images::ImageLimits,
+        ) -> Result<Option<crate::images::PreparedImage>, String> {
+            use base64::Engine as _;
+            Ok(Some(crate::images::PreparedImage {
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                mime_type: mime_type.into(),
+                resized: None,
+                converted_from: None,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn first_image_without_input_metadata_migrates_inline_context() {
+        use serde_json::json;
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = Arc::new(AutoBlockModel {
+            window: None,
+            summaries: Default::default(),
+        });
+        let adapter = Arc::new(AutoBlockAdapter {
+            calls: AtomicUsize::new(0),
+            overflow: false,
+            requests: Default::default(),
+        });
+        let mut h = Harness::open_paused(&path, auto_options(model.clone())).unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        install_inline_legacy_root(&h, id, "legacy context");
+
+        let admission = crate::images::UserImageAdmission::new(Arc::new(ProjectionImageProcessor));
+        let blocks = vec![json!({"type":"image","data":"aGk=","mimeType":"image/png"})];
+        let cancel = CancellationToken::new();
+        let result = h
+            .submit_fitted_user_blocks(id, None, blocks.clone(), &admission, &cancel)
+            .await
+            .unwrap();
+        drop(h);
+
+        let mut h = Harness::open_paused(&path, auto_options(model)).unwrap();
+        h.install_provider_adapter(adapter).unwrap();
+        let state = h.conversation(id).unwrap();
+        let legacy = Message::User {
+            content: "legacy context".into(),
+        };
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0], legacy);
+        let submission = state
+            .submissions
+            .iter()
+            .find(|submission| submission.id == result.submission_id)
+            .unwrap();
+        let binding = submission.input_blocks.as_ref().unwrap();
+        assert_eq!(binding.blocks, blocks);
+        assert_eq!(state.content_blocks.get(&1), Some(binding));
+
+        let limit = NonZeroUsize::new(16).unwrap();
+        let history = h
+            .session_messages(&h.session_messages_start(id).unwrap(), limit)
+            .unwrap();
+        let [entry] = history.entries.as_slice() else {
+            panic!("only the new image input should be numbered");
+        };
+        assert_eq!(entry.history.id, binding.message_id);
+        assert_eq!(entry.blocks.as_ref(), Some(&blocks));
+        assert!(entry.input_entry.is_none());
+
+        h.resume_conversation(id, &cancel).await.unwrap();
+        let draft = h
+            .navigate_session_entry(id, entry.history.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&draft, entry);
+        let state = h.conversation(id).unwrap();
+        assert_eq!(state.messages, [legacy]);
+        assert!(state.content_blocks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_commit_inputs_can_be_reedited_and_reforked_with_legacy_context_and_images() {
+        use crate::images::UserImageAdmission;
+        use crate::input_entry::InputEntry;
+        use serde_json::json;
+        use std::num::NonZeroUsize;
+
+        let cancel = CancellationToken::new();
+        let admission = UserImageAdmission::new(Arc::new(ProjectionImageProcessor));
+        let prompt_blocks = vec![
+            json!({"type":"text","text":"prompt"}),
+            json!({"type":"image","data":"aGk=","mimeType":"image/png"}),
+        ];
+        let steer_blocks = vec![
+            json!({"type":"text","text":"steer"}),
+            json!({"type":"image","data":"Ynll","mimeType":"image/png"}),
+        ];
+        let prompt_metadata = InputEntry {
+            kind: "app.prompt".into(),
+            data: None,
+        };
+        let steer_metadata = InputEntry {
+            kind: "app.steer".into(),
+            data: Some(json!(null)),
+        };
+
+        for (legacy, migrate_on_placement) in [(false, false), (true, false), (true, true)] {
+            for (prompt_image, steer_image) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let model = Arc::new(AutoBlockModel {
+                    window: None,
+                    summaries: Default::default(),
+                });
+                let mut scheduler =
+                    Scheduler::open_paused(dir.path().join("db"), auto_options(model)).unwrap();
+                scheduler
+                    .harness
+                    .install_provider_adapter(Arc::new(AutoBlockAdapter {
+                        calls: AtomicUsize::new(0),
+                        overflow: false,
+                        requests: Default::default(),
+                    }))
+                    .unwrap();
+                let id = scheduler.harness.create_conversation(config()).unwrap();
+                scheduler.harness.select_provider_adapter(id, true).unwrap();
+                if legacy && !migrate_on_placement {
+                    install_inline_legacy_root(&scheduler.harness, id, "legacy context");
+                }
+                if steer_image {
+                    let cancelled = CancellationToken::new();
+                    cancelled.cancel();
+                    assert!(matches!(
+                        scheduler
+                            .stage_fitted_user_blocks_with_entry(
+                                id,
+                                steer_blocks.clone(),
+                                &admission,
+                                InputMode::Steer,
+                                steer_metadata.clone(),
+                                &cancelled,
+                            )
+                            .await,
+                        Err(Error::Interrupted)
+                    ));
+                    assert!(
+                        scheduler
+                            .harness
+                            .conversation(id)
+                            .unwrap()
+                            .submissions
+                            .is_empty()
+                    );
+                    scheduler
+                        .stage_fitted_user_blocks_with_entry(
+                            id,
+                            steer_blocks.clone(),
+                            &admission,
+                            InputMode::Steer,
+                            steer_metadata.clone(),
+                            &cancel,
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    scheduler
+                        .stage_input_with_entry(
+                            id,
+                            "steer".into(),
+                            InputMode::Steer,
+                            steer_metadata.clone(),
+                        )
+                        .unwrap();
+                }
+                let h = &mut scheduler.harness;
+                if migrate_on_placement {
+                    install_inline_legacy_root(h, id, "legacy context");
+                }
+                if prompt_image {
+                    h.submit_fitted_user_blocks_with_entry(
+                        id,
+                        None,
+                        prompt_blocks.clone(),
+                        &admission,
+                        AdmissionOptions::default(),
+                        prompt_metadata.clone(),
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    h.submit_with_entry(
+                        id,
+                        None,
+                        "prompt".into(),
+                        AdmissionOptions::default(),
+                        prompt_metadata.clone(),
+                    )
+                    .unwrap();
+                }
+                h.resume_conversation(id, &cancel).await.unwrap();
+
+                let limit = NonZeroUsize::new(16).unwrap();
+                let page = h
+                    .session_messages(&h.session_messages_start(id).unwrap(), limit)
+                    .unwrap();
+                let prompt = page
+                    .entries
+                    .iter()
+                    .find(|entry| entry.input_entry.as_ref() == Some(&prompt_metadata))
+                    .unwrap();
+                let steer = page
+                    .entries
+                    .iter()
+                    .find(|entry| entry.input_entry.as_ref() == Some(&steer_metadata))
+                    .unwrap();
+                let prompt_id = prompt.history.id;
+                assert_eq!(prompt.history.commit, steer.history.commit);
+                assert!(!prompt.history.commit_boundary);
+                assert_eq!(
+                    prompt.blocks.as_ref(),
+                    prompt_image.then_some(&prompt_blocks)
+                );
+                assert_eq!(steer.blocks.as_ref(), steer_image.then_some(&steer_blocks));
+
+                let original = h.conversation(id).unwrap();
+                assert_eq!(original.submissions.len(), 2);
+                for entry in [prompt, steer] {
+                    let submission = original
+                        .submissions
+                        .iter()
+                        .find(|submission| {
+                            submission
+                                .input_entry
+                                .as_ref()
+                                .map(|binding| binding.message_id)
+                                == Some(entry.history.id)
+                        })
+                        .unwrap();
+                    if let Some(blocks) = &submission.input_blocks {
+                        assert_eq!(blocks.message_id, entry.history.id);
+                    }
+                }
+                let retain = usize::from(legacy) + 1;
+                let expected_messages = &original.messages[..retain];
+                let mut expected_blocks = original.content_blocks.clone();
+                expected_blocks.retain(|&index, _| index < retain);
+                assert_eq!(expected_blocks.len(), usize::from(prompt_image));
+                if prompt_image {
+                    assert_eq!(expected_blocks[&(retain - 1)].message_id, prompt_id);
+                }
+
+                let child = h.fork_by_entry_id(id, prompt_id).unwrap();
+                let grandchild = h.fork_by_entry_id(child, prompt_id).unwrap();
+                for fork in [child, grandchild] {
+                    let state = h.conversation(fork).unwrap();
+                    assert_eq!(state.messages.as_slice(), expected_messages);
+                    assert_eq!(state.content_blocks, expected_blocks);
+                    let entries = h
+                        .session_messages(&h.session_messages_start(fork).unwrap(), limit)
+                        .unwrap()
+                        .entries;
+                    assert_eq!(entries.as_slice(), std::slice::from_ref(prompt));
+                    if legacy && prompt_image {
+                        // The positioned view rejects block-bearing records.
+                        assert!(matches!(
+                            h.view_positioned(fork, limit),
+                            Err(Error::Transcript(
+                                crate::transcript::Error::UnsupportedContentBlocks
+                            ))
+                        ));
+                        let occurrences = h
+                            .resolved_occurrences(fork, state.transcript.unwrap())
+                            .unwrap();
+                        assert_eq!(
+                            occurrences.as_slice(),
+                            &[
+                                (expected_messages[0].clone(), None),
+                                (prompt.message.clone(), Some(prompt.history.clone())),
+                            ]
+                        );
+                    } else if legacy {
+                        let view = h.view_positioned(fork, limit).unwrap();
+                        assert_eq!(view.entries[0].history.as_ref(), Some(&prompt.history));
+                        assert!(view.entries[1].history.is_none());
+                    }
+                }
+
+                let draft = h
+                    .navigate_session_entry(id, steer.history.id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&draft, steer);
+                let checked_out = h.conversation(id).unwrap();
+                assert_eq!(checked_out.messages.as_slice(), expected_messages);
+                assert_eq!(checked_out.content_blocks, expected_blocks);
+                let tree = h
+                    .session_tree(&h.session_entries_start(id).unwrap())
+                    .unwrap();
+                assert_eq!(tree.leaf_id, Some(prompt_id));
+
+                let draft = h.navigate_session_entry(id, prompt_id).unwrap().unwrap();
+                assert_eq!(&draft, prompt);
+                let root = h.conversation(id).unwrap();
+                assert_eq!(root.messages.as_slice(), &expected_messages[..retain - 1]);
+                assert!(root.content_blocks.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn snapshots_and_forks_share_message_storage() {
         let dir = tempfile::tempdir().unwrap();
