@@ -368,8 +368,9 @@ impl GrepOperations for SearchBackend {
 }
 
 fn search_root() -> PathBuf {
+    // The tools rebuild resolved paths from components before formatting errors.
     let base = if cfg!(windows) {
-        "C:/remote"
+        r"C:\remote"
     } else {
         "/remote"
     };
@@ -627,7 +628,7 @@ async fn remote_searches_stop_at_an_existing_file_or_a_probe_failure() {
 async fn remote_searches_report_non_missing_errors_even_with_one_resolved_path() {
     use std::io::{Error as IoError, ErrorKind};
 
-    let resolved = search_root().join("parent/child");
+    let resolved = search_root().join("parent").join("child");
     let backend = Arc::new(SearchBackend {
         entries: [(
             resolved.clone(),
