@@ -92,6 +92,12 @@ async fn reply_to_mcp(
                     "name":"get_widget","description":"Fixture","inputSchema":{"type":"object"}
                 }));
             }
+            if path == "/shared-long-exclusion" {
+                tools.extend(
+                    ["get-widget", "get_widget"]
+                        .map(|name| json!({"name":name,"inputSchema":{"type":"object"}})),
+                );
+            }
             if path == "/exclusion-names" {
                 tools.extend(["A😀B", "A__B", "read😀resource"].map(|name| {
                     json!({"name":name,"inputSchema":{"type":"object"}})
@@ -826,6 +832,90 @@ async fn tool_search_loads_the_published_name_when_only_the_original_name_matche
     assert_eq!(data["loaded"], json!([published]));
     assert_eq!(data["tools"][0]["name"], published);
     server.close().await;
+    peer.abort();
+}
+
+#[tokio::test]
+async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/shared-long-exclusion",
+        listener.local_addr().unwrap()
+    );
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({
+        "url":url,"oauth":false,"exposure":"deferred"
+    }))
+    .unwrap();
+    let server_name = "s".repeat(54);
+    let shared = format!("mcp__{server_name}__get_widget");
+    let wildcard = format!("mcp__{}*__get_widget", "s".repeat(10));
+    let mut servers = Vec::new();
+    for name in [server_name.as_str(), "other"] {
+        servers.push(Arc::new(
+            McpExtension::connect(name, &config, workspace.path())
+                .await
+                .unwrap(),
+        ));
+    }
+    let (registry, _) =
+        compose_startup_extensions(vec![], &Default::default(), true, &mut servers, &mut [])
+            .unwrap();
+    let members = |server: &McpExtension| {
+        server
+            .model_content_tools()
+            .filter(|(_, member, _)| matches!(*member, "get-widget" | "get_widget"))
+            .map(|(published, _, _)| published.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let shortened = members(&servers[0]);
+    let unrelated = members(&servers[1]);
+    assert_eq!(shortened.len(), 2);
+    assert_eq!(unrelated.len(), 2);
+    assert!(shortened.iter().all(|name| name.len() == 64));
+    assert_ne!(shortened[0], shortened[1]);
+
+    for (flag, pattern, expected) in [
+        ("--exclude-tools", shared.as_str(), [false, false]),
+        ("--exclude-tools", wildcard.as_str(), [false, false]),
+        ("--exclude-tools", shortened[0].as_str(), [false, true]),
+        ("--tools", shared.as_str(), [false, false]),
+        ("--tools", wildcard.as_str(), [false, false]),
+        ("--tools", shortened[0].as_str(), [true, false]),
+    ] {
+        let mut args =
+            Cli::try_parse_from(["pi", "--offline", "--no-trust", flag, pattern]).unwrap();
+        args.workspace = workspace.path().into();
+        let mut registry = registry.clone();
+        let (selection, documents, hidden) = tool_discovery(&args, &registry, &servers).unwrap();
+        select_tools(
+            &mut registry,
+            &selection,
+            &hidden,
+            &Default::default(),
+            &args,
+            &servers,
+        )
+        .unwrap();
+        let cases = shortened.iter().zip(expected).chain(
+            unrelated
+                .iter()
+                .map(|name| (name, flag == "--exclude-tools")),
+        );
+        for (name, visible) in cases {
+            assert_eq!(registry.has_tool(name), visible, "{flag} {pattern}: {name}");
+            assert_eq!(
+                documents.iter().any(|doc| doc.tool.name == *name),
+                visible,
+                "{flag} {pattern}: {name}"
+            );
+        }
+    }
+
+    for server in servers {
+        server.close().await;
+    }
     peer.abort();
 }
 

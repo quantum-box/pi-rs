@@ -1033,8 +1033,8 @@ fn visible_script_tools(host: &dyn ToolHost) -> Vec<ToolSpec> {
 }
 
 fn script_fingerprint(code: &str, rounds: bool) -> String {
-    // Namespace lookup projects the saved catalog. The base queue retains the
-    // fingerprint and behavior of scripts saved before namespaces were supported.
+    // Keep the original VM fingerprint. Discovery behavior is saved separately
+    // because it can affect the calls the script reconstructs during replay.
     let mut fingerprint = Sha256::new();
     fingerprint.update(REPLAY_VM_PROTOCOL);
     let source_files = [
@@ -1071,6 +1071,7 @@ async fn restore_script_start(
         .transpose()?;
     let candidate = CodeModeStart {
         fingerprint: fingerprint.clone(),
+        registered_discovery: true,
         started_at_millis,
         random_seed,
         timeout_millis,
@@ -1156,6 +1157,7 @@ impl ModelQueue {
 enum ScriptCatalog {
     Live(BTreeMap<String, String>),
     Recorded(BTreeMap<String, String>),
+    Legacy,
 }
 
 struct ScriptEnvironment {
@@ -1217,14 +1219,19 @@ async fn evaluate(
             let model_queue = (rounds
                 && start.tools.iter().any(|tool| tool.name == MODEL_OPERATION))
             .then(|| ModelQueue::from_start(&start));
-            let mut recorded = BTreeMap::new();
-            for namespace in &start.namespaces {
-                for tool in &namespace.tools {
-                    recorded
-                        .entry(tool.name.clone())
-                        .or_insert_with(|| namespace.name.clone());
+            let catalog = if start.registered_discovery {
+                let mut recorded = BTreeMap::new();
+                for namespace in &start.namespaces {
+                    for tool in &namespace.tools {
+                        recorded
+                            .entry(tool.name.clone())
+                            .or_insert_with(|| namespace.name.clone());
+                    }
                 }
-            }
+                ScriptCatalog::Recorded(recorded)
+            } else {
+                ScriptCatalog::Legacy
+            };
             let tools = start
                 .tools
                 .into_iter()
@@ -1234,7 +1241,7 @@ async fn evaluate(
                 tools,
                 ScriptEnvironment {
                     store: start.store,
-                    catalog: ScriptCatalog::Recorded(recorded),
+                    catalog,
                     output_schemas: start
                         .output_schemas
                         .into_iter()
@@ -1536,9 +1543,11 @@ fn install_globals(
         rounds,
         model_queue,
     } = environment;
+    let registered_discovery = !matches!(&catalog, ScriptCatalog::Legacy);
     let (live, namespaces) = match catalog {
         ScriptCatalog::Live(namespaces) => (true, namespaces),
         ScriptCatalog::Recorded(namespaces) => (false, namespaces),
+        ScriptCatalog::Legacy => (false, BTreeMap::new()),
     };
     // A live search may match a member hidden by shortening. Replay cannot
     // consult a new host for names that were not part of the recorded VM.
@@ -1553,10 +1562,16 @@ fn install_globals(
         tools
             .into_iter()
             .map(|tool| SearchDocument {
-                namespace: namespaces
-                    .get(&tool.name)
-                    .cloned()
-                    .unwrap_or_else(|| tool_namespace(&tool.name)),
+                namespace: if registered_discovery {
+                    namespaces
+                        .get(&tool.name)
+                        .cloned()
+                        .unwrap_or_else(|| tool_namespace(&tool.name))
+                } else if tool.name.starts_with("mcp__") {
+                    legacy_discovery_namespace(&tool.name)
+                } else {
+                    "builtin".into()
+                },
                 tool,
             })
             .collect(),
@@ -1735,7 +1750,7 @@ fn install_globals(
                 let limit = limit as usize;
                 let wanted = namespace
                     .as_deref()
-                    .map(|name| resolve_discovery_namespace(&searchable, name));
+                    .map(|name| discovery_namespace(&searchable, name, registered_discovery));
                 let documents: Vec<_> = searchable
                     .iter()
                     .filter(|document| {
@@ -1764,7 +1779,12 @@ fn install_globals(
         "__api",
         Func::from(move |arguments: String| {
             let selectors = serde_json::from_str::<Vec<Value>>(&arguments).unwrap_or_default();
-            render_api(&api_documents, &api_schemas, &selectors)
+            render_api(
+                &api_documents,
+                &api_schemas,
+                &selectors,
+                registered_discovery,
+            )
         }),
     )?;
     let described = documents.clone();
@@ -1781,7 +1801,7 @@ fn install_globals(
     globals.set(
         "__describe_namespace",
         Func::from(move |name: String| {
-            let name = resolve_discovery_namespace(&documents, &name);
+            let name = discovery_namespace(&documents, &name, registered_discovery);
             let tools: Vec<_> = documents
                 .iter()
                 .filter(|document| document.namespace == name)
@@ -1896,7 +1916,23 @@ fn tool_namespace(name: &str) -> String {
     }
 }
 
-fn resolve_discovery_namespace(documents: &[SearchDocument], name: &str) -> String {
+fn legacy_discovery_namespace(name: &str) -> String {
+    let name = name.trim().replace('-', "_");
+    if matches!(name.as_str(), "builtin" | "pi") {
+        return "builtin".into();
+    }
+    let name = name.strip_prefix("mcp__").unwrap_or(&name);
+    format!("mcp__{}", name.split("__").next().unwrap_or(name))
+}
+
+fn discovery_namespace(
+    documents: &[SearchDocument],
+    name: &str,
+    registered_discovery: bool,
+) -> String {
+    if !registered_discovery {
+        return legacy_discovery_namespace(name);
+    }
     if documents.iter().any(|document| document.namespace == name) {
         return name.into();
     }
@@ -2119,6 +2155,7 @@ fn render_api(
     documents: &[SearchDocument],
     output_schemas: &BTreeMap<String, Arc<Value>>,
     selectors: &[Value],
+    registered_discovery: bool,
 ) -> String {
     let mut types = NamedTypes::new();
     let mut blocks = Vec::new();
@@ -2141,7 +2178,7 @@ fn render_api(
             .is_none()
             .then(|| documents.iter().find(|document| document.tool.name == name))
             .flatten();
-        let scoped_tool = if namespace.is_none() && exact.is_none() {
+        let scoped_tool = if registered_discovery && namespace.is_none() && exact.is_none() {
             mcp_tool_path(documents, name).filter(|_| {
                 name.contains(['.', '/'])
                     || !documents
@@ -4218,6 +4255,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codemode_replays_saved_discovery_with_the_same_vm_fingerprint() {
+        const SOURCE: &str = r#"
+            const selector = "mcp__files__share";
+            const described = await describeNamespace(selector);
+            const matches = await searchTools("find lookup", { namespace: selector });
+            const declared = await api({ namespace: selector });
+            const scoped = await api("mcp.files.ParentLookup");
+            return await tools.fixture({
+                namespace: described.name,
+                described: described.tools.map(tool => tool.name),
+                matches: matches.map(tool => tool.name).sort(),
+                declared: declared.includes("tools.mcp__files__share__find_known("),
+                scoped: scoped.includes("tools.mcp__files__parent_lookup("),
+            });
+        "#;
+        const PARENT: &str = "mcp__files__parent_lookup";
+        const CHILD: &str = "mcp__files__share__find_known";
+
+        fn spec(name: &str) -> ToolSpec {
+            ToolSpec {
+                name: name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        struct DiscoveryHost {
+            start: Mutex<Option<CodeModeStart>>,
+            namespaces: Vec<pi_rs_core::CodeModeNamespace>,
+            expected: Value,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for DiscoveryHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![spec("fixture")]
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            fn code_mode_namespaces(&self) -> &[pi_rs_core::CodeModeNamespace] {
+                &self.namespaces
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                assert!(candidate.registered_discovery);
+                let mut start = self.start.lock().unwrap();
+                let fingerprint = candidate.fingerprint.clone();
+                let saved = start.get_or_insert(candidate);
+                assert_eq!(saved.fingerprint, fingerprint);
+                Ok(saved.clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("the fixture call must be replayed through the durable round")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                match (round.delivered, round.finished, round.calls.as_slice()) {
+                    (0, false, [call]) => {
+                        assert_eq!(call.name, "fixture");
+                        assert_eq!(call.arguments, self.expected);
+                        let start = self.start.lock().unwrap();
+                        Ok(CodeModeNext::Deliver {
+                            id: 1,
+                            at_millis: start.as_ref().unwrap().started_at_millis,
+                            reply: Box::new(Outcome::Succeeded("replayed discovery".into()).into()),
+                        })
+                    }
+                    (1, true, []) => Ok(CodeModeNext::Finished),
+                    _ => panic!("unexpected Code Mode round"),
+                }
+            }
+        }
+
+        let namespaces = vec![
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__files".into(),
+                pending: true,
+                tools: vec![spec(PARENT)],
+            },
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__files__share".into(),
+                pending: true,
+                tools: vec![spec(CHILD)],
+            },
+        ];
+        let legacy: CodeModeStart = serde_json::from_value(json!({
+            "fingerprint": script_fingerprint(SOURCE, true),
+            "started_at_millis": 100,
+            "random_seed": 7,
+            "timeout_millis": null,
+            "max_output_tokens": 128,
+            "tools": [spec("fixture")],
+            "namespaces": &namespaces,
+            "output_schemas": {},
+            "store": {},
+        }))
+        .unwrap();
+        assert!(!legacy.registered_discovery);
+
+        for (saved, expected) in [
+            (
+                Some(legacy),
+                json!({
+                    "namespace":"mcp__files", "described":[PARENT, CHILD], "matches":[PARENT, CHILD],
+                    "declared":false, "scoped":false,
+                }),
+            ),
+            (
+                None,
+                json!({
+                    "namespace":"mcp__files__share", "described":[CHILD], "matches":[CHILD],
+                    "declared":true, "scoped":true,
+                }),
+            ),
+        ] {
+            let new_run = saved.is_none();
+            let host = Arc::new(DiscoveryHost {
+                start: Mutex::new(saved),
+                namespaces: namespaces.clone(),
+                expected,
+            });
+            let tool = ScriptTool {
+                timeout: Some(Duration::from_secs(15)),
+            };
+            // Reuse the snapshot for the second attempt, including after a new admission.
+            for _ in 0..2 {
+                let reply = tool
+                    .invoke_transaction(
+                        json!({"code":SOURCE}),
+                        ToolContext {
+                            operation_id: Default::default(),
+                            cancellation: Default::default(),
+                        },
+                        None,
+                        host.clone(),
+                    )
+                    .await;
+                let output = reply.outcome.tool_content();
+                assert!(!reply.outcome.is_error(), "{output}");
+                assert!(output.contains("replayed discovery"), "{output}");
+                let mut start = host.start.lock().unwrap();
+                let serialized = serde_json::to_vec(start.as_ref().unwrap()).unwrap();
+                let round_trip: CodeModeStart = serde_json::from_slice(&serialized).unwrap();
+                assert_eq!(round_trip.registered_discovery, new_run);
+                *start = Some(round_trip);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn codemode_quickjs_routes_pending_namespace_members_by_their_saved_declarations() {
         const CALLS: [&str; 17] = [
             "mcp__files__Search-Files",
@@ -4282,6 +4483,7 @@ mod tests {
 
         let start = CodeModeStart {
             fingerprint: "namespace-vm-fixture".into(),
+            registered_discovery: true,
             started_at_millis: 100,
             random_seed: 1,
             timeout_millis: None,

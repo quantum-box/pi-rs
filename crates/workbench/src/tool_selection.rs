@@ -18,7 +18,7 @@ const BUILTINS: &[&str] = &[
 #[derive(Clone, Default)]
 struct McpSelectionKeys {
     logical: Option<String>,
-    legacy: Option<String>,
+    exclusions: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -149,9 +149,12 @@ impl Selection {
         &mut self,
         aliases: impl Iterator<Item = (&'a str, &'a str)>,
     ) {
-        for (published, legacy) in aliases {
-            self.mcp_names.entry(published.to_owned()).or_default().legacy =
-                Some(legacy.to_owned());
+        for (published, alias) in aliases {
+            self.mcp_names
+                .entry(published.to_owned())
+                .or_default()
+                .exclusions
+                .insert(alias.to_owned());
         }
     }
     fn unique_mcp_key(&self, name: &str) -> Option<&str> {
@@ -179,9 +182,9 @@ impl Selection {
         self.exclude.iter().any(|pattern| {
             pattern.is_match(name)
                 || keys.is_some_and(|keys| {
-                    [&keys.logical, &keys.legacy]
-                        .into_iter()
-                        .flatten()
+                    keys.logical
+                        .iter()
+                        .chain(&keys.exclusions)
                         .any(|key| pattern.is_match(key))
                 })
         })

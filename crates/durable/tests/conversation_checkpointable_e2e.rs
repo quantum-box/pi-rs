@@ -1936,6 +1936,7 @@ async fn exercise_foreground_delegation(
                 .as_millis();
             host.code_mode_start(CodeModeStart {
                 fingerprint: "foreground-fixture".into(),
+                registered_discovery: false,
                 started_at_millis: i64::try_from(now).unwrap(),
                 random_seed: 1,
                 timeout_millis: (self.mode != ForegroundFixture::CodeModeDeadline)

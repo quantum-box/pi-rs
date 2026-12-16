@@ -702,6 +702,9 @@ pub const CODE_MODE_INFERENCE_LIMIT: usize = 4;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CodeModeStart {
     pub fingerprint: String,
+    /// Discovery behavior selected at admission, independently of the VM fingerprint.
+    #[serde(default)]
+    pub registered_discovery: bool,
     pub started_at_millis: i64,
     pub random_seed: u32,
     pub timeout_millis: Option<u64>,
