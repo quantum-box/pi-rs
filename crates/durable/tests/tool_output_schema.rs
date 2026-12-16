@@ -5,7 +5,8 @@ use pi_rs_core::{
 };
 use pi_rs_durable::{
     extension::{
-        Context, Extension, Hook, OutputProvenance, ToolBlockResult, ToolCall as HookCall, ToolResult,
+        Context, Extension, Hook, OutputProvenance, ToolBlockResult, ToolCall as HookCall,
+        ToolResult,
     },
     keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
     model::{ProviderAdapter, ProviderAttempt, ProviderResultRequest},
