@@ -584,10 +584,12 @@ settings. Model listings show the relay compatibility metadata for advertised
 retired IDs without adding entries.
 An explicit retired model ID on a custom relay keeps the spelling supplied
 on the command line when there is no matching entry in the user catalog.
-A full ID with a colon suffix takes precedence over a thinking level when
-it matches a model in the configured or advertised catalog. This also applies
-to `--model provider/id` with a relay configured in `models.json` when model
-scope discovery returns the full ID.
+A matching ID with a colon suffix takes precedence over a thinking level in
+the configured or advertised catalog. For `--model provider/id:tag`, pi-rs
+first tries `id:tag` on that provider, then tries the entire
+`provider/id:tag` as a literal ID. Both matches use the catalog's spelling.
+This applies to scoped discovery on custom relays, including relays configured
+in `models.json` and invocations with an explicit `--provider`.
 User catalog entries keep their configured IDs. The international providers
 default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host

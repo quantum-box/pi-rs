@@ -2999,19 +2999,16 @@ async fn run_cli(
             && args.endpoint != args.provider.default_endpoint()
             && !builtin_chat::find(args.provider.id())
                 .is_some_and(|builtin| builtin.is_official_endpoint(&args.endpoint));
-        // A scoped relay catalog may still match the full ID. Keep the
-        // provider chosen above, but defer applying the parsed thinking level.
-        let relay_model_suffix = resolved
+        // Scope discovery may supply a better exact match for a colon-tagged
+        // reference. Keep the provider chosen above and defer the thinking suffix.
+        let relay_model_reference = resolved
             .as_ref()
             .filter(|_| {
                 model_selection::is_qwen_token_plan(&args.provider)
                     && args.retirement_requires_relay_catalog(&args.provider)
+                    && model_selection::thinking_suffix(&args.model).is_some()
             })
-            .and_then(|model| model.thinking.clone())
-            .map(|level| {
-                let model = model_selection::unqualified(&args.model, args.provider.id());
-                (model.to_owned(), level)
-            });
+            .map(|model| (args.model.clone(), model.thinking.clone()));
         let selected = match resolved {
             Some(model) => Some(model_selection::Choice {
                 model: model.model,
@@ -3047,7 +3044,7 @@ async fn run_cli(
             }
             args.model = model.model;
             args.model_is_literal = true;
-            if !args.thinking_explicit && relay_model_suffix.is_none() && model.thinking.is_some() {
+            if !args.thinking_explicit && relay_model_reference.is_none() && model.thinking.is_some() {
                 args.thinking = model.thinking;
                 args.thinking_explicit = true;
             }
@@ -3136,7 +3133,7 @@ async fn run_cli(
             &mut output_truncated,
             Some(ready_tx),
             resume_token,
-            relay_model_suffix,
+            relay_model_reference,
         ));
         if managed {
             tokio::select! {
@@ -3266,7 +3263,7 @@ async fn execute(
     output_truncated: &mut bool,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
-    relay_model_suffix: Option<(String, String)>,
+    relay_model_reference: Option<(String, Option<String>)>,
 ) -> Result<()> {
     let pi_style_invocation = args.command.is_none();
     if let Some(search) = &args.list_models {
@@ -3419,14 +3416,11 @@ async fn execute(
         .iter()
         .find(|catalog| catalog.provider == args.provider)
         .map_or(&[][..], |catalog| catalog.models.as_slice());
-    if let Some((reference, level)) = relay_model_suffix {
-        if let Some(id) = available
-            .iter()
-            .find(|id| id.eq_ignore_ascii_case(&reference))
-        {
+    if let Some((reference, level)) = relay_model_reference {
+        if let Some(id) = model_selection::exact(&reference, available, args.provider.id()) {
             args.model.clone_from(id);
-        } else if !args.thinking_explicit {
-            args.thinking = Some(level);
+        } else if !args.thinking_explicit && level.is_some() {
+            args.thinking = level;
             args.thinking_explicit = true;
         }
     }
@@ -3440,11 +3434,15 @@ async fn execute(
         let keep_relay_spelling = args.model_explicit
             && args.is_retired_qwen_relay_model(&args.provider, id)
             && (id == named
-                || !available
-                    .iter()
-                    .map(String::as_str)
-                    .chain(args.model_profiles.configured_model_ids(&args.provider))
-                    .any(|candidate| candidate.eq_ignore_ascii_case(named)));
+                || model_selection::exact(
+                    &args.model,
+                    available
+                        .iter()
+                        .map(String::as_str)
+                        .chain(args.model_profiles.configured_model_ids(&args.provider)),
+                    args.provider.id(),
+                )
+                .is_none());
         let selected = if keep_relay_spelling {
             model_selection::literal_choice(named, true)?
         } else {

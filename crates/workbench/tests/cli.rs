@@ -12116,6 +12116,168 @@ fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
 }
 
 #[test]
+fn qwen_relay_prefixed_model_id_reaches_chat_request() {
+    enum Scope {
+        Flag,
+        Settings,
+        None,
+    }
+
+    enum Route {
+        Inferred,
+        Provider,
+        Endpoint,
+    }
+    enum Catalog {
+        Full,
+        Both,
+        Configured,
+        ConfiguredAndShort,
+        Base,
+    }
+
+    let international = "qwen-token-plan-individual";
+    let china = "qwen-token-plan-individual-cn";
+    let tag = "qwen4-max-preview:high";
+    let base = "qwen4-max-preview";
+    for (provider, route, scope, catalog) in [
+        (international, Route::Inferred, Scope::Flag, Catalog::Full),
+        (china, Route::Inferred, Scope::Settings, Catalog::Both),
+        (international, Route::Endpoint, Scope::Flag, Catalog::Full),
+        (china, Route::Provider, Scope::None, Catalog::Configured),
+        (
+            china,
+            Route::Inferred,
+            Scope::Settings,
+            Catalog::ConfiguredAndShort,
+        ),
+        (international, Route::Inferred, Scope::Flag, Catalog::Base),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let full_id = format!("{}/Qwen4-Max-Preview:High", provider.to_ascii_uppercase());
+        let reference = if matches!(catalog, Catalog::Base) {
+            format!("{provider}/{base}:xhigh")
+        } else {
+            format!("{provider}/{tag}")
+        };
+        let mut settings = json!({"defaultThinkingLevel":"low"});
+        if matches!(scope, Scope::Settings) {
+            settings["enabledModels"] = json!([reference]);
+        }
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+
+        // Supply wire capabilities without putting the discovered IDs in the configured catalog.
+        let reasoning = json!({
+            "reasoning":true,
+            "compat":{"thinkingFormat":"qwen","supportsReasoningEffort":true},
+            "thinkingLevelMap":{"low":"low","high":"high"},
+        });
+        let mut profile = json!({"modelOverrides":{(full_id.as_str()):reasoning, (tag):reasoning}});
+        if !matches!(route, Route::Endpoint) {
+            profile["baseUrl"] = json!(endpoint);
+        }
+        if matches!(catalog, Catalog::Configured | Catalog::ConfiguredAndShort) {
+            profile["models"] = json!([{"id":full_id}]);
+        }
+        let models = json!({"providers":{
+            (provider):profile,
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"},
+        }});
+        std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
+
+        let advertised = match catalog {
+            Catalog::Full | Catalog::Configured => json!([{"id":full_id}]),
+            Catalog::Both => json!([{"id":full_id}, {"id":tag}]),
+            Catalog::ConfiguredAndShort => json!([{"id":tag}]),
+            Catalog::Base => json!([{"id":base}]),
+        };
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.is_empty() || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if first.starts_with("GET /v1/models ") {
+                    listed = true;
+                    let body = json!({"data":advertised}).to_string();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    return None;
+                }
+                if first.starts_with("GET ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return None;
+                }
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some((listed, request))
+            })
+        });
+
+        let mut command = relay_fixture_cli(root.path(), false);
+        command.args(["--model", &reference]);
+        if !matches!(route, Route::Inferred) {
+            command.args(["--provider", provider]);
+        }
+        if matches!(route, Route::Endpoint) {
+            command.args(["--endpoint", &endpoint]);
+        }
+        if provider == china {
+            command.env("PI_RS_MODEL_TOKEN", "fixture");
+        } else {
+            command.args(["--api-key", "fixture"]);
+        }
+        if matches!(scope, Scope::Flag) {
+            command.args(["--models", &reference]);
+        }
+        let output = command.args(["--print", "hello"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
+        let (listed, request) = server.join().unwrap();
+        if !matches!(scope, Scope::None) {
+            assert!(listed, "{command:?}");
+        }
+        let (expected_id, expected_effort) = match catalog {
+            Catalog::Full | Catalog::Configured => (full_id.as_str(), "low"),
+            Catalog::Both | Catalog::ConfiguredAndShort => (tag, "low"),
+            Catalog::Base => (base, "xhigh"),
+        };
+        assert_eq!(request["model"], expected_id, "{command:?}: {request}");
+        assert_eq!(request["enable_thinking"], true, "{command:?}: {request}");
+        assert_eq!(
+            request["reasoning_effort"], expected_effort,
+            "{command:?}: {request}"
+        );
+    }
+}
+
+#[test]
 fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";

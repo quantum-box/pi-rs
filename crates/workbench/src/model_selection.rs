@@ -1480,15 +1480,24 @@ pub(super) fn unqualified<'a>(value: &'a str, provider: &str) -> &'a str {
         .map_or(value, |(_, model)| model.trim())
 }
 
-fn exact<'a>(value: &str, available: &'a [String], provider: &str) -> Option<&'a String> {
-    available
-        .iter()
-        .find(|model| model.eq_ignore_ascii_case(unqualified(value, provider)))
-        .or_else(|| {
-            available
-                .iter()
-                .find(|model| model.eq_ignore_ascii_case(value.trim()))
-        })
+pub(super) fn exact<T: AsRef<str>>(
+    value: &str,
+    available: impl IntoIterator<Item = T>,
+    provider: &str,
+) -> Option<T> {
+    let value = value.trim();
+    let named = unqualified(value, provider);
+    let mut full_match = None;
+    for model in available {
+        let id = model.as_ref();
+        if id.eq_ignore_ascii_case(named) {
+            return Some(model);
+        }
+        if full_match.is_none() && id.eq_ignore_ascii_case(value) {
+            full_match = Some(model);
+        }
+    }
+    full_match
 }
 
 pub(super) fn thinking_suffix(value: &str) -> Option<(&str, &str)> {
