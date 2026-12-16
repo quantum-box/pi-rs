@@ -782,20 +782,69 @@ remain prompt errors. Native in-process extensions report command callback error
 as strings and do not distinguish a transport error unless they override the
 classified callback.
 RPC validates images before command dispatch. An idle command that triggers a
-model turn reports `handled` before that turn completes, as in Pi. Commands
-submitted while a turn is active cannot yet execute immediately. A normal model turn returns
-`started` before completion. Wait for `agent_settled` to know the run is idle.
+model turn reports `handled` before that turn completes, as in Pi. During an
+active model run, including one resumed from the input queue after an abort,
+RPC `prompt` dispatches a registered extension command before input hooks and
+queue handling, with or without `streamingBehavior`. The response follows the
+callback and acceptance of its effects. Direct `steer` and `follow_up` reject
+registered commands. Commands that opt into active user input can submit literal
+user messages with explicit `Steer` or `FollowUp` delivery. The command's delivery
+choice governs each message, including when the RPC request supplies
+`streamingBehavior`. The input hooks receive the extension source before the
+session owner checks admission once for the command and records its prepared
+queue entries in order. Once the run is recorded, opted-in
+input commands can submit input while the start hooks are pending. Other
+commands become eligible after those hooks finish for both text and image
+prompts, even when RPC has already acknowledged the image prompt. A terminal
+run record closes command admission before the idle `agent_end` hook starts.
+Other commands can steer with an explicit custom message (`TriggerMessage`)
+or add context after tool results (`Message`). When a run would otherwise
+finish successfully, steering accepted by the final
+input drain can continue that run. Native binds each command to the model run
+active at submission, including when one RPC operation drives multiple runs.
+It rechecks the run and compaction state after migration, before invoking the
+command callback, and rejects unapplied effects when the originating run
+has ended or was cancelled, or when the command overlaps session compaction.
+Aborting the run cancels an executable command's process and causes its RPC
+prompt to fail even if the command returned no effects. Synchronous Rust
+callbacks may finish after abort, and their results are discarded.
+Once the session owner starts applying accepted effects, it finishes that
+batch and returns its actual result. An abort arriving during that write
+does not report a completed command as cancelled.
+State writes require settled tools and an unchanged extension state.
+Commands submitted during other busy operations retain the native admission
+rules. While manual compaction is pending, ordinary RPC prompts are rejected
+before input hooks, including prompts with `streamingBehavior`. A normal model
+turn returns `started` before completion. Wait for `agent_settled` to know the
+run is idle.
 RPC `get_state` keeps `isStreaming` true during an active run's automatic retry
 wait and clears it when the run settles. Manual compaction reports
 `isCompacting: true` and `isStreaming: false`.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
-attempt emits its own `agent_start`. Each `agent_end` carries the messages
-from that attempt. Cancelling the retry wait settles the run after
-`auto_retry_end` without starting another attempt. pi-rs acknowledges
-`abort_retry` when the backend handles the command and marks the cancelled
-run with `agent_settled.aborted: true`. The interface emits native journal events
-alongside Pi-style
+attempt emits its own `agent_start` at dispatch. Each `agent_end` carries the
+messages from that attempt. When request preparation schedules a retry before
+dispatch, RPC closes any preceding tool turn and emits the preparation failure
+in its own turn. The failure response has empty text and zero usage. Its
+`turn_end` has no tool results, and `agent_end.messages` contains only that
+response. If request preparation fails without scheduling a retry, RPC emits
+the same failure response before `agent_end`, even when the preceding tool
+turn still needs to close. The tool turn retains its original assistant
+message and tool results. If an `agent_before_settle` boundary runs, the
+failure and its `agent_end` are published before the hook's entries. A
+continuation emits a fresh `agent_start`. A turn triggered from an
+`agent_settled` extension callback has its own `agent_start` and `agent_end`,
+with the result of that run. If an abort interrupts the next run before
+`agent_start`, the preceding run's `agent_end` keeps its own result and
+`agent_settled` reports the abort. RPC publishes `agent_settled` after the
+worker finishes the chain. Rejected prompts before
+`agent_start` do not start a turn. Further preparation failures while waiting
+emit `auto_retry_start` for each scheduled retry.
+pi-rs acknowledges `abort_retry` when the backend handles the command. The
+cancelled wait emits `auto_retry_end` and allows the usual settlement boundary
+to run. An explicit `abort` prevents
+continuation and publishes `agent_settled.aborted: true`. The interface emits
+native journal events alongside Pi-style
 message start, update and end events, including indexed text and reasoning
 blocks, tool calls, tool results and turn boundaries.
 JSON and RPC `tool_execution_end` events and tool result messages include
@@ -842,6 +891,21 @@ Set `includeNative: true` to include the native model projection in `nativeMessa
 can queue input before the next prompt without starting the model. The same
 queue accepts prompts with `streamingBehavior` during a turn, expands prompt
 templates and skills, and emits `queue_update` as inputs are saved or consumed.
+If the preceding model turn settles successfully while the new prompt's input
+hook is still running, the prepared prompt can start the next turn and reports
+`started` when it is delivered in that turn's first input batch and the turn
+begins. It reports `queued` if an earlier steering batch leaves it pending.
+A concurrent prompt accepted as `queued` during an RPC input hook can start a
+turn automatically if the hook handles the original prompt without starting
+the model, including when the concurrent hook finishes after the worker returns
+to idle. Clearing the inputs that scheduled a continuation cancels that
+continuation. A pending `clear_queue` applies before a later prompt can
+start a new turn, including when the preceding prompt settles while the
+clear is waiting behind an input hook or a queue mode change. Consecutive
+session snapshot reads, command catalog reads and thinking-level reads that
+need no model discovery can run between the mode application and the clear.
+Their replies keep request order and precede the clear response. A deferred
+`get_state` in that sequence sees the applied mode and the pre-clear queue.
 Successful RPC steering and follow-up mode changes omit `data`, matching Pi.
 Native applies mode changes in order and persists their settings in the same
 order. Unlike Pi's asynchronously queued settings save, native reports a mode
@@ -853,9 +917,11 @@ responses can precede those writes' responses. The rejected changes do not take
 effect, and a client may retry after pending writes finish. Pi's handler forwards
 the mode without native's enum validation. This bound applies
 to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
-while abort and extension UI responses remain available. Pi's JSONL reader
-dispatches lines without waiting for earlier command handlers; it does not
-promise FIFO ordering for all RPC responses.
+while abort and extension UI responses remain available. If pending input
+holds up mode application, the five-second input grace starts when RPC accepts
+shutdown or reaches stdin EOF. Pi's JSONL reader dispatches lines without
+waiting for earlier command handlers and does not promise FIFO ordering for
+all RPC responses.
 Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this
@@ -904,12 +970,45 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+An image prompt acknowledged as started remains in the conversation if
+extension migration fails. If abort or shutdown arrives during extension
+migration after RPC acknowledges a prompt as started, the conversation retains
+one copy of the prompt with its input transformation and any completed message
+edits, followed by its saved startup supplements. If a message hook is
+interrupted after admission, RPC delivery keeps edits completed before the
+abort and saves the remaining admitted messages. `agent_end.messages` lists
+the input followed by its supplements. An admitted extension image retained
+after a preflight
+migration failure appears between `agent_start` and `agent_end`, followed by
+`agent_settled`. The migration diagnostic is preserved. Settlement reports
+`aborted: true` when a run abort overlaps the failure.
+
+When resuming queued prompts, RPC delivers one steering batch if steering
+is pending, or one follow-up batch otherwise. RPC emits each message's start
+and end in queue order after `agent_start`, with one `turn_start` for the
+batch. Text and image messages both appear in `agent_end`.
+If cancellation precedes the start of a resumed run, RPC delivers the
+messages already committed to the session before `agent_settled`.
+Steering accepted during the final input drain continues the current run
+while another model request has both a request slot and an output allowance.
+The usual post-response queue check also delivers follow-ups while both
+budgets permit another request. The agent rechecks pending inputs after the
+next tool catalog refresh, so `clear_queue` can still withdraw a follow-up
+before delivery. If either budget is exhausted, steering and follow-up input
+stay queued for the next run. Follow-ups accepted during the final input
+drain also stay queued for the next run.
+Cancelling a resume after its first message commits still lets the next
+queued input resume. An explicit abort during prompt preparation can resume
+newly accepted steering without retrying the interrupted prompt. Shutdown
+leaves that steering in the queue.
+
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple
 waiting responses follow `agent_settled` in arrival order when the prompt
-started. A preflight failure can finish without an `agent_settled` event. An `abort` received
-during the `agent_settled` lifecycle hook responds immediately, before that
-event and before responses already waiting for settlement, matching Pi.
+started or an automatic resume committed a queued input. A preflight failure
+can finish without an `agent_settled` event. An `abort` received during the
+`agent_settled` lifecycle hook responds immediately, before that event and
+before responses already waiting for settlement, matching Pi.
 Once the worker becomes idle, an `abort` waits if its operation's settlement
 event has not yet reached the controller. The event and earlier waiting
 responses precede it. An `abort` after the event responds immediately. The controller reads
@@ -923,6 +1022,35 @@ responses are matched to the operation that produced them. Abort requests and
 cancellation commands identify the corresponding operation, so a prior settlement cannot
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
+An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
+commands up to five seconds to reply. Stdin EOF gives pending `clear_queue`
+requests the same grace period, including during `session_start` and while
+waiting for mode application. Shutdown interrupts a pending direct MCP
+discovery wait or catalog preparation so queued inputs can reach the journal
+owner during that grace period. A pending input hook can still acknowledge a handled
+prompt. Shutdown during preparation cancels the prompt before RPC acknowledges
+it as started or emits `agent_start`. For image prompts, message hooks finalize the
+text before the initial run checkpoint. Pi edits the message during the run.
+Native needs the edited text earlier to avoid persisting the original in the
+recovery journal. Preflight and recovery use this edited prompt with its original
+attachments. A run interrupted before its first model request can resume from
+this checkpoint even without a saved preflight plan or compaction record.
+Resuming the checkpoint skips the completed edit. RPC acknowledges
+a prepared image prompt before the `agent_start` hook and emits the initial
+message after the `agent_start` notification. The edited image prompt stays in
+the session if the hook or extension state migration is interrupted. A trigger
+queued by a finishing run stays pending during the shutdown grace period. On
+shutdown or stdin EOF the worker cancels
+unfinished command callbacks and drains replies for commands already handed to
+the journal owner. Both exit paths forward committed usage entries from
+shutdown hooks, including when stdin closes with no input replies outstanding
+or shutdown cancels a pending session switch.
+RPC forwards buffered replies and reports missing replies as errors before
+acknowledging shutdown. This includes accepted `clear_queue` requests, even
+with duplicate or omitted request IDs. The normal worker shutdown deadline
+still applies. When replacing a session, RPC forwards the outgoing session's
+buffered `entry_appended` events in commit order, including usage recorded by
+its shutdown hook, before the successful transition reply.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
@@ -1192,9 +1320,9 @@ fixtures can expose settlement through their own adapter.
 A run-wide `abort()` during `before_agent_start` publishes an aborted
 settlement for a recorded SDK run. Rust preserves cancellation of the pending
 hook and stops before dispatching a model request. Cancelling only the backoff
-with `abort_retry()` produces `aborted: false` on the SDK settlement stream.
-The prompt still returns `Error::Cancelled`, and the existing extension and
-RPC notifications keep their native cancellation reporting.
+with `abort_retry()` produces `aborted: false` on the SDK settlement stream,
+in the extension settled hook, and in RPC. When the settlement boundary does
+not start another activity, the SDK prompt returns `Error::Cancelled`.
 [Pi startup abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
 [Pi retry abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
 
@@ -2764,9 +2892,35 @@ a saved length-limited response before compaction. Measured and estimated
 usage still count. After a recorded optional threshold compaction skip,
 SDK resume preserves the pending response retry number for both physical and
 virtual models, including when steering queued during backoff was delivered
-in the same run before the resend. Resume polls steering at the retry request
-boundary, preserving one-at-a-time delivery. Summary requests still count
-toward the run's request and output limits. An older physical-model skip
+in the same run before the resend. Each automatic retry of model preparation
+or a provider response can accept one steering batch and leaves follow-ups
+queued. Before delivery, the journal records the selected queue entries and
+retry attempt. SDK resume completes the saved batch from the entries still
+queued, including when model preparation failed before any provider request
+was recorded. Scheduling another preparation retry closes the previous batch
+before backoff begins. A resume during that backoff retains the new retry
+number and selects from the current steering queue. Older checkpoints without
+an attempt number still preserve which queue entries belong to the batch.
+Inputs accepted after selection remain queued until the next request boundary. Journals written without a
+batch checkpoint retain their legacy replay behavior. Summary requests still
+count toward the run's request and output limits. After `abort_retry`,
+`agent_before_settle` can request another activity. A host abort also stops
+any continuation proposed during that hook. If request preparation fails
+before the resend, RPC publishes already committed steering messages after
+`auto_retry_end`. If the resend itself fails, RPC emits that attempt's
+`agent_end` before `auto_retry_end`. A subsequent activity gets its own
+`agent_start` and `agent_end`. RPC publishes boundary drafts through
+`entry_appended`.
+Context-only messages sent through the host during the final drain or the
+settled hook emit `message_start` and `message_end`.
+
+A saved settlement plan can resume a continuation with an unanswered model
+request. The journal writes `ModelRequested` before calling the adapter, so
+recovery can issue the request again when there is no saved completion. A saved
+reply is replayed from the journal. See
+[journal recovery](extensions.md#persistence-and-recovery).
+
+An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary
 between a validated response retry marker and the skip. This covers a
 cancelled completion or a retryable completion with partial text and no
@@ -5810,8 +5964,15 @@ Each attempt stays within the existing model-request bound. Failed partial
 responses remain in diagnostic history and are omitted from the next request.
 Usage settlement failures remain outside the retryable provider outcome, for
 both completed and failed responses.
-Inputs received during backoff remain queued. Retry waits are cancellable and
-their control state is cleared when the waiting future is dropped.
+Inputs received during backoff remain queued. After cancelling a retry wait,
+low-level `Agent::run` and `Agent::run_correlated` callers control the next
+prompt. The owned SDK session and the shared RPC and terminal worker start a
+new activity for queued input within the current run. The first request of
+that activity selects queued input even if an earlier queued input was already
+delivered to the failed activity. RPC emits
+`auto_retry_end` before the next `agent_start` and emits `agent_settled` once
+after the final activity. Cancelling the entire run stops its active
+activities. Retry control state is cleared when the waiting future is dropped.
 
 RPC supports `set_auto_retry` and `abort_retry`, with `auto_retry_start` and
 `auto_retry_end` events. The terminal displays the retry wait, attempt count and
@@ -6420,8 +6581,11 @@ leaves global defaults to the host. Native RPC retains its host-managed
 capability and provider resolution.
 [Pi thinking-level change notification](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L2858-L2879)
 
-Native RPC acknowledges a thinking change after queueing its extension
-notification, including during streaming. Native selection callbacks run in
+Native RPC clamps thinking to the selected model's supported levels. A
+non-reasoning model supports only `off`. If clamping leaves the effective
+level unchanged, no thinking selection callback is queued. Native RPC
+acknowledges an effective change after queueing its extension notification,
+including during streaming. Native selection callbacks run in
 mutation order, so a subsequent model callback waits for earlier thinking
 callbacks. The model notification's 15-second completion guard starts on
 dispatch, and the lifecycle runner's shorter callback budget still applies.
@@ -7535,18 +7699,42 @@ Workbench passes the original images to `before_agent_start` and saves the
 hook results before preparing images. With `images.autoResize` enabled,
 Workbench uses the selected model's resize profile when available and Pi's
 defaults otherwise.
-The saved hook results and prepared input are reused on resume. A later switch
+The saved hook results and prepared input are reused on resume. If extension
+state migration fails during run startup, Workbench records the admitted
+image prompt with its message lifecycle edits. If migration fails before
+automatic pre-start compaction, Workbench prepares the saved original input
+with the current model's resize profile. The preflight hook has yet to run at
+that boundary, so queued next-turn messages remain pending. If a preflight
+plan was already saved for an accepted direct RPC image prompt or an
+extension image prompt, Workbench records that plan's queued next-turn messages
+and hook messages in that order after the image prompt. If abort interrupts
+delivery, Workbench retains any remaining admitted messages from the journal
+without running more message hooks. Edits already committed remain in place.
+Migration retries and session resume use the same IDs to deliver each message
+once. The messages remain in the conversation for `get_messages` and
+subsequent turns. RPC emits `message_start` and `message_end` for each newly
+delivered startup supplement after `agent_start` and `turn_start`. The
+`agent_end.messages` array follows delivery order for both text and image
+prompts. If a recovered preflight is aborted after the starting input was
+committed, RPC sends the run's start and settlement events before replying to
+`abort`, including any supplements delivered during recovery. Previously
+delivered messages stay in history and keep their original journal IDs.
+[Upstream initial message events](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/agent/src/agent-loop.ts#L119-L131)
+
+A later switch
 during `agent_start` can change the model used for the first request while the
 request and transcript keep the prepared images. When a run is cancelled during
 replay of a prior `turn_end`, automatic pre-start compaction, or
 `before_agent_start`, Workbench prepares the admitted images for the selected
 model and records the result. A run-wide abort during pre-start compaction
-still records the admitted input when a hard summary budget error takes
-precedence and the run fails. Cancelling during image preparation takes effect
-after the prepared input is saved and before the first turn request. Cancelling
-during `agent_start` records the prepared input or retains the direct RPC
-attachment already in the transcript. For these cancelled image prompts, RPC emits
-`agent_start` and `turn_start` before the user message notifications, then sends
+still records the admitted input if a hard summary budget error takes
+precedence or extension migration fails. RPC publishes the aborted preflight
+after verifying that the admitted input was committed. Cancelling during image
+preparation takes effect after the prepared input is saved and before the first
+turn request. Cancelling during `agent_start` records the prepared extension
+input or retains the direct RPC attachment accepted at the start gate. For
+these cancelled image prompts, RPC emits `agent_start` and `turn_start` before
+the user message notifications, then sends
 `agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
 each image that fails preparation and appends the reason to the user text.
 The terminal draws committed user text and images using the same content for
@@ -7556,23 +7744,23 @@ A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
 snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
-session owner records the queue entries. The queue retains the original
-attachments until delivery, when Workbench applies the same image preparation
-rules. Like Pi, the worker prepares images once before the message-start
-hook. Switching models during that hook leaves the already delivered image
-unchanged for both the transcript and the request.
-For terminal input, command lookup
-trims leading and trailing Pi whitespace. An unmatched draft keeps its
-original whitespace, including indentation and spaces within a path. The same
-delivery modes are available to model-invoked tools through
-`ToolHost::send_user_message` on the native agent. Workbench keeps those queued
-attachments in their original form until delivery, then applies
-`images.autoResize` using the delivery model's profile. The executable protocol
-advertises `active_input_commands`
+session owner records the queue entries or the input hooks handle the messages.
+For both RPC and interactive Workbench commands, the owner validates the
+originating run and compaction revision before recording each queue entry.
+The same delivery modes are available to model-invoked tools through
+`ToolHost::send_user_message` on the native agent. Workbench keeps the original
+queued attachments until delivery and applies `images.autoResize` using the
+delivery model's profile. It prepares the images once before the message-start
+hook. The transcript and request use those images even if the hook switches
+models. Terminal command lookup trims leading and trailing Pi whitespace.
+An unmatched draft keeps its original whitespace, including indentation and
+spaces within a path. The executable protocol advertises `active_input_commands`
 and negotiates the tool host call with `has_user_messages`. The browser SDK
 does not load native executable extensions.
 
-Extension input is literal. Pi also provides opt-in prompt-template,
+Extension input is literal. Pi lets any active command call `sendUserMessage`
+with explicit delivery. Rust requires the command to opt in and limits it to
+user input effects during a run. Pi also provides opt-in prompt-template,
 skill, and slash-command expansion, and supports user-input sends from
 additional lifecycle callbacks. Those surfaces remain open in Rust.
 [Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652) ·
@@ -7994,13 +8182,17 @@ prompts and imported journal checkpoints. A handler can also add sections to
 an opaque SDK prompt.
 Returned custom messages enter the run after the initial message and next-turn
 messages queued by the end of preflight, including arrivals during handlers.
+If a custom message hook is interrupted during a fresh text prompt, the user
+message remains in the journal. The interrupted hook's message is not marked
+as delivered. Recovery of an already accepted input and image admission
+retain the saved preflight messages.
 The final prompt override applies after request context transforms. A recorded
 preparation plan retains the run-local prompt edits and deduplicates its appended
 messages when the run resumes before its first turn request is journaled.
 
 Native checks the prior conversation for automatic threshold compaction before
 invoking the hook for a new user or custom trigger. This follows the order in
-[Pi's pinned `_prepareRun`](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L2005-L2020).
+[Pi's pinned `_prepareRun`](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/coding-agent/src/core/agent-session.ts#L2052-L2064).
 The new starting message and the hook's prompt override are excluded from the
 summary. The saved prior-history token estimate also excludes the incoming
 image prompt when the SDK has already journaled it. A prior assistant older than the latest
@@ -8010,9 +8202,14 @@ cancellation, an explicit adapter budget failure, or a summary that exceeds
 its allowance stops the run. If the cancelled summary was dispatched, usage
 settlement runs before preflight returns cancellation. Journal failures, including
 writes requested by the failed-compaction hook, and usage settlement failures
-also stop it. RPC reports a started prompt after compaction and the startup
-hooks complete,
-following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
+also stop it. RPC acknowledges direct image prompts after compaction and
+`before_agent_start`, ahead of the native `agent_start` hook. Native text prompts
+wait for that hook before acknowledgement. An extension command acknowledges
+handling the prompt separately from starting its run. A cancelled startup
+can still publish the notifications for an admitted extension image input
+that the worker committed to the journal. Upstream reports startup after
+preparing the run and before calling the agent.
+[Pi's pinned run startup](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/coding-agent/src/core/agent-session.ts#L2003-L2033).
 If a run is interrupted during pre-start compaction, recovery settles the latest
 dispatched summary attempt using its recorded usage and metadata. It compares
 measured output with that attempt's recorded allowance and fails the run on a
@@ -9901,10 +10098,14 @@ automatically. [Pinned Pi session reload](https://github.com/earendil-works/pi/b
 Native extensions can cancel new sessions, resumes, and forks through
 `session_before_switch` and `session_before_fork`. When native extensions
 are configured, the terminal and RPC start a worker for the first
-transition even before a model request. A veto keeps the active journal and skips creating
-the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the fork hook through
-`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+transition even before a model request. A veto keeps the active journal and
+skips creating the destination. RPC reports the veto as a successful response
+with `cancelled: true`. Executable switch hooks receive `targetSessionFile`
+in the v2 duplex request. The v1 request uses `target_session_file` unless
+the extension advertises `pi_lifecycle_fields`. Fork hooks distinguish the
+selected entry from the position immediately before it. The owned SDK exposes
+the fork hook through `AgentSession::fork_with_hooks` and checks
+`session_before_switch` through
 `new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
 `Error::Cancelled` before destination journal I/O. After an accepted switch,
 `session_shutdown` on the source precedes `session_start` on the destination.
@@ -10782,8 +10983,10 @@ A usage entry advances the branch, preserves provider, model, kind, usage and
 an optional note, and contributes to session statistics and the model
 breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
-new entry through `entry_appended`. RPC dispatches startup hooks when its first
-worker-backed request starts the worker. Workbench input hooks can record usage
+new entry through `entry_appended`. RPC starts the extension worker before
+the first session read when extensions are configured. On a session switch,
+destination startup usage is published before the transition response.
+Workbench input hooks can record usage
 for queued inputs and inputs submitted by extensions. A queued input hook can
 record usage as its branch advances. The Workbench rejects a pending usage write
 when a checkout or another branch transition changes the selected branch, even

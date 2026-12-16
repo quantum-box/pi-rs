@@ -15,6 +15,17 @@ pub fn user_content(content: &str, images: &[crate::ImageContent]) -> Value {
     json!(blocks)
 }
 
+pub fn custom_message_value(message: &crate::CustomMessage, timestamp: i64) -> Value {
+    let mut value = json!({
+        "role":"custom", "customType":message.custom_type,
+        "content":message.content, "display":message.display, "timestamp":timestamp,
+    });
+    if let Some(details) = &message.details {
+        value["details"] = details.clone();
+    }
+    value
+}
+
 pub(super) fn append_user_images(content: &mut Value, images: &[crate::ImageContent]) {
     if let Some(blocks) = content.as_array_mut() {
         blocks.extend(image_blocks(images));

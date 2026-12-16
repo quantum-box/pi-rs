@@ -100,11 +100,29 @@ pub enum AgentInput {
         message: QueuedMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    /// Queue extension input through the owner of the run that admitted its command.
+    #[doc(hidden)]
+    EnqueueExtensionInput {
+        admission: crate::ActiveExtensionCommandAdmission,
+        message: QueuedMessage,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     EnqueueCustom {
         message: crate::QueuedCustomMessage,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    #[doc(hidden)]
+    ApplyExtensionCommand {
+        command: crate::ActiveExtensionCommand,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     ClearQueue {
+        reply: tokio::sync::oneshot::Sender<Result<Vec<QueuedMessage>>>,
+    },
+    /// Capture state at the journal owner's clear boundary.
+    #[doc(hidden)]
+    ClearQueueWithRead {
+        read: Box<dyn FnOnce(&crate::Session) + Send + Sync>,
         reply: tokio::sync::oneshot::Sender<Result<Vec<QueuedMessage>>>,
     },
     SetQueueMode {
