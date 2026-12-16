@@ -1229,7 +1229,8 @@ mod strict_argument_tests {
             registry.set_refresher(fixture.clone());
 
             let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
-            let invocation = recorded_turn(&mut session, crate::Tool::spec(fixture.as_ref()), false);
+            let invocation =
+                recorded_turn(&mut session, crate::Tool::spec(fixture.as_ref()), false);
             let agent = Agent {
                 model: &FixtureModel,
                 model_name: "model",
