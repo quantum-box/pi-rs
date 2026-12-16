@@ -1722,6 +1722,17 @@ impl<'agent> Agent<'agent> {
         event: Event,
         observer: &mut Observer<'_>,
     ) -> Event {
+        self.edit_input_event_with_cancellation(session, event, None, observer)
+            .await
+    }
+
+    async fn edit_input_event_with_cancellation(
+        &self,
+        session: &mut Session,
+        event: Event,
+        cancel: Option<&CancellationToken>,
+        observer: &mut Observer<'_>,
+    ) -> Event {
         use crate::message_hooks::MessageHooks;
         let hooks = if matches!(&event, Event::CustomMessageDelivered { .. }) {
             MessageHooks::for_custom_session(self.registry, session, self.limits.model_timeout)
@@ -1729,7 +1740,8 @@ impl<'agent> Agent<'agent> {
             MessageHooks::for_session(self.registry, session, self.limits.model_timeout)
         };
         match hooks {
-            Some(mut hooks) => {
+            Some(hooks) => {
+                let mut hooks = hooks.with_cancellation(cancel);
                 let event = session
                     .wait_with_live_model(observer, async {
                         match event {
@@ -1757,17 +1769,9 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Event {
-        // The journal already holds the admitted content. An abort can interrupt
-        // delivery hooks without withdrawing that content.
-        if cancel.is_cancelled() {
-            return event;
-        }
-        let edited = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return event,
-            edited = self.edit_input_event(session, event.clone(), observer) => edited,
-        };
-        if cancel.is_cancelled() { event } else { edited }
+        // Cancel each pending hook so earlier completed edits remain in the message.
+        self.edit_input_event_with_cancellation(session, event, Some(cancel), observer)
+            .await
     }
 
     pub(crate) async fn commit_starting_image_prompt(
@@ -3016,7 +3020,14 @@ impl<'agent> Agent<'agent> {
                     };
                     self.commit_starting_image_prompt(session, run_id, source, observer)
                         .await?;
-                    if image_admitted || prepared_image.is_some() || resumed_user_input {
+                    let admitted_user = started
+                        && cancel.is_cancelled()
+                        && has_committed_starting_user_message(&session.branch(), run_id);
+                    if image_admitted
+                        || prepared_image.is_some()
+                        || resumed_user_input
+                        || admitted_user
+                    {
                         self.retain_admitted_preflight_messages(session, plan, cancel, observer)
                             .await?;
                     }
@@ -3913,9 +3924,9 @@ impl<'agent> Agent<'agent> {
                 }
             }
             if let Some((content, images)) = input {
-                // Admission has already succeeded. Edit and save text before
-                // honoring cancellation at this boundary.
-                let cancelled_text = images.is_empty() && cancel.is_cancelled();
+                // A text prompt whose migration overlapped cancellation still
+                // goes through its message edits when migration returns.
+                let cancelled_before_delivery = cancel.is_cancelled();
                 let event = if images.is_empty() {
                     Event::User {
                         content,
@@ -3930,15 +3941,14 @@ impl<'agent> Agent<'agent> {
                 };
                 let event = if input_finalized {
                     event
-                } else {
+                } else if cancelled_before_delivery {
                     self.edit_input_event(session, event, observer).await
+                } else {
+                    self.edit_admitted_start_message(session, event, cancel, observer)
+                        .await
                 };
                 commit(session, event, observer)?;
-                if cancelled_text {
-                    // Migration finished after cancellation. Deliver the saved
-                    // startup messages after the admitted text before settling.
-                    self.retain_admitted_preflight_messages(session, plan, cancel, observer)
-                        .await?;
+                if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
             } else {
@@ -3979,15 +3989,16 @@ impl<'agent> Agent<'agent> {
             }
         }
         if let Some((queue_cutoff, plan)) = plan {
-            self.commit_preflight_messages(
-                session,
-                queue_cutoff,
-                plan,
-                PreflightMessageDelivery::Normal,
-                cancel,
-                observer,
-            )
-            .await?;
+            let delivery = if has_committed_starting_user_message(&session.branch(), run_id) {
+                PreflightMessageDelivery::RetainAdmitted
+            } else {
+                PreflightMessageDelivery::Normal
+            };
+            self.commit_preflight_messages(session, queue_cutoff, plan, delivery, cancel, observer)
+                .await?;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
         }
         let mut pending = pending_reply(session, run_id);
         let scheduled_retry =

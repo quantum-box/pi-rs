@@ -1824,6 +1824,152 @@ fn loopback_model_with_input(root: &std::path::Path, input: &[&str]) -> std::net
     listener
 }
 
+#[cfg(unix)]
+#[test]
+fn rpc_balances_a_turn_triggered_by_agent_settled_after_preparation_failure() {
+    use pi_rs::{Event, RunState, Session};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("session.jsonl");
+    let extension = root.join("settled-trigger.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+triggered = root / "triggered"
+if "--pi-rs-extension-v2" in sys.argv:
+    request = json.loads(sys.stdin.readline())["request"]
+    if request["event"]["type"] == "agent_settled" and not triggered.exists():
+        assert (root / "failure-boundary").exists()
+        assert not request["event"]["aborted"]
+        triggered.touch()
+        print(json.dumps({"type":"send_message","delivery":"triggerTurn",
+                          "message":{"customType":"recovery","content":"settled trigger","display":True}}), flush=True)
+        assert json.loads(sys.stdin.readline()) == {"Ok":None}
+    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+    sys.exit()
+
+request = json.load(sys.stdin)
+response = {"Ok":None}
+if request["type"] == "describe":
+    response = {"Ok":{"id":"settled-trigger","dependencies":[],"commands":[],"tools":[],
+                      "lifecycle_hook":True,"lifecycle_host_calls":True,"agent_before_settle_hook":True}}
+elif request["type"] == "context":
+    response = {"Ok":request["request"]}
+elif request["type"] == "before_request":
+    response = {"Ok":request["request"]} if triggered.exists() else {"Err":"fixture preparation failed"}
+elif request["type"] == "agent_before_settle":
+    if request["event"]["outcome"] == "error":
+        (root / "failure-boundary").touch()
+    response = {"Ok":{}}
+print(json.dumps({"version":1,"response":response}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = loopback_model(root);
+    let server = std::thread::spawn(move || {
+        let (socket, request) = read_loopback_request(&listener);
+        assert_eq!(
+            request["messages"]
+                .to_string()
+                .matches("settled trigger")
+                .count(),
+            1
+        );
+        write_loopback_response(
+            socket,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        );
+    });
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--session",
+            journal.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    rpc.send(json!({"type":"set_auto_retry","id":"retry","enabled":false}));
+    assert_eq!(rpc.response("retry")["success"], true);
+    rpc.send(json!({"type":"prompt","id":"prompt","message":"initial prompt"}));
+    assert_eq!(rpc.response("prompt")["data"]["disposition"], "started");
+
+    let mut order = Vec::new();
+    let mut ends = Vec::new();
+    loop {
+        let event = rpc.next();
+        match event["type"].as_str() {
+            Some("agent_start") => order.push("agent_start"),
+            Some("agent_end") => {
+                order.push("agent_end");
+                ends.push(event);
+            }
+            Some("agent_settled") => {
+                assert_eq!(event["aborted"], false, "{event}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        order,
+        ["agent_start", "agent_end", "agent_start", "agent_end"]
+    );
+    assert_eq!(ends[0]["success"], false);
+    let failure = ends[0]["messages"].as_array().unwrap();
+    assert_eq!(failure.len(), 1);
+    assert_eq!(failure[0]["stopReason"], "error");
+    assert!(
+        failure[0]["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("fixture preparation failed")
+    );
+    assert_eq!(ends[1]["success"], true);
+    let recovery = ends[1]["messages"].as_array().unwrap();
+    assert_eq!(recovery.len(), 2);
+    assert_eq!(recovery[0]["content"], "settled trigger");
+    assert_eq!(recovery[1]["content"][0]["text"], "recovered");
+
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+
+    let session = Session::snapshot(&journal).unwrap();
+    let runs: Vec<_> = session
+        .records()
+        .iter()
+        .filter_map(|record| match record.event {
+            Event::Run {
+                state: RunState::Running,
+                ..
+            } => record.run_id,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs.len(), 2);
+    assert_ne!(runs[0], runs[1]);
+    assert!(session.pending_custom_trigger().is_none());
+}
+
 #[test]
 fn abort_retry_processes_queued_follow_up_before_rpc_settlement() {
     check_queued_follow_up_after_abort_retry(false);
@@ -4983,6 +5129,183 @@ fn interruption_during_migration_retains_an_accepted_text_prompt() {
 
 #[cfg(unix)]
 #[test]
+fn abort_during_admitted_message_end_saves_input_edits_and_supplements() {
+    use pi_rs::{ContextContent, Event, Session};
+    use std::os::unix::fs::PermissionsExt;
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+    const HOOK: &str = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+name = pathlib.Path(sys.argv[0]).stem
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    gate = name == "gate"
+    result = {"id":name,"dependencies":["edit"] if gate else [],"tools":[],
+              "commands":[] if gate else ["ask"],"command_effects":not gate,
+              "before_agent_start_hook":not gate,"message_lifecycle_hook":True}
+elif request["type"] == "command_effects":
+    result = {"actions":[{"type":"send_user_message","message":{"content":[
+        {"type":"text","text":"initial input"},
+        {"type":"image","mimeType":"image/png","data":request["arguments"]},
+    ]}}]}
+elif request["type"] == "before_agent_start":
+    result = {"message":{"customType":"startup","content":"saved supplement","display":True}}
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
+elif request["type"] == "message_lifecycle":
+    event = request["event"]
+    message = event["message"]
+    if event["type"] == "message_end" and message["role"] in ("user", "user_with_images"):
+        if name == "edit":
+            result = dict(message, content="completed edit")
+        else:
+            assert message["content"] == "completed edit"
+            (root / "message-end-entered").touch()
+            time.sleep(15)
+            result = dict(message, content="interrupted edit")
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#;
+
+    for with_image in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let listener = loopback_model_with_input(root, &["text", "image"]);
+        let journal = root.join("session.jsonl");
+        let edit = root.join("edit.py");
+        let gate = root.join("gate.py");
+        for path in [&edit, &gate] {
+            std::fs::write(path, HOOK).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut rpc = Rpc::start_inner(
+            root,
+            false,
+            &[
+                "--offline",
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                journal.to_str().unwrap(),
+                "--extension",
+                edit.to_str().unwrap(),
+                "--extension",
+                gate.to_str().unwrap(),
+            ],
+        );
+        let input = if with_image {
+            format!("/ask {PNG}")
+        } else {
+            "initial input".into()
+        };
+        rpc.send(json!({"type":"prompt","id":"prompt","message":input}));
+        assert_eq!(
+            rpc.response("prompt")["data"]["disposition"],
+            if with_image { "handled" } else { "started" },
+        );
+        wait_for_callback_file(
+            root,
+            "message_end",
+            "message-end-entered",
+            Duration::from_secs(20),
+        );
+        rpc.send(json!({"type":"abort","id":"abort"}));
+
+        let mut order = Vec::new();
+        let mut messages = Vec::new();
+        loop {
+            let event = rpc.next();
+            let step = match event["type"].as_str() {
+                Some(kind @ ("agent_start" | "turn_start" | "message_start")) => kind,
+                Some("message_end") => {
+                    messages.push(event["message"].clone());
+                    "message_end"
+                }
+                Some("agent_end") => {
+                    assert_eq!(event["success"], false, "{event}");
+                    assert_eq!(event["messages"], json!(messages), "{event}");
+                    "agent_end"
+                }
+                Some("agent_settled") => {
+                    assert_eq!(event["aborted"], true, "{event}");
+                    "agent_settled"
+                }
+                Some("response") if event["id"] == "abort" => {
+                    assert_abort_response(&event, json!("abort"));
+                    break;
+                }
+                Some("request") => {
+                    panic!("unexpected request after an admitted input was aborted: {event}")
+                }
+                _ => continue,
+            };
+            order.push(step.to_owned());
+        }
+        assert_eq!(
+            order,
+            [
+                "agent_start",
+                "turn_start",
+                "message_start",
+                "message_end",
+                "message_start",
+                "message_end",
+                "agent_end",
+                "agent_settled",
+            ]
+        );
+        assert_eq!(messages.len(), 2);
+        let mut content = vec![json!({"type":"text","text":"completed edit"})];
+        if with_image {
+            content.push(json!({"type":"image","mimeType":"image/png","data":PNG}));
+        }
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], json!(content));
+        assert_eq!(messages[1]["role"], "custom");
+        assert_eq!(messages[1]["customType"], "startup");
+        assert_eq!(messages[1]["content"], "saved supplement");
+
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(rpc.response("shutdown")["success"], true);
+        assert!(rpc.child.wait().unwrap().success());
+
+        let session = Session::snapshot(&journal).unwrap();
+        let saved: Vec<_> = session
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::User { content, .. } if !with_image => Some(content.as_str()),
+                Event::UserWithImages {
+                    content, images, ..
+                } if with_image => {
+                    assert_eq!(images.len(), 1);
+                    Some(content.as_str())
+                }
+                Event::CustomMessageDelivered { message, .. } => match &message.content {
+                    ContextContent::Text(content) => Some(content.as_str()),
+                    _ => panic!("unexpected startup supplement: {message:?}"),
+                },
+                Event::ModelRequested { .. } => {
+                    panic!("interrupted run dispatched a model request")
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved, ["completed edit", "saved supplement"]);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_image_continuation_cannot_bypass_failed_migration() {
     shutdown_during_run_hook("migrate_error_continue", true);
 }
@@ -5219,6 +5542,17 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let migrating = hook.starts_with("migrate");
+    let migration_shutdown = hook == "migrate_shutdown";
+    if migration_shutdown {
+        // Shutdown must wait for a real thinking change while migration holds the journal.
+        let models_path = root.join("models.json");
+        let mut models: Value =
+            serde_json::from_slice(&std::fs::read(&models_path).unwrap()).unwrap();
+        let fixture = &mut models["providers"]["fixture"]["models"][0];
+        fixture["reasoning"] = json!(true);
+        fixture["thinkingLevelMap"] = json!({"high":"high"});
+        std::fs::write(models_path, models.to_string()).unwrap();
+    }
     let precompact_failure = hook.starts_with("migrate_error_precompact");
     let precompact_abort = hook == "migrate_error_precompact";
     let extension_image = hook == "migrate_error_extension" || precompact_failure;
@@ -5364,6 +5698,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         journal.to_str().unwrap(),
     ];
     let mut fixture_args = [&args[..], &["--extension", script.to_str().unwrap()]].concat();
+    if migration_shutdown {
+        fixture_args.extend(["--thinking", "off"]);
+    }
     if precompact_failure {
         fixture_args.extend(["--context-window", "4096"]);
     }
@@ -5600,7 +5937,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         rpc.send(json!({"type":"shutdown","id":"shutdown"}));
         assert_eq!(rpc.response("shutdown")["success"], true);
     } else if retained_text {
-        let interruption = if hook == "migrate_shutdown" {
+        let interruption = if migration_shutdown {
             // Shutdown cancels the run while an accepted thinking change is
             // waiting for the journal owner to apply it.
             rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
@@ -5625,6 +5962,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         let content = json!([{"type":"text","text":edited_text}]);
         let mut order = Vec::new();
         let mut ended_messages = Vec::new();
+        let mut thinking_acknowledged = false;
         loop {
             let event = rpc.next();
             let stage = match event["type"].as_str() {
@@ -5657,10 +5995,17 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                     assert_eq!(event["aborted"], true, "{event}");
                     "agent_settled"
                 }
+                Some("response") if migration_shutdown && event["id"] == "thinking" => {
+                    assert!(!thinking_acknowledged, "{event}");
+                    assert_eq!(event["success"], true, "{event}");
+                    thinking_acknowledged = true;
+                    continue;
+                }
                 Some("response") if event["id"] == interruption => {
                     if interruption == "abort" {
                         assert_abort_response(&event, json!("abort"));
                     } else {
+                        assert!(thinking_acknowledged, "{event}");
                         assert_eq!(event["success"], true, "{event}");
                     }
                     break;
@@ -8529,10 +8874,19 @@ fn gated_rpc_selection(root: &std::path::Path) -> (Rpc, std::net::TcpListener) {
         listener.local_addr().unwrap().port().to_string(),
     )
     .unwrap();
+    // Keep capability discovery off the host's Ollama endpoint.
     std::fs::write(
         root.join("models.json"),
-        r#"{"providers":{"ollama":{"models":[{"id":"alpha","reasoning":true},{"id":"beta","reasoning":true}]}}}"#,
-    ).unwrap();
+        json!({"providers":{"ollama":{
+            "baseUrl":"http://127.0.0.1:1/v1",
+            "models":[
+                {"id":"alpha","reasoning":true,"thinkingLevelMap":{"low":"low","medium":"medium"}},
+                {"id":"beta","reasoning":true,"thinkingLevelMap":{"low":"low","medium":"medium"}}
+            ]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
     let extension = root.join("gated-selection.py");
     std::fs::write(
         &extension,
@@ -8567,6 +8921,8 @@ print(json.dumps({'version':1,'response':response}))
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut args = vec![
         "--offline",
+        "--provider",
+        "ollama",
         "--model",
         "alpha",
         "--thinking",

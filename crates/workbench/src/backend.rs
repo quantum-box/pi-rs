@@ -2296,7 +2296,17 @@ async fn run_worker(
                             update(record);
                         }
                     }
-                    pi_rs::Notification::RunEnded { run_id, .. } => {
+                    pi_rs::Notification::RunEnded {
+                        run_id,
+                        succeeded,
+                        error,
+                    } => {
+                        if rpc_agent {
+                            output(json!({
+                                "type":super::rpc_events::RUN_ENDED_EVENT,
+                                "runId":run_id,"success":succeeded,"errorMessage":error
+                            }));
+                        }
                         let mut control = active.lock().expect("worker control");
                         control.end_model_run(*run_id, rpc_phase.as_deref());
                         if rpc_agent {
@@ -2336,11 +2346,11 @@ async fn run_worker(
                         false,
                         &mut queued,
                         &cancel,
-                        &mut |_| {
+                        &mut |run_id| {
                             accept_prompt_start()?;
-                            if rpc_agent && !started {
+                            if rpc_agent {
                                 started = true;
-                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
+                                output(json!({"type":"agent_started","runId":run_id,"thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
                             Ok(())
                         },
@@ -2556,10 +2566,10 @@ async fn run_worker(
                             session.records().last().expect("appended user input"),
                         ));
                     }
-                    let mut on_started = |_| {
+                    let mut on_started = |run_id| {
                         accept_prompt_start()?;
-                        if rpc_agent && !started {
-                            if let Some(id) = prompt_response.take() {
+                        if rpc_agent {
+                            if !started && let Some(id) = prompt_response.take() {
                                 control_response(
                                     "prompt",
                                     id,
@@ -2567,7 +2577,9 @@ async fn run_worker(
                                 );
                             }
                             started = true;
-                            output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
+                            output(
+                                json!({"type":"agent_started","runId":run_id,"thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}),
+                            );
                         }
                         Ok(())
                     };

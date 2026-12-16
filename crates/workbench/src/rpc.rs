@@ -409,7 +409,7 @@ pub(super) fn run(
                     emit(event)?;
                 }
                 if finished.busy && stream.rpc_agent_active() {
-                    for event in stream.settle_rpc(&args, false, status.success(), None) {
+                    for event in stream.settle_rpc_operation(&args, false, status.success(), None) {
                         emit(event)?;
                     }
                     emit(json!({"type":"agent_settled","aborted":stream.aborted()}))?;
@@ -3514,14 +3514,6 @@ fn respond_to_aborts(pending: &mut Vec<(u64, Value)>, operation: Option<u64>) ->
     Ok(())
 }
 
-fn emit_rpc_agent_start(stream: &mut super::rpc_events::Stream) -> Result<()> {
-    emit(json!({"type":"agent_start"}))?;
-    for notification in stream.start_rpc_agent() {
-        emit(notification)?;
-    }
-    Ok(())
-}
-
 fn forward_event(
     event: Value,
     busy: &mut bool,
@@ -3632,7 +3624,10 @@ fn forward_event(
                 stream.reset();
                 return emit(json!({"type":"compaction_start","reason":"manual"}));
             }
-            emit_rpc_agent_start(stream)?;
+            let run_id = event["runId"].as_str().and_then(|id| id.parse().ok());
+            for mapped in stream.start_rpc_run(args, run_id) {
+                emit(mapped)?;
+            }
             stream.set_request_thinking(event["thinking"].as_str().map(str::to_owned));
             Ok(())
         }
@@ -3651,7 +3646,9 @@ fn forward_event(
             if !started && event["_rpc_committed_initial_input"] == true {
                 // Publish a complete run around the messages of an admitted
                 // prompt, including when preflight ends with a migration error.
-                emit_rpc_agent_start(stream)?;
+                for mapped in stream.start_rpc_run(args, None) {
+                    emit(mapped)?;
+                }
                 started = true;
             } else {
                 // Queued input can commit even if its continuation never starts.
@@ -3660,7 +3657,7 @@ fn forward_event(
                 }
             }
             if started {
-                for mapped in stream.settle_rpc(
+                for mapped in stream.settle_rpc_operation(
                     args,
                     aborted,
                     event["success"] == true,
@@ -3703,6 +3700,7 @@ fn forward_event(
                         | "internal_request_thinking"
                         | super::rpc_events::REQUEST_PREPARATION_EVENT
                         | super::rpc_events::BEFORE_SETTLE_ERROR_EVENT
+                        | super::rpc_events::RUN_ENDED_EVENT
                         | "internal_tool_result_metadata"
                         | "internal_tool_attempt"
                 )

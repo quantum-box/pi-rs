@@ -22,6 +22,7 @@ use super::Cli;
 const PREPARATION_RETRY_FORMAT: &str = "pi-rs:preparation-retry-v1";
 pub(super) const REQUEST_PREPARATION_EVENT: &str = "internal_request_preparation";
 pub(super) const BEFORE_SETTLE_ERROR_EVENT: &str = "internal_before_settle_error";
+pub(super) const RUN_ENDED_EVENT: &str = "internal_rpc_run_ended";
 
 pub(super) fn before_settle_error_event(error: &pi_rs::Error) -> Value {
     json!({"type":BEFORE_SETTLE_ERROR_EVENT,"errorMessage":error.to_string()})
@@ -32,6 +33,9 @@ pub(super) struct Stream {
     compact_message_updates: bool,
     rpc_agent: RpcAgentState,
     rpc_initial_messages: Vec<Value>,
+    rpc_run_id: Option<Uuid>,
+    rpc_run_end: Option<Value>,
+    rpc_chained_run: bool,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -125,6 +129,24 @@ impl Stream {
         events
     }
 
+    pub fn start_rpc_run(&mut self, args: &Cli, run_id: Option<Uuid>) -> Vec<Value> {
+        let chained = self.rpc_agent_active() && run_id.is_some() && self.rpc_run_id != run_id;
+        let mut events = Vec::new();
+        if chained && let Some(end) = self.rpc_run_end.take() {
+            events.extend(self.settle_rpc(
+                args,
+                false,
+                end["success"] == true,
+                end["errorMessage"].as_str(),
+            ));
+        }
+        events.push(json!({"type":"agent_start"}));
+        events.extend(self.start_rpc_agent());
+        self.rpc_run_id = run_id;
+        self.rpc_chained_run = chained;
+        events
+    }
+
     pub fn flush_rpc_initial_messages(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         for message in std::mem::take(&mut self.rpc_initial_messages) {
@@ -161,6 +183,13 @@ impl Stream {
         match event["type"].as_str() {
             Some(REQUEST_PREPARATION_EVENT) if self.rpc_agent_active() => {
                 self.request_preparing = true;
+            }
+            Some(RUN_ENDED_EVENT)
+                if self.rpc_run_id.is_some()
+                    && event["runId"].as_str().and_then(|id| id.parse().ok())
+                        == self.rpc_run_id =>
+            {
+                self.rpc_run_end = Some(event.clone());
             }
             Some(BEFORE_SETTLE_ERROR_EVENT) => {
                 if self.report_preparation_failure(
@@ -507,6 +536,27 @@ impl Stream {
         });
         self.report_undispatched_failure(args, error, aborted, events);
         true
+    }
+
+    pub fn settle_rpc_operation(
+        &mut self,
+        args: &Cli,
+        aborted: bool,
+        success: bool,
+        error: Option<&str>,
+    ) -> Vec<Value> {
+        // The worker's overall result may still describe the original prompt.
+        if self.rpc_chained_run
+            && let Some(end) = self.rpc_run_end.take()
+        {
+            return self.settle_rpc(
+                args,
+                aborted,
+                end["success"] == true,
+                end["errorMessage"].as_str(),
+            );
+        }
+        self.settle_rpc(args, aborted, success, error)
     }
 
     pub fn settle_rpc(

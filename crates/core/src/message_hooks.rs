@@ -157,6 +157,7 @@ pub(crate) struct MessageHooks {
     started_at: Instant,
     model_timeout: Duration,
     end_timeout: Duration,
+    cancel: Option<crate::CancellationToken>,
     failures: Vec<Failure>,
 }
 
@@ -230,8 +231,14 @@ impl MessageHooks {
             started_at: Instant::now(),
             model_timeout,
             end_timeout: (model_timeout / 2).min(Duration::from_secs(5)) / count,
+            cancel: None,
             failures: Vec::new(),
         })
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancel: Option<&crate::CancellationToken>) -> Self {
+        self.cancel = cancel.cloned();
+        self
     }
 
     pub(crate) async fn start(&mut self, terminal: bool) {
@@ -519,7 +526,15 @@ impl MessageHooks {
         let handler = &self.handlers[index];
         let started = Instant::now();
         let callback = AssertUnwindSafe(async { event.dispatch(handler).await }).catch_unwind();
-        let result = timeout(duration, callback).await;
+        let result = if let Some(cancel) = &self.cancel {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                result = timeout(duration, callback) => result,
+            }
+        } else {
+            timeout(duration, callback).await
+        };
         if !terminal {
             self.stream_budget = self.stream_budget.saturating_sub(started.elapsed());
         }

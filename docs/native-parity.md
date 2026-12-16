@@ -832,8 +832,10 @@ the same failure response before `agent_end`, even when the preceding tool
 turn still needs to close. The tool turn retains its original assistant
 message and tool results. If an `agent_before_settle` boundary runs, the
 failure and its `agent_end` are published before the hook's entries. A
-continuation emits a fresh `agent_start`, and `agent_settled` follows the last
-activity. Rejected prompts before
+continuation emits a fresh `agent_start`. A turn triggered from an
+`agent_settled` extension callback has its own `agent_start` and `agent_end`,
+with the result of that run. RPC publishes `agent_settled` after the worker
+finishes the chain. Rejected prompts before
 `agent_start` do not start a turn. Further preparation failures while waiting
 emit `auto_retry_start` for each scheduled retry.
 pi-rs acknowledges `abort_retry` when the backend handles the command. The
@@ -970,8 +972,10 @@ An image prompt acknowledged as started remains in the conversation if
 extension migration fails. If abort or shutdown arrives during extension
 migration after RPC acknowledges a prompt as started, the conversation retains
 one copy of the prompt with its input transformation and any completed message
-edits, followed by its saved startup supplements. RPC lists them in that order
-in `agent_end.messages`. An admitted extension image retained after a preflight
+edits, followed by its saved startup supplements. If a message hook is
+interrupted after admission, delivery keeps completed edits and saves the
+remaining admitted messages. `agent_end.messages` lists the input followed by
+its supplements. An admitted extension image retained after a preflight
 migration failure appears between `agent_start` and `agent_end`, followed by
 `agent_settled`. The migration diagnostic is preserved. Settlement reports
 `aborted: true` when a run abort overlaps the failure.
@@ -6277,8 +6281,11 @@ leaves global defaults to the host. Native RPC retains its host-managed
 capability and provider resolution.
 [Pi thinking-level change notification](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L2858-L2879)
 
-Native RPC acknowledges a thinking change after queueing its extension
-notification, including during streaming. Native selection callbacks run in
+Native RPC clamps thinking to the selected model's supported levels. A
+non-reasoning model supports only `off`. If clamping leaves the effective
+level unchanged, no thinking selection callback is queued. Native RPC
+acknowledges an effective change after queueing its extension notification,
+including during streaming. Native selection callbacks run in
 mutation order, so a subsequent model callback waits for earlier thinking
 callbacks. The model notification's 15-second completion guard starts on
 dispatch, and the lifecycle runner's shorter callback budget still applies.
