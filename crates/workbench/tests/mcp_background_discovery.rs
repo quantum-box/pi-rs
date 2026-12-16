@@ -93,6 +93,11 @@ fn codemode_registration_alias_keeps_its_owner_after_publication() {
 }
 
 #[test]
+fn codemode_nested_registration_alias_keeps_its_owner_after_publication() {
+    run_fixture("codemode-nested-registration-alias");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }

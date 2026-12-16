@@ -107,12 +107,18 @@
     const routedTool = (name, owner, flat, boundOwner) => memberPath((args = {}) => {
         // Discovery can bind a cached path. Keep that owner once bound.
         boundOwner ??= publishedOwner(name, flat, flat ? undefined : owner);
-        if (boundOwner === undefined) return invoke(name, args, owner, flat);
-        return invoke(name, args, boundOwner, false, true);
+        if (boundOwner !== undefined) return invoke(name, args, boundOwner, false, true);
+        if (!flat && embeddedNamespaces.has(owner)) {
+            // The same owner-relative path also serves old members once registered.
+            const tool = registered.get(name) === owner ? tools[name] : scopedAlias(name, owner);
+            if (tool) return tool(args);
+            if (!pending.has(owner)) throw new TypeError("No callable tool named " + name);
+        }
+        return invoke(name, args, owner, flat);
     }, key => {
         if (flat) return flatMember(name, key);
         if (!embeddedNamespaces.has(owner) && namespaces.has(name)) return namespace(name)[key];
-        return pendingTool(name + "__" + key, owner);
+        return toolPath(name + "__" + key, owner);
     }, key => {
         // A saved pending path can become a namespace when a child is published.
         // An exact tool at that path keeps its normal function properties.
@@ -124,14 +130,14 @@
         const owner = publishedOwner(name, flat, selectedOwner);
         return owner === undefined ? undefined : routedTool(name, owner, flat, owner);
     };
-    const pendingTool = (name, owner, flat = false) => {
+    const toolPath = (name, owner, flat = false) => {
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
         checkMemberPath("", name, "tools." + name, owner);
         return routedTool(name, owner, flat);
     };
     const scopedAlias = (name, owner) => {
-        const candidates = scopedAliases.get(owner)?.get(name);
+        const candidates = scopedAliases.get(owner)?.members.get(name);
         if (candidates === undefined) return undefined;
         const matches = candidates.filter(candidate => !withdrawnMcpTools.has(candidate));
         if (withdrawnMcpTools.has(name) || matches.length === 0) {
@@ -142,6 +148,8 @@
         }
         return tools[matches[0]];
     };
+    const embeddedAliasParent = (name, owner) =>
+        embeddedNamespaces.has(owner) && scopedAliases.get(owner)?.parents.has(name);
     for (const tool of __catalog) {
         // Published attempts are listed at startup and still use their captured
         // pending routes for calls and namespace resolution.
@@ -156,10 +164,15 @@
         const owner = tool.namespace;
         const original = tool.preRegistrationName;
         if (owner?.startsWith("mcp__") && original?.startsWith(owner + "__")) {
-            if (!scopedAliases.has(owner)) scopedAliases.set(owner, new Map());
-            const members = scopedAliases.get(owner);
+            if (!scopedAliases.has(owner)) {
+                scopedAliases.set(owner, { members: new Map(), parents: new Set() });
+            }
+            const { members, parents } = scopedAliases.get(owner);
             if (!members.has(original)) members.set(original, []);
             members.get(original).push(tool.name);
+            for (let i = original.indexOf("__", owner.length + 2); i !== -1; i = original.indexOf("__", i + 2)) {
+                parents.add(original.slice(0, i));
+            }
         }
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
@@ -245,13 +258,14 @@
                 if (own) return Reflect.get(object, key, receiver);
                 if (prefix !== undefined) {
                     const name = prefix + key;
+                    if (embeddedAliasParent(name, selectedOwner)) return toolPath(name, selectedOwner);
                     const published = publishedTool(name, prefix === "", selectedOwner);
                     if (published) return published;
                     const original = scopedAlias(name, selectedOwner);
                     if (original) return original;
                     if (prefix === "") {
                         const owner = pendingOwner(name);
-                        if (owner) return pendingTool(name, owner, true);
+                        if (owner) return toolPath(name, owner, true);
                         // An exact flat key can name the entire server without
                         // exposing it as a chain of namespace segments.
                         if (embeddedNamespaces.has(name)) {
@@ -356,7 +370,7 @@
                     const group = embeddedOwner ? undefined : namespace(prefix + key);
                     if (group) return group;
                 }
-                if (connectingNamespace) return pendingTool(prefix + key, namespaceOwner);
+                if (connectingNamespace) return toolPath(prefix + key, namespaceOwner);
                 if (key in object) return Reflect.get(object, key, receiver);
                 const suggestions = matches.length ? matches : liveCandidates.filter(item =>
                     wanted && (item.key.includes(wanted) || wanted.includes(item.key)));
@@ -471,14 +485,9 @@
     }
     // An old nested member can outlive the path in its shortened published name.
     // Index only its parent path so no alias becomes an exported member.
-    for (const [owner, members] of scopedAliases) {
+    for (const [owner, { parents }] of scopedAliases) {
         if (!namespaces.has(owner)) continue;
-        for (const original of members.keys()) {
-            const path = original.slice(owner.length + 2).split("__");
-            if (path.length > 1) {
-                addNamespacePath([...owner.split("__"), ...path.slice(0, -1)]);
-            }
-        }
+        for (const parent of parents) addNamespacePath(parent.split("__"));
     }
     const groups = new Map();
     const embeddedGroups = new Map();
@@ -538,6 +547,10 @@
         delete group.length;
         for (const key of keys) {
             const name = prefix + "__" + key;
+            if (embeddedAliasParent(name, selectedOwner)) {
+                Object.defineProperty(group, key, { value: toolPath(name, selectedOwner), enumerable: true });
+                continue;
+            }
             // A script may keep the namespace while discovery publishes an exact
             // tool over a generated alias. Look up its owner at member access.
             const member = (pending.size || scopedAliases.has(selectedOwner)) && generatedAliases.has(name)
