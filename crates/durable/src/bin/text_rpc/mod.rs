@@ -3507,7 +3507,7 @@ mod compaction_publication_tests {
             .unwrap();
         let mut active = None;
         let mut tools = None;
-        let mut compaction = None;
+        let mut retries = RetryEvents::default();
         if abort {
             let mut reply = Value::Null;
             respond(
@@ -3518,7 +3518,7 @@ mod compaction_publication_tests {
                 &mut active,
                 &mut seen,
                 &mut tools,
-                &mut compaction,
+                &mut retries,
                 Ok(json!({"type":"abort","id":"interrupt","restoreQueue":true})),
                 |frame| {
                     if frame["id"] == "interrupt" {
@@ -3563,7 +3563,7 @@ mod compaction_publication_tests {
             &mut active,
             &mut seen,
             &mut tools,
-            &mut compaction,
+            &mut retries,
             Ok(late),
             |frame| {
                 assert_eq!(frame["success"], true, "{frame}");
