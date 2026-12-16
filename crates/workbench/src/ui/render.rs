@@ -399,9 +399,12 @@ pub enum ToolPart {
         omitted: bool,
         awaiting_frame: Option<uuid::Uuid>,
         diff_sha256: Option<String>,
-        matches_execution: bool,
+    },
+    EditExecution {
+        diff_sha256: String,
         equivalent_patch_sha256: Option<String>,
     },
+    EditPatch(String),
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
 
@@ -1166,10 +1169,27 @@ impl Entry {
                             }
                         }
                     }
-                } else if *numbered_diff {
-                    lines.extend(super::diff::render_numbered(output, theme, inner));
-                    lines.push(Line::default());
                 } else {
+                    let text = if *numbered_diff {
+                        lines.extend(super::diff::render_numbered(output, theme, inner));
+                        lines.push(Line::default());
+                        ""
+                    } else {
+                        output
+                    };
+                    let patch = parts.iter().find_map(|part| match part {
+                        ToolPart::EditPatch(patch) => Some(patch.as_str()),
+                        _ => None,
+                    });
+                    let combined;
+                    let output: &str = match patch {
+                        Some(patch) if text.is_empty() => patch,
+                        Some(patch) => {
+                            combined = format!("{text}\n{patch}");
+                            &combined
+                        }
+                        None => text,
+                    };
                     let output_lines: Vec<_> = output.lines().collect();
                     let has_warning = parts
                         .iter()
@@ -1200,6 +1220,7 @@ impl Entry {
                         }
                     };
                     if expand_tools
+                        && !*numbered_diff
                         && parts
                             .iter()
                             .any(|part| matches!(part, ToolPart::Text(_) | ToolPart::Image(_)))
@@ -1207,11 +1228,14 @@ impl Entry {
                     {
                         for part in parts {
                             match part {
-                                ToolPart::Text(text) => render_text(text, &mut lines),
+                                ToolPart::Text(text) | ToolPart::EditPatch(text) => {
+                                    render_text(text, &mut lines);
+                                }
                                 ToolPart::Warning(_)
                                 | ToolPart::TruncationNotice(_)
                                 | ToolPart::AuthorizedEdit { .. }
-                                | ToolPart::EditPreview { .. } => {}
+                                | ToolPart::EditPreview { .. }
+                                | ToolPart::EditExecution { .. } => {}
                                 ToolPart::Image(image) => {
                                     if let Some(rows) = image.lines(width, limit, padding, protocol)
                                     {
@@ -8110,8 +8134,6 @@ mod tests {
                     omitted: false,
                     awaiting_frame: Some(operation),
                     diff_sha256: None,
-                    matches_execution: false,
-                    equivalent_patch_sha256: None,
                 }],
             };
             let lines = entry.render(

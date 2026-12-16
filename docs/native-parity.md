@@ -4057,14 +4057,16 @@ the worker reports the preview as omitted and proceeds. Cancellation during the
 wait prevents dispatch.
 Nested edits use their execution result for the diff, so preview computation and
 drawing do not consume the parent script's deadline. Upstream Pi shows nested
-calls in their parent's row. A diff supplied by the successful result takes
-precedence. If the result omits the diff, the standard rows retain a preview
-only when its full numbered diff matches the built-in edit's diff before hooks
-for the same operation. The comparison uses the diff before either side is truncated.
-If a hook removes the numbered diff, a complete, matching preview can stand in
-for the unchanged built-in patch. The standard rows keep the patch visible when
-the patch contains end-of-file newline markers, either diff was truncated, or
-the hook changed the patch. A missing or stale preview falls back to the patch.
+calls in their parent's row. The standard rows use a numbered diff supplied by a
+successful result. If a hook removes the diff, the rows retain a preview only
+when its full numbered diff matches execution before hooks for the same
+operation. A complete, verified numbered diff from either source can stand in
+for the unchanged built-in patch when the patch has no end-of-file newline
+markers. The standard rows retain the patch alongside the numbered rows when
+equivalence cannot be verified, including when a hook rewrites the patch or the
+patch contains newline markers. This also applies to structured results with
+details and text results with structured content. Use Ctrl+O to expand a patch
+whose remaining lines are hidden by the ordinary tool output limit.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
 or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),

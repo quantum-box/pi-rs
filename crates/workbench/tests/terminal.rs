@@ -14987,7 +14987,7 @@ fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
 fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
-    // Remove the result's numbered diff so retained preview rows can be tested.
+    // Exercise both retained previews and patches supplied by the result hook.
     let extension = workspace.join("edit-preview-fixture.py");
     std::fs::write(
         &extension,
@@ -14997,11 +14997,14 @@ import json, os, sys, time
 redirect = os.environ.get("PI_RS_TEST_EDIT_REDIRECT")
 renderer = os.environ.get("PI_RS_TEST_EDIT_RENDERER")
 custom_renderer = renderer == "1"
+patch_mode = os.environ.get("PI_RS_TEST_EDIT_PATCH")
 request = json.load(sys.stdin)
 result = None
 if request["type"] == "describe":
     result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],
               "tool_result_hook":True,"tool_call_hook":redirect is not None}
+    if patch_mode == "rewrite":
+        result.update(text_result_v2=True, structured_text_result=True)
     if custom_renderer:
         result["tool_renderer_overrides"] = [{
             "id":"edit-args","selector":{"kind":"exact","value":"edit"},
@@ -15046,17 +15049,34 @@ elif request["type"] == "tool_result":
             target = os.path.join(os.path.dirname(__file__), "edit-details.json")
             with open(target, "w") as f:
                 json.dump(request["outcome"]["detail"]["details"], f)
-        patch_mode = os.environ.get("PI_RS_TEST_EDIT_PATCH")
-        if patch_mode:
+        if patch_mode == "keep":
             result = request["outcome"]
             details = result["detail"]["details"]
             assert details.pop("diff") and details["patch"]
-            if patch_mode == "rewrite" and details["patch"].startswith("--- rewritten.txt\n"):
-                assert "+rewritten-after\n" in details["patch"]
-                details["patch"] = details["patch"].replace(
-                    "+rewritten-after\n", "+hook-patch-after\n"
-                )
             result["detail"]["output"] = "Fixture edit committed"
+        elif patch_mode == "rewrite":
+            details = request["outcome"]["detail"]["details"]
+            path = details["patch"].splitlines()[0].removeprefix("--- ")
+            if path != "newline.txt":
+                stem = path.removesuffix(".txt")
+                after = "+" + stem + "-after\n"
+                assert after in details["patch"]
+                details["patch"] = details["patch"].replace(after, "+hook-" + stem + "-after\n")
+                if path == "rewritten.txt":
+                    assert details["diff"]
+                    result = request["outcome"]
+                elif path == "structured.txt":
+                    assert details.pop("diff")
+                    result = {"status":"structured_with_details","detail":{
+                        "data":{"content":[{"type":"text","text":"Structured edit committed"}]},
+                        "attachments":[],"details":details
+                    }}
+                else:
+                    assert path == "structured-text.txt" and details.pop("diff")
+                    result = {"status":"text_result_with_structured_content","detail":{
+                        "output":"Structured text edit committed","is_error":False,
+                        "structured_content":{"committed":True},"details":details
+                    }}
         else:
             result = {"status":"succeeded","detail":"Fixture edit committed"}
     elif renderer == "result":
@@ -15224,52 +15244,78 @@ fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path();
         let newline = workspace.join("newline.txt");
-        let rewritten = workspace.join("rewritten.txt");
-        std::fs::write(&newline, "same-line").unwrap();
-        std::fs::write(&rewritten, "rewritten-before\n").unwrap();
+        let context = "context-1\ncontext-2\ncontext-3\ncontext-4\n";
+        std::fs::write(&newline, format!("first-before\n{context}last-before")).unwrap();
+        let mut edits = vec![json!({"path":"newline.txt","edits":[
+            {"oldText":"first-before","newText":"first-after"},
+            {"oldText":"last-before","newText":"last-after\n"},
+        ]})];
+        for stem in ["rewritten", "structured", "structured-text"] {
+            let path = format!("{stem}.txt");
+            let before = format!("{stem}-before");
+            let after = format!("{stem}-after");
+            std::fs::write(workspace.join(&path), format!("{before}\n")).unwrap();
+            edits.push(json!({"path":path,"oldText":before,"newText":after}));
+        }
         let extension = edit_preview_extension(workspace);
-        let (endpoint, server) = edit_preview_model(
-            vec![
-                json!({"path":"newline.txt","oldText":"same-line","newText":"same-line\n"}),
-                json!({"path":"rewritten.txt","oldText":"rewritten-before","newText":"rewritten-after"}),
-            ],
-            1,
-        );
+        let (endpoint, server) = edit_preview_model(edits, 1);
         let mut command = edit_preview_command(workspace, &endpoint);
         command
             .env("PI_RS_TEST_EDIT_PATCH", "rewrite")
             .args(["--tui-mode", mode, "--no-session", "--extension"])
             .arg(extension);
-        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 110, 40);
+        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 110, 100);
         output_until(&mut master, |text| text.contains("Ctrl+O"));
-        master.write_all(b"edit both files\r").unwrap();
+        master.write_all(b"edit all files\r").unwrap();
+        let eof = r"\ No newline at end of file";
         read_terminal_until(
             &mut master,
             Duration::from_secs(30),
-            "edit previews with the EOF marker and hook's replacement patch",
+            "committed diff, rewritten patches and collapsed EOF patch",
             |text| {
-                let has_results = |frame: &str| {
+                assert!(!text.contains("Edit preview omitted"));
+                assert!(!completion_terminal_text(text).contains(eof));
+                completed_frame(text, |frame| {
                     let plain = completion_terminal_text(frame);
-                    plain.contains("+1 rewritten-after")
-                        && plain.contains(r"\ No newline at end of file")
-                        && plain.contains("+1 hook-patch-after")
-                };
-                let plain = completion_terminal_text(text);
-                assert!(!plain.contains("Edit preview omitted"), "{mode}: {plain}");
-                plain.contains("Edit fixture finished")
-                    && if mode == "fullscreen" {
-                        completed_frame(text, has_results)
-                    } else {
-                        has_results(text)
-                    }
+                    plain.contains("Edit fixture finished")
+                        && plain.contains("+1 rewritten-after")
+                        && plain.contains("+1 hook-rewritten-after")
+                        && plain.contains("Structured edit committed")
+                        && plain.contains("+1 hook-structured-after")
+                        && plain.contains("Structured text edit committed")
+                        && plain.contains("+1 hook-structured-text-after")
+                        && plain.contains("more lines (ctrl+o to expand)")
+                })
             },
             || format!("terminal mode: {mode}"),
         );
-        assert_eq!(std::fs::read_to_string(newline).unwrap(), "same-line\n");
-        assert_eq!(
-            std::fs::read_to_string(rewritten).unwrap(),
-            "rewritten-after\n"
+
+        master.write_all(b"\x0f").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            "expanded EOF patch",
+            |text| {
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    plain.contains("Edit fixture finished")
+                        && plain
+                            .split_once(eof)
+                            .is_some_and(|(_, tail)| tail.contains("+6 last-after"))
+                })
+            },
+            || format!("terminal mode: {mode}"),
         );
+        assert_eq!(
+            std::fs::read_to_string(newline).unwrap(),
+            format!("first-after\n{context}last-after\n")
+        );
+        for stem in ["rewritten", "structured", "structured-text"] {
+            assert_eq!(
+                std::fs::read_to_string(workspace.join(format!("{stem}.txt"))).unwrap(),
+                format!("{stem}-after\n")
+            );
+        }
         server.join().unwrap();
     }
 }
