@@ -1812,11 +1812,14 @@ fn is_mcp_reader_name(name: &str) -> bool {
     name.starts_with("mcp__")
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && (reader_member(name) || name.rsplit_once('_').is_some_and(|(stem, hash)| {
-            (name.len() == 64 || reader_member(stem))
-                && hash.len() == 8
-                && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }))
+        && (reader_member(name)
+            || name.rsplit_once('_').is_some_and(|(stem, hash)| {
+                (name.len() == 64 || reader_member(stem))
+                    && hash.len() == 8
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }))
 }
 
 fn mcp_projection_payload_field(data: &Value) -> Option<&'static str> {

@@ -11926,11 +11926,16 @@ impl BoundedToolReply {
             _ => None,
         };
         reply.outcome = bound_tool_outcome(reply.outcome, limit)?;
-        let omitted_reader = reader.filter(|_| matches!(&reply.outcome,
-            Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
-                if data.get("piRsResourceReader").is_none()
-        ));
-        Ok(Self { reply, omitted_reader })
+        let omitted_reader = reader.filter(|_| {
+            matches!(&reply.outcome,
+                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
+                    if data.get("piRsResourceReader").is_none()
+            )
+        });
+        Ok(Self {
+            reply,
+            omitted_reader,
+        })
     }
 
     fn record_metadata(&self, name: &str, duration_ms: Option<u64>) -> Option<serde_json::Value> {
@@ -18795,7 +18800,8 @@ mod tree_tests {
         use serde_json::json;
 
         let name = "mcp__docs__read_resource_05b6ccda";
-        let data = json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
+        let data =
+            json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
         let mut marked = data.clone();
         marked["piRsResourceReader"] = json!(name);
         let initial = Outcome::StructuredWithDetails {
@@ -18807,39 +18813,68 @@ mod tree_tests {
         let result = crate::ToolResultPatchV2 {
             details: Some(details.clone()),
             ..Default::default()
-        }.apply(&initial).unwrap();
-        let plain = Outcome::StructuredWithDetails { data, attachments: vec![], details };
+        }
+        .apply(&initial)
+        .unwrap();
+        let plain = Outcome::StructuredWithDetails {
+            data,
+            attachments: vec![],
+            details,
+        };
         let limit = encoded_tool_output_bytes(&plain).unwrap();
         let too_large = BoundedToolReply::new(result.clone().into(), limit - 1).unwrap();
         assert!(matches!(too_large.reply.outcome, Outcome::Truncated { .. }));
         assert!(too_large.record_metadata(name, None).is_none());
         let bounded = BoundedToolReply::new(result.into(), limit).unwrap();
         assert_eq!(bounded.reply.outcome, plain);
-        assert!(bounded.record_metadata("mcp__other__read_resource", None).is_none());
+        assert!(
+            bounded
+                .record_metadata("mcp__other__read_resource", None)
+                .is_none()
+        );
         let metadata = bounded.record_metadata(name, Some(10));
-        assert_eq!(metadata, Some(json!({"durationMs":10, "piRsResourceReader":name})));
+        assert_eq!(
+            metadata,
+            Some(json!({"durationMs":10, "piRsResourceReader":name}))
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("reader.jsonl");
         let mut session = Session::open(&file).unwrap();
         let operation_id = Uuid::new_v4();
-        session.append(Event::Assistant {
-            content: String::new(),
-            invocations: vec![Invocation {
+        session
+            .append(Event::Assistant {
+                content: String::new(),
+                invocations: vec![Invocation {
+                    operation_id,
+                    call: crate::ToolCall {
+                        id: "read".into(),
+                        name: name.into(),
+                        arguments: json!({"uri":"mock://image"}).to_string(),
+                    },
+                }],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+        session
+            .append(Event::ToolStarted {
                 operation_id,
-                call: crate::ToolCall {
-                    id: "read".into(),
-                    name: name.into(),
-                    arguments: json!({"uri":"mock://image"}).to_string(),
-                },
-            }],
-            usage: None,
-            request_id: None,
-        }).unwrap();
-        session.append(Event::ToolStarted { operation_id, tool_execution: None }).unwrap();
-        commit_with_reply(&mut session, Event::ToolFinished {
-            operation_id, outcome: bounded.reply.outcome, states: ExtensionStates::new(),
-        }, &mut |_| {}, None, metadata).unwrap();
+                tool_execution: None,
+            })
+            .unwrap();
+        commit_with_reply(
+            &mut session,
+            Event::ToolFinished {
+                operation_id,
+                outcome: bounded.reply.outcome,
+                states: ExtensionStates::new(),
+            },
+            &mut |_| {},
+            None,
+            metadata,
+        )
+        .unwrap();
         let source = session.records().last().unwrap().id;
         let expected = session.current_messages();
         drop(session);
@@ -18847,8 +18882,12 @@ mod tree_tests {
         assert_eq!(reopened.current_messages(), expected);
         assert_eq!(reopened.model_conversation_at(source).unwrap(), expected);
         assert_eq!(reopened.conversation_at(source).unwrap(), expected);
-        assert!(matches!(&reopened.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &plain));
-        let Some(Message::Tool {content, ..}) = expected.last() else { panic!("missing tool response") };
+        assert!(
+            matches!(&reopened.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &plain)
+        );
+        let Some(Message::Tool { content, .. }) = expected.last() else {
+            panic!("missing tool response")
+        };
         let displayed: serde_json::Value = serde_json::from_str(content).unwrap();
         assert_eq!(displayed["data"]["piRsResourceReader"], name);
         assert_eq!(displayed["data"]["contents"][0]["blob"], "YQ==");
