@@ -2859,6 +2859,14 @@ async fn run_worker(
             },
             operation,
         );
+        let operation = pi_rs::with_before_settle_error_callback(
+            move |error| {
+                if rpc_agent {
+                    output(super::rpc_events::before_settle_error_event(error));
+                }
+            },
+            operation,
+        );
         let operation_phase = rpc_phase.clone();
         let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_run_activity_callback(

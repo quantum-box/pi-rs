@@ -4025,6 +4025,8 @@ if request["type"] == "describe":
               "lifecycle_hook":True,"command_effects":True,"active_input_commands":["send"]}
 elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start":
     wait_for_release("start")
+elif request["type"] in ("context", "before_request"):
+    result = request["request"]
 elif request["type"] == "command_effects" and request["name"] == "send":
     result = {"actions":[{"type":"send_user_message",
                          "message":{"content":"accepted startup steering","deliverAs":"steer"}}]}
@@ -5304,6 +5306,8 @@ elif request["type"] == "input":
     if request["event"]["text"] == "hold shutdown grace":
         wait_for_release("steer")
         result = {"action":"handled"}
+    elif (root / "send-supplement").exists() and request["event"]["text"] == "gated prompt":
+        result = {"action":"transform","text":"transformed text prompt"}
     else:
         result = {"action":"continue"}
 elif request["type"] == "before_agent_start":
@@ -5341,6 +5345,8 @@ elif request["type"] == "message_lifecycle":
             result = dict(event["message"], content="redacted image prompt")
     elif event["type"] == "message_end" and event["message"]["role"] == "user" and gate.startswith("migrate"):
         assert (root / "release").exists()
+        if (root / "send-supplement").exists():
+            assert event["message"]["content"] == "transformed text prompt"
         result = dict(event["message"], content="redacted text prompt")
 print(json.dumps({"version":1,"response":{"Ok":result}}))
 "#,
@@ -5618,6 +5624,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
         let content = json!([{"type":"text","text":edited_text}]);
         let mut order = Vec::new();
+        let mut ended_messages = Vec::new();
         loop {
             let event = rpc.next();
             let stage = match event["type"].as_str() {
@@ -5632,13 +5639,18 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                         assert_eq!(message["role"], "custom", "{event}");
                         assert_eq!(message["content"], "text supplement", "{event}");
                     }
+                    if kind == "message_end" {
+                        ended_messages.push(message.clone());
+                    }
                     kind
                 }
                 Some("agent_end") => {
+                    assert_eq!(event["success"], false, "{event}");
                     let messages = event["messages"].as_array().unwrap();
                     assert_eq!(messages.len(), 2, "{event}");
                     assert_eq!(messages[0]["content"], content, "{event}");
                     assert_eq!(messages[1]["content"], "text supplement", "{event}");
+                    assert_eq!(messages, &ended_messages, "{event}");
                     "agent_end"
                 }
                 Some("agent_settled") => {
@@ -5803,6 +5815,8 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         );
         assert_eq!(messages[0]["role"], "user", "{history}");
         if retained_text {
+            assert_eq!(messages[1]["role"], "custom", "{history}");
+            assert_eq!(messages[1]["customType"], "hook", "{history}");
             assert_eq!(messages[1]["content"], "text supplement", "{history}");
         }
         let expected = if extension_image {
@@ -5824,6 +5838,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         usize::from(retained_text),
         "{request}"
     );
+    if retained_text {
+        assert_eq!(messages.matches("text supplement").count(), 1, "{request}");
+        assert!(
+            messages.find(edited_text).unwrap() < messages.find("text supplement").unwrap(),
+            "{request}"
+        );
+    }
     let retained_image = (migrating && with_image) || admitted_start;
     assert_eq!(
         messages.matches("redacted image prompt").count(),

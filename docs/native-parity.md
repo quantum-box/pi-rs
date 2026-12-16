@@ -828,9 +828,12 @@ dispatch, RPC closes any preceding tool turn and emits the preparation failure
 in its own turn. The failure response has empty text and zero usage. Its
 `turn_end` has no tool results, and `agent_end.messages` contains only that
 response. If request preparation fails without scheduling a retry, RPC emits
-the same failure response before `agent_end` and `agent_settled`, even when
-the preceding tool turn still needs to close. The tool turn retains its
-original assistant message and tool results. Rejected prompts before
+the same failure response before `agent_end`, even when the preceding tool
+turn still needs to close. The tool turn retains its original assistant
+message and tool results. If an `agent_before_settle` boundary runs, the
+failure and its `agent_end` are published before the hook's entries. A
+continuation emits a fresh `agent_start`, and `agent_settled` follows the last
+activity. Rejected prompts before
 `agent_start` do not start a turn. Further preparation failures while waiting
 emit `auto_retry_start` for each scheduled retry.
 pi-rs acknowledges `abort_retry` when the backend handles the command. The
@@ -966,9 +969,10 @@ roots.
 An image prompt acknowledged as started remains in the conversation if
 extension migration fails. If abort or shutdown arrives during extension
 migration after RPC acknowledges a prompt as started, the conversation retains
-one copy of the prompt with any completed message edits and saved startup
-supplements. An admitted extension image retained after a preflight migration
-failure appears between `agent_start` and `agent_end`, followed by
+one copy of the prompt with its input transformation and any completed message
+edits, followed by its saved startup supplements. RPC lists them in that order
+in `agent_end.messages`. An admitted extension image retained after a preflight
+migration failure appears between `agent_start` and `agent_end`, followed by
 `agent_settled`. The migration diagnostic is preserved. Settlement reports
 `aborted: true` when a run abort overlaps the failure.
 

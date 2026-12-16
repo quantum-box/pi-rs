@@ -834,6 +834,7 @@ pub enum AgentRunActivity {
 
 tokio::task_local! {
     static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(AgentRunActivity) + Send + Sync>;
+    static BEFORE_SETTLE_ERROR_CALLBACK: Box<dyn Fn(&Error) + Send + Sync>;
     static USER_IMAGE_PREPARER: Arc<ImagePreparer>;
 }
 
@@ -935,6 +936,17 @@ pub async fn with_agent_run_activity_callback<F: std::future::Future>(
     operation: F,
 ) -> F::Output {
     AGENT_ACTIVITY_CALLBACK
+        .scope(Box::new(callback), operation)
+        .await
+}
+
+/// Observe a failed activity before its end hooks and before-settle boundary.
+#[doc(hidden)]
+pub async fn with_before_settle_error_callback<F: std::future::Future>(
+    callback: impl Fn(&Error) + Send + Sync + 'static,
+    operation: F,
+) -> F::Output {
+    BEFORE_SETTLE_ERROR_CALLBACK
         .scope(Box::new(callback), operation)
         .await
 }
@@ -3099,6 +3111,11 @@ impl<'agent> Agent<'agent> {
                             | Error::Reconciliation(_))
                     ))
             {
+                if let Err(error) = &result
+                    && !matches!(error, Error::Cancelled)
+                {
+                    let _ = BEFORE_SETTLE_ERROR_CALLBACK.try_with(|callback| callback(error));
+                }
                 if lifecycle {
                     let event = self.agent_end_event(session, run_id, run_state(&result));
                     let states = session.extension_states();
@@ -3918,6 +3935,10 @@ impl<'agent> Agent<'agent> {
                 };
                 commit(session, event, observer)?;
                 if cancelled_text {
+                    // Migration finished after cancellation. Deliver the saved
+                    // startup messages after the admitted text before settling.
+                    self.retain_admitted_preflight_messages(session, plan, cancel, observer)
+                        .await?;
                     return Err(Error::Cancelled);
                 }
             } else {

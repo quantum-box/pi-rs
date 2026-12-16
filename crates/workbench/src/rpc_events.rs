@@ -21,6 +21,11 @@ use super::Cli;
 
 const PREPARATION_RETRY_FORMAT: &str = "pi-rs:preparation-retry-v1";
 pub(super) const REQUEST_PREPARATION_EVENT: &str = "internal_request_preparation";
+pub(super) const BEFORE_SETTLE_ERROR_EVENT: &str = "internal_before_settle_error";
+
+pub(super) fn before_settle_error_event(error: &pi_rs::Error) -> Value {
+    json!({"type":BEFORE_SETTLE_ERROR_EVENT,"errorMessage":error.to_string()})
+}
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -156,6 +161,19 @@ impl Stream {
         match event["type"].as_str() {
             Some(REQUEST_PREPARATION_EVENT) if self.rpc_agent_active() => {
                 self.request_preparing = true;
+            }
+            Some(BEFORE_SETTLE_ERROR_EVENT) => {
+                if self.report_preparation_failure(
+                    args,
+                    false,
+                    event["errorMessage"].as_str(),
+                    &mut events,
+                ) {
+                    events.extend(self.settle(false, false));
+                    // The activity marker can open a continuation. Final
+                    // settlement must not close this failed activity again.
+                    self.retry_attempt = RetryAttempt::Finished;
+                }
             }
             Some("internal_request_thinking") => {
                 self.set_request_thinking(event["level"].as_str().map(str::to_owned));
@@ -464,6 +482,33 @@ impl Stream {
         self.finish_message(None, events);
     }
 
+    fn report_preparation_failure(
+        &mut self,
+        args: &Cli,
+        aborted: bool,
+        error: Option<&str>,
+        events: &mut Vec<Value>,
+    ) -> bool {
+        // Admission and migration may publish user input before a model attempt.
+        if !self.rpc_agent_active()
+            || !matches!(
+                self.retry_attempt,
+                RetryAttempt::Initial | RetryAttempt::Resumed
+            )
+            || !std::mem::take(&mut self.request_preparing)
+        {
+            return false;
+        }
+        let aborted = self.aborted || aborted;
+        let error = error.unwrap_or(if aborted {
+            "Model request cancelled"
+        } else {
+            "Model request failed"
+        });
+        self.report_undispatched_failure(args, error, aborted, events);
+        true
+    }
+
     pub fn settle_rpc(
         &mut self,
         args: &Cli,
@@ -475,24 +520,10 @@ impl Stream {
             return Vec::new();
         }
         let mut events = Vec::new();
-        let request_preparing = std::mem::take(&mut self.request_preparing);
-        // Admission and migration may publish user input before a model attempt.
-        // Only an actual preparation failure starts a synthetic assistant message.
-        if !success
-            && request_preparing
-            && matches!(
-                self.retry_attempt,
-                RetryAttempt::Initial | RetryAttempt::Resumed
-            )
-        {
-            let aborted = self.aborted || aborted;
-            let error = error.unwrap_or(if aborted {
-                "Model request cancelled"
-            } else {
-                "Model request failed"
-            });
-            self.report_undispatched_failure(args, error, aborted, &mut events);
+        if !success {
+            self.report_preparation_failure(args, aborted, error, &mut events);
         }
+        self.request_preparing = false;
         events.extend(self.settle(aborted, success));
         events
     }
@@ -1861,28 +1892,59 @@ mod streaming_tool_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rpc_closes_preparation_failures_after_tools_and_at_settlement() {
+    async fn rpc_closes_preparation_failures_after_tools_and_before_continuation() {
         use pi_rs::{
-            Error, Extension, Message, Model, ModelEvent, ModelRequest, ModelStream, RetrySettings,
-            SessionBuilder, Tool, ToolContext, ToolSpec,
+            AgentActivityOutcome, AgentBeforeSettle, BoundaryDecision, BoundaryDraft,
+            ContextContent, CustomMessage, Error, Extension, ExtensionResult, ExtensionState,
+            Message, Model, ModelEvent, ModelRequest, ModelStream, RetrySettings, SessionBuilder,
+            Tool, ToolContext, ToolSpec, with_before_settle_error_callback,
         };
         use std::sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         };
 
         const FAILURE: &str = "request preparation failed";
         const TOOL_RESULT: &str = "tool completed";
 
-        struct TestTool;
+        #[derive(Clone, Copy)]
+        struct TestTool {
+            continue_after_error: Option<bool>,
+        }
 
+        #[async_trait::async_trait]
         impl Extension for TestTool {
             fn id(&self) -> &str {
                 "preparation-fixture"
             }
 
             fn tools(&self) -> Vec<Arc<dyn Tool>> {
-                vec![Arc::new(TestTool)]
+                vec![Arc::new(*self)]
+            }
+
+            fn handles_agent_before_settle(&self) -> bool {
+                self.continue_after_error.is_some()
+            }
+
+            async fn agent_before_settle(
+                &self,
+                event: &AgentBeforeSettle,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<BoundaryDecision> {
+                if !matches!(event.outcome, AgentActivityOutcome::Error) {
+                    return Ok(BoundaryDecision::default());
+                }
+                Ok(BoundaryDecision {
+                    entries: Some(vec![BoundaryDraft::CustomMessage {
+                        message: CustomMessage {
+                            custom_type: "boundary".into(),
+                            content: ContextContent::Text("preparation failed".into()),
+                            display: false,
+                            details: None,
+                        },
+                    }]),
+                    should_continue: self.continue_after_error,
+                })
             }
         }
 
@@ -1951,13 +2013,37 @@ mod streaming_tool_tests {
             }
         }
 
-        for (after_tool, retry) in [(false, false), (true, false), (true, true)] {
+        #[derive(Clone, Copy)]
+        enum Completion {
+            Settle,
+            Abort,
+            Retry,
+            Boundary(bool),
+        }
+
+        for (after_tool, completion) in [
+            (false, Completion::Settle),
+            (true, Completion::Settle),
+            (true, Completion::Abort),
+            (true, Completion::Retry),
+            (true, Completion::Boundary(false)),
+            (true, Completion::Boundary(true)),
+        ] {
+            let retry = matches!(completion, Completion::Retry);
+            let aborted = matches!(completion, Completion::Abort);
+            let continue_after_error = match completion {
+                Completion::Boundary(should_continue) => Some(should_continue),
+                _ => None,
+            };
+            let recovered = retry || continue_after_error == Some(true);
             let model = Arc::new(PreparingModel {
                 after_tool,
                 failed: AtomicBool::new(false),
             });
             let mut session = SessionBuilder::new(model, "fixture")
-                .extension(Arc::new(TestTool))
+                .extension(Arc::new(TestTool {
+                    continue_after_error,
+                }))
                 .unwrap()
                 .in_memory()
                 .unwrap();
@@ -1977,22 +2063,53 @@ mod streaming_tool_tests {
             assert!(stream.start_rpc_agent().is_empty());
             let mut events = vec![json!({"type":"agent_start"})];
 
-            let result = session
-                .prompt_with_observer("initial", &mut |event| {
+            let wire_events = Arc::new(Mutex::new(Vec::new()));
+            let boundary_events = wire_events.clone();
+            let mut preparations = 0;
+            let result = with_before_settle_error_callback(
+                move |error| {
+                    boundary_events
+                        .lock()
+                        .unwrap()
+                        .push(before_settle_error_event(error));
+                },
+                session.prompt_with_observer("initial", &mut |event| {
                     let wire = match event {
-                        Notification::Committed(record) => json!({"type":"record","record":record}),
+                        Notification::Committed(record) => boundary_draft_event(record)
+                            .unwrap_or_else(|| json!({"type":"record","record":record})),
                         Notification::Retry(event) => serde_json::to_value(event).unwrap(),
                         Notification::ToolInventory {
                             phase: pi_rs::ToolInventoryPhase::RequestPreparation,
                             ..
-                        } => json!({"type":REQUEST_PREPARATION_EVENT}),
+                        } => {
+                            preparations += 1;
+                            if aborted && preparations == 2 {
+                                control.abort();
+                            }
+                            json!({"type":REQUEST_PREPARATION_EVENT})
+                        }
                         _ => return,
                     };
-                    events.extend(stream.observe(&wire, &args));
-                })
-                .await;
+                    wire_events.lock().unwrap().push(wire);
+                }),
+            )
+            .await;
+            let wire_events = Arc::try_unwrap(wire_events).unwrap().into_inner().unwrap();
+            assert_eq!(
+                wire_events
+                    .iter()
+                    .filter(|event| event["type"] == BEFORE_SETTLE_ERROR_EVENT)
+                    .count(),
+                usize::from(continue_after_error.is_some())
+            );
+            for wire in wire_events {
+                events.extend(stream.observe(&wire, &args));
+                if wire["_boundary_draft"] == true {
+                    events.push(json!({"type":"entry_appended"}));
+                }
+            }
             let settlement = settlements.try_recv().unwrap();
-            assert!(!settlement.aborted);
+            assert_eq!(settlement.aborted, aborted);
             assert!(settlements.try_recv().is_err());
             let error = result.as_ref().err().map(ToString::to_string);
             events.extend(stream.settle_rpc(
@@ -2009,41 +2126,57 @@ mod streaming_tool_tests {
                     let kind = event["type"].as_str().unwrap();
                     (kind.starts_with("agent_")
                         || kind.starts_with("turn_")
-                        || kind.starts_with("auto_retry_"))
-                    .then_some(kind)
+                        || kind.starts_with("auto_retry_")
+                        || kind == "entry_appended")
+                        .then_some(kind)
                 })
                 .collect();
             let mut expected = vec!["agent_start", "turn_start"];
             if after_tool {
                 expected.extend(["turn_end", "turn_start"]);
             }
-            if retry {
+            if recovered {
                 assert_eq!(result.unwrap(), "recovered");
+            } else if aborted {
+                assert!(matches!(result, Err(Error::Cancelled)));
             } else {
                 assert!(matches!(result, Err(Error::RetryableModel(_))));
             }
             expected.extend(["turn_end", "agent_end"]);
+            if continue_after_error.is_some() {
+                expected.push("entry_appended");
+            }
             if retry {
-                expected.extend([
-                    "auto_retry_start",
-                    "agent_start",
-                    "turn_start",
-                    "auto_retry_end",
-                    "turn_end",
-                    "agent_end",
-                ]);
+                expected.push("auto_retry_start");
+            }
+            if recovered {
+                expected.extend(["agent_start", "turn_start"]);
+                if retry {
+                    expected.push("auto_retry_end");
+                }
+                expected.extend(["turn_end", "agent_end"]);
+                assert_eq!(events[events.len() - 2]["success"], true);
             }
             expected.push("agent_settled");
             assert_eq!(boundaries, expected, "{events:?}");
+            assert_eq!(events.last().unwrap()["aborted"], aborted);
 
+            let reason = if aborted { "aborted" } else { "error" };
             let failed_turn = events
                 .iter()
                 .position(|event| {
-                    event["type"] == "turn_end" && event["message"]["stopReason"] == "error"
+                    event["type"] == "turn_end" && event["message"]["stopReason"] == reason
                 })
                 .unwrap();
             let failure = &events[failed_turn]["message"];
-            assert_eq!(failure["errorMessage"], error.as_deref().unwrap_or(FAILURE));
+            let expected_error = if retry {
+                FAILURE.to_owned()
+            } else if aborted {
+                Error::Cancelled.to_string()
+            } else {
+                Error::RetryableModel(FAILURE.into()).to_string()
+            };
+            assert_eq!(failure["errorMessage"], expected_error);
             assert_eq!(events[failed_turn]["toolResults"], json!([]));
             assert_eq!(events[failed_turn + 1]["willRetry"], retry);
             assert_eq!(events[failed_turn + 1]["success"], false);
@@ -2061,7 +2194,7 @@ mod streaming_tool_tests {
                 roles.extend(["assistant", "toolResult"]);
             }
             roles.push("assistant");
-            if retry {
+            if recovered {
                 roles.push("assistant");
             }
             for kind in ["message_start", "message_end"] {
@@ -2095,6 +2228,43 @@ mod streaming_tool_tests {
                     event["type"] == "message_end" && &event["message"] == result
                 }));
             }
+        }
+    }
+
+    #[test]
+    fn rpc_before_settle_error_preserves_admitted_input_without_request_preparation() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+        for aborted in [false, true] {
+            let error = if aborted {
+                pi_rs::Error::Cancelled
+            } else {
+                pi_rs::Error::Config("preflight migration failed".into())
+            };
+            let wire = before_settle_error_event(&error);
+            let mut stream = Stream::default();
+            stream.prepare_rpc_agent();
+            let mut buffered = Vec::new();
+            stream.user(user_content("admitted", &[]), &mut buffered);
+            assert!(buffered.is_empty());
+            assert!(stream.observe(&wire, &args).is_empty());
+
+            let admitted = stream.start_rpc_agent();
+            assert_eq!(admitted.len(), 3);
+            assert_eq!(admitted[0]["type"], "turn_start");
+            assert_eq!(admitted[1]["message"]["role"], "user");
+            assert!(stream.observe(&wire, &args).is_empty());
+
+            let settled = stream.settle_rpc(&args, aborted, false, Some(&error.to_string()));
+            assert_eq!(
+                settled,
+                [json!({
+                    "type":"agent_end",
+                    "success":false,
+                    "willRetry":false,
+                    "messages":[admitted[1]["message"]],
+                })]
+            );
+            assert_eq!(stream.aborted(), aborted);
         }
     }
 
