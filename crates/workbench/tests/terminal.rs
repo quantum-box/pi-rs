@@ -7306,6 +7306,7 @@ exit 1
 fn external_editor_replays_saved_images_once_on_the_main_screen() {
     use std::os::unix::fs::PermissionsExt;
 
+    const KITTY_PLACEMENT: &str = "\x1b_Ga=p,";
     for (protocol, image, other) in [
         ("iterm2", ITERM_IMAGE, KITTY_IMAGE),
         ("kitty", KITTY_IMAGE, ITERM_IMAGE),
@@ -7337,6 +7338,13 @@ fn external_editor_replays_saved_images_once_on_the_main_screen() {
                 assert_eq!(history.matches("\x1b[3J").count(), 1, "{protocol}");
                 assert_eq!(history.matches(IMAGE_TRANSCRIPT).count(), 1, "{protocol}");
                 assert_eq!(history.matches(image).count(), 1, "{protocol}");
+                if protocol == "kitty" {
+                    assert_eq!(history.matches(KITTY_PLACEMENT).count(), 1, "{protocol}");
+                    let (_, placement) = history.split_once(image).unwrap();
+                    assert!(placement.contains(KITTY_PLACEMENT), "{protocol}");
+                } else {
+                    assert!(!history.contains(KITTY_PLACEMENT), "{protocol}");
+                }
                 assert!(!history.contains(other), "{protocol}");
                 assert!(!history.contains("draft-before-image-editor"), "{protocol}");
                 editor
@@ -7345,6 +7353,7 @@ fn external_editor_replays_saved_images_once_on_the_main_screen() {
                         restored.contains(image)
                             && restored.contains(IMAGE_TRANSCRIPT)
                             && restored.contains("draft-before-image-editor")
+                            && (protocol != "kitty" || restored.contains(KITTY_PLACEMENT))
                     })
             });
         }
@@ -16583,6 +16592,10 @@ while [ "$attempt" -lt 200 ]; do
             printf 'DISCARDED_DRAFT\n' > "$1"
             exit 130
         fi
+        if [ "$action" = read ]; then
+            IFS= read -r input || exit 1
+            printf '%s\n' "$input" > editor-input
+        fi
         printf 'EDITED_DRAFT\n' > "$1"
         exit 0
     fi
@@ -16663,6 +16676,7 @@ exit 1
         master.write_all(b"ORIGINAL_DRAFT").unwrap();
         output_until(&mut master, |text| text.contains("ORIGINAL_DRAFT"));
 
+        let mut expected_draft = String::from("EDITED_DRAFT");
         for action in ["save", "cancel", "missing"] {
             if action == "missing" {
                 std::fs::remove_file(&editor).unwrap();
@@ -16670,7 +16684,7 @@ exit 1
             master.write_all(&[7]).unwrap();
             let mut output = Vec::new();
 
-            if mode == "fullscreen" && action == "save" {
+            if mode == "fullscreen" && action != "missing" {
                 read_terminal_output_until(
                     &mut master,
                     Duration::from_secs(10),
@@ -16717,17 +16731,16 @@ exit 1
                     libc::ECHO | libc::ICANON
                 );
                 assert_ne!(modes.c_oflag & libc::OPOST, 0);
-                if mode == "fullscreen" && action == "save" {
-                    // The fixture editor does not read stdin. Discard the probe
-                    // before Pi regains stdin and treats it as prompt input.
-                    assert_eq!(
-                        unsafe { libc::tcflush(slave.as_raw_fd(), libc::TCIFLUSH) },
-                        0
-                    );
-                }
+                let editor_action = if mode == "fullscreen" && action == "save" {
+                    // This line must reach the editor after the replay probe was discarded.
+                    master.write_all(b"EDITOR_INPUT\n").unwrap();
+                    "read"
+                } else {
+                    action
+                };
                 // Publish the release atomically so the editor cannot read an empty file.
                 let ready = root.path().join("ready");
-                std::fs::write(&ready, action).unwrap();
+                std::fs::write(&ready, editor_action).unwrap();
                 std::fs::rename(ready, &release).unwrap();
             }
 
@@ -16745,8 +16758,9 @@ exit 1
                 } else {
                     text
                 };
+                assert!(!resumed.contains("PRIVATE_TYPEAHEAD"), "{resumed:?}");
                 completed_frame(resumed, |frame| {
-                    if !frame.contains("EDITED_DRAFT")
+                    if !frame.contains(expected_draft.as_str())
                         || (action == "missing" && !frame.contains("Failed to launch"))
                     {
                         return false;
@@ -16758,12 +16772,27 @@ exit 1
                     true
                 })
             });
+            if mode == "fullscreen" && action == "save" {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("editor-input")).unwrap(),
+                    "EDITOR_INPUT\n"
+                );
+            }
+            if mode == "fullscreen" && action == "cancel" {
+                // The cancelled editor did not read stdin. A fresh key must reach
+                // the existing draft without any of the replay probe.
+                master.write_all(b"-AFTER-CANCEL").unwrap();
+                expected_draft.push_str("-AFTER-CANCEL");
+                output_until(&mut master, |text| {
+                    assert!(!text.contains("PRIVATE_TYPEAHEAD"), "{text:?}");
+                    text.contains(expected_draft.as_str())
+                });
+            }
         }
         assert_eq!(tty_modes().c_lflag & (libc::ECHO | libc::ICANON), 0);
         master.write_all(b"-AFTER-FAILURE").unwrap();
-        output_until(&mut master, |text| {
-            text.contains("EDITED_DRAFT-AFTER-FAILURE")
-        });
+        expected_draft.push_str("-AFTER-FAILURE");
+        output_until(&mut master, |text| text.contains(expected_draft.as_str()));
     }
 }
 
