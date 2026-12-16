@@ -474,7 +474,9 @@ in its reply, or store longer-lived state outside the request process.
 Use `SetAutocompleteProvider` for a bounded catalog with `trigger` and
 `items`. Each item has a `value` and can carry a display label and
 description. Catalogs are tried newest first below the callback chain and
-above built-in completion. Pass `provider: None` to release a catalog. The
+above built-in completion. Slash catalogs store names with a leading `/`.
+A callback delegating to a slash command receives the bare name, so default
+application inserts a single slash even on a later line. Pass `provider: None` to release a catalog. The
 terminal accepts up to 32 callbacks and 32 catalogs with up to 256 items
 each. Both registration requests use the native executable UI channel and
 acknowledge capacity failures with `Confirmed(false)`. A successful catalog

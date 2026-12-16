@@ -52,7 +52,8 @@ impl EditOperations for Backend {
     async fn write_file(&self, _: &Path, _: &str) -> Result<()> {
         unreachable!()
     }
-    async fn write_if_unchanged(&self, _: &Path, _: &[u8], _: &str) -> Result<ConditionalEdit> {
+    async fn write_if_unchanged(&self, path: &Path, _: &[u8], _: &str) -> Result<ConditionalEdit> {
+        self.record(path);
         Ok(ConditionalEdit::Applied)
     }
 }
@@ -62,16 +63,22 @@ fn context() -> ToolContext {
         cancellation: CancellationToken::new(),
     }
 }
-fn args(name: &str) -> Value {
+fn args(name: &str, path: &str) -> Value {
     match name {
-        "read" => json!({"path":"@~/file"}),
-        "write" => json!({"path":"@~/file", "content":"x"}),
-        _ => json!({"path":"@~/file", "oldText":"old", "newText":"new"}),
+        "read" => json!({"path":path}),
+        "write" => json!({"path":path, "content":"x"}),
+        _ => json!({"path":path, "oldText":"old", "newText":"new"}),
     }
 }
-async fn exercise(tools: Vec<Arc<dyn Tool>>, backend: &Backend, expected: Option<&Path>) {
+async fn exercise(
+    tools: &[Arc<dyn Tool>],
+    backend: &Backend,
+    input: &str,
+    expected: Option<&Path>,
+) {
     for tool in tools {
-        let outcome = tool.invoke(args(&tool.spec().name), context()).await;
+        let name = tool.spec().name;
+        let outcome = tool.invoke(args(&name, input), context()).await;
         match expected {
             Some(path) => {
                 assert!(
@@ -81,7 +88,12 @@ async fn exercise(tools: Vec<Arc<dyn Tool>>, backend: &Backend, expected: Option
                     ),
                     "{outcome:?}"
                 );
-                assert_eq!(backend.0.lock().unwrap().pop().unwrap(), path);
+                let calls = backend.0.lock().unwrap();
+                assert!(!calls.is_empty(), "{name}: no backend calls");
+                assert!(
+                    calls.iter().all(|call| call.as_path() == path),
+                    "{name}: {calls:?}"
+                );
             }
             None => {
                 assert!(
@@ -113,7 +125,7 @@ async fn injected_factories_use_configured_home_or_reject_tilde() {
         )
         .unwrap(),
     ];
-    exercise(tools, &backend, Some(&home.path().join("file"))).await;
+    exercise(&tools, &backend, "~/file", Some(&home.path().join("file"))).await;
     let tools = vec![
         create_read_tool(root.path(), backend.clone()).unwrap(),
         create_write_tool(root.path(), backend.clone()).unwrap(),
@@ -125,7 +137,7 @@ async fn injected_factories_use_configured_home_or_reject_tilde() {
         )
         .unwrap(),
     ];
-    exercise(tools, &backend, None).await;
+    exercise(&tools, &backend, "~/file", None).await;
     assert!(
         create_read_tool_with_options(
             root.path(),
@@ -138,12 +150,13 @@ async fn injected_factories_use_configured_home_or_reject_tilde() {
     );
 }
 #[tokio::test]
-async fn coding_tools_apply_shared_backend_home_only_to_injected_tools() {
-    let root = tempfile::tempdir().unwrap();
+async fn injected_coding_tools_distinguish_home_relative_and_literal_at_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
     let home = tempfile::tempdir().unwrap();
     let backend = Arc::new(Backend::default());
     for configured in [false, true] {
-        let tools = CodingTools::local(root.path())
+        let tools = CodingTools::local(&root)
             .unwrap()
             .with_read_operations(backend.clone())
             .unwrap()
@@ -153,17 +166,21 @@ async fn coding_tools_apply_shared_backend_home_only_to_injected_tools() {
             .unwrap()
             .with_remote_home(configured.then(|| home.path().to_owned()))
             .unwrap();
-        let selected = tools
+        let selected: Vec<_> = tools
             .tools()
             .into_iter()
             .filter(|tool| ["read", "write", "edit"].contains(&tool.spec().name.as_str()))
             .collect();
         exercise(
-            selected,
+            &selected,
             &backend,
+            "~/file",
             configured.then_some(home.path().join("file")).as_deref(),
         )
         .await;
+        for path in ["@types/global.d.ts", "@~/file"] {
+            exercise(&selected, &backend, path, Some(&root.join(path))).await;
+        }
     }
 }
 
@@ -184,8 +201,7 @@ async fn injected_tools_reject_drive_relative_paths_before_backend_calls() {
         .unwrap(),
     ];
     for tool in tools {
-        let mut arguments = args(&tool.spec().name);
-        arguments["path"] = json!("D:logs");
+        let arguments = args(&tool.spec().name, "D:logs");
         assert!(matches!(
             tool.invoke(arguments, context()).await,
             Outcome::Failed(_)

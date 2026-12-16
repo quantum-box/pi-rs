@@ -2103,7 +2103,8 @@ impl View {
             } => {
                 let accepted = self.dynamic_autocomplete.register(key, extension, triggers);
                 if accepted {
-                    self.close_extension_completion();
+                    self.editor.forget_file_completion_trigger();
+                    self.close_completion_menu();
                 }
                 return Ok(Some((id, pi_rs::UiResponse::Confirmed(accepted))));
             }
@@ -2124,7 +2125,8 @@ impl View {
                     }
                     self.autocomplete_providers.push((key, provider));
                 }
-                self.close_extension_completion();
+                self.editor.forget_file_completion_trigger();
+                self.close_completion_menu();
                 return Ok(Some((id, pi_rs::UiResponse::Cancelled)));
             }
             pi_rs::UiRequest::SetWidget {
@@ -2187,7 +2189,7 @@ impl View {
             }
             pi_rs::UiRequest::PasteToEditor { text } => self.paste_editor_text(&text),
             pi_rs::UiRequest::SetEditorText { text } => {
-                self.close_extension_completion();
+                self.close_completion_menu();
                 self.editor.replace(text);
             }
             pi_rs::UiRequest::SetEditorComponent { component } => {
@@ -2443,7 +2445,12 @@ impl View {
         let callbacks_changed = self.dynamic_autocomplete.clear();
         let autocomplete_changed = !self.autocomplete_providers.is_empty() || callbacks_changed;
         self.autocomplete_providers.clear();
-        self.close_extension_completion();
+        if autocomplete_changed {
+            self.editor.forget_file_completion_trigger();
+            self.close_completion_menu();
+        } else {
+            self.close_extension_completion();
+        }
         let widget_count = self.widgets.len();
         self.widgets
             .retain(|(_, content, _)| matches!(content, WidgetContent::Static(_)));
@@ -8236,6 +8243,11 @@ async fn run_terminal(
                     dirty |= view.receive_transcript_extension_render(value);
                     continue;
                 }
+                if value["type"] == "autocomplete_extension_commands" {
+                    view.dynamic_autocomplete.extension_commands =
+                        serde_json::from_value(value["names"].take()).unwrap_or_default();
+                    continue;
+                }
                 if value["type"] == "autocomplete_fallback" {
                     view.reply_autocomplete_fallback(&args, active, &value)?;
                     continue;
@@ -9284,6 +9296,18 @@ async fn run_terminal(
                     ]
                     .iter()
                     .any(|action| keys.matches(action, key));
+                if view.picker.is_none()
+                    && view.dynamic_autocomplete.file_confirmation_pending()
+                    && !keys.matches("tui.input.tab", key)
+                    && (keys.matches("tui.select.confirm", key)
+                        || keys.matches("tui.input.submit", key)
+                        || keys.matches("app.message.followUp", key))
+                {
+                    // Never send the draft when the confirmation belongs to a
+                    // file menu whose asynchronous replacement is pending.
+                    continue;
+                }
+                let refreshing_file_menu = view.dynamic_autocomplete.has_file_selection();
                 let refresh_extension_completion = if picker_key {
                     false
                 } else {
@@ -9492,17 +9516,19 @@ async fn run_terminal(
                                 view.llama.confirm(&mut view.picker, picker, action, id);
                                 continue;
                             }
-                            // A leading slash word opens the command-name menu.
-                            // File completions elsewhere can also start with "/".
-                            let submits_command = if picker.is_extension_completion() {
-                                view.dynamic_autocomplete.submits_command()
-                            } else {
-                                matches!(&selection, Selection::Completion { .. })
-                                    && view.editor.completion_prefix().is_some_and(
-                                        |(boundary, prefix)| {
-                                            boundary == 0 && autocomplete::slash_name(prefix)
-                                        },
-                                    )
+                            let submits_command = match &selection {
+                                Selection::Completion {
+                                    at_file: false,
+                                    submits_command,
+                                    ..
+                                } => {
+                                    if picker.is_extension_completion() {
+                                        *submits_command && view.can_submit_dynamic_completion()
+                                    } else {
+                                        autocomplete::native_slash_name(&view.editor)
+                                    }
+                                }
+                                _ => false,
                             };
                             if !mouse_activate && submits_command {
                                 if keys.matches("app.message.followUp", key) {
@@ -9832,8 +9858,16 @@ async fn run_terminal(
                 if completion_submit_action.is_none()
                     && (view.editor.jump_key(action, key) || view.editor.action(action))
                 {
-                    if refresh_extension_completion
-                        && !view.request_dynamic_suggestions(&args, worker.as_mut(), false, true)
+                    let resume_file_completion = action.starts_with("tui.editor.delete")
+                        && view.editor.removed_file_trigger().is_some();
+                    if (refresh_extension_completion || resume_file_completion)
+                        && !view.request_dynamic_suggestions(
+                            &args,
+                            worker.as_mut(),
+                            false,
+                            true,
+                            refreshing_file_menu,
+                        )
                     {
                         complete_natural_input(&args, &mut view);
                     }
@@ -9977,7 +10011,13 @@ async fn run_terminal(
                         )?;
                     }
                     "tui.input.tab" => {
-                        if !view.request_dynamic_suggestions(&args, worker.as_mut(), true, false) {
+                        if !view.request_dynamic_suggestions(
+                            &args,
+                            worker.as_mut(),
+                            true,
+                            false,
+                            refreshing_file_menu,
+                        ) {
                             complete_input(&args, &mut view);
                         }
                     }
@@ -10242,6 +10282,7 @@ async fn run_terminal(
                                 worker.as_mut(),
                                 false,
                                 refresh_extension_completion,
+                                refreshing_file_menu,
                             ) {
                                 complete_natural_input(&args, &mut view);
                             }
@@ -11692,7 +11733,11 @@ fn reopen_tree(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
 
 fn confirm_tree(view: &mut View, id: u64) {
     view.tree_confirmation = Some(id);
-    view.picker = Some(Picker::new(
+    view.picker = Some(tree_summary_picker(id));
+}
+
+fn tree_summary_picker(id: u64) -> Picker {
+    Picker::new(
         "Summarize branch?",
         [
             ("No summary", Selection::CheckoutWithoutSummary(id)),
@@ -11708,7 +11753,7 @@ fn confirm_tree(view: &mut View, id: u64) {
             selection,
         })
         .collect(),
-    ));
+    )
 }
 
 fn restore_tree_position(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
@@ -11773,11 +11818,7 @@ fn start_tree_navigation(
             return Ok(());
         }
     }
-    let configured_reserve = &args.settings.value()["branchSummary"]["reserveTokens"];
-    let reserve_tokens = configured_reserve
-        .as_u64()
-        .or_else(|| configured_reserve.as_f64().map(|tokens| tokens as u64))
-        .unwrap_or(16_384);
+    let reserve_tokens = branch_summary_reserve(args);
     start_request(
         args,
         json!({
@@ -11788,6 +11829,14 @@ fn start_tree_navigation(
     view.branch_error = None;
     view.tree_navigation = Some((id, summarize));
     Ok(())
+}
+
+fn branch_summary_reserve(args: &Cli) -> u64 {
+    let value = &args.settings.value()["branchSummary"]["reserveTokens"];
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|tokens| tokens as u64))
+        .unwrap_or(16_384)
 }
 
 impl ThemeSettings {
@@ -12589,17 +12638,19 @@ fn select(
         }
         Selection::Completion {
             range,
+            at_file,
             label,
             text,
             description,
+            ..
         } => {
             let item = pi_rs::UiAutocompleteItem {
                 value: text,
                 label,
                 description,
             };
-            if !view.apply_dynamic_completion(worker.as_mut(), &item) {
-                insert_completion(view, range, &item.value);
+            if !view.apply_dynamic_completion(worker.as_mut(), &item, at_file) {
+                view.insert_native_completion(range, &item.value, at_file);
             }
         }
         Selection::LoginProvider(provider) if provider.id() == "amazon-bedrock" => {
@@ -13613,19 +13664,19 @@ type EditorCandidates = (std::ops::Range<usize>, Vec<pi_rs::UiAutocompleteItem>)
 fn catalog_candidates(
     editor: &Editor,
     providers: &[(String, pi_rs::UiAutocompleteProvider)],
-    explicit: bool,
+    slash_allowed: bool,
 ) -> Option<EditorCandidates> {
     if providers.is_empty() {
         return None;
     }
-    let (boundary, prefix) = editor.completion_prefix()?;
-    let token_offset = autocomplete::symbol_token_start(prefix);
+    let (boundary, prefix) = autocomplete::completion_prefix(editor)?;
+    let token_offset = autocomplete::symbol_token_start(&prefix);
     let token = &prefix[token_offset..];
     let trigger = token.chars().next()?;
-    if trigger == '/' && !explicit && !autocomplete::slash_name(prefix) {
+    if trigger == '/' && !slash_allowed {
         return None;
     }
-    let range = boundary + token_offset..editor.cursor;
+    let range = boundary + token_offset..boundary + prefix.len();
     for (_, provider) in providers.iter().rev() {
         if provider.trigger != trigger {
             continue;
@@ -13644,6 +13695,44 @@ fn catalog_candidates(
     None
 }
 
+const BUILTIN_SLASH_COMPLETIONS: &[(&str, &str)] = &[
+    ("/settings", "Open the settings menu"),
+    ("/model", "<provider/model> — Select a model"),
+    ("/tree", "Navigate and switch session branches"),
+    ("/thinking", "<level> — Select a thinking level"),
+    ("/scoped-models", "Choose models for Ctrl+P cycling"),
+    ("/export", "Export the session as HTML or JSONL"),
+    ("/import", "Import a Pi JSONL session"),
+    ("/share", "Share the session through Radius or GitHub Gist"),
+    ("/bug", "<description> — Report an issue with pi-rs"),
+    ("/copy", "Copy the last assistant message"),
+    ("/name", "Set the session display name"),
+    ("/session", "Show session details and statistics"),
+    ("/changelog", "Show changes in recent releases"),
+    ("/hotkeys", "Show keyboard shortcuts"),
+    ("/fork", "Fork from an earlier user message"),
+    ("/clone", "Duplicate the session at the current position"),
+    ("/trust", "Save a project trust decision"),
+    ("/login", "<provider> — Configure provider authentication"),
+    ("/logout", "Remove saved provider authentication"),
+    ("/new", "Start a new session"),
+    ("/compact", "Compact the current conversation"),
+    ("/resume", "Resume another session"),
+    ("/reload", "Reload keybindings, resources, and extensions"),
+    ("/quit", "Exit pi-rs"),
+    ("/llama", "Manage llama.cpp router models"),
+    ("/help", "Show common commands and controls"),
+    ("/checkout", "Switch to a session entry"),
+    ("/extensions", "List loaded extensions"),
+    ("/extension", "Run an extension command"),
+    ("/notes", "Read or edit session notes"),
+    ("/todo", "Show or update the task list"),
+    ("/plan", "Start, accept, or discard a plan"),
+    ("/review", "Start a review"),
+    ("/theme", "Select a terminal theme"),
+    ("/debug", "Show diagnostic information"),
+];
+
 fn builtin_candidates(
     args: &Cli,
     editor: &Editor,
@@ -13654,69 +13743,45 @@ fn builtin_candidates(
         Builtin(&'static str),
         Skill,
         Prompt(Option<String>),
+        AtFile { label: String, path: String },
         QuotedDirectory(String),
         Other,
     }
-    let (boundary, prefix) = editor.completion_prefix()?;
-    let command = command_names && boundary == 0 && autocomplete::slash_name(prefix);
+    let (boundary, prefix) = autocomplete::completion_prefix(editor)?;
+    let command = command_names && autocomplete::slash_name(&prefix);
     let start_in_prefix = if command {
         prefix.len() - prefix.trim_start_matches(autocomplete::pi_whitespace).len()
+    } else if let Some(start) = editor.removed_file_trigger() {
+        start - boundary
     } else {
-        autocomplete::path_token_start(prefix)
+        autocomplete::at_file_start(&prefix)
+            .unwrap_or_else(|| autocomplete::path_token_start(&prefix))
     };
     let word = &prefix[start_in_prefix..];
     let start = boundary + start_in_prefix;
     let mut candidates = if command {
-        [
-            ("/settings", "Open the settings menu"),
-            ("/model", "<provider/model> — Select a model"),
-            ("/tree", "Navigate and switch session branches"),
-            ("/thinking", "<level> — Select a thinking level"),
-            ("/scoped-models", "Choose models for Ctrl+P cycling"),
-            ("/export", "Export the session as HTML or JSONL"),
-            ("/import", "Import a Pi JSONL session"),
-            ("/share", "Share the session through Radius or GitHub Gist"),
-            ("/bug", "<description> — Report an issue with pi-rs"),
-            ("/copy", "Copy the last assistant message"),
-            ("/name", "Set the session display name"),
-            ("/session", "Show session details and statistics"),
-            ("/changelog", "Show changes in recent releases"),
-            ("/hotkeys", "Show keyboard shortcuts"),
-            ("/fork", "Fork from an earlier user message"),
-            ("/clone", "Duplicate the session at the current position"),
-            ("/trust", "Save a project trust decision"),
-            ("/login", "<provider> — Configure provider authentication"),
-            ("/logout", "Remove saved provider authentication"),
-            ("/new", "Start a new session"),
-            ("/compact", "Compact the current conversation"),
-            ("/resume", "Resume another session"),
-            ("/reload", "Reload keybindings, resources, and extensions"),
-            ("/quit", "Exit pi-rs"),
-            ("/llama", "Manage llama.cpp router models"),
-            ("/help", "Show common commands and controls"),
-            ("/checkout", "Switch to a session entry"),
-            ("/extensions", "List loaded extensions"),
-            ("/extension", "Run an extension command"),
-            ("/notes", "Read or edit session notes"),
-            ("/todo", "Show or update the task list"),
-            ("/plan", "Start, accept, or discard a plan"),
-            ("/review", "Start a review"),
-            ("/theme", "Select a terminal theme"),
-            ("/debug", "Show diagnostic information"),
-        ]
-        .into_iter()
-        .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
-        .collect::<Vec<_>>()
+        BUILTIN_SLASH_COMPLETIONS
+            .iter()
+            .copied()
+            .map(|(name, description)| (name.to_owned(), CompletionSource::Builtin(description)))
+            .collect::<Vec<_>>()
     } else {
+        let at_file = word.starts_with('@');
         let file_word = word.strip_prefix('@').unwrap_or(word);
         let quoted = file_word.starts_with('"');
         let file_word = file_word.strip_prefix('"').unwrap_or(file_word);
-        let path = std::path::Path::new(file_word);
+        let file_word = if at_file && quoted {
+            autocomplete::unquote_file_query(file_word)
+        } else {
+            std::borrow::Cow::Borrowed(file_word)
+        };
+        let path = std::path::Path::new(file_word.as_ref());
         let parent = path.parent().unwrap_or(std::path::Path::new(""));
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
+        let literal_at_query = (at_file && !name.starts_with('@')).then(|| name.to_lowercase());
         let ends_in_separator = file_word.ends_with(std::path::is_separator);
         let directory = if ends_in_separator {
             args.workspace.join(path)
@@ -13729,27 +13794,43 @@ fn builtin_candidates(
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
                 let file_name = entry.file_name().into_string().ok()?;
-                if !ends_in_separator && !file_name.starts_with(name) {
+                let matches = ends_in_separator
+                    || file_name.starts_with(name)
+                    || literal_at_query.as_deref().is_some_and(|query| {
+                        file_name
+                            .strip_prefix('@')
+                            .is_some_and(|bare| bare.to_lowercase().contains(query))
+                    });
+                if !matches {
                     return None;
                 }
                 let parent = if ends_in_separator { path } else { parent };
-                let directory = entry.file_type().ok()?.is_dir();
+                let file_type = entry.file_type().ok()?;
+                let directory =
+                    file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir());
                 let suffix = if directory { "/" } else { "" };
-                let source = if quoted && directory {
-                    CompletionSource::QuotedDirectory(format!("{file_name}/"))
+                let display_path = parent.join(&file_name).display().to_string();
+                #[cfg(windows)]
+                let display_path = display_path.replace('\\', "/");
+                let path = format!("{display_path}{suffix}");
+                if at_file {
+                    let value = autocomplete::at_file_value(&path, quoted);
+                    let source = CompletionSource::AtFile {
+                        label: format!("{file_name}{suffix}"),
+                        path: display_path,
+                    };
+                    return Some((value, source));
+                }
+                if quoted && directory {
+                    Some((
+                        format!("\"{path}\""),
+                        CompletionSource::QuotedDirectory(format!("{file_name}/")),
+                    ))
+                } else if quoted {
+                    Some((format!("\"{path}\""), CompletionSource::Other))
                 } else {
-                    CompletionSource::Other
-                };
-                Some((
-                    format!(
-                        "{}{}{}{suffix}{}",
-                        if word.starts_with('@') { "@" } else { "" },
-                        if quoted { "\"" } else { "" },
-                        parent.join(file_name).display(),
-                        if quoted { "\"" } else { "" }
-                    ),
-                    source,
-                ))
+                    Some((path, CompletionSource::Other))
+                }
             })
             .take(100)
             .collect::<Vec<_>>()
@@ -13817,6 +13898,7 @@ fn builtin_candidates(
             let (label, description) = match source {
                 CompletionSource::Builtin(description) => (None, Some(description.to_owned())),
                 CompletionSource::Prompt(description) => (None, description),
+                CompletionSource::AtFile { label, path } => (Some(label), Some(path)),
                 CompletionSource::QuotedDirectory(label) => (Some(label), None),
                 _ => (None, None),
             };
@@ -13827,12 +13909,13 @@ fn builtin_candidates(
             }
         })
         .collect();
-    Some((start..editor.cursor, items))
+    Some((start..boundary + prefix.len(), items))
 }
 
 fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool {
+    let slash_allowed = explicit || autocomplete::native_slash_name(&view.editor);
     let Some((range, items)) =
-        catalog_candidates(&view.editor, &view.autocomplete_providers, explicit)
+        catalog_candidates(&view.editor, &view.autocomplete_providers, slash_allowed)
     else {
         return false;
     };
@@ -13851,16 +13934,20 @@ fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool
 fn complete_natural_input(args: &Cli, view: &mut View) {
     if !complete_extension_input(args, view, false)
         && autocomplete::natural_builtin(view)
-        && let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true)
+        && let Some((range, items)) = builtin_candidates(
+            args,
+            &view.editor,
+            &view.resources,
+            autocomplete::native_slash_name(&view.editor),
+        )
     {
-        let prefix = &view.editor.text[range.clone()];
-        let mut picker = Picker::completion(
-            items
-                .into_iter()
-                .map(|item| (item.value, item.description))
-                .collect(),
+        let draft = view.autocomplete_draft();
+        let prefix = &draft.text[range.clone()];
+        let mut picker = Picker::native_completion(
+            items,
             range,
             args.settings.autocomplete_max_visible(),
+            prefix.starts_with('@'),
         );
         if !prefix.starts_with('/') {
             picker.focus_completion(prefix);
@@ -13873,26 +13960,28 @@ fn complete_input(args: &Cli, view: &mut View) {
     if complete_extension_input(args, view, true) {
         return;
     }
-    if let Some((range, items)) = builtin_candidates(args, &view.editor, &view.resources, true) {
+    if let Some((range, items)) = builtin_candidates(
+        args,
+        &view.editor,
+        &view.resources,
+        autocomplete::native_slash_name(&view.editor),
+    ) {
+        let at_file = view.autocomplete_draft().text[range.clone()].starts_with('@');
         if items.len() == 1 {
-            insert_completion(view, range, &items[0].value);
+            view.insert_native_completion(range, &items[0].value, at_file);
         } else {
-            view.picker = Some(Picker::completion(
-                items
-                    .into_iter()
-                    .map(|item| (item.value, item.description))
-                    .collect(),
+            view.picker = Some(Picker::native_completion(
+                items,
                 range,
                 args.settings.autocomplete_max_visible(),
+                at_file,
             ));
         }
     }
 }
 
 fn insert_completion(view: &mut View, range: std::ops::Range<usize>, completion: &str) {
-    let edit = autocomplete::default_edit(&view.editor.text, range, completion);
-    view.editor.replace_range(edit.0, completion);
-    view.editor.cursor = edit.1;
+    view.insert_native_completion(range, completion, false);
 }
 
 fn clean(text: &str) -> String {
@@ -18347,11 +18436,312 @@ exit {exit}
         assert_eq!(view.editor.text, "/hotkeys");
         view.editor.replace("@exa".into());
         complete_input(&args, &mut view);
-        assert_eq!(view.editor.text, "@example.txt");
+        assert_eq!(view.editor.text, "example.txt ");
 
         assert!(view.clear_extension_chrome());
         view.editor.replace("#".into());
         assert!(!complete_extension_input(&args, &mut view, false));
+    }
+
+    #[test]
+    fn at_file_completion_keeps_real_at_and_continues_quoted_directories() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("@types")).unwrap();
+        std::fs::write(directory.path().join("@types/annual note.ts"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        view.editor.replace(r#"日本 @"@ty" END"#.into());
+        view.editor.cursor = r#"日本 @"@ty"#.len();
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#"日本 "@types/" END"#);
+        assert_eq!(view.editor.cursor, r#"日本 "@types/"#.len());
+        assert_eq!(view.autocomplete_draft().text, r#"日本 @"@types/" END"#);
+
+        view.editor.insert("an");
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#"日本 "@types/annual note.ts"  END"#);
+        assert_eq!(view.editor.cursor, r#"日本 "@types/annual note.ts" "#.len());
+        let submitted = view.editor.take();
+        assert_eq!(submitted, r#"日本 "@types/annual note.ts"  END"#);
+        let entry = Entry::user(submitted);
+        for name in ["dark", "light"] {
+            let theme = Theme::load(name, &[], directory.path(), false, false).unwrap();
+            let lines = entry.render(&theme, 80, false, false, Default::default());
+            let line = lines
+                .iter()
+                .find(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                        .contains(r#"日本 "@types/annual note.ts""#)
+                })
+                .expect("completed path in the rendered user message");
+            assert_eq!(line.background, Some(theme.color("userMessageBg")));
+            assert!(line.spans.iter().all(|span| {
+                span.text.trim().is_empty() || span.color == theme.color("userMessageText")
+            }));
+        }
+        assert_eq!(view.editor.removed_file_trigger(), None);
+    }
+
+    #[test]
+    fn at_file_completion_keeps_a_literal_unquoted_at_and_resumes_after_backspace() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("@types")).unwrap();
+        std::fs::write(directory.path().join("@types/main.ts"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        view.editor.replace("@ty".into());
+        complete_natural_input(&args, &mut view);
+        let mut picker = view.picker.take().unwrap();
+        for name in ["dark", "light"] {
+            let theme = Theme::load(name, &[], directory.path(), false, false).unwrap();
+            let lines = picker.render(&theme, 80, 10, &Keys::default());
+            assert!(lines.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.text == "@types/" && span.color == theme.color("accent"))
+            }));
+        }
+
+        let Input::Select(Selection::Completion {
+            range,
+            text,
+            at_file,
+            ..
+        }) = picker.input(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &Keys::default(),
+        )
+        else {
+            panic!("expected file completion");
+        };
+        assert!(at_file);
+        view.insert_native_completion(range, &text, at_file);
+        assert_eq!(view.editor.text, "@types/");
+        assert_eq!(view.autocomplete_draft().text, "@@types/");
+
+        view.editor.insert("ma");
+        let (_, items) = builtin_candidates(&args, &view.editor, &view.resources, true).unwrap();
+        assert_eq!(items[0].value, "@@types/main.ts");
+        assert_eq!(items[0].description.as_deref(), Some("@types/main.ts"));
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "@types/main.ts ");
+        assert_eq!(view.autocomplete_draft().text, "@types/main.ts ");
+        view.check_dynamic_autocomplete(None);
+        assert!(view.editor.action("tui.editor.deleteCharBackward"));
+        assert_eq!(view.autocomplete_draft().text, "@@types/main.ts");
+
+        view.editor.insert(" more");
+        view.check_dynamic_autocomplete(None);
+        assert_eq!(view.editor.take(), "@types/main.ts more");
+        view.editor.replace("@types/main.ts".into());
+        assert_eq!(view.autocomplete_draft().text, "@types/main.ts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn at_file_completion_continues_directory_symlinks_and_accepts_file_like_links() {
+        use super::*;
+        use clap::Parser;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/report.txt"), "").unwrap();
+        symlink("real", root.join("docs")).unwrap();
+        symlink("real/report.txt", root.join("latest.txt")).unwrap();
+        symlink("missing", root.join("broken-link")).unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = root.to_owned();
+        let mut view = View::default();
+
+        view.editor.replace("@do".into());
+        complete_natural_input(&args, &mut view);
+        let mut picker = view.picker.take().expect("directory link suggestion");
+        for name in ["dark", "light"] {
+            let theme = Theme::load(name, &[], root, false, false).unwrap();
+            let lines = picker.render(&theme, 80, 10, &Keys::default());
+            assert!(lines.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.text == "docs/" && span.color == theme.color("accent"))
+            }));
+        }
+        let Input::Select(Selection::Completion {
+            range,
+            text,
+            at_file,
+            ..
+        }) = picker.input(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &Keys::default(),
+        )
+        else {
+            panic!("expected to select the directory link");
+        };
+        assert!(at_file);
+        view.insert_native_completion(range, &text, at_file);
+        assert_eq!(view.editor.text, "docs/");
+        assert_eq!(view.editor.cursor, "docs/".len());
+        assert_eq!(view.autocomplete_draft().text, "@docs/");
+
+        view.editor.insert("rep");
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "docs/report.txt ");
+
+        for (prefix, completed) in [("@lat", "latest.txt "), ("@bro", "broken-link ")] {
+            view.editor.replace(prefix.into());
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, completed);
+        }
+        view.editor.replace("@broken-link/".into());
+        assert!(builtin_candidates(&args, &view.editor, &view.resources, true).is_none());
+
+        view.editor.replace("do".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "docs/");
+    }
+
+    #[test]
+    fn at_file_completion_continues_a_directory_quoted_for_spaces() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("draft reports")).unwrap();
+        std::fs::write(directory.path().join("draft reports/annual"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        view.editor.replace("see @dra".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#"see "draft reports/""#);
+        assert_eq!(view.editor.cursor, r#"see "draft reports/"#.len());
+        view.editor.insert("an");
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#"see "draft reports/annual" "#);
+        assert_eq!(view.editor.cursor, view.editor.text.len());
+    }
+
+    #[test]
+    fn at_file_completion_prevents_command_and_shell_dispatch() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("!date"), "").unwrap();
+        std::fs::write(directory.path().join("a file"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        view.editor.replace("@!da".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "./!date ");
+        assert!(!view.editor.take().starts_with('!'));
+
+        view.editor.replace("@a".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#""a file" "#);
+
+        let completion = autocomplete::at_file_value("/export", false);
+        view.editor.replace("@/exp".into());
+        view.insert_native_completion(0..5, &completion, true);
+        assert_eq!(view.editor.text, r#""/export" "#);
+        assert_eq!(autocomplete::slash_submission(&view.editor.take()), None);
+
+        let completion = autocomplete::at_file_value("/tmp/report.txt", false);
+        view.editor.replace("@/tmp/rep".into());
+        view.insert_native_completion(0..9, &completion, true);
+        let message = view.editor.take();
+        assert_eq!(message, r#""/tmp/report.txt" "#);
+        assert_eq!(autocomplete::slash_submission(&message), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn at_file_completion_preserves_unix_backslashes_and_continues_escaped_quotes() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(r"literal\file"), "").unwrap();
+        let leaf_dir = directory.path().join(r#"folder\"notes"#);
+        std::fs::create_dir(&leaf_dir).unwrap();
+        std::fs::write(leaf_dir.join("annual.txt"), "").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = directory.path().to_owned();
+        let mut view = View::default();
+
+        view.editor.replace("@lit".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.take(), r"literal\file ");
+
+        view.editor.replace("@fol".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#""folder\\\"notes/""#);
+        assert_eq!(view.editor.cursor, view.editor.text.len() - 1);
+        view.editor.insert("an");
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.take(), r#""folder\\\"notes/annual.txt" "#);
+    }
+
+    #[test]
+    fn at_file_completion_state_resets_on_movement_history_replacement_and_undo() {
+        use super::*;
+
+        fn accept_directory(view: &mut View) {
+            view.editor.replace("@sr".into());
+            view.insert_native_completion(0..3, "@src/", true);
+            assert_eq!(view.autocomplete_draft().text, "@src/");
+        }
+
+        let mut view = View::default();
+        accept_directory(&mut view);
+        assert!(view.editor.action("tui.editor.cursorLeft"));
+        view.check_dynamic_autocomplete(None);
+        assert!(view.editor.action("tui.editor.cursorRight"));
+        assert_eq!(view.autocomplete_draft().text, "src/");
+
+        accept_directory(&mut view);
+        view.history.push("src/".into());
+        assert!(view.editor_vertical_action("tui.editor.historyPrevious"));
+        assert_eq!(view.autocomplete_draft().text, "src/");
+
+        accept_directory(&mut view);
+        view.editor.replace("src/".into());
+        assert_eq!(view.autocomplete_draft().text, "src/");
+
+        accept_directory(&mut view);
+        view.editor.insert("more");
+        assert!(view.editor.action("tui.editor.undo"));
+        assert_eq!(view.autocomplete_draft().text, "src/");
+        assert!(view.editor.action("tui.editor.undo"));
+        assert_eq!(view.editor.text, "@sr");
+
+        accept_directory(&mut view);
+        view.ui_request(&json!({
+            "id": uuid::Uuid::new_v4(),
+            "method": "setAutocompleteProvider",
+            "key": "paths",
+            "provider": {"trigger":"@", "items":[{"value":"@literal"}]},
+        }))
+        .unwrap();
+        assert_eq!(view.autocomplete_draft().text, "src/");
     }
 
     #[test]
