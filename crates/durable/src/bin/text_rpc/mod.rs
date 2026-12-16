@@ -17,7 +17,7 @@ use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, GeneratedBranchSummary, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
-    SessionBranchSummaryPlan, Status, Submission, ToolAttempt,
+    SessionBranchSummaryPlan, Status, Submission, ToolAttempt, ToolResultMetadata,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -565,7 +565,10 @@ async fn run_with_input(
                 }
                 match received {
                     Some(Ok(request)) if summary.is_some()
-                        && !matches!(request["type"].as_str(), Some("get_state" | "get_messages" | "get_entries" | "get_tree")) => {
+                        && !matches!(request["type"].as_str(), Some(
+                            "get_state" | "get_messages" | "get_entries" | "get_tree"
+                            | "list_foreground_subagents" | "get_foreground_subagent"
+                        )) => {
                         if request["type"] == "abort" {
                             let pending = summary.take().unwrap();
                             output(&response(&pending.request, Err("Branch summary cancelled".into())))?;
@@ -1171,6 +1174,9 @@ async fn respond(
         "durable_get_pending_inputs" => scheduler.conversation(id)
             .map(|state| Some(pending_inputs::snapshot(&state)))
             .map_err(|error| error.to_string()),
+        "list_foreground_subagents" => scheduler.foreground_subagent_ids(id)
+            .map(|children| Some(json!({"sessionId": id, "conversationIds": children})))
+            .map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
             // The last partial was already emitted on this RPC stream. Check that
@@ -1514,14 +1520,128 @@ fn foreground_subagent_view(
         .ok_or("conversationId must be a UUID")?;
     let limit = NonZeroUsize::new(32).expect("nonzero transcript read limit");
     let child_view = scheduler
-        .foreground_subagent_view(parent, child, limit)
+        .foreground_subagent_display_view(parent, child, limit)
         .map_err(|error| error.to_string())?;
+    let metadata_by_block: HashMap<_, _> = child_view
+        .state
+        .tool_results
+        .iter()
+        .filter_map(|result| result.content_block_id.map(|id| (id, result)))
+        .collect();
+    let mut entry_blocks = child_view.entry_blocks;
+    let messages: Vec<_> = child_view
+        .entries
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(index, message)| {
+            let mut message = json!(message);
+            if let Some(binding) = entry_blocks.remove(&index) {
+                let result = metadata_by_block.get(&binding.message_id).copied();
+                foreground_bound_blocks(&mut message, binding.blocks, result);
+            }
+            message
+        })
+        .collect();
+    let active_tool = child_view.state.running_tool_call();
     Ok(json!({
         "conversationId": child,
-        "messages": child_view.entries.into_iter().rev().collect::<Vec<_>>(),
+        "messages": messages,
         "live": child_view.live,
+        "isRunning": child_view.state.has_runnable_input(),
+        "activeTool": active_tool.map(|call| call.name.as_str()),
+        "activeToolCallId": active_tool.map(|call| call.id.as_str()),
         "toolProgress": child_view.tool_progress,
     }))
+}
+
+fn foreground_bound_blocks(
+    message: &mut Value,
+    mut blocks: Vec<Value>,
+    result: Option<&ToolResultMetadata>,
+) {
+    let saved_type = message["is_structured"].as_bool();
+    let has_native_images = blocks.iter().any(|block| block["type"] == "image");
+    if (saved_type.is_none() || (saved_type == Some(true) && has_native_images))
+        && let Some(result) = result.filter(|result| !result.metadata_truncated)
+    {
+        // Older publications could keep a rich envelope ahead of a hook's
+        // native image. Match this occurrence's metadata to distinguish it from a quote.
+        let verified_text = result
+            .structured_output
+            .as_ref()
+            .filter(|_| !result.redacted)
+            .and_then(|data| {
+                let first = blocks.first().filter(|block| block["type"] == "text")?;
+                let text = first["text"].as_str()?;
+                let envelope = json!({"data": data, "attachments": result.attachments}).to_string();
+                text.strip_prefix(envelope.as_str())
+                    .and_then(pi_rs_core::tool_output_note)
+                    .map(|_| text)
+            });
+        if saved_type.is_none() {
+            message["is_structured"] = json!(verified_text.is_some());
+        }
+        if has_native_images
+            && let Some(text) = verified_text
+            && blocks[0].as_object().is_some_and(|block| block.len() == 2)
+            && let Some(projected) = pi_rs_core::project_tool_output_images(text, Some(true))
+        {
+            blocks.splice(..1, projected.blocks);
+        }
+    }
+    message["contentBlocks"] = Value::Array(blocks);
+}
+
+#[cfg(test)]
+mod foreground_block_tests {
+    use super::*;
+
+    #[test]
+    fn foreground_restores_a_saved_envelope_before_an_appended_image() {
+        let image = json!({"type":"image","mimeType":"image/png","data":"aGk="});
+        let appended = json!({"type":"image","mimeType":"image/png","data":"AA=="});
+        let mut envelope = json!({
+            "data":{"content":[image]},
+            "attachments":[{"id":"asset","media_type":"image/png"}]
+        });
+        let metadata: ToolResultMetadata = serde_json::from_value(json!({
+            "operation_id": Uuid::new_v4(),
+            "call_id": "read-1",
+            "tool": "read",
+            "is_error": false,
+            "structured_output": envelope["data"],
+            "attachments": envelope["attachments"]
+        }))
+        .unwrap();
+        let note = "[warn] saved result";
+        let text = format!("{envelope}\r\n{note}");
+        let saved = vec![json!({"type":"text","text":text}), appended.clone()];
+        envelope["data"]["content"][0]["data"] = json!("[image attached]");
+
+        let mut message = json!({"role":"tool","is_structured":true});
+        foreground_bound_blocks(&mut message, saved.clone(), Some(&metadata));
+        assert_eq!(
+            message["contentBlocks"],
+            json!([
+                {"type":"text","text":envelope.to_string()},
+                image,
+                {"type":"text","text":note},
+                appended
+            ])
+        );
+
+        let mut other_metadata = metadata.clone();
+        other_metadata.structured_output = Some(json!({"content":[saved[0], appended]}));
+        for result in [Some(&other_metadata), None] {
+            let mut message = json!({"role":"tool","is_structured":true});
+            foreground_bound_blocks(&mut message, saved.clone(), result);
+            assert_eq!(message["contentBlocks"], json!(saved));
+        }
+        let mut message = json!({"role":"tool","is_structured":false});
+        foreground_bound_blocks(&mut message, saved.clone(), Some(&metadata));
+        assert_eq!(message["contentBlocks"], json!(saved));
+    }
 }
 
 fn response(request: &Value, result: Result<Option<Value>, String>) -> Value {
@@ -2759,6 +2879,221 @@ mod occurrence_tests {
             #[cfg(feature = "experimental-compaction-deferred")]
             resume_deferred_compaction_inputs: false,
         }
+    }
+
+    #[tokio::test]
+    async fn branch_summary_hook_sees_ordered_tool_results_excluded_from_model_request() {
+        use futures_util::{StreamExt, stream};
+        use pi_rs_core::{
+            Model, ModelEvent, ModelRequest, ModelStream, Tool, ToolContext, ToolSpec,
+        };
+        use pi_rs_durable::{
+            extension::{BranchSummaryRequest, Extension, Hook},
+            recovery::ReplayPolicy,
+            runtime::{Config, RegisteredTool, SessionMessageEntry},
+        };
+        use std::sync::Mutex;
+
+        const IMAGE: &str = "aGk=";
+        const TOOL_TEXT: &str = "Fixture image description";
+        const TOOL_ERROR: &str = "Fixture read failure";
+
+        #[derive(Default)]
+        struct FixtureModel(Mutex<Vec<ModelRequest>>);
+
+        #[async_trait::async_trait]
+        impl Model for FixtureModel {
+            async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                let mut requests = self.0.lock().unwrap();
+                requests.push(request);
+                let (text, calls) = match requests.len() {
+                    1 => (
+                        "Inspecting",
+                        [("image", true), ("failure", false)]
+                            .map(|(id, image)| ToolCall {
+                                id: id.into(),
+                                name: "inspect".into(),
+                                arguments: json!({"image":image}).to_string(),
+                            })
+                            .to_vec(),
+                    ),
+                    2 => ("Inspection finished", Vec::new()),
+                    3 => ("Generated summary", Vec::new()),
+                    other => panic!("unexpected model request {other}"),
+                };
+                Ok(stream::iter([
+                    Ok(ModelEvent::Text(text.into())),
+                    Ok(ModelEvent::Complete { calls, usage: None }),
+                ])
+                .boxed())
+            }
+        }
+
+        struct FixtureTool;
+
+        #[async_trait::async_trait]
+        impl Tool for FixtureTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "inspect".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object","properties":{"image":{"type":"boolean"}}}),
+                }
+            }
+
+            async fn invoke(&self, args: Value, _: ToolContext) -> Outcome {
+                if args["image"] == true {
+                    Outcome::Structured {
+                        data: json!({"content":[
+                            {"type":"text","text":TOOL_TEXT},
+                            {"type":"image","mimeType":"image/png","data":IMAGE}
+                        ]}),
+                        attachments: Vec::new(),
+                    }
+                } else {
+                    Outcome::Failed(TOOL_ERROR.into())
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct CaptureBranch(Mutex<Vec<SessionMessageEntry>>);
+
+        #[async_trait::async_trait]
+        impl Hook for CaptureBranch {
+            async fn before_branch_summary(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<Option<pi_rs_core::TreeDecision>, String> {
+                self.0.lock().unwrap().extend_from_slice(request.messages);
+                Ok(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let client = Arc::new(FixtureModel::default());
+        let options = || Options {
+            model: client.clone(),
+            tools: vec![RegisteredTool {
+                tool: Arc::new(FixtureTool),
+                replay: ReplayPolicy::Safe,
+            }],
+            ..branch_summary_options()
+        };
+        let mut harness = Harness::open_paused(&db, options()).unwrap();
+        let id = harness
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        harness
+            .submit_and_run(
+                id,
+                None,
+                "Inspect the branch".into(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let tree = harness
+            .session_tree(&harness.session_entries_start(id).unwrap())
+            .unwrap();
+        let ids: Vec<_> = tree.entries.iter().map(|node| node.entry.id()).collect();
+        let target = ids[0];
+        drop(harness);
+
+        let mut scheduler = Scheduler::open_paused(&db, options()).unwrap();
+        let hook = Arc::new(CaptureBranch::default());
+        scheduler
+            .install_extension(Extension {
+                name: "capture-branch".into(),
+                hooks: vec![hook.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        scheduler
+            .select_extensions(id, vec!["capture-branch".into()])
+            .unwrap();
+
+        let route = RoutedModel {
+            client: client.clone(),
+            ..branch_summary_fixture_route()
+        };
+        let request = json!({"type":"navigate_entry","entryId":target,"summarize":true});
+        let mut pending = start_summary(&scheduler, &route, id, false, &request).unwrap();
+        let (plan, result) = (&mut pending.task).await.unwrap();
+        let (decision, generated) = result.unwrap();
+
+        {
+            let seen = hook.0.lock().unwrap();
+            let [_, _, image, failure, _] = seen.as_slice() else {
+                panic!("expected the full abandoned branch with both tool results");
+            };
+            assert_eq!(
+                seen.iter()
+                    .map(|entry| entry.history.id)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            let Message::Tool {
+                call_id,
+                content,
+                is_error: false,
+                ..
+            } = &image.message
+            else {
+                panic!("expected the successful image result");
+            };
+            assert_eq!(call_id, "image");
+            let blocks = match &image.blocks {
+                Some(blocks) => json!(blocks),
+                None => serde_json::from_str::<Value>(content).unwrap()["data"]["content"].clone(),
+            };
+            assert_eq!(
+                blocks,
+                json!([
+                    {"type":"text","text":TOOL_TEXT},
+                    {"type":"image","mimeType":"image/png","data":IMAGE}
+                ])
+            );
+            assert!(matches!(
+                &failure.message,
+                Message::Tool { call_id, content, is_error: true, .. }
+                    if call_id == "failure" && content.contains(TOOL_ERROR)
+            ));
+        }
+
+        {
+            let requests = client.0.lock().unwrap();
+            let [_, _, summary_request] = requests.as_slice() else {
+                panic!("expected a model request for the branch summary");
+            };
+            let [Message::System { .. }, Message::User { content }] =
+                summary_request.messages.as_slice()
+            else {
+                panic!("expected only the summary instructions and conversation excerpt");
+            };
+            let (excerpt, _) = content.split_once("</conversation>").unwrap();
+            assert_eq!(
+                excerpt,
+                concat!(
+                    "<conversation>\nUser: Inspect the branch\n\nAssistant: Inspecting\n",
+                    "Tool call inspect: {\"image\":true}\nTool call inspect: {\"image\":false}\n\n",
+                    "Assistant: Inspection finished\n"
+                )
+            );
+        }
+
+        let draft = scheduler
+            .finish_session_branch_summary_with_accounting(plan, generated, decision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft.history.id, target);
+        scheduler.shutdown().await.unwrap();
     }
 
     #[tokio::test]

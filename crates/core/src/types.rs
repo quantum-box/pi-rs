@@ -220,6 +220,130 @@ impl ImageContent {
     }
 }
 
+/// Read the suffix after a complete tool output. A note starts with LF or CRLF.
+pub fn tool_output_note(suffix: &str) -> Option<&str> {
+    if suffix.is_empty() {
+        return Some(suffix);
+    }
+
+    let mut note = suffix;
+    while let Some(rest) = note
+        .strip_prefix("\r\n")
+        .or_else(|| note.strip_prefix('\n'))
+    {
+        note = rest;
+    }
+    (note.len() < suffix.len()).then_some(note)
+}
+
+/// Parse the envelope written by `Outcome::tool_content` and any following line note.
+pub fn tool_output_envelope(content: &str) -> Option<(Value, &str)> {
+    let content = content.trim_start();
+    if !content.starts_with('{') {
+        return None;
+    }
+    let mut stream = serde_json::Deserializer::from_str(content).into_iter::<Value>();
+    let outcome = stream.next()?.ok()?;
+    if outcome.as_object()?.len() != 2
+        || outcome.get("data").is_none()
+        || !outcome["attachments"].is_array()
+    {
+        return None;
+    }
+    let suffix = &content[stream.byte_offset()..];
+    let note = if suffix.trim().is_empty() {
+        ""
+    } else {
+        tool_output_note(suffix)?
+    };
+    Some((outcome, note))
+}
+
+/// A validated projection of an inline tool envelope. The residual text of a
+/// rich envelope carries its attachment references and other structured data.
+pub struct ToolOutputImages {
+    pub blocks: Vec<Value>,
+    pub retained_envelope: bool,
+}
+
+/// Project legacy or explicitly structured tool text once. An unusable
+/// inline image leaves the complete original text available to the caller.
+pub fn project_tool_output_images(
+    content: &str,
+    is_structured: Option<bool>,
+) -> Option<ToolOutputImages> {
+    if is_structured == Some(false) {
+        return None;
+    }
+    let (mut outcome, note) = match tool_output_envelope(content) {
+        Some(envelope) => envelope,
+        None if is_structured == Some(true) => (serde_json::from_str(content).ok()?, ""),
+        None => return None,
+    };
+    let blocks = outcome.pointer("/data/content")?.as_array()?;
+    let mut images = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if block["type"] == "image" && block.get("data").is_some() {
+            let image: ImageContent = serde_json::from_value(block.clone()).ok()?;
+            image.validate().ok()?;
+            images.push((index, image));
+        }
+    }
+    if images.is_empty() {
+        return None;
+    }
+
+    let content_only = outcome.as_object()?.len() == 2
+        && outcome["attachments"].as_array().is_some_and(Vec::is_empty)
+        && outcome["data"].as_object()?.len() == 1
+        && blocks.iter().all(|block| {
+            block
+                .as_object()
+                .is_some_and(|object| match block["type"].as_str() {
+                    Some("text") => object.len() == 2 && block["text"].is_string(),
+                    Some("image") => object.len() == 3 && block.get("data").is_some(),
+                    _ => false,
+                })
+        });
+    let mut projected = if content_only {
+        std::mem::take(outcome["data"]["content"].as_array_mut()?)
+    } else {
+        // Retain references, unknown fields and any non-image data. Only
+        // relocate validated inline bytes into native image blocks.
+        for (index, _) in &images {
+            outcome["data"]["content"][*index]["data"] = serde_json::json!("[image attached]");
+        }
+        let mut blocks = vec![serde_json::json!({"type":"text", "text":outcome.to_string()})];
+        blocks.extend(images.into_iter().map(|(_, image)| {
+            serde_json::json!({"type":"image", "data":image.data, "mimeType":image.mime_type})
+        }));
+        blocks
+    };
+    if !note.is_empty() {
+        projected.push(serde_json::json!({"type":"text", "text":note}));
+    }
+    Some(ToolOutputImages {
+        blocks: projected,
+        retained_envelope: !content_only,
+    })
+}
+
+/// Recognize a leading legacy envelope in a saved binding. Bindings that
+/// already carry native images are authoritative, including their text blocks.
+pub fn project_bound_tool_output_images(
+    blocks: &[Value],
+    is_structured: Option<bool>,
+) -> Option<ToolOutputImages> {
+    if blocks.iter().any(|block| block["type"] == "image") {
+        return None;
+    }
+    let first = blocks.first()?;
+    if first.as_object()?.len() != 2 || first["type"] != "text" {
+        return None;
+    }
+    project_tool_output_images(first["text"].as_str()?, is_structured)
+}
+
 /// Resolve provenance for tool messages written before the structured flag existed.
 /// Unknown legacy messages retain the historical structured-envelope detection.
 pub fn tool_content_is_structured(content: &str, is_structured: Option<bool>) -> bool {
@@ -256,10 +380,14 @@ pub fn extract_tool_images(mut content: String) -> (String, Vec<ImageContent>) {
             {
                 continue;
             }
-            images.push(ImageContent {
+            let image = ImageContent {
                 data: data.to_owned(),
                 mime_type: mime.to_owned(),
-            });
+            };
+            if image.validate().is_err() {
+                return (content, Vec::new());
+            }
+            images.push(image);
             block["data"] = serde_json::json!("[image attached]");
         }
         content = result.to_string();
