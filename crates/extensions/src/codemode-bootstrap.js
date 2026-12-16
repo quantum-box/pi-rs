@@ -163,14 +163,17 @@
         if (!embeddedServers.size || parts.length < 3) return;
         const path = parts.map(comparable).join("__");
         const selected = flatOwner === undefined ? undefined : comparablePath(flatOwner);
+        const literal = parts.join("__");
+        const terminal = parts.at(-1);
+        const readablePrefix = !(terminal in Object.prototype) && (pending.has(literal) ||
+            [...pending].some(name => registered.has(name) && comparablePath(name) === path));
         for (const server of embeddedServers) {
             const owner = comparablePath(server);
             if (selected === owner || selected?.startsWith(owner + "__")) continue;
             // A pending server prefix can itself be a callable member of a
             // shorter owner. Reading that prefix does not select a server.
             // Recheck its children with the original spelling and path style.
-            if (path === owner && pending.has(server) &&
-                (parts.join("__") === server || registered.has(server))) continue;
+            if (path === owner && readablePrefix) continue;
             if (path === owner || path.startsWith(owner + "__")) {
                 throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
             }

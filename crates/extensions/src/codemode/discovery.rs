@@ -19,7 +19,10 @@ pub(super) enum ApiToolTarget<'a> {
         owner: Option<&'a str>,
         member: &'a str,
     },
-    Owners(BTreeSet<&'a str>),
+    Owners {
+        candidates: BTreeSet<&'a str>,
+        pending: BTreeSet<&'a str>,
+    },
 }
 
 #[derive(Default)]
@@ -364,9 +367,19 @@ impl Discovery {
                     let owners = self.tool_owners(name, documents);
                     named.namespaces.extend(owners.iter().copied());
                     if op == "api" && !owners.is_empty() {
-                        named
-                            .api_tool_targets
-                            .insert(name, ApiToolTarget::Owners(owners));
+                        let pending = self
+                            .pending
+                            .iter()
+                            .map(|ns| ns.name.as_str())
+                            .filter(|owner| owners.contains(owner))
+                            .collect();
+                        named.api_tool_targets.insert(
+                            name,
+                            ApiToolTarget::Owners {
+                                candidates: owners,
+                                pending,
+                            },
+                        );
                     }
                     None
                 }

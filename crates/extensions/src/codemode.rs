@@ -2670,8 +2670,8 @@ fn render_api(
         // may be the only server with declarations in the current catalog.
         let target = selector.as_str().and_then(|name| tool_targets.get(name));
         let in_scope = |document: &SearchDocument| match target {
-            Some(discovery::ApiToolTarget::Owners(owners)) => {
-                owners.contains(document.namespace.as_str())
+            Some(discovery::ApiToolTarget::Owners { candidates, .. }) => {
+                candidates.contains(document.namespace.as_str())
             }
             Some(discovery::ApiToolTarget::Scoped { owner, .. }) => owner
                 .map_or(document.namespace == "builtin", |owner| {
@@ -2700,9 +2700,12 @@ fn render_api(
         // A flat API selector can have more than one pending server/member
         // boundary. Their pre-wait owner set already excludes folded peers
         // at each exact boundary. Only discovery may list these candidates.
-        let flat_targets = matches!(target, Some(discovery::ApiToolTarget::Owners(_)))
-            && !name.contains(['.', '/']);
-        let is_scoped_tool = (mixed_path.is_some() && !flat_targets) || explicit_owner;
+        let flat_pending = |document: &SearchDocument| {
+            !name.contains(['.', '/'])
+                && matches!(target, Some(discovery::ApiToolTarget::Owners { pending, .. })
+                    if pending.contains(document.namespace.as_str()))
+        };
+        let is_scoped_tool = mixed_path.is_some() || explicit_owner;
         let mut matches: Vec<_> = if is_namespace {
             documents
                 .iter()
@@ -2734,7 +2737,9 @@ fn render_api(
                 .iter()
                 .filter(|document| {
                     in_scope(document)
-                        && (!is_scoped_tool || (!mcp_qualified && document.namespace == "builtin"))
+                        && (!is_scoped_tool
+                            || flat_pending(document)
+                            || (!mcp_qualified && document.namespace == "builtin"))
                 })
                 .filter(|document| matches_name(&document.tool.name))
                 .collect();

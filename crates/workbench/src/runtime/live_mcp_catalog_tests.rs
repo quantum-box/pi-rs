@@ -166,6 +166,9 @@ async fn reply_to_mcp(
                     tools.push(json!({"name":"A_B","inputSchema":{"type":"object"}}));
                 }
             }
+            if path == "/gone" {
+                tools.push(json!({"name":"legacy😀name","inputSchema":{"type":"object"}}));
+            }
             if path == "/schemas" {
                 tools.extend([
                     json!({"name":"late","inputSchema":schema}),
@@ -808,6 +811,7 @@ async fn verify_pending_mcp_dispatch(builtin_tool_search: bool) {
     use tokio::sync::Notify;
 
     const REMOTE: &str = "mcp__slow_docs__shared";
+    const EXCLUDED: &str = "mcp__slow_docs__legacy__name";
 
     #[derive(Default)]
     struct Fixture {
@@ -980,6 +984,19 @@ async fn verify_pending_mcp_dispatch(builtin_tool_search: bool) {
             assert!(catalog.output_schemas.contains_key(REMOTE));
             assert_eq!(result, Outcome::Succeeded("transformed".into()));
             assert!(host.ready_tool_namespace(blocked).unwrap().is_none());
+            let excluded = host
+                .call_pending_tool_exact(
+                    target,
+                    EXCLUDED,
+                    json!({}),
+                    context.cancellation.clone(),
+                )
+                .await;
+            assert!(matches!(
+                excluded,
+                Outcome::Skipped(reason)
+                    if reason == format!("mcp__slow_docs has no callable tool named {EXCLUDED}")
+            ));
             let denied = host
                 .call_pending_tool(
                     target,
@@ -1061,8 +1078,16 @@ async fn verify_pending_mcp_dispatch(builtin_tool_search: bool) {
     });
 
     let workspace = tempfile::tempdir().unwrap();
-    let mut args =
-        Cli::try_parse_from(["pi", "--offline", "--no-trust", "--tools", "+codemode"]).unwrap();
+    let mut args = Cli::try_parse_from([
+        "pi",
+        "--offline",
+        "--no-trust",
+        "--tools",
+        "+codemode",
+        "--exclude-tools",
+        "mcp__slow_docs__legacy_name",
+    ])
+    .unwrap();
     args.workspace = workspace.path().into();
     let catalog = Arc::new(LiveMcpCatalog {
         args,
@@ -1131,6 +1156,7 @@ async fn verify_pending_mcp_dispatch(builtin_tool_search: bool) {
         );
         let update = catalog.refresh(&registry).await.unwrap().unwrap();
         assert!(update.registry.has_tool(REMOTE));
+        assert!(!update.registry.has_tool(EXCLUDED));
         assert!(!update.registry.has_tool("mcp__slow_docs__gone"));
         assert!(catalog.servers().iter().any(|server| {
             server

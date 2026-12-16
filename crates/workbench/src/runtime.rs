@@ -1958,6 +1958,7 @@ impl LiveMcpCatalog {
             // A logical name can have owners outside the turn's registry.
             for connection in servers {
                 selection.register_mcp_aliases(connection.tool_selection_aliases());
+                selection.register_mcp_exclusion_aliases(connection.tool_exclusion_aliases());
             }
             let mut registry = current.clone();
             // Late tools are added to this child registry for programmatic use.
