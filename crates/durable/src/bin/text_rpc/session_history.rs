@@ -184,6 +184,11 @@ fn project(
             value
         }
     };
+    if let SessionEntry::Message(message) = &node.entry
+        && let Some(metadata) = &message.input_entry
+    {
+        entry["durableInputEntry"] = json!(metadata);
+    }
     entry["id"] = json!(node.entry.id());
     entry["parentId"] = json!(node.parent_id);
     entry["timestamp"] = match &node.entry {

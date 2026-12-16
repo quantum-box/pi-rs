@@ -380,11 +380,13 @@ pub struct HookTask {
     pub input: Value,
 }
 
-/// The selected message range; entry identifiers are not available in this host.
+/// The selected message range for the Durable compaction hook.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionInput {
     pub reason: CompactionReason,
     pub messages: Vec<pi_rs_core::Message>,
+    /// Application kind and data indexed by the selected user occurrence in `messages`.
+    pub input_entries: std::collections::BTreeMap<usize, crate::input_entry::InputEntry>,
     /// Ordered user and tool blocks indexed into `messages`, preserving occurrence IDs.
     /// A bound message is an empty placeholder; its blocks are the content.
     pub content_blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
@@ -1580,6 +1582,11 @@ impl Resolved {
                 }))
                 .unwrap_or(false)
             })
+    }
+    pub(crate) fn has_hooks(&self) -> bool {
+        self.extensions
+            .iter()
+            .any(|extension| !extension.hooks.is_empty())
     }
     pub(crate) fn supports_compaction_blocks(&self) -> bool {
         self.extensions
