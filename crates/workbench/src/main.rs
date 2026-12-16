@@ -1505,11 +1505,7 @@ impl Cli {
     }
 
     fn activate_initial_selection(&mut self) {
-        let Some(selection) = self
-            .cli_selection
-            .as_ref()
-            .or(self.initial_selection.as_ref())
-        else {
+        let Some(selection) = self.cli_selection.as_ref().or(self.initial_selection.as_ref()) else {
             return;
         };
         self.provider.clone_from(&selection.provider);
@@ -1609,10 +1605,7 @@ impl Cli {
             && let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| &catalog.provider == provider)
-            && !catalog
-                .models
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(model))
+            && !catalog.models.iter().any(|id| id.eq_ignore_ascii_case(model))
         {
             // The bundled models can resolve a scope when relay discovery fails.
             // Include the saved ID in that resolution without treating it as discovered.
@@ -2282,42 +2275,37 @@ impl Cli {
                         let workspace_probe =
                             refresh && (in_scope || needs_default || retired_default);
                         if (workspace_probe || saved_relay)
-                            && !selected
-                                .iter()
-                                .any(|(selected, _, _)| selected == &provider)
+                            && !selected.iter().any(|(selected, _, _)| selected == &provider)
                             && args.allow_endpoint_probes(args.endpoint_for(&provider))
                         {
-                            selected.push((
-                                provider,
-                                workspace_probe,
-                                retired_default || saved_relay,
-                            ));
+                            selected.push((provider, workspace_probe, retired_default || saved_relay));
                         }
                     }
                     Ok::<_, Error>(
-                        futures_util::future::join_all(selected.into_iter().map(
-                            |(provider, workspace_probe, refresh_relay)| {
-                                let args = &args;
-                                async move {
-                                    let result = tokio::time::timeout(timeout, async {
-                                        if refresh_relay {
-                                            model_selection::workspace_relay_catalog(
-                                                args,
-                                                provider.clone(),
-                                            )
-                                            .await
-                                        } else if provider == Provider::Ollama {
-                                            model_selection::workspace_ollama_catalog(args).await
-                                        } else {
-                                            model_selection::catalog(args, provider.clone(), true)
-                                                .await
-                                        }
-                                    })
-                                    .await;
-                                    (provider, workspace_probe, result)
-                                }
-                            },
-                        ))
+                        futures_util::future::join_all(selected.into_iter().map(|(
+                            provider,
+                            workspace_probe,
+                            refresh_relay,
+                        )| {
+                            let args = &args;
+                            async move {
+                                let result = tokio::time::timeout(timeout, async {
+                                    if refresh_relay {
+                                        model_selection::workspace_relay_catalog(
+                                            args,
+                                            provider.clone(),
+                                        )
+                                        .await
+                                    } else if provider == Provider::Ollama {
+                                        model_selection::workspace_ollama_catalog(args).await
+                                    } else {
+                                        model_selection::catalog(args, provider.clone(), true).await
+                                    }
+                                })
+                                .await;
+                                (provider, workspace_probe, result)
+                            }
+                        }))
                         .await,
                     )
                 })
@@ -2513,14 +2501,11 @@ impl Cli {
                     || self.explicit_endpoint_for(&provider).is_some())
                 && self.saved_model_route_available(&provider, model)
         });
-        let advertised_model =
-            verified_model.and_then(|saved| self.advertised_retired_qwen_model(&provider, saved));
-        let relay_model_override =
-            verified_model
-                .zip(advertised_model)
-                .and_then(|(saved, advertised)| {
-                    self.relay_model_override(&provider, saved, advertised)
-                });
+        let advertised_model = verified_model
+            .and_then(|saved| self.advertised_retired_qwen_model(&provider, saved));
+        let relay_model_override = verified_model
+            .zip(advertised_model)
+            .and_then(|(saved, advertised)| self.relay_model_override(&provider, saved, advertised));
         let unverified_default = degraded && configured_model.is_some() && verified_model.is_none();
         let model = if unverified_default {
             None
@@ -3653,8 +3638,8 @@ async fn execute(
             let Some(id) = model_selection::exact(value, advertised, provider) else {
                 return model_selection::exact(value, available, provider).map(String::as_str);
             };
-            let configured =
-                model_selection::exact(value, configured_ids(), provider).filter(|configured| {
+            let configured = model_selection::exact(value, configured_ids(), provider)
+                .filter(|configured| {
                     configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id)
                 });
             Some(configured.unwrap_or(id))

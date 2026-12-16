@@ -589,11 +589,7 @@ pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Cata
     .await
 }
 
-pub(super) async fn listing_catalog(
-    args: &Cli,
-    provider: Provider,
-    probe: bool,
-) -> Result<Catalog> {
+pub(super) async fn listing_catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
     catalog_with_lookup(
         args,
         provider,
@@ -677,8 +673,7 @@ async fn connected_catalog_with_lookup(
 }
 
 pub(super) async fn workspace_ollama_catalog(args: &Cli) -> Result<Catalog> {
-    connected_catalog_with_lookup(args, Provider::Ollama, true, CatalogLookup::WorkspaceOllama)
-        .await
+    connected_catalog_with_lookup(args, Provider::Ollama, true, CatalogLookup::WorkspaceOllama).await
 }
 
 pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
@@ -862,7 +857,12 @@ async fn catalog_with_client(
 }
 
 pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
-    catalogs_with_llama_cache(args, automatic, LlamaCachePolicy::ReadWrite).await
+    catalogs_with_llama_cache(
+        args,
+        automatic,
+        LlamaCachePolicy::ReadWrite,
+    )
+    .await
 }
 
 pub(super) async fn catalogs_with_llama_cache(
@@ -881,11 +881,7 @@ pub(super) async fn listing_catalogs(
     query_catalogs(args, automatic, CatalogLookup::Listing(llama_cache)).await
 }
 
-async fn query_catalogs(
-    args: &Cli,
-    automatic: bool,
-    lookup: CatalogLookup,
-) -> Result<Vec<Catalog>> {
+async fn query_catalogs(args: &Cli, automatic: bool, lookup: CatalogLookup) -> Result<Vec<Catalog>> {
     let providers = std::iter::once(args.provider.clone()).chain(
         args.model_profiles
             .providers()
@@ -2073,9 +2069,7 @@ mod tests {
             ("ollama".into(), "fixture-other-provider".into()),
         ];
 
-        let catalog = super::listing_catalog(&args, provider, false)
-            .await
-            .unwrap();
+        let catalog = super::listing_catalog(&args, provider, false).await.unwrap();
         for id in ["claude-opus-4-6", "fixture-account-model"] {
             let count = catalog.models.iter().filter(|model| *model == id).count();
             assert_eq!(count, 1, "{id}");
@@ -2298,7 +2292,9 @@ mod tests {
                 models: Some(advertised.clone()),
                 generation: 0,
             });
-            let models = args.relay_fallback_models(&args.provider, true).unwrap();
+            let models = args
+                .relay_fallback_models(&args.provider, true)
+                .unwrap();
             assert!(
                 !models
                     .iter()
@@ -2322,7 +2318,9 @@ mod tests {
                     .iter()
                     .any(|id| id == "separate" || id == "Qwen/Qwen4-Max")
             );
-            let preferred = args.relay_fallback_models(&args.provider, false).unwrap();
+            let preferred = args
+                .relay_fallback_models(&args.provider, false)
+                .unwrap();
             assert!(
                 !preferred
                     .iter()
@@ -2330,7 +2328,10 @@ mod tests {
             );
         }
         args.complete_catalogs.clear();
-        assert!(args.relay_fallback_models(&args.provider, true).is_none());
+        assert!(
+            args.relay_fallback_models(&args.provider, true)
+                .is_none()
+        );
     }
 
     #[test]
