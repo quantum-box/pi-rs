@@ -4772,7 +4772,9 @@ pub(crate) fn validate_custom_entry(entry: &crate::CustomEntry) -> Result<()> {
     }
     nested.extend_from_slice(b"]]");
     let _: [[crate::CustomEntry; 1]; 1] = serde_json::from_slice(&nested).map_err(|error| {
-        Error::Config(format!("custom entry cannot be read from the journal: {error}"))
+        Error::Config(format!(
+            "custom entry cannot be read from the journal: {error}"
+        ))
     })?;
     Ok(())
 }
