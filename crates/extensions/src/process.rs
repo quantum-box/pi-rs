@@ -10,12 +10,12 @@ use pi_rs_core::{
     BeforeAgentStartEvent, BeforeAgentStartPromptChanges, BeforeAgentStartPromptOptions,
     BeforeAgentStartPromptResult, BeforeAgentStartResult, CacheWarmingAction, CacheWarmingDecision,
     CancellationToken, Compaction, CustomMessage, Decision, Error, Extension, ExtensionFlag,
-    ExtensionFlagValue, ExtensionResult, ExtensionState, InputAction, InputEvent, LifecycleEvent,
-    Message, ModelRequest, Outcome, RenderedExtensionRows, RequestPurpose, Result, Tool,
-    ToolContext, ToolExecution, ToolHost, ToolRenderContext, ToolRenderShell, ToolRendererMatch,
-    ToolRendererOverride, ToolRendererOverrideCallback, ToolRendererOverrideMode,
-    ToolRendererOverrideSection, ToolRenderers, ToolReply, ToolSectionRenderer, ToolSpec,
-    TreeDecision, TreePreparation,
+    ExtensionFlagValue, ExtensionPackageOrigin, ExtensionResult, ExtensionState, InputAction,
+    InputEvent, LifecycleEvent, Message, ModelRequest, Outcome, RenderedExtensionRows,
+    RequestPurpose, Result, Tool, ToolContext, ToolExecution, ToolHost, ToolRenderContext,
+    ToolRenderShell, ToolRendererMatch, ToolRendererOverride, ToolRendererOverrideCallback,
+    ToolRendererOverrideMode, ToolRendererOverrideSection, ToolRenderers, ToolReply,
+    ToolSectionRenderer, ToolSpec, TreeDecision, TreePreparation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -921,6 +921,7 @@ impl From<DecisionValue> for Decision {
 pub struct ExecutableExtension {
     endpoint: Endpoint,
     description: Description,
+    package_origin: Option<ExtensionPackageOrigin>,
 }
 impl ExecutableExtension {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -984,6 +985,7 @@ impl ExecutableExtension {
         let mut extension = Self {
             endpoint,
             description,
+            package_origin: None,
         };
         extension.endpoint.pi_lifecycle_fields = extension.description.pi_lifecycle_fields;
         extension.endpoint.compaction_overflow_reason_v1 =
@@ -997,6 +999,11 @@ impl ExecutableExtension {
         extension.endpoint.tool_host_calls = extension.description.host_calls;
         extension.apply_flags(&mut BTreeMap::new())?;
         Ok(extension)
+    }
+
+    /// Attach the host's selected package declaration to this executable.
+    pub fn set_package_origin(&mut self, origin: ExtensionPackageOrigin) {
+        self.package_origin = Some(origin);
     }
 
     /// Apply the values owned by this executable, leaving other flags for the host.
@@ -1218,6 +1225,9 @@ impl Extension for ExecutableExtension {
     }
     fn command_source(&self) -> Option<&Path> {
         Some(&self.endpoint.path)
+    }
+    fn command_package_origin(&self) -> Option<&ExtensionPackageOrigin> {
+        self.package_origin.as_ref()
     }
     fn cli_flags(&self) -> Vec<ExtensionFlag> {
         self.description.flags.clone()
@@ -1772,8 +1782,20 @@ impl Extension for ExecutableExtension {
         let guard = CancelOnDrop(CancellationToken::new());
         let cancellation = guard.0.clone();
         let runtime = tokio::runtime::Handle::current();
+        // MCP registration already uses duplex. Turn-end entry writes still
+        // require the lifecycle host-call opt-in.
+        let allow_custom_entry_append = self.description.lifecycle_host_calls
+            || !matches!(event, LifecycleEvent::TurnEnd { .. });
         tokio::task::spawn_blocking(move || {
-            call_duplex_inner(&endpoint, request, host, &cancellation, &runtime, Some(mcp))
+            call_duplex_inner(
+                &endpoint,
+                request,
+                host,
+                &cancellation,
+                &runtime,
+                Some(mcp),
+                allow_custom_entry_append,
+            )
         })
         .await
         .map_err(|error| error.to_string())?
@@ -3629,7 +3651,7 @@ fn call_duplex<T: serde::de::DeserializeOwned>(
     cancellation: &CancellationToken,
     runtime: &tokio::runtime::Handle,
 ) -> ExtensionResult<T> {
-    call_duplex_inner(endpoint, request, host, cancellation, runtime, None)
+    call_duplex_inner(endpoint, request, host, cancellation, runtime, None, true)
 }
 
 fn call_duplex_inner<T: serde::de::DeserializeOwned>(
@@ -3639,6 +3661,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
     cancellation: &CancellationToken,
     runtime: &tokio::runtime::Handle,
     mcp: Option<Arc<dyn pi_rs_core::McpRegistryHost>>,
+    allow_custom_entry_append: bool,
 ) -> ExtensionResult<T> {
     project_overflow_reason(&mut request, endpoint.compaction_overflow_reason_v1);
     project_usage_records(&mut request, endpoint.usage_records_v1);
@@ -3726,7 +3749,7 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             has_progress: host.supports_progress(),
             has_custom_messages: host.supports_custom_messages(),
             has_user_messages: host.supports_user_messages(),
-            has_custom_entries: host.supports_custom_entries(),
+            has_custom_entries: allow_custom_entry_append && host.supports_custom_entries(),
             has_usage_records: host.supports_usage_records(),
             has_custom_entry_read: host.supports_custom_entry_read(),
             has_keyed_messages: host.supports_keyed_messages(),
@@ -3793,6 +3816,9 @@ fn call_duplex_inner<T: serde::de::DeserializeOwned>(
             }
             Ok(Ok(DuplexFrame::AppendEntry { entry })) => {
                 let response = runtime.block_on(async {
+                    if !allow_custom_entry_append {
+                        return Err("custom entry persistence is unavailable".to_owned());
+                    }
                     tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => Err("native extension cancelled during entry persistence".to_owned()),
@@ -6224,6 +6250,7 @@ mod tests {
         .unwrap();
         let extension = ExecutableExtension {
             description,
+            package_origin: None,
             endpoint: Endpoint {
                 path: PathBuf::from("nonexistent-pre-summary-executable"),
                 flags: None,
@@ -9433,6 +9460,111 @@ else:
             pi_rs_core::Event::CustomEntry { entry } if entry.custom_type == "startup" && entry.data == Some(serde_json::json!({"after":true}))
         )));
         session.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executable_turn_end_appends_a_custom_entry_through_the_sdk() {
+        use pi_rs_core::{Event, ModelEvent, ModelStream, SessionEvent};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FixtureModel;
+        #[async_trait::async_trait]
+        impl pi_rs_core::Model for FixtureModel {
+            async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("plan-mode");
+        std::fs::write(&path, r##"#!/usr/bin/env python3
+import json, os, sys
+extension = os.path.basename(sys.argv[0])
+opted_in = extension == 'plan-mode'
+if '--pi-rs-extension-v1' in sys.argv:
+    request = json.load(sys.stdin)
+    descriptor = dict(id=extension, dependencies=[], commands=[], tools=[],
+                      lifecycle_hook=True, lifecycle_host_calls=opted_in,
+                      mcp_registry_host_calls=not opted_in)
+    result = descriptor if request['type'] == 'describe' else None
+    if request['type'] in ('context', 'before_request'):
+        result = request['request']
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
+else:
+    frame = json.loads(sys.stdin.readline())
+    kind = frame['request']['event']['type']
+    assert frame['request']['type'] == 'lifecycle'
+    assert frame['has_custom_entries'] == (opted_in and kind == 'turn_end')
+    assert not frame['has_custom_entry_read']
+    if kind == 'turn_end':
+        assert frame['has_usage_records']
+        print(json.dumps({'type':'append_entry','entry':{'customType':extension,'data':{'step':1}}}),flush=True)
+        response = json.loads(sys.stdin.readline())
+        if opted_in:
+            assert response == {'Ok':None}
+        else:
+            assert frame['has_mcp_registry'] and 'Err' in response
+    print(json.dumps({'type':'complete','response':{'Ok':None}}),flush=True)
+"##).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let extension = ExecutableExtension::load(path).unwrap();
+        let mcp_path = directory.path().join("mcp-only");
+        std::fs::copy(directory.path().join("plan-mode"), &mcp_path).unwrap();
+        let mcp_only = ExecutableExtension::load(mcp_path).unwrap();
+        let journal = directory.path().join("session.jsonl");
+        let mut session = pi_rs_core::SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+            .extension(Arc::new(mcp_only))
+            .unwrap()
+            .extension(Arc::new(extension))
+            .unwrap()
+            .open(&journal)
+            .unwrap();
+        let mut events = session.subscribe();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), session.prompt("go"))
+                .await
+                .expect("executable turn-end acknowledgement timed out")
+                .unwrap(),
+            "done"
+        );
+        let mut ids = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                SessionEvent::Record(record) => {
+                    if let Event::CustomEntry { entry } = &record.event {
+                        assert_eq!(entry.custom_type, "plan-mode");
+                        assert_eq!(entry.data, Some(serde_json::json!({"step":1})));
+                        ids.push(record.id);
+                    }
+                }
+                SessionEvent::ExtensionLifecycleError { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(ids.len(), 1);
+        session.close().await.unwrap();
+        drop(session);
+        let reopened = pi_rs_core::Session::open(&journal).unwrap();
+        let entries: Vec<_> = reopened
+            .branch()
+            .iter()
+            .filter_map(|record| {
+                matches!(record.event, Event::CustomEntry { .. }).then_some(record.id)
+            })
+            .collect();
+        assert_eq!(entries, ids);
+        assert!(matches!(
+            reopened.current_messages().as_slice(),
+            [Message::User { content: input }, Message::Assistant { content, .. }]
+                if input == "go" && content == "done"
+        ));
     }
 
     #[cfg(unix)]

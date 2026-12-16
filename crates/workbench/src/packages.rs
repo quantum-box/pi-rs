@@ -3,8 +3,8 @@ use pi_rs_workbench::package_filter::{
     self, ResourceLocation, normalize_filter_home, normalize_filter_path,
 };
 use pi_rs_workbench::package_install::cli::{
-    self as package_install, InstallSource, PreparedPackage, Runner, display_source,
-    is_git_commit_prefix, key, resolve_git_commit,
+    self as package_install, InstallSource, PreparedPackage, Runner, display_configured_source,
+    display_source, is_git_commit_prefix, key, resolve_git_commit,
 };
 #[cfg(test)]
 use pi_rs_workbench::package_install::cli::{
@@ -36,7 +36,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use clap::Subcommand;
-use pi_rs::{Error, Result, trim_ecmascript_whitespace};
+use pi_rs::{
+    Error, ExtensionPackageOrigin, ExtensionPackageScope, Result, trim_ecmascript_whitespace,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -68,6 +70,21 @@ pub enum PackageCommand {
         /// Reconcile every configured native package.
         #[arg(long = "extensions", conflicts_with = "source")]
         update_extensions: bool,
+        /// Refresh the OpenRouter model catalog only.
+        #[arg(
+            long = "update-models",
+            hide = true,
+            conflicts_with_all = ["source", "update_extensions", "extensions"],
+            overrides_with = "update_models"
+        )]
+        update_models: bool,
+        #[arg(
+            long,
+            hide = true,
+            requires = "update_models",
+            overrides_with = "force"
+        )]
+        force: bool,
     },
     List,
     InitExtension {
@@ -82,6 +99,8 @@ pub struct PackageResources {
     pub extensions: Vec<PathBuf>,
     #[serde(skip)]
     pub extension_packages: Vec<(Vec<PathBuf>, ExtensionPackage)>,
+    #[serde(skip)]
+    pub(super) extension_command_origins: BTreeMap<PathBuf, PackageCommandOrigin>,
     #[serde(default)]
     pub skills: Vec<PathBuf>,
     #[serde(default)]
@@ -89,6 +108,13 @@ pub struct PackageResources {
     #[serde(default)]
     pub themes: Vec<PathBuf>,
 }
+/// Source spelling of an enabled executable, before resolving package symlinks.
+#[derive(Clone)]
+pub(super) struct PackageCommandOrigin {
+    pub spelling: PathBuf,
+    pub origin: ExtensionPackageOrigin,
+}
+
 /// Package provenance for extensions selected by the native package resolver.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ExtensionPackage {
@@ -134,6 +160,7 @@ struct Installed {
 }
 struct Declaration {
     source: String,
+    local_spelling: Option<PathBuf>,
     value: Value,
     inherited: Option<Value>,
     transient: bool,
@@ -212,6 +239,15 @@ pub async fn command(args: &Cli, command: PackageCommand) -> Result<()> {
                 Ok(())
             })?;
             output(json!({"type":"package_removed","source":display_source(&target)}));
+        }
+        PackageCommand::Update {
+            update_models: true,
+            ..
+        } => {
+            if !args.offline {
+                super::openrouter_catalog::update(args).await?;
+                output(json!({"type":"model_catalogs_refreshed"}));
+            }
         }
         PackageCommand::Update { source, .. } => {
             let requested = source
@@ -393,6 +429,7 @@ fn resolve_package_resources(
     let installed = index()?;
     let mut extensions = ResourceSelections::default();
     let mut extension_packages = Vec::new();
+    let mut extension_command_origins = BTreeMap::new();
     let mut skills = ResourceSelections::default();
     let mut prompts = ResourceSelections::default();
     let mut themes = ResourceSelections::default();
@@ -408,17 +445,31 @@ fn resolve_package_resources(
         };
         let Some(package) = package else { continue };
         let local = !remote(&declaration.source);
+        let command_origin = source_field(&declaration.value)
+            .filter(|_| !declaration.transient)
+            .map(|source| ExtensionPackageOrigin {
+                source: display_configured_source(source),
+                scope: if declaration.scope_order == 0 {
+                    ExtensionPackageScope::Project
+                } else {
+                    ExtensionPackageScope::User
+                },
+            });
         // Single-file native sources retain their existing handling; Pi loads
         // such files directly and does not apply directory package filters.
         if local && Path::new(&declaration.source).is_file() {
             let identity = source_identity(&declaration.source);
-            extensions.insert(
-                Path::new(&declaration.source),
-                true,
-                &identity,
-                &package.root,
-                true,
-            );
+            let path = Path::new(&declaration.source);
+            if extensions.insert(path, true, &identity, &package.root, true)
+                && let Some(origin) = command_origin
+            {
+                let spelling = declaration
+                    .local_spelling
+                    .clone()
+                    .unwrap_or_else(|| path.to_owned());
+                extension_command_origins
+                    .insert(path.to_owned(), PackageCommandOrigin { spelling, origin });
+            }
             continue;
         }
         let pi_package = local_startup_manifest(&package.root).is_ok_and(|(_, upstream)| upstream);
@@ -492,6 +543,21 @@ fn resolve_package_resources(
                 );
                 if inserted && enabled && name == "extensions" {
                     selected_executables.push(path.clone());
+                    if let Some(origin) = &command_origin {
+                        let spelling = declaration
+                            .local_spelling
+                            .as_ref()
+                            .zip(path.strip_prefix(&package.root).ok())
+                            .map(|(base, relative)| base.join(relative))
+                            .unwrap_or_else(|| path.clone());
+                        extension_command_origins.insert(
+                            path.clone(),
+                            PackageCommandOrigin {
+                                spelling: normalize_filter_path(&spelling),
+                                origin: origin.clone(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -517,6 +583,7 @@ fn resolve_package_resources(
     Ok(PackageResources {
         extensions: extensions.enabled(),
         extension_packages,
+        extension_command_origins,
         skills: skills.enabled(),
         prompts: prompts.enabled(),
         themes: themes.enabled(),
@@ -1115,6 +1182,7 @@ fn configured_packages(args: &Cli) -> Result<Vec<(Declaration, bool)>> {
                 result.push((
                     Declaration {
                         source: normalize(source, &base)?,
+                        local_spelling: None,
                         value: value.clone(),
                         inherited: None,
                         transient: false,
@@ -1188,6 +1256,7 @@ fn declarations_with_extensions(args: &Cli, extensions: &[String]) -> Result<Vec
                     identity,
                     Declaration {
                         source,
+                        local_spelling: None,
                         value: value.clone(),
                         inherited,
                         transient: false,
@@ -1214,6 +1283,7 @@ fn declarations_with_extensions(args: &Cli, extensions: &[String]) -> Result<Vec
             Declaration {
                 value: json!(source),
                 source,
+                local_spelling: None,
                 inherited: None,
                 transient: true,
                 scope_order: 2,
@@ -1275,8 +1345,10 @@ fn configured_resource_declarations(
             .map(|value| {
                 let source = source_field(value)
                     .ok_or_else(|| Error::Config("package needs a source".into()))?;
+                let (source, local_spelling) = normalize_with_spelling(source, base)?;
                 Ok(Declaration {
-                    source: normalize(source, base)?,
+                    source,
+                    local_spelling,
                     value: value.clone(),
                     inherited: None,
                     transient: false,
@@ -1310,6 +1382,7 @@ fn configured_resource_declarations(
             });
             if let Some(user) = installed.or(first) {
                 entry.source = user.source.clone();
+                entry.local_spelling = user.local_spelling.clone();
             }
         }
         if let Some(index) = projects_by_identity.get(&identity) {
@@ -1368,12 +1441,16 @@ fn git_transport(source: &str) -> bool {
 }
 
 fn normalize(source: &str, base: &Path) -> Result<String> {
+    Ok(normalize_with_spelling(source, base)?.0)
+}
+
+fn normalize_with_spelling(source: &str, base: &Path) -> Result<(String, Option<PathBuf>)> {
     let trimmed = trim_ecmascript_whitespace(source);
     if trimmed.is_empty() {
         return Err(Error::Config("package source is empty".into()));
     }
     if git_transport(trimmed) {
-        return Ok(format!("git:{trimmed}"));
+        return Ok((format!("git:{trimmed}"), None));
     }
     if let Some(source) = trimmed.strip_prefix("git:") {
         let source = source.trim();
@@ -1385,10 +1462,10 @@ fn normalize(source: &str, base: &Path) -> Result<String> {
         } else {
             format!("https://{source}")
         };
-        return Ok(format!("git:{source}"));
+        return Ok((format!("git:{source}"), None));
     }
     if trimmed.starts_with("cargo:") {
-        return Ok(trimmed.into());
+        return Ok((trimmed.into(), None));
     }
     if trimmed.starts_with("npm:") {
         return Err(Error::Config(
@@ -1421,7 +1498,11 @@ fn normalize(source: &str, base: &Path) -> Result<String> {
     } else {
         base.join(trimmed)
     };
-    Ok(resolve_source_path(&path)?.to_string_lossy().into_owned())
+    let spelling = normalize_filter_path(&std::path::absolute(path)?);
+    let resolved = resolve_source_path(&spelling)?
+        .to_string_lossy()
+        .into_owned();
+    Ok((resolved, Some(spelling)))
 }
 fn resolve_source_path(path: &Path) -> Result<PathBuf> {
     // Pi resolves dot segments before asking the filesystem to compare

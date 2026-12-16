@@ -917,11 +917,19 @@ responses can precede those writes' responses. The rejected changes do not take
 effect, and a client may retry after pending writes finish. Pi's handler forwards
 the mode without native's enum validation. This bound applies
 to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
-while abort and extension UI responses remain available. If pending input
-holds up mode application, the five-second input grace starts when RPC accepts
-shutdown or reaches stdin EOF. Pi's JSONL reader dispatches lines without
-waiting for earlier command handlers and does not promise FIFO ordering for
-all RPC responses.
+while abort and extension UI responses remain available. After the worker
+reports startup complete, shutdown or stdin EOF starts a five-second input
+grace if an unacknowledged prompt, steering input, follow-up input, or clear
+precedes an unapplied mode in worker dispatch order. When this grace expires,
+RPC lets settings writes for previously applied modes finish before stopping
+the worker for that input. Stdin EOF also starts a
+five-second drain for pending clears, including deferred clears. On either
+exit path, the deadline ends once the input wait and any EOF clear have
+finished, provided RPC has yet to begin an explicit shutdown. If the mode has
+applied and only its settings write is pending, a later input that blocks
+another mode gets a fresh five seconds. Pi's JSONL reader dispatches lines
+without waiting for earlier command handlers and does not promise FIFO
+ordering for all RPC responses.
 Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this
@@ -2453,9 +2461,16 @@ and must stop work when cancelled or dropped. Scoped `CodingTools::new` rejects
 custom operations. User-shell extension operations remain separate.
 
 `create_local_bash_operations` exposes the local execution backend for hosts
-that wrap shell operations. Backend injection and factories for grep, find and ls are still incomplete.
+that wrap shell operations.
 The local model-facing bash paths report Pi's missing-working-directory
 diagnostic before attempting to spawn a command.
+
+Native hosts can inject backends with the standalone `create_grep_tool`,
+`create_find_tool`, and `create_ls_tool` factories in the corresponding
+`pi_rs_remote_*` crates, or use `create_remote_read_only_tools` for one shared
+backend. Rust's `GrepOperations` delegates the search to the injected backend.
+Pi's `GrepOperations` customizes path probing. Remote search in Pi requires an
+execution override.
 
 When both operations are installed on one `CodingTools`, its read tool can page
 the host-side full-output transcripts produced by its shell tool. Independent
@@ -2608,10 +2623,13 @@ rotating credential provider can supply their own AWS SDK configuration through
 
 
 `/thinking`, Shift+Tab and `--thinking` select a reasoning effort. Selection is
-persisted with the active session branch alongside the model. The local Ollama
-adapter maps off to `reasoning_effort: none`, and maps higher Pi-only levels to
-Ollama's accepted range. Providers still decide which efforts their models
-support; capability-aware filtering awaits the provider catalog.
+persisted with the active session branch alongside the model. The picker and
+cycling use the selected model's levels from its catalog, configuration, or
+provider discovery when available, with adapter-specific defaults as a
+fallback. At startup the CLI clamps to known levels and preserves the requested
+effort for Chat Completions when levels are unknown. The default local Ollama
+mapping sends off as `reasoning_effort: none` and maps `xhigh` and `max`
+to `high`.
 
 The model and thinking selectors accept Ctrl+S to save a startup default.
 `/settings` currently edits tool-output and thinking-block visibility and saves
@@ -2902,8 +2920,8 @@ without a configured home, home-relative file paths fail. Its read and shell
 tools share a host-side transcript capability, as in the standalone factories.
 `coding_tools_from_with_local_shell` explicitly adds a host-local, unsandboxed
 shell to injected file tools and rejects a separately injected shell. Partial or
-independently allocated injected backends are rejected. The read-only set rejects
-custom read operations because grep, find and ls still access the local filesystem.
+independently allocated injected backends are rejected. `read_only_tools_from`
+rejects custom read operations because it selects local grep, find, and ls.
 To use all four tools on one remote workspace, `create_remote_read_only_tools`
 accepts one `Arc` whose backend implements read, grep, find, and ls operations.
 Its working directory and optional backend home are absolute paths in that
@@ -3820,12 +3838,11 @@ attachment notices in the terminal.
 `--list-models [search]` lists models from available providers, with fuzzy
 filtering and JSON output support. Account-backed listings use configured and
 cached catalog data without refreshing or saving sign-in credentials.
-`--models` selects an ordered, deduplicated scope using exact IDs,
-case-insensitive globs or fuzzy matches. The terminal picker and cycling use
-that scope. Known thinking suffixes such as `:high` are
-separated from the model ID, while Ollama tags such as `:4b` remain intact.
-An explicit `--thinking` overrides the startup suffix. Cross-provider lookup
-and capability-aware thinking still await the provider catalog.
+`--models` selects an ordered, deduplicated scope across available providers
+using exact IDs, case-insensitive globs or fuzzy matches. Patterns can qualify
+the provider. The terminal picker and cycling use that scope. Known thinking
+suffixes such as `:high` can set a model's thinking level, and Ollama tags such
+as `:4b` remain intact. An explicit `--thinking` overrides the startup suffix.
 
 ### Context editing checkpoint
 
@@ -4230,8 +4247,9 @@ level, even if the router's capabilities changed during selection.
 RPC selection leaves the global default alone and retains native validation
 for invalid input and model-specific clamping.
 
-The reported thinking levels are the native selectable levels. Provider-specific
-capability filtering and full upstream RPC message/event schemas remain open.
+`get_available_thinking_levels` reports the same model-aware levels as the
+terminal controls, including adapter defaults where needed. Full upstream
+RPC message and event schema parity remains open.
 
 ### Session reference checkpoint
 
@@ -4292,10 +4310,56 @@ open the all-model list when its provider has a match there and none in
 scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
 clamps the selected row to the restored list. Ctrl+C on an empty query closes
 the picker. If model discovery fails, the picker uses the running scope and
-any cached catalog. In a short terminal the search field, caret and selected
-row take precedence over error feedback and key hints. Confirming or saving a
+any cached catalog. An OpenRouter search with cached matches opens while
+discovery runs. An unqualified search ranks visible matches across providers.
+A provider-qualified OpenRouter search without cached matches
+waits for a pending account catalog refresh before falling back to a custom
+ID. Refresh preserves the current query, caret, visible scope and selected
+model when it is still visible. If the refreshed scope has no matches, Enter
+leaves the picker open and Tab switches to the all-model list. In
+`/scoped-models`, catalog updates preserve the search, caret, highlighted model
+when it remains visible, and session-only toggles. Account refreshes resolve
+the current scope patterns again, so newly available matches join the scope.
+A scope with zero available matches stays active. The scope picker displays
+unavailable entries with strikethrough and an `[unavailable]` label. Enter removes
+the highlighted unavailable entry from the session scope. Ctrl+S saves the
+remaining patterns and IDs, including thinking suffixes, even if they cover
+every model in the current snapshot. When patterns overlap, the first
+matching pattern supplies the thinking level. Editing an unrelated row
+keeps those overlapping patterns available for future catalog matches.
+Enabling every model clears the scope when the selection consists of exactly
+the available catalog and no retained pattern sets a thinking level. A
+thinking level shadowed by an earlier pattern stays available to future
+matches. Saving an unrestricted selection removes the user-level
+`enabledModels` setting. A bulk action with no search
+matches leaves the scope intact. Ctrl+P cycles through scoped models
+that are still available in the refreshed OpenRouter catalog, even if the
+scope picker was never opened.
+In a short terminal the search field,
+caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
-thinking levels.
+thinking levels. Tab after `/model ` completes provider-qualified IDs from
+the current scope or, when unrestricted, the available catalog, including IDs
+discovered at startup. Typing filters search text prepared from the current
+snapshot without triggering discovery. Argument ranking includes the bare
+model ID, provider, name and label, with Pi's rank penalty. Enter in the
+argument menu inserts the selected ID. A subsequent Enter submits the
+command. Background catalog and credential updates refresh open model
+suggestions without changing the draft, and keep the selected model when
+its ID is still available. A credential-only reload preserves the session
+scope resolved from an explicit --models flag, which Pi uses for argument
+completion and exact matching. Confirmations during an extension's
+catalog refresh leave the request and the selected ID in place. Escape and
+Ctrl+C cancel a pending refresh of an open model argument menu, including
+after editing the argument, and keep the draft and any running response.
+During the first lookup, before a menu has opened, the keys use their
+normal editor bindings. If the catalog refresh returns no candidates, the
+next confirmation leaves the draft in place. Pasting a full command
+leaves it ready to submit as written.
+Native model suggestions are also available when an extension delegates to
+the combined autocomplete provider.
+[Pi model argument completion](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L885-L905)
+· [Pi autocomplete confirmation](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/tui/src/components/editor.ts#L2525-L2550)
 [Pi cached model picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L157-L162)
 · [Pi row confirmation](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L410-L428)
 · [Pi model scope toggle](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L96-L112)
@@ -4805,7 +4869,9 @@ Alt+V for this action. Clipboard reads run off the UI thread and report progress
 Images use the same bounded PNG preparation as local file reads, retain alpha,
 and can be sent alone or with text as a prompt, steering input or follow-up.
 Prompt-template and skill expansion retain draft images. Ctrl+C clears an idle
-draft, including its attachments. User keybindings can override the action.
+draft, including its attachments. With the text field empty, Backspace removes
+the last attached image. Repeat events reported by the terminal only edit
+text. User keybindings can override these actions.
 
 Tests cover pixel validation, alpha preservation, draft delivery and image-only
 input validation. Native drafts hold the prepared image in memory. Pi v1.5.0
@@ -5276,7 +5342,67 @@ Core and SDK tests cover active controls, branch history and idle operations.
 Explicit and automatic compaction accept queue controls while awaiting their
 summary response. SDK and frontend callers use the same acknowledged control
 channel, and late SDK controls are drained before the operation closes. Existing
-callers of `Agent::summarize` keep the original interface.
+callers of `Agent::summarize` keep the original interface. The opted-in
+durable TUI shows deferred inputs alongside the ordinary queue in up to eight
+dimmed preview rows, with steering before follow-ups. Alt+Up, or Alt+Q on
+Windows/WSL, restores ordinary queued inputs and pending deferred inputs
+whose withdrawal the companion confirms for the current connection. With
+deferred inputs enabled, queue editing requires a companion that advertises
+protection for activated deferred inputs. After a reconnect, companions that
+preview deferred inputs show those pending inputs as read-only. The current
+companion leaves activated inputs queued while their run can still place them.
+If Esc ends that run, its activated inputs that were still waiting are moved
+into the editor with the ordinary queue. Any parked batch left by an earlier
+interrupt can be recovered with the dequeue shortcut, including after
+reopening the same conversation. Each dequeue takes at most one parked batch.
+The companion saves the withdrawal until the terminal confirms receipt, so a
+lost reply can be recovered with `/recover-withdrawn`. The editor waits for an
+explicit send. After clearing the queue, the same conversation can navigate
+its tree and generate a branch summary. With deferred inputs enabled, the TUI
+restores the ordinary queue on Esc only if the companion advertises
+`durableAbortRestorePreservesActivated: 1`. Earlier companions without parked
+recovery leave activated inputs in the conversation.
+The TUI and companion reject a mixed withdrawal if the queued inputs and
+the draft present when the shortcut was pressed would exceed the 4 MiB RPC
+request limit. This preserves the queue and editor draft. Esc still stops the
+run. When a client omits the draft size, the companion measures the queued
+inputs against an empty draft. Use `/recover-withdrawn next` to restore one
+parked input when a whole batch cannot fit, with other inputs staying queued.
+`/recover-deferred` is a TUI command when launched with
+`--resume-deferred-compaction-inputs`.
+When both sides support withdrawal recovery, the opted-in TUI requests that the
+companion save one unconfirmed withdrawal per conversation, up to 16 MiB, in
+the same database transaction as the withdrawal. A scoped request still saves
+withdrawn ordinary inputs if the compaction settles before the request arrives.
+If the reply is interrupted, `/recover-withdrawn` restores the withdrawn
+ordinary queue entries and the original deferred text and images to the editor
+in that conversation. If a saved draft exceeds the RPC limit,
+`/recover-withdrawn next` restores one input that fits. If even one legacy input exceeds the current request limit,
+an empty editor can open it for editing. Shorten the text to fit. When the text
+field is empty, Backspace (or the configured backward-delete key) removes the
+last attached image. After sending or clearing the draft, run the command again
+for the remaining inputs. Moving through the same conversation with `/tree`
+keeps unsent text and images. A successful fork carries ordinary draft text
+and images into the new session and drops only content withdrawn from the
+source. If a clipboard read is in progress, confirm the fork again after the
+paste finishes. Pasted images stay in the editor until an explicit send. A
+failed fork keeps the draft and any pending confirmation in the source
+conversation. The companion removes each restored input or the whole draft
+after the TUI confirms receipt.
+
+Once the companion accepts a deferred input, the original text is available in
+the submitting terminal's prompt history while compaction continues. When that
+same submission reaches the transcript, it keeps its existing place in prompt
+history. On reconnect, pending previews leave prompt history unchanged.
+Committed messages populate history as usual. [Upstream compaction queue history](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5105-L5110)
+
+As in upstream Pi, sending a draft starts a new undo history. This applies to
+ordinary prompts, queued inputs and restored drafts as soon as the TUI sends
+the request, including while it awaits acknowledgement. When the companion
+refuses a submission, its text and images return alongside any newer draft
+content and form the starting point for undo. Withdrawn text and images keep
+their source conversation when restored. Later text edits can be undone.
+A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
 cancelling that summary, and completing a later compaction without restoring the
@@ -7010,16 +7136,17 @@ metadata. The journal test checks the summary's parent and branch replay.
 
 ### Interactive model scope checkpoint
 
-`/scoped-models` opens the Ollama catalog and lets the user search, toggle and
-reorder the models used by Ctrl+P. Enter toggles a model. Ctrl+A and Ctrl+X
-operate on the current search results, and Ctrl+P within the picker toggles
-the provider. Changes apply immediately for the running session. Ctrl+S
+`/scoped-models` opens the available provider catalogs and lets the user search,
+toggle and reorder the models used by Ctrl+P. Enter toggles a model. Ctrl+A
+and Ctrl+X operate on the current search results, and Ctrl+P within the picker
+toggles the provider. Changes apply immediately for the running session. Ctrl+S
 persists the ordered selection in `enabledModels`.
 
 The PTY fixture verified that changing the scope leaves the settings file
 alone until saving, preserves the chosen order for cycling, and selects the
-first configured model after restarting. Unavailable catalog entries and
-cross-provider selection remain separate work.
+first configured model after restarting. The native picker lists models present
+in the available catalog. Pi can also show configured entries that have no
+catalog match.
 
 ### Startup visibility checkpoint
 
@@ -7175,6 +7302,10 @@ has no explicit provider, model, or endpoint override.
 `--models` and `enabledModels` accept ordered model patterns across providers,
 including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
+If the current model is outside the available choices, forward cycling selects
+the first choice and reverse cycling selects the last, even for a single choice.
+RPC returns `null` if the list is empty or its sole entry is already active.
+A configured scope with zero available matches remains active for both controls.
 RPC `get_available_models` returns the available catalogs independently of
 the cycling scope. Account-backed routes use configured and cached catalog
 data and retain models discovered at startup. GitHub Copilot listings reread
@@ -7660,17 +7791,26 @@ assignment can drop the field.
 ### Session sharing destinations
 
 `/share` and `pi share` honor `sessionShareDestination`. The default
-`auto` uses Radius when a Radius API key is available and otherwise
-creates a secret Gist. Explicit `radius` requires a Radius credential,
-and a failed upload never sends the session to the other destination.
+`auto` uses Radius with a nonblank `RADIUS_API_KEY` or with saved OAuth
+for the configured gateway when the share endpoint has the same origin.
+If credential lookup succeeds but finds no applicable credential, `auto`
+selects a secret Gist. A cross-origin `PI_RS_RADIUS_SHARE_URL` override
+skips the OAuth lookup and also selects Gist when no API key is set.
+If the same-origin OAuth lookup reports an unresolved token refresh,
+sharing stops and asks for a new sign-in. Credential lookup errors and
+failed uploads never trigger a second destination. Set `radius` to
+require Radius and receive an error if no credential applies.
 Radius receives the current branch as Pi v3 JSONL with organization
 visibility. Gist returns both the Pi viewer link and the Gist URL. The
 terminal shows upload progress and accepts Escape to cancel.
 
 Radius accepts `RADIUS_API_KEY` and a saved OAuth credential for the
 gateway. The `PI_RS_RADIUS_SHARE_URL` environment override can point to a
-configured artifact endpoint. Native journals do not yet record the complete
-system prompt and tool schemas for the viewer's `pi.share` metadata.
+configured artifact endpoint. Radius exports append the runtime system prompt
+and active tool schemas in a trailing `pi.share` JSONL entry when presentation
+metadata is available. Sharing leaves this metadata out of the journal.
+Interactive `/share` can upload without it. Standalone `pi share` requires
+successful runtime reconstruction for Radius.
 
 ### Streamed tool call arguments
 
@@ -8265,6 +8405,15 @@ must supply a stable key unique for each logical send within that callback.
 Identical keyed replays reuse the journal entry even when callback order
 changes; reusing a key with different content fails the run instead of retrying
 indefinitely. Executable extensions negotiate keyed-message support.
+Observing `turn_end` callbacks can also persist unkeyed branch-local data with
+`ToolHost::append_entry` after the assistant and tool results are durable.
+Executable callbacks use `lifecycle_host_calls`. Writes and usage records
+are serviced in request order and published after commit. The terminal and
+RPC use the same journal writer. Read saved entries through the session
+journal or an entry-enabled callback. If recovery reruns an unfinished
+callback, another unkeyed append from that callback creates another entry.
+[Upstream plan-mode handler](https://github.com/earendil-works/pi/blob/3bb36e890c0b1935567684a550ab48b83f1cba36/packages/coding-agent/examples/extensions/plan-mode/index.ts#L257-L265)
+
 The journal records completion of turn-end callbacks and application of deferred
 context. Recovery reruns an unfinished callback before returning an existing
 answer or advancing the tool turn, then applies deferred context once. Journal
@@ -9038,6 +9187,77 @@ Codemode resolve the same native operation catalog. The CLI's
 
 [Pi Nix catalog revision](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/nix/model-catalog.json)
 · [Pi System One transport](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/packages/ai/src/api/typesafe-system-one.ts)
+
+### OpenRouter account catalog
+
+Interactive startup, the model and scope pickers, a successful OpenRouter login
+and `pi update --models` refresh the configured OpenRouter account's
+`GET /models/user` list. Only chat models are filtered. The provider's input
+window, output limit and prices override the bundled values. Local model
+definitions and explicit overrides retain their usual precedence. When a model
+is selected during a reply, the terminal worker applies the same account
+catalog snapshot as the parent. Cycling models during a reply uses the account
+catalog and scope of the pending or most recently accepted model selection.
+Cycling skips candidates excluded by the cached catalog of the account they
+would use, while keeping explicit local model definitions eligible.
+A refresh that completes during a reply still allows steering and follow-up
+input in the active session. Before sending, the terminal checks the queued
+message against the 8 MiB serialized size limit,
+including any resized attachments. The draft and its original attachments stay
+in the editor if validation or sending fails. Image and decision models use
+their existing operation catalogs.
+
+The built-in OpenRouter provider accepts its standard and documented
+[US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
+for chat completions and messages. A key explicitly bound to a single endpoint
+remains bound there. Interactive catalog refreshes use the command-line key
+when its chat endpoint resolves to the same `/models/user` URL, including the
+region and base path. When the connection comes from `models.json`, the next
+chat request on that route and the next eligible catalog refresh after
+`/reload` use the reloaded base URL and its applicable credential. The session
+applies a completed refresh only when the OpenRouter route still uses the
+same catalog URL and credential source as the request. Command-line keys,
+environment keys and credential commands
+use session-only catalogs. `pi update --models` can publish OpenRouter results
+obtained with a literal key or login from the agent directory's configuration.
+
+The native workbench starts from its pinned model snapshot. It does not download
+a newer pi.dev catalog during refresh. The shared `openrouter-models.json`
+records the catalog URL digest, format version, credential source,
+configuration file metadata, and recognized model IDs with normalized limits
+and prices. It contains no keys or key fingerprints. RPC, print mode,
+`--list-models` and offline startup reuse the snapshot when its route and
+configuration match. Readers ignore older snapshots without source metadata.
+Shared publication holds the auth lock and checks that the OpenRouter login
+and models file still match the request. A snapshot backed by a literal
+models.json key stays valid while that key remains the selected source.
+When pi-rs rewrites auth.json for another provider, it carries a login-backed
+snapshot forward if the OpenRouter entry is identical. Edits outside the
+shared write path invalidate login-backed snapshots when the file metadata
+changes.
+
+When interactive startup needs an OpenRouter default, it can refresh using an
+already available key before choosing the model. For unscoped automatic selection
+in a fresh session without a snapshot, the workbench refreshes only when its
+first candidate is OpenRouter. It keeps the same provider preference order if the list removes that
+candidate. Startup leaves credential commands to the usual request or catalog
+refresh paths. On a model change, the workbench rechecks the catalog URL and
+authorization. A model-specific route or authorization can suspend the account
+filter. Returning to the original account can restore its matching snapshot
+from memory or disk.
+
+A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
+can still supply models through ordinary `/models` discovery. An HTTP 404 from
+`/models/user` leaves an unfiltered discovery request in flight, including
+during a retry. Removing a previously applied account filter restarts
+ordinary discovery in the interactive session, including at startup with the
+pickers closed. The result restores matching relay-only IDs to the active
+model scope. Other
+failures leave the previous list available. A cancelled picker cannot publish
+its own pending refresh.
+
+[Pi account catalog](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/ai/src/providers/openrouter-user-models.ts)
+· [Pi refresh behavior](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/coding-agent/docs/providers.md#openrouter)
 
 ### Together catalog
 
@@ -11107,7 +11327,13 @@ filters manifest and receipt candidates.
 the same prepared package resources with direct and approved extension grants
 and reports the winning grant of each loaded skill, template and theme.
 Package records identify the approved root that contributed the file.
-Executable candidates still require separate authorization. After comparing
+`ResourceFactory::load_with_prepared_package_command_origins` also tracks the
+winning declaration for each executable. Hosts pass the selected origins to
+`NativeExtensionLoader::load_with_package_origins` after authorizing execution.
+The SDK's `registered_commands_with_source_info` and RPC's `get_commands`
+report the declaration's source and scope and the executable path. See
+[Extension command provenance](extension-command-provenance.md).
+After comparing
 the session identity and settings revision, a host can use
 `AgentSession::reload_with_host_state` to apply its authorized registry and
 swap the snapshot and loaded-file records together at reload acceptance.

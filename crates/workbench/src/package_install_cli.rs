@@ -600,6 +600,29 @@ pub fn display_source(source: &str) -> String {
     format!("{}[redacted]{}", &source[..start], &source[start + at..])
 }
 
+/// Preserve the declaration's spelling for display, with the usual Git userinfo redaction.
+pub fn display_configured_source(source: &str) -> String {
+    let trimmed = pi_rs::trim_ecmascript_whitespace(source);
+    let git = trimmed.strip_prefix("git:").map(str::trim);
+    let normalized = match git {
+        Some(git) if git.contains("://") => format!("git:{git}"),
+        Some(git) if !git.starts_with("git@") => format!("git:https://{git}"),
+        None if ["https://", "http://", "ssh://", "git://"]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix)) =>
+        {
+            format!("git:{trimmed}")
+        }
+        _ => return source.to_owned(),
+    };
+    let display = display_source(&normalized);
+    if display == normalized {
+        source.to_owned()
+    } else {
+        display
+    }
+}
+
 pub fn snapshot_registry_source(source: &Path, cache: &Path) -> Result<PathBuf> {
     use std::io::{Read, Write};
     let bundles = cache.join("sources");

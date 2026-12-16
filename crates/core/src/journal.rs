@@ -4765,9 +4765,21 @@ impl Session {
 }
 
 pub(crate) fn validate_custom_entry(entry: &crate::CustomEntry) -> Result<()> {
-    if serde_json::to_vec(entry)?.len() > 8 * 1024 * 1024 {
+    // The native record and its event consume two levels of the JSON reader's
+    // nesting budget before it reaches the entry. Use the same budget here,
+    // while retaining the existing byte limit for the entry itself.
+    let prefix = b"[[";
+    let mut nested = prefix.to_vec();
+    serde_json::to_writer(&mut nested, entry)?;
+    if nested.len() - prefix.len() > 8 * 1024 * 1024 {
         return Err(Error::Config("custom entry exceeds size limit".into()));
     }
+    nested.extend_from_slice(b"]]");
+    let _: [[crate::CustomEntry; 1]; 1] = serde_json::from_slice(&nested).map_err(|error| {
+        Error::Config(format!(
+            "custom entry cannot be read from the journal: {error}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -8513,6 +8525,30 @@ mod snapshot_tests {
         let incomplete = std::fs::read(&path).unwrap();
         assert!(Session::open_for_share(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), incomplete);
+    }
+
+    #[test]
+    fn custom_entry_at_the_journal_nesting_limit_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested-entry.jsonl");
+        let data = (0..124).fold(serde_json::Value::Null, |data, _| {
+            serde_json::Value::Array(vec![data])
+        });
+        {
+            let mut session = Session::open(&path).unwrap();
+            session
+                .append_custom_entry(crate::CustomEntry {
+                    custom_type: "nested".into(),
+                    data: Some(data.clone()),
+                })
+                .unwrap();
+        }
+        let reopened = Session::open(&path).unwrap();
+        assert!(matches!(
+            &reopened.records().last().unwrap().event,
+            Event::CustomEntry { entry }
+                if entry.custom_type == "nested" && entry.data.as_ref() == Some(&data)
+        ));
     }
 
     #[test]
