@@ -1,6 +1,16 @@
 //! Pi-compatible Bedrock request-header filtering.
+use aws_runtime::user_agent::AwsUserAgent;
+use aws_smithy_runtime_api::{
+    box_error::BoxError,
+    client::{
+        interceptors::{Intercept, context::BeforeTransmitInterceptorContextMut},
+        orchestrator::HttpRequest,
+        runtime_components::RuntimeComponents,
+    },
+};
+use aws_smithy_types::config_bag::ConfigBag;
 use pi_rs_core::{ClientIdentity, Error, Result, UserAgentMode};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 pub(crate) const DEFAULT_USER_AGENT_SUFFIX: &str =
     concat!("pi-rs/", env!("CARGO_PKG_VERSION"), " pi-rs-sdk");
@@ -33,20 +43,41 @@ pub(crate) fn user_agent_suffix(identity: &ClientIdentity) -> Result<Option<Stri
     Ok(Some(suffix))
 }
 
-pub(crate) fn append_user_agent(
-    request: &mut aws_smithy_runtime_api::client::orchestrator::HttpRequest,
-    suffix: &str,
-) {
-    // The pinned SDK emits its legacy User-Agent before operation request mutations.
-    // Keep caller-supplied values and the SDK's separate x-amz-user-agent metadata.
-    let headers = request.headers_mut();
-    if headers.get_all("user-agent").count() == 1
-        && let Some(sdk) = headers
-            .get("user-agent")
-            .filter(|value| value.starts_with("aws-sdk-rust/"))
-    {
-        let value = format!("{sdk} {suffix}");
-        headers.insert(http::header::USER_AGENT, value);
+pub(crate) struct RequestHeaders {
+    pub(crate) custom: BTreeMap<String, Vec<String>>,
+    pub(crate) user_agent_suffix: Option<Cow<'static, str>>,
+}
+
+impl fmt::Debug for RequestHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestHeaders").finish_non_exhaustive()
+    }
+}
+
+impl Intercept for RequestHeaders {
+    fn name(&self) -> &'static str {
+        "PiRsBedrockRequestHeaders"
+    }
+
+    fn modify_before_signing(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        config: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let request = context.request_mut();
+        apply(request, &self.custom);
+        if let Some(suffix) = &self.user_agent_suffix
+            && let Some(sdk_user_agent) = config.load::<AwsUserAgent>()
+        {
+            // Client interceptors can replace the header before this operation interceptor runs.
+            let sdk = sdk_user_agent.ua_header();
+            let headers = request.headers_mut();
+            if headers.get_all("user-agent").eq([sdk.as_str()]) {
+                headers.insert(http::header::USER_AGENT, format!("{sdk} {suffix}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -71,10 +102,7 @@ pub(crate) fn filtered(
 }
 
 /// Replace only the SDK header map, retaining request extensions of either HTTP version.
-pub(crate) fn apply(
-    request: &mut aws_smithy_runtime_api::client::orchestrator::HttpRequest,
-    headers: &BTreeMap<String, Vec<String>>,
-) {
+fn apply(request: &mut HttpRequest, headers: &BTreeMap<String, Vec<String>>) {
     if headers.is_empty() {
         return;
     }

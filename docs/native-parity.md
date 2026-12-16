@@ -6968,9 +6968,12 @@ Bedrock ConverseStream appends `pi-rs/<version>` or `pi-rs` and the optional
 client token to the AWS Rust SDK's `User-Agent`. `Bedrock::with_client_identity`
 also accepts a custom visible ASCII suffix. An empty custom value adds no
 suffix. Bedrock uses the SDK's existing platform metadata and leaves
-`x-amz-user-agent` and configured app names to the AWS SDK. Explicit
-`User-Agent` headers retain precedence. Upstream uses the AWS JavaScript
-SDK's `customUserAgent` setting, which escapes generated tokens.
+`x-amz-user-agent` and configured app names to the AWS SDK. It appends the
+suffix only when the request has a single `User-Agent` that matches the
+SDK-generated value. Headers passed to `Bedrock::with_headers` take precedence.
+A caller-configured SDK interceptor can also supply a different value. Upstream
+uses the AWS JavaScript SDK's `customUserAgent` setting, which escapes generated
+tokens.
 
 ### Session sharing destinations
 

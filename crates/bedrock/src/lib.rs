@@ -249,8 +249,9 @@ impl Bedrock {
     }
 
     /// Configure the identity appended to the AWS SDK User-Agent for ConverseStream.
-    /// An explicit request User-Agent takes precedence. An empty custom value
-    /// sends the AWS SDK User-Agent alone.
+    /// An explicit request User-Agent takes precedence. The suffix applies only
+    /// to a single User-Agent matching the SDK default. An empty custom value
+    /// disables the suffix.
     pub fn with_client_identity(mut self, identity: &ClientIdentity) -> Result<Self> {
         self.user_agent_suffix = headers::user_agent_suffix(identity)?.map(Cow::Owned);
         Ok(self)
@@ -1950,11 +1951,9 @@ impl Bedrock {
             .clone()
             .filter(|_| !headers.contains_key("user-agent"));
         if !headers.is_empty() || suffix.is_some() {
-            request = request.mutate_request(move |request| {
-                headers::apply(request, &headers);
-                if let Some(suffix) = &suffix {
-                    headers::append_user_agent(request, suffix);
-                }
+            request = request.interceptor(headers::RequestHeaders {
+                custom: headers,
+                user_agent_suffix: suffix,
             });
         }
         let request = request.send();
