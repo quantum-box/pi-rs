@@ -103,6 +103,10 @@ impl ToolResultPatchV2 {
                 Outcome::StructuredWithDetails { details, .. } => Some(details.clone()),
                 _ => None,
             };
+            let replaces_details = self
+                .details
+                .as_ref()
+                .is_some_and(|details| Some(details) != existing_details.as_ref());
             let details = self.details.or(existing_details);
             let is_error = self.is_error.unwrap_or_else(|| outcome.is_error());
             if let Some(output) = self.output {
@@ -113,6 +117,9 @@ impl ToolResultPatchV2 {
                 });
             }
             let mut data = data.clone();
+            if replaces_details {
+                outcome.retain_mcp_projection_on_details_change(&mut data);
+            }
             if is_error != outcome.is_error() {
                 let object = data
                     .as_object_mut()
@@ -1770,13 +1777,21 @@ fn same_tool_result_content(original: &Outcome, updated: &Outcome) -> bool {
         if aa != ba {
             return false;
         }
+        let projection = original
+            .mcp_projection_field()
+            .filter(|&field| updated.mcp_projection_field() == Some(field));
         return match (a.as_object(), b.as_object()) {
             (Some(a), Some(b)) => {
                 let left = a.iter().filter(|(key, _)| *key != "isError");
                 left.clone().count() == b.iter().filter(|(key, _)| *key != "isError").count()
-                    && left
-                        .into_iter()
-                        .all(|(key, value)| b.get(key) == Some(value))
+                    && left.into_iter().all(|(key, value)| {
+                        b.get(key).is_some_and(|after| {
+                            value == after
+                                || (projection == Some(key.as_str())
+                                    && Outcome::mcp_projection_origin(value)
+                                        == Outcome::mcp_projection_origin(after))
+                        })
+                    })
             }
             _ => a == b,
         };
@@ -1800,16 +1815,26 @@ pub async fn track_tool_result_presence(
     let has_host = host.is_some();
     STRUCTURED_PATCH_PRESERVATION
         .scope(std::cell::Cell::new((None, false)), async {
-            let (result, explicit) = extension
+            let (mut result, explicit) = extension
                 .tool_result_update_with_presence(call, outcome, context, state, host)
                 .await?;
             let tracking = STRUCTURED_PATCH_PRESERVATION.with(std::cell::Cell::get);
-            let preserves =
-                explicit.unwrap_or(tracking.0 == Some(true) && (!has_host || tracking.1));
-            let preserves = preserves
-                && result
-                    .as_ref()
-                    .is_none_or(|updated| same_tool_result_content(outcome, updated));
+            let same_content = result
+                .as_ref()
+                .is_none_or(|updated| same_tool_result_content(outcome, updated));
+            let preserves = same_content
+                && explicit.unwrap_or(tracking.0 == Some(true) && (!has_host || tracking.1));
+            // An extension built with an older SDK can return the unchanged
+            // data and replacement details without transferring the marker.
+            if same_content
+                && let Outcome::StructuredWithDetails {
+                    details: original, ..
+                } = outcome
+                && let Some(Outcome::StructuredWithDetails { data, details, .. }) = &mut result
+                && original != &*details
+            {
+                outcome.retain_mcp_projection_on_details_change(data);
+            }
             Ok((result, Some(preserves)))
         })
         .await
