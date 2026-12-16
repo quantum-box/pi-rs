@@ -426,6 +426,21 @@ pub(super) struct SessionCatalog {
     snapshot: std::sync::Arc<Value>,
 }
 
+impl SessionCatalog {
+    pub(super) fn from_profiles(
+        account: Account,
+        profiles: &Profiles,
+        key_revision: Option<[u8; 32]>,
+    ) -> Option<Self> {
+        Some(Self {
+            account,
+            base_revision: profiles.base_revision().to_owned(),
+            key_revision,
+            snapshot: std::sync::Arc::new(profiles.openrouter_snapshot()?.clone()),
+        })
+    }
+}
+
 pub(super) fn reuse(args: &Cli, profiles: Profiles) -> Profiles {
     if let Some(catalog) = &args.openrouter_session_catalog
         && profiles.warning().is_none()
@@ -438,6 +453,45 @@ pub(super) fn reuse(args: &Cli, profiles: Profiles) -> Profiles {
         return updated;
     }
     cached(args, profiles)
+}
+
+pub(super) fn filter_cycle_candidates(args: &Cli, choices: &mut Vec<ScopedChoice>) {
+    if args.worker_settings_stdin
+        || args.model_profiles.has_openrouter_catalog()
+        || !choices
+            .iter()
+            .any(|choice| choice.provider.id() == "openrouter")
+    {
+        return;
+    }
+
+    // An alternate model can suspend the provider account's filter. Read its
+    // snapshot once so cycling back still respects the candidate's own route.
+    let mut target = args.clone();
+    target.model.clear();
+    let Some(catalog_account) = account(&target, &target.model_profiles) else {
+        return;
+    };
+    if account(args, &args.model_profiles).as_ref() == Some(&catalog_account) {
+        return;
+    }
+    target.model_profiles = reuse(&target, target.model_profiles.clone());
+    if !target.model_profiles.has_openrouter_catalog() {
+        return;
+    }
+    target.model_is_literal = true;
+    choices.retain(|choice| {
+        if choice.provider.id() != "openrouter"
+            || target
+                .model_profiles
+                .has_model_definition(&choice.provider, &choice.model)
+        {
+            return true;
+        }
+        target.provider.clone_from(&choice.provider);
+        target.model.clone_from(&choice.model);
+        account(&target, &target.model_profiles).as_ref() != Some(&catalog_account)
+    });
 }
 
 pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool {
@@ -758,16 +812,12 @@ impl Update {
         if !self.session_only && !self.save(path)? {
             return Ok(false);
         }
-        args.openrouter_session_catalog = self
-            .account
-            .filter(|_| self.session_only)
-            .zip(profiles.openrouter_snapshot())
-            .map(|(account, snapshot)| SessionCatalog {
-                account,
-                base_revision: profiles.base_revision().to_owned(),
-                key_revision: self.key_revision,
-                snapshot: std::sync::Arc::new(snapshot.clone()),
-            });
+        args.openrouter_session_catalog =
+            self.account
+                .filter(|_| self.session_only)
+                .and_then(|account| {
+                    SessionCatalog::from_profiles(account, &profiles, self.key_revision)
+                });
         args.model_profiles = profiles;
         args.thinking_profile = None;
         Ok(true)
