@@ -11905,7 +11905,7 @@ async fn nested_woken_evidence_worker() {
             arguments: "{}".into(),
         }),
         tools: vec![root.register(), child.register(), leaf.register()],
-        restart_limit: if dir.join("count-woken-subjects").exists() {
+        restart_limit: if dir.join("woken-subject-budget-two").exists() {
             2
         } else {
             4
@@ -11979,8 +11979,11 @@ async fn nested_woken_evidence_worker() {
         }
         return;
     }
-    if dir.join("contend-woken-recovery").exists()
+    let busy = dir.join("contend-woken-recovery").exists();
+    let graph_write = std::fs::read_to_string(dir.join("woken-recovery-graph-write")).ok();
+    if (busy || graph_write.is_some())
         && !dir.join("woken-recovery-busy-observed").exists()
+        && !dir.join("woken-recovery-graph-written").exists()
     {
         use crate::task_scheduler::{hook_fence_test_hook, woken_conversation_claim_key};
 
@@ -11997,18 +12000,38 @@ async fn nested_woken_evidence_worker() {
                     .is_some()
             })
             .expect("missing interrupted woken claim");
-        drop(store);
 
         let child_id = child.task.id();
-        let observed = dir.join("woken-recovery-busy-observed");
-        hook_fence_test_hook::install(child_id, "woken-recovery-settlement", move || {
-            let connection = rusqlite::Connection::open(path).unwrap();
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            hook_fence_test_hook::install(child_id, "woken-recovery-busy", move || {
-                connection.execute_batch("ROLLBACK").unwrap();
-                std::fs::write(observed, b"busy").unwrap();
+        if let Some(graph_write) = graph_write {
+            let target = if graph_write == "related" {
+                nested_woken_root_conversation(&store)
+            } else {
+                assert_eq!(graph_write, "unrelated");
+                scheduler
+                    .create_conversation(Config {
+                        model: "test".into(),
+                        system_prompt: String::new(),
+                        max_output_tokens: 100,
+                    })
+                    .unwrap()
+            };
+            let observed = dir.join("woken-recovery-graph-written");
+            hook_fence_test_hook::install(child_id, "woken-recovery-settlement", move || {
+                let version = rewrite_nested_woken_conversation(&store, target);
+                std::fs::write(observed, format!("{target} {version}")).unwrap();
             });
-        });
+        } else {
+            drop(store);
+            let observed = dir.join("woken-recovery-busy-observed");
+            hook_fence_test_hook::install(child_id, "woken-recovery-settlement", move || {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                hook_fence_test_hook::install(child_id, "woken-recovery-busy", move || {
+                    connection.execute_batch("ROLLBACK").unwrap();
+                    std::fs::write(observed, b"busy").unwrap();
+                });
+            });
+        }
     }
     let _driver = scheduler.start_tasks(registry).unwrap();
     if dir.join("pending-control").exists()
@@ -13188,20 +13211,91 @@ async fn nested_woken_recovery_skips_subject_after_interrupted_attempt_exhausts_
         .await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_keeps_subject_only_for_unrelated_graph_write() {
+    for related in [false, true] {
+        exercise_nested_woken_live_receipt(
+            false,
+            NestedWokenSettlement::RecoverAfterGraphWrite { related },
+        )
+        .await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_subject_crash() {
+    exercise_nested_woken_live_receipt(
+        false,
+        NestedWokenSettlement::RecoverAfterSubjectCrashWithEvidenceChange,
+    )
+    .await;
+}
+
+fn nested_woken_root_conversation(store: &durable_store::Store) -> uuid::Uuid {
+    crate::task_store::TaskStore::new(store)
+        .list()
+        .unwrap()
+        .into_iter()
+        .find_map(|record| match record.task.owner() {
+            crate::task::TaskOwner::Conversation(conversation) => Some(*conversation),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn rewrite_nested_woken_conversation(store: &durable_store::Store, id: uuid::Uuid) -> u64 {
+    use durable_store::{Check, Expected, Mutation};
+
+    let key = format!("runtime/conversation/{id}").into_bytes();
+    let entry = store.get(&key).unwrap().unwrap();
+    store
+        .commit(
+            &[Check {
+                key: key.clone(),
+                expected: Expected::Version(entry.version),
+            }],
+            &[Mutation::Put {
+                key: key.clone(),
+                value: entry.value,
+            }],
+        )
+        .unwrap();
+    let version = store.get(&key).unwrap().unwrap().version;
+    assert!(version > entry.version);
+    version
+}
+
 enum NestedWokenSettlement {
     Live,
     Recover,
     RecoverWithBusyWriter,
     RecoverAfterSubjectCrash,
+    RecoverAfterGraphWrite { related: bool },
+    RecoverAfterSubjectCrashWithEvidenceChange,
 }
 
 async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWokenSettlement) {
-    let contend_recovery = matches!(settlement, NestedWokenSettlement::RecoverWithBusyWriter);
-    let interrupt_subject = matches!(settlement, NestedWokenSettlement::RecoverAfterSubjectCrash);
+    use NestedWokenSettlement::*;
+
+    let contend_recovery = matches!(settlement, RecoverWithBusyWriter);
+    let small_budget = matches!(settlement, RecoverWithBusyWriter | RecoverAfterSubjectCrash);
+    let changed_after_crash = matches!(settlement, RecoverAfterSubjectCrashWithEvidenceChange);
+    let interrupt_subject = matches!(settlement, RecoverAfterSubjectCrash) || changed_after_crash;
+    let graph_write = match settlement {
+        RecoverAfterGraphWrite { related } => Some(related),
+        _ => None,
+    };
+    let count_subjects = small_budget || graph_write.is_some() || changed_after_crash;
+    let keep_subject = !interrupt_subject && graph_write != Some(true);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
-    if contend_recovery || interrupt_subject {
+    if count_subjects {
         std::fs::write(dir.path().join("count-woken-subjects"), b"yes").unwrap();
+    }
+    if small_budget {
+        std::fs::write(dir.path().join("woken-subject-budget-two"), b"yes").unwrap();
     }
     if selected {
         std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
@@ -13265,6 +13359,13 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     if contend_recovery {
         std::fs::write(dir.path().join("contend-woken-recovery"), b"yes").unwrap();
     }
+    if let Some(related) = graph_write {
+        std::fs::write(
+            dir.path().join("woken-recovery-graph-write"),
+            if related { "related" } else { "unrelated" },
+        )
+        .unwrap();
+    }
     if interrupt_subject {
         let pause = dir.path().join("pause-woken-subject");
         std::fs::write(&pause, b"yes").unwrap();
@@ -13281,6 +13382,10 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         stopped.kill().unwrap();
         stopped.wait().unwrap();
         entered.expect("woken recovery did not enter subject evaluation");
+        if changed_after_crash {
+            let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+            rewrite_nested_woken_conversation(&store, nested_woken_root_conversation(&store));
+        }
         std::fs::remove_file(pause).unwrap();
     }
     let mut resumed = launch(true, false);
@@ -13324,20 +13429,21 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
                     } else {
                         assert_eq!(
                             child.task.nested_cutoff_subject(),
-                            (!interrupt_subject).then_some(&expected)
+                            keep_subject.then_some(&expected)
                         );
                         assert!(child.task.nested_cancel_subject().is_none());
                         assert!(receipt["nested_subject"].is_null());
                     }
-                    if contend_recovery || interrupt_subject {
-                        assert_eq!(child.task.restart_limit(), 2);
+                    if count_subjects {
+                        assert_eq!(child.task.restart_limit(), if small_budget { 2 } else { 4 });
                         let attempt = receipt["claim"]["cleanup_attempt"].as_str().unwrap();
                         let key = format!(
                             "durable/checkpointable-cancel-subject/{}/{attempt}/recovery-attempts",
                             child.task.id(),
                         );
                         let budget = store.get(key.as_bytes()).unwrap().unwrap();
-                        assert_eq!(budget.value, 1_u32.to_be_bytes());
+                        let reservation: Value = serde_json::from_slice(&budget.value).unwrap();
+                        assert_eq!(reservation["attempts"], 1);
                     }
                     break (
                         child.task.id(),
@@ -13374,7 +13480,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         )]));
         assert_eq!(
             terminal.task.nested_cutoff_subject(),
-            (!interrupt_subject).then_some(&expected)
+            keep_subject.then_some(&expected)
         );
     }
     let boundary = store.put_version().unwrap();
@@ -13438,7 +13544,18 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     if contend_recovery {
         assert!(dir.path().join("woken-recovery-busy-observed").exists());
     }
-    if contend_recovery || interrupt_subject {
+    if let Some(related) = graph_write {
+        let observation =
+            std::fs::read_to_string(dir.path().join("woken-recovery-graph-written")).unwrap();
+        let (id, version) = observation.split_once(' ').unwrap();
+        let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+        let key = format!("runtime/conversation/{id}");
+        let entry = store.get(key.as_bytes()).unwrap().unwrap();
+        if !related {
+            assert_eq!(entry.version, version.parse::<u64>().unwrap());
+        }
+    }
+    if count_subjects {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("woken-subject-calls")).unwrap(),
             "called\n"

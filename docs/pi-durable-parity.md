@@ -706,9 +706,11 @@ attempt and recording its execution arguments. If an interrupted wake has
 already replaced the park's argument record, cancellation can use the wake's
 validated arguments when its saved intent identifies the same committed park
 and checkpoint. Waiting at an admission gate does not establish execution
-intent. Recovery preserves the original attempt
-through parked descendants. The abort retry limit counts interrupted aborts
-separately from interrupted tool executions.
+intent. Recovery preserves the original attempt through parked descendants.
+For a conversation checkpointable child, a reservation verified as ordinary
+execution leaves the abort budget available for cleanup. Generic tasks count
+each interrupted running reservation, including one running when the abort was
+marked.
 After a wake, an interrupted call can retain a subject from the confirmed
 wake intent even if no after result was saved. An interrupted first execution
 of a non-replay-safe child can also retain its subject when the original
@@ -717,8 +719,11 @@ already returned, the original receipt must also be linked to those arguments.
 A receipt written before this link was added still provides evidence for
 reconciliation. Neither interruption is a successful tool result. Restoring
 a subject never retries the tool. Recovery records each subject attempt before
-calling it, including recovery from an interrupted nested woken claim. When the
-subject budget is exhausted, the child settles for reconciliation without a
+calling it, including recovery from an interrupted nested woken claim. It
+records the original evidence checks with that reservation for later recovery.
+A recovery counter written by an older version lacks those checks and cannot
+authorize another evaluation. When the subject budget is exhausted or the
+original evidence changes, the child settles for reconciliation without a
 subject and retains its original receipt.
 On the [last abort attempt](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L322-L338)
 the subject callback is skipped, including when the restart limit is one.
@@ -734,8 +739,9 @@ registrations with and without selected hooks. The retry requires the original
 claim, lease and graph evidence. During recovery of an interrupted
 nested woken claim, writer contention or a conflict on a graph-wide prefix
 retains the subject evaluation in memory. A retry reuses the reserved
-evaluation when the claim, tool registration, and evidence still match. With
-legacy graph tracking, changes under the fenced graph prefixes after receipt
+evaluation when the claim, tool registration, and evidence still match. A
+change to the saved evidence prevents both reuse and reevaluation. With legacy
+graph tracking, changes under the fenced graph prefixes after receipt
 preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
 on cancellation.

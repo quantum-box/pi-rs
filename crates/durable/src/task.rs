@@ -288,7 +288,10 @@ impl Task {
                 self.aborted_park_attempt =
                     self.waking_park_attempt.take().or(self.retired_attempt_id);
             }
-            if self.state == TaskState::Running {
+            if self.state == TaskState::Running
+                && self.is_task_tool()
+                && matches!(self.owner, TaskOwner::Task(_))
+            {
                 self.aborted_execution_attempt = self.attempt_id;
             }
             self.abort_requested = true;
@@ -510,17 +513,16 @@ impl Task {
     /// Explicitly recover a persisted running task after the host establishes
     /// that its prior executor is gone. No effects are replayed by this method.
     pub fn recover(&mut self) -> Result<(), TransitionError> {
-        // A mark starts a fresh abort budget. Do not charge the ordinary
-        // reservation that the mark caught.
-        let interrupted_execution = self.abort_requested
-            && self.aborted_execution_attempt.is_some()
-            && self.aborted_execution_attempt == self.attempt_id;
         self.yield_ready()?;
-        if !interrupted_execution {
-            self.restarts = self.restarts.saturating_add(1);
-        }
+        self.restarts = self.restarts.saturating_add(1);
         self.retired_attempt_id = None;
         Ok(())
+    }
+
+    pub(crate) fn abort_mark_caught_execution(&self) -> bool {
+        self.abort_requested
+            && self.aborted_execution_attempt.is_some()
+            && self.aborted_execution_attempt == self.attempt_id
     }
 
     pub(crate) fn yield_ready(&mut self) -> Result<(), TransitionError> {
@@ -1070,26 +1072,14 @@ mod tests {
     }
 
     #[test]
-    fn recovery_charges_only_interrupted_abort_reservations_to_the_abort_budget() {
-        let mut task = task(2);
-        task.start_attempt(Uuid::new_v4()).unwrap();
-        task.recover().unwrap();
-        assert_eq!(task.restarts(), 1);
+    fn generic_task_recovery_counts_running_reservation_caught_by_abort() {
+        let mut task = task(1);
         task.start_attempt(Uuid::new_v4()).unwrap();
         task.request_abort().unwrap();
 
         let mut task: Task = serde_json::from_value(serde_json::to_value(task).unwrap()).unwrap();
         task.recover().unwrap();
-        assert_eq!(task.restarts(), 0);
-        task.start_attempt(Uuid::new_v4()).unwrap();
-        assert!(!task.is_final_abort_attempt());
-
-        let mut task: Task = serde_json::from_value(serde_json::to_value(task).unwrap()).unwrap();
-        task.recover().unwrap();
         assert_eq!(task.restarts(), 1);
-        task.start_attempt(Uuid::new_v4()).unwrap();
-        assert!(task.is_final_abort_attempt());
-        task.recover().unwrap();
         assert_eq!(
             task.start_attempt(Uuid::new_v4()),
             Err(TransitionError::RestartLimit)

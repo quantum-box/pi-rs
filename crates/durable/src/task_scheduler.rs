@@ -1689,10 +1689,64 @@ struct CutoffSubjectEvidence {
     checks: Vec<durable_store::Check>,
 }
 
+// Versioned evidence recorded before the callback, including across a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CutoffSubjectReservation {
+    attempts: u32,
+    fences: Vec<(Vec<u8>, CutoffSubjectFence)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum CutoffSubjectFence {
+    MissingUnchangedSince(u64),
+    PrefixUnchangedSince(u64),
+    Version(u64),
+}
+
+impl CutoffSubjectFence {
+    fn from_expected(expected: &durable_store::Expected) -> Option<Self> {
+        use durable_store::Expected;
+        match *expected {
+            Expected::MissingUnchangedSince(version) => Some(Self::MissingUnchangedSince(version)),
+            Expected::PrefixUnchangedSince(version) => Some(Self::PrefixUnchangedSince(version)),
+            Expected::Version(version) => Some(Self::Version(version)),
+            _ => None,
+        }
+    }
+
+    fn expected(&self) -> durable_store::Expected {
+        use durable_store::Expected;
+        match *self {
+            Self::MissingUnchangedSince(version) => Expected::MissingUnchangedSince(version),
+            Self::PrefixUnchangedSince(version) => Expected::PrefixUnchangedSince(version),
+            Self::Version(version) => Expected::Version(version),
+        }
+    }
+}
+
+fn cutoff_subject_checks_match(
+    old: &[durable_store::Check],
+    fresh: &[durable_store::Check],
+) -> bool {
+    use durable_store::Expected::{MissingUnchangedSince, PrefixUnchangedSince};
+
+    // Fresh reads may advance the watermark. Keep checking the older fences.
+    old.len() == fresh.len()
+        && old.iter().zip(fresh).all(|(old, new)| {
+            old.key == new.key
+                && match (&old.expected, &new.expected) {
+                    (MissingUnchangedSince(old), MissingUnchangedSince(new))
+                    | (PrefixUnchangedSince(old), PrefixUnchangedSince(new)) => old <= new,
+                    (old, new) => old == new,
+                }
+        })
+}
+
 struct CutoffSubjectAttempt {
     definition: Arc<()>,
     evidence: CutoffSubjectEvidence,
     value: Option<pi_rs_core::NestedToolSubject>,
+    invalidated: bool,
 }
 
 impl CutoffSubjectAttempt {
@@ -1702,6 +1756,7 @@ impl CutoffSubjectAttempt {
             definition: reg.identity.clone(),
             evidence,
             value,
+            invalidated: false,
         })
     }
 
@@ -1713,28 +1768,28 @@ impl CutoffSubjectAttempt {
         })
     }
 
-    fn matches(&self, reg: &Registration, fresh: &CutoffSubjectEvidence) -> bool {
-        use durable_store::Expected::{MissingUnchangedSince, PrefixUnchangedSince};
+    fn reuse(
+        &mut self,
+        reg: &Registration,
+        fresh: &CutoffSubjectEvidence,
+    ) -> Option<NestedCutoffSubject> {
+        if !Arc::ptr_eq(&self.definition, &reg.identity)
+            || self.evidence.arguments != fresh.arguments
+            || self.evidence.conversation != fresh.conversation
+            || !cutoff_subject_checks_match(&self.evidence.checks, &fresh.checks)
+        {
+            self.invalidated = true;
+        }
+        if self.invalidated {
+            return None;
+        }
+        self.subject()
+    }
 
-        // Fresh reads can advance the global watermark without changing this
-        // task's evidence. The retry still commits against the older fences.
-        Arc::ptr_eq(&self.definition, &reg.identity)
-            && self.evidence.arguments == fresh.arguments
-            && self.evidence.conversation == fresh.conversation
-            && self.evidence.checks.len() == fresh.checks.len()
-            && self
-                .evidence
-                .checks
-                .iter()
-                .zip(&fresh.checks)
-                .all(|(old, new)| {
-                    old.key == new.key
-                        && match (&old.expected, &new.expected) {
-                            (MissingUnchangedSince(old), MissingUnchangedSince(new))
-                            | (PrefixUnchangedSince(old), PrefixUnchangedSince(new)) => old <= new,
-                            (old, new) => old == new,
-                        }
-                })
+    fn invalidate(retry: &mut Option<Box<Self>>) {
+        if let Some(attempt) = retry {
+            attempt.invalidated = true;
+        }
     }
 }
 
@@ -11706,7 +11761,7 @@ pub struct Scheduler {
     // Interrupted invocations held until pending fail-fast marks have landed.
     deferred_recovery: HashSet<Uuid>,
     // In-process subject evaluations awaiting an interrupted task's settlement.
-    cutoff_subject_retries: HashMap<Uuid, (u64, Box<CutoffSubjectAttempt>)>,
+    cutoff_subject_retries: HashMap<Uuid, (Option<Uuid>, Box<CutoffSubjectAttempt>)>,
     unbound_cancel_roots: HashSet<Uuid>,
     // Synchronous tick cannot transfer a pending invocation in its return type.
     serial_pending: Option<PendingSettlement>,
@@ -12877,7 +12932,7 @@ impl Scheduler {
                                         &mut cutoff_subject,
                                     )?
                                 } else {
-                                    cutoff_subject = None;
+                                    CutoffSubjectAttempt::invalidate(&mut cutoff_subject);
                                     None
                                 };
                                 let mut batch =
@@ -13335,17 +13390,20 @@ impl Scheduler {
                 || cutoff_subject_abort
                 || conversation_cancel_abort
         }) {
-            // A conflict on cached evidence can invalidate the earlier
-            // history fences. Rebuild the subject from freshly verified
-            // evidence if settlement still qualifies.
+            // An evidence conflict permits settlement without a subject.
+            // Keep the invalidation for the rest of this invocation.
             if let Err(Error::Store(task_store::Error::Store(durable_store::Error::Conflict {
                 key,
             }))) = &result
-                && cutoff_subject
-                    .as_ref()
-                    .is_some_and(|attempt| attempt.checks.iter().any(|check| check.key == *key))
+                && cutoff_subject.as_ref().is_some_and(|attempt| {
+                    attempt
+                        .evidence
+                        .checks
+                        .iter()
+                        .any(|check| check.key == *key)
+                })
             {
-                cutoff_subject = None;
+                CutoffSubjectAttempt::invalidate(&mut cutoff_subject);
             }
             let (running, result) = backup.take().expect("checked above");
             drop(guard);
@@ -14528,6 +14586,11 @@ impl Scheduler {
         )
     }
 
+    fn is_recovery_graph_conflict(key: &[u8], checks: &[durable_store::Check]) -> bool {
+        Self::RECOVERY_GRAPH_PREFIXES.contains(&key)
+            && !checks.iter().any(|check| check.key.as_slice() == key)
+    }
+
     fn commit_cutoff_subject_recovery(
         &self,
         batch: &task_store::OwnedBatch,
@@ -14538,15 +14601,12 @@ impl Scheduler {
         match &result {
             Err(durable_store::Error::WriteLockBusy(_)) => {}
             Err(durable_store::Error::Conflict { key })
-                if Self::RECOVERY_GRAPH_PREFIXES.contains(&key.as_slice())
-                    && !batch
-                        .checks
-                        .iter()
-                        .any(|check| check.key.as_slice() == key.as_slice()) =>
+                if Self::is_recovery_graph_conflict(key, &batch.checks) =>
             {
                 // Refresh the graph boundary. The retry must still commit against
                 // the original execution, ownership and reservation checks.
             }
+            Err(durable_store::Error::Conflict { .. }) => CutoffSubjectAttempt::invalidate(retry),
             _ => *retry = None,
         }
         result
@@ -15010,20 +15070,21 @@ impl Scheduler {
         reason: &str,
     ) -> Result<Option<bool>, Error> {
         let id = item.task.id();
+        let attempt = item.task.attempt_id();
         let mut retry = self
             .cutoff_subject_retries
             .remove(&id)
-            .filter(|(version, _)| *version == item.version)
+            .filter(|(saved, _)| *saved == attempt)
             .map(|(_, subject)| subject);
         let result =
-            self.try_recover_interrupted_nested_subject(item, graph_version, reason, &mut retry)?;
-        if result == Some(false)
-            && let Some(subject) = retry
-        {
-            self.cutoff_subject_retries
-                .insert(id, (item.version, subject));
+            self.try_recover_interrupted_nested_subject(item, graph_version, reason, &mut retry);
+        if matches!(result, Ok(None)) {
+            CutoffSubjectAttempt::invalidate(&mut retry);
         }
-        Ok(result)
+        if let Some(subject) = retry {
+            self.cutoff_subject_retries.insert(id, (attempt, subject));
+        }
+        result
     }
 
     fn try_recover_interrupted_nested_subject(
@@ -15119,7 +15180,9 @@ impl Scheduler {
         hook_fence_test_hook::run(task.id(), "interrupted-subject-settlement");
         match self.commit_cutoff_subject_recovery(&batch, graph_version, retry) {
             Ok(()) => Ok(Some(true)),
-            Err(durable_store::Error::Conflict { .. }) => Ok(Some(retry.is_none())),
+            Err(durable_store::Error::Conflict { .. }) => Ok(Some(
+                retry.as_ref().is_none_or(|attempt| attempt.invalidated),
+            )),
             Err(durable_store::Error::WriteLockBusy(_)) => {
                 #[cfg(any(test, feature = "test-hooks"))]
                 hook_fence_test_hook::run(task.id(), "interrupted-subject-busy");
@@ -15136,70 +15199,111 @@ impl Scheduler {
         graph_version: u64,
         retry: &mut Option<Box<CutoffSubjectAttempt>>,
     ) -> Result<Option<NestedCutoffSubject>, Error> {
-        let previous = retry.take();
+        use durable_store::{Check, Expected, Mutation};
+
         let reg = self.registered(task)?;
         let Some(attempt) = task.attempt_id() else {
             return Ok(None);
         };
-        let tasks = self.ts();
-        let store = tasks.store();
         let budget_key = format!(
             "durable/checkpointable-cancel-subject/{}/{attempt}/recovery-attempts",
             task.id(),
         )
         .into_bytes();
-        let (attempts, expected) = match store.get(&budget_key).map_err(task_store::Error::from)? {
-            Some(entry) => {
-                let Ok(bytes) = entry.value.as_slice().try_into() else {
-                    return Ok(None);
-                };
-                (
-                    u32::from_be_bytes(bytes),
-                    durable_store::Expected::Version(entry.version),
-                )
-            }
-            None => (0, durable_store::Expected::Missing),
+        let tasks = self.ts();
+        let store = tasks.store();
+        let saved = store.get(&budget_key).map_err(task_store::Error::from)?;
+        let budget = Check {
+            key: budget_key,
+            expected: saved
+                .as_ref()
+                .map_or(Expected::Missing, |entry| Expected::Version(entry.version)),
         };
-        let budget_check = evidence.checks.len();
-        evidence.checks.push(durable_store::Check {
-            key: budget_key.clone(),
-            expected,
-        });
-        if let Some(previous) = previous.filter(|previous| previous.matches(reg, &evidence)) {
-            let subject = previous.subject();
-            *retry = Some(previous);
-            return Ok(subject);
+        for check in &mut evidence.checks {
+            if check.expected == Expected::Missing {
+                check.expected = Expected::MissingUnchangedSince(graph_version);
+            }
         }
+        if let Some(previous) = retry {
+            evidence.checks.push(budget);
+            return Ok(previous.reuse(reg, &evidence));
+        }
+
+        let mut reservation = if let Some(entry) = saved {
+            // Older counters do not prove the evidence used by that evaluation.
+            let Ok(reservation) = serde_json::from_slice::<CutoffSubjectReservation>(&entry.value)
+            else {
+                return Ok(None);
+            };
+            let original: Vec<_> = reservation
+                .fences
+                .iter()
+                .map(|(key, fence)| Check {
+                    key: key.clone(),
+                    expected: fence.expected(),
+                })
+                .collect();
+            if !cutoff_subject_checks_match(&original, &evidence.checks) {
+                return Ok(None);
+            }
+            evidence.checks = original;
+            reservation
+        } else {
+            let Some(fences) = evidence
+                .checks
+                .iter()
+                .map(|check| {
+                    CutoffSubjectFence::from_expected(&check.expected)
+                        .map(|fence| (check.key.clone(), fence))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            CutoffSubjectReservation {
+                attempts: 0,
+                fences,
+            }
+        };
 
         // Abort cleanup reserves its last attempt for settlement without callbacks.
         let limit = task
             .restart_limit()
             .saturating_sub(u32::from(task.restart_externally_aborted()));
-        if task.restarts().saturating_add(attempts) >= limit {
+        if task.restarts().saturating_add(reservation.attempts) >= limit {
             return Ok(None);
         }
-        // Record the attempt before running tool code, leaving the source
-        // execution and any cancellation receipt at their original versions.
-        let next_count = (attempts + 1).to_be_bytes();
-        let reservation = durable_store::Mutation::Put {
-            key: budget_key.clone(),
-            value: next_count.to_vec(),
+        reservation.attempts += 1;
+        let value = serde_json::to_vec(&reservation).map_err(|e| Error::Handler(e.to_string()))?;
+        let write = Mutation::Put {
+            key: budget.key.clone(),
+            value: value.clone(),
         };
-        match self.commit_recovery_batch(&evidence.checks, &[reservation], graph_version) {
+        let budget_check = evidence.checks.len();
+        evidence.checks.push(budget);
+        match self.commit_recovery_batch(&evidence.checks, &[write], graph_version) {
             Ok(()) => {}
-            Err(durable_store::Error::Conflict { .. } | durable_store::Error::WriteLockBusy(_)) => {
+            Err(durable_store::Error::WriteLockBusy(_)) => return Err(Error::Busy),
+            Err(durable_store::Error::Conflict { key })
+                if Self::is_recovery_graph_conflict(&key, &evidence.checks) =>
+            {
                 return Err(Error::Busy);
             }
+            Err(durable_store::Error::Conflict { .. }) if reservation.attempts > 1 => {
+                return Ok(None);
+            }
+            Err(durable_store::Error::Conflict { .. }) => return Err(Error::Busy),
             Err(error) => return Err(task_store::Error::from(error).into()),
         }
+        let budget = &mut evidence.checks[budget_check];
         let Some(reserved) = store
-            .get(&budget_key)
+            .get(&budget.key)
             .map_err(task_store::Error::from)?
-            .filter(|entry| entry.value.as_slice() == next_count.as_slice())
+            .filter(|entry| entry.value == value)
         else {
             return Ok(None);
         };
-        evidence.checks[budget_check].expected = durable_store::Expected::Version(reserved.version);
+        budget.expected = Expected::Version(reserved.version);
         let evaluation = CutoffSubjectAttempt::evaluate(reg, task, evidence);
         let subject = evaluation.subject();
         *retry = Some(evaluation);
@@ -15842,9 +15946,16 @@ impl Scheduler {
             mutations: Vec::new(),
         };
         let mut next = running.clone();
-        if self.stage_aborted_subject_intent(&running.task, &mut subject)? {
-            // This also proves an ordinary reservation on older abort marks
-            // that predate the durable aborted_execution_attempt field.
+        if running.task.is_task_tool()
+            && matches!(running.task.owner(), TaskOwner::Task(_))
+            && self
+                .registry
+                .is_conversation_checkpointable_task(&running.task)
+            && (self.stage_aborted_subject_intent(&running.task, &mut subject)?
+                || running.task.abort_mark_caught_execution())
+        {
+            // The marked reservation was running the tool. Keep the abort
+            // budget for its cleanup, including on older marks with proof.
             next.task.yield_ready().map_err(Error::Transition)?;
         } else {
             next.task.recover().map_err(Error::Transition)?;
@@ -15861,14 +15972,15 @@ impl Scheduler {
         woken_claim: Option<(&WokenConversationCancelClaim, u64)>,
         retry: &mut Option<Box<CutoffSubjectAttempt>>,
     ) -> Result<Option<NestedCutoffSubject>, Error> {
-        let previous = retry.take();
         let Some(evidence) = self.nested_cutoff_subject_evidence(task, woken_claim)? else {
+            CutoffSubjectAttempt::invalidate(retry);
             return Ok(None);
         };
         let reg = self.registered(task)?;
-        let evaluation = previous
-            .filter(|previous| previous.matches(reg, &evidence))
-            .unwrap_or_else(|| CutoffSubjectAttempt::evaluate(reg, task, evidence));
+        if let Some(previous) = retry {
+            return Ok(previous.reuse(reg, &evidence));
+        }
+        let evaluation = CutoffSubjectAttempt::evaluate(reg, task, evidence);
         let subject = evaluation.subject();
         *retry = Some(evaluation);
         Ok(subject)
@@ -16747,10 +16859,12 @@ impl Scheduler {
                 .put_version()
                 .map_err(task_store::Error::from)?;
             let records = self.ts().list()?;
-            self.cutoff_subject_retries.retain(|id, (version, _)| {
-                records
-                    .iter()
-                    .any(|record| record.task.id() == *id && record.version == *version)
+            self.cutoff_subject_retries.retain(|id, (attempt, _)| {
+                records.iter().any(|record| {
+                    record.task.id() == *id
+                        && record.task.state() == &TaskState::Running
+                        && record.task.attempt_id() == *attempt
+                })
             });
             // The harness is bound only after attach. Defer interrupted work in
             // pending fail-fast ownership graphs, including conversation descendants,
@@ -17284,7 +17398,7 @@ impl Scheduler {
                         let mut subject_retry = self
                             .cutoff_subject_retries
                             .remove(&item.task.id())
-                            .filter(|(version, _)| *version == item.version)
+                            .filter(|(attempt, _)| *attempt == item.task.attempt_id())
                             .map(|(_, subject)| subject);
                         let subject = if after.is_none()
                             && nested_ancestry.is_some()
@@ -17308,7 +17422,7 @@ impl Scheduler {
                                 Err(error) => return Err(error),
                             }
                         } else {
-                            subject_retry = None;
+                            CutoffSubjectAttempt::invalidate(&mut subject_retry);
                             None
                         };
                         let mut batch = self.prepare_cutoff_settlement(&mut next, subject)?;
@@ -17468,7 +17582,7 @@ impl Scheduler {
                             ) => {
                                 if let Some(subject) = subject_retry {
                                     self.cutoff_subject_retries
-                                        .insert(item.task.id(), (item.version, subject));
+                                        .insert(item.task.id(), (item.task.attempt_id(), subject));
                                 }
                                 self.deferred_recovery.extend(deferred);
                                 self.deferred_recovery.insert(item.task.id());
