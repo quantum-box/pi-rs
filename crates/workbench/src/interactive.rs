@@ -20642,6 +20642,8 @@ exit {exit}
             "--model",
             "fixture/chat-a",
         ]);
+        // Parsing fills provider_argument. Startup normally resolves the provider.
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
         let scoped = "openrouter/fixture/chat-a";
         let selected = "openrouter/fixture/chat-b";
         args.model_scope = vec![super::super::model_selection::ScopedChoice {
