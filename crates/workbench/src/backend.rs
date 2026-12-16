@@ -14,7 +14,7 @@ use pi_rs::{
 use pi_rs_workbench::coding::{CodingTools, UserShellExecution};
 use pi_rs_workbench::image_profile::{ImageResizeProfile, normalize_content};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -384,6 +384,31 @@ struct LiveModelRequest {
     thinking: Option<String>,
     reported_reasoning: Option<bool>,
     reported_thinking: bool,
+    // An omitted field keeps the worker's snapshot. Null restores the bundled catalog.
+    #[serde(default, deserialize_with = "deserialize_openrouter_catalog")]
+    openrouter_catalog: Option<Value>,
+}
+
+fn deserialize_openrouter_catalog<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+pub(super) fn terminal_live_model_request(id: Uuid, selected: &Cli) -> Value {
+    json!({
+        "type": "select_live_model",
+        "id": id,
+        "provider": selected.provider.id(),
+        "model": selected.model,
+        "thinking": selected.thinking,
+        "reported_thinking": super::thinking::reported(selected).is_some(),
+        "reported_reasoning": super::thinking::adopted_reasoning(selected),
+        "openrouter_catalog": selected.model_profiles.openrouter_snapshot(),
+    })
 }
 
 type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
@@ -4712,6 +4737,7 @@ async fn select_live_model(
         thinking,
         reported_reasoning,
         reported_thinking,
+        openrouter_catalog,
     } = request;
     let (mut args, mcp_catalog) = {
         let state = active.lock().expect("worker control");
@@ -4727,6 +4753,16 @@ async fn select_live_model(
         }
         (args, live.mcp_catalog.clone())
     };
+    // Use the normalized catalog from the terminal parent, just as at bootstrap.
+    if args.terminal_managed_worker
+        && args.worker_settings_stdin
+        && let Some(catalog) = openrouter_catalog.as_ref()
+    {
+        let snapshot = (!catalog.is_null()).then_some(catalog);
+        if snapshot != args.model_profiles.openrouter_snapshot() {
+            args.model_profiles = args.model_profiles.with_openrouter_catalog(snapshot)?;
+        }
+    }
     let provider = args
         .model_profiles
         .provider(&provider)
@@ -4821,6 +4857,80 @@ async fn select_live_model(
     // Keep the acknowledgement ordered before the run's settlement event.
     control_response("select_live_model", Some(json!(request_id)), Ok(response));
     Ok(true)
+}
+
+#[cfg(test)]
+mod live_model_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn terminal_live_switch_uses_parent_openrouter_limits_after_bootstrap() {
+        let target = "openai/gpt-6.2-sol";
+        let mut worker = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--terminal-managed-worker",
+            "--worker-settings-stdin",
+            "--api-key",
+            "fixture-openrouter-key",
+            "--max-output-tokens",
+            "4096",
+        ]);
+        let bundled = crate::model_profiles::Profiles::default();
+        worker.provider = bundled.provider("openrouter").unwrap();
+        worker.endpoint = bundled.endpoint(&worker.provider).into();
+        worker.model = "~openai/gpt-sol-latest".into();
+        worker.model_profiles = bundled
+            .with_openrouter_catalog(Some(&json!({
+                (target): {"contextWindow": 32000, "maxTokens": 4096}
+            })))
+            .unwrap();
+        let run = LiveModelRun::new(&worker, false, Uuid::new_v4(), None);
+        let run_id = run.id;
+        let active = Mutex::new(ControlState {
+            live_model: Some(run),
+            ..Default::default()
+        });
+
+        let mut selected = worker.clone();
+        selected.model = target.into();
+        selected.model_profiles = bundled
+            .with_openrouter_catalog(Some(&json!({
+                (target): {"contextWindow": 12000, "maxTokens": 768}
+            })))
+            .unwrap();
+        assert_eq!(selected.effective_context_window(), Some(12000));
+        assert_eq!(selected.effective_max_output_tokens(), 768);
+
+        for catalog in [selected.model_profiles.clone(), bundled] {
+            selected.model_profiles = catalog;
+            let wire = terminal_live_model_request(Uuid::new_v4(), &selected).to_string();
+            assert!(!wire.contains("fixture-openrouter-key"));
+            let Request::SelectLiveModel(request) = serde_json::from_str(&wire).unwrap() else {
+                panic!("expected a live model request");
+            };
+            assert!(
+                select_live_model(&active, run_id, request, None)
+                    .await
+                    .unwrap()
+            );
+
+            let state = active.lock().unwrap();
+            let live = state.live_model.as_ref().unwrap();
+            let limits = &live.latest.as_ref().unwrap().0.limits;
+            assert_eq!(live.args.model, target);
+            assert_eq!(
+                live.args.model_profiles.revision(),
+                selected.model_profiles.revision()
+            );
+            assert_eq!(limits.context_window, selected.effective_context_window());
+            assert_eq!(
+                limits.output_tokens_per_request,
+                selected.effective_max_output_tokens()
+            );
+        }
+    }
 }
 
 async fn wait_for_stopping(stopping: &AtomicBool) {
