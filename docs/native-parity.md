@@ -3391,10 +3391,13 @@ A configured skill path that exists after lexical resolution takes precedence
 over glob expansion, including when a missing component with brackets is
 removed by a parent segment. CLI and configured skill globs expand the
 pattern that remains after resolving parent segments.
-Native positive globs preserve the input spelling for pattern matching. During
-expansion a pattern component matches directory names even when a directory
-exists with the pattern's literal spelling. Glob expansion treats an expanded
-home directory as a literal prefix. If a path climbs above that directory,
+Native positive globs resolve parent segments in the literal prefix before
+walking the filesystem. This applies to relative and absolute paths, including
+Windows paths rooted on the base directory's volume. The suffix beginning at
+the first unresolved glob component keeps its spelling. During expansion a
+pattern component matches directory names even when a directory exists with
+the pattern's literal spelling. Glob expansion treats an expanded home
+directory as a literal prefix. If a path climbs above that directory,
 the remaining home components are still literal. On Windows, resource paths
 also accept absolute paths with a verbatim prefix.
 Explicit CLI skill globs use the literal-prefix precedence described below.

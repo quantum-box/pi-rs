@@ -807,10 +807,10 @@ fn expand_glob(
 ) -> Result<Vec<PathBuf>> {
     let path = &pattern.path;
     let explicit = origin == Origin::Cli;
-    let lexical_parents = explicit && kind == Kind::Prompt;
+    let expand_literal_dirs = explicit && kind == Kind::Prompt;
     let prefer_literal_dirs = explicit && kind == Kind::Skill;
     let (root, suffix, resolved_prefix) =
-        split_glob_path(pattern, lexical_parents, prefer_literal_dirs);
+        split_glob_path(pattern, expand_literal_dirs, prefer_literal_dirs);
     // Try the longest literal prefix first. A directory name may contain
     // the opening part of a brace glob that continues in another component.
     // Only the complete pattern can give a definitive syntax error.
@@ -856,22 +856,21 @@ fn resource_matcher(
     // Components can trim trailing separators and dots from the suffix.
     // Keep those bytes in the pattern by splitting the original spelling.
     let split = spelling.rfind(&*suffix).expect("suffix of the glob path");
-    let (prefix, suffix) = spelling.split_at(split);
-    let escaped = if let Some(resolved_prefix) = resolved_prefix {
-        let mut pattern = globset::escape(&root.to_string_lossy());
+    let suffix = &spelling[split..];
+    // Build the literal portion from the same root the walker uses.
+    let mut escaped = globset::escape(&root.to_string_lossy());
+    // An empty root or a bare Windows drive (C:) joins without a separator.
+    if (root.has_root() || root.parent().is_some()) && !escaped.ends_with(['/', '\\']) {
+        escaped.push('/');
+    }
+    if let Some(resolved_prefix) = resolved_prefix {
         let remaining_prefix = resolved_prefix
             .strip_prefix(root)
             .expect("the walk root is a prefix of the resolved glob");
-        if !remaining_prefix.as_os_str().is_empty() {
-            pattern.push('/');
-            pattern.push_str(&remaining_prefix.to_string_lossy());
-        }
-        pattern.push('/');
-        pattern.push_str(suffix);
-        pattern
-    } else {
-        globset::escape(prefix) + suffix
-    };
+        escaped.push_str(&remaining_prefix.to_string_lossy());
+        escaped.push('/');
+    }
+    escaped.push_str(suffix);
     // Use the walker's separators while retaining the original glob suffix.
     let mut pattern = String::with_capacity(escaped.len());
     for ch in escaped.chars() {
@@ -890,7 +889,7 @@ fn resource_matcher(
 
 fn split_glob_path(
     pattern: &PathPattern,
-    lexical_parents: bool,
+    expand_literal_dirs: bool,
     prefer_literal_dirs: bool,
 ) -> (PathBuf, &Path, Option<PathBuf>) {
     use std::path::Component;
@@ -910,36 +909,36 @@ fn split_glob_path(
             }
             if has_pattern(&name.to_string_lossy()) {
                 let directory = root.join(name);
-                if !(lexical_parents || prefer_literal_dirs) || !directory.is_dir() {
+                if !(expand_literal_dirs || prefer_literal_dirs) || !directory.is_dir() {
                     break suffix;
                 }
-                if lexical_parents && first_pattern.is_none() {
+                if expand_literal_dirs && first_pattern.is_none() {
                     // If this directory survives "..", walk from its parent
                     // so this component can match as a glob.
                     first_pattern = Some(root.clone());
                 }
             }
         }
-        if lexical_parents && component == Component::ParentDir {
-            // Resolve the literal prefix lexically, even if the directory
-            // is missing or is a symlink. Unresolved patterns end the prefix above.
-            if matches!(root.components().next_back(), Some(Component::Normal(_))) {
-                root.pop();
+        // Resolve only the prefix we can walk by name. Keep the suffix from
+        // the first unresolved pattern, including any parent segments.
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(root.components().next_back(), Some(Component::Normal(_))) {
+                    root.pop();
+                } else if !root.has_root() {
+                    root.push(component);
+                }
+                if first_pattern.as_ref() == Some(&root) {
+                    first_pattern = None;
+                }
             }
-            if first_pattern.as_ref() == Some(&root) {
-                first_pattern = None;
-            }
-        } else {
-            root.push(component);
+            _ => root.push(component),
         }
     };
-    if lexical_parents {
-        // Rebuild the examined prefix after lexical resolution. Keep the
-        // untouched suffix from the first unresolved pattern or final name.
-        let walk_root = first_pattern.unwrap_or_else(|| root.clone());
-        (walk_root, remainder, Some(root))
-    } else {
-        (root, remainder, None)
+    match first_pattern {
+        Some(walk_root) => (walk_root, remainder, Some(root)),
+        None => (root, remainder, None),
     }
 }
 
@@ -1758,6 +1757,84 @@ mod glob_tests {
                     "{entry}, configured={configured}"
                 );
                 assert!(warnings.is_empty(), "{entry}: {warnings:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn configured_prompt_and_cli_theme_globs_resolve_only_literal_parents() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let shared = root.join("shared");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let prompt = shared.join("review-a.md");
+        let theme = shared.join("review-a.json");
+        std::fs::write(&prompt, "fixture").unwrap();
+        std::fs::write(&theme, "{}").unwrap();
+        let theme = theme.canonicalize().unwrap();
+        let settings = workspace.join("settings.json");
+
+        let roots = [PathBuf::from("../shared"), shared.clone()];
+        #[cfg(windows)]
+        let roots = {
+            use std::path::Component;
+
+            let mut components = shared.components();
+            assert!(matches!(components.next(), Some(Component::Prefix(_))));
+            let rooted = components.as_path();
+            assert!(rooted.has_root() && !rooted.is_absolute());
+            roots.into_iter().chain([rooted.to_owned()])
+        };
+
+        for base in roots {
+            let base = base.display();
+            for (stem, should_match) in [
+                ("missing/../review*", true),
+                ("missing/../no-match-*/../review-a", false),
+            ] {
+                let prompt_glob = format!("{base}/{stem}.md");
+                let theme_glob = format!("{base}/{stem}.json");
+                std::fs::write(&settings, json!({"prompts": [prompt_glob]}).to_string()).unwrap();
+                let mut args =
+                    Cli::try_parse_from(["pi", "--no-themes", "--theme", theme_glob.as_str()])
+                        .unwrap();
+                args.settings =
+                    super::super::config::Settings::load_from_paths(&workspace, false, &settings)
+                        .unwrap();
+                args.workspace = workspace.clone();
+
+                let mut warnings = Vec::new();
+                let prompts = resolve(&args, Kind::Prompt, &[], &[], &mut warnings).unwrap();
+                let themes = resolve_themes(&args, &[], Vec::new(), &mut Vec::new());
+                if should_match {
+                    assert_eq!(
+                        prompts.as_slice(),
+                        std::slice::from_ref(&prompt),
+                        "{base}/{stem}"
+                    );
+                    assert!(warnings.is_empty(), "{base}/{stem}: {warnings:?}");
+                    assert_eq!(
+                        themes.unwrap().as_slice(),
+                        std::slice::from_ref(&theme),
+                        "{theme_glob}"
+                    );
+                } else {
+                    assert!(prompts.is_empty(), "{base}/{stem}: {prompts:?}");
+                    assert!(
+                        warnings.iter().any(|warning| warning.contains("no-match-*")),
+                        "{base}/{stem}: {warnings:?}"
+                    );
+                    let error = themes.unwrap_err();
+                    assert!(
+                        error.to_string().contains("matched no files"),
+                        "{theme_glob}: {error}"
+                    );
+                }
             }
         }
     }
