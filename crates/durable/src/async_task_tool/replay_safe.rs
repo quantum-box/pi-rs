@@ -4174,7 +4174,7 @@ impl Handler for Executor {
                                 receipt,
                                 marker,
                                 _identity_lease,
-                                check,
+                                snapshot_check,
                                 nested,
                                 match error {
                                     crate::task_scheduler::HookFenceError::WriteLockBusy => {
