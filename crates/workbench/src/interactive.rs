@@ -2005,6 +2005,16 @@ impl View {
     }
 
     fn adopt_openrouter_catalog(&mut self, args: &mut Cli) {
+        if self.available_models.is_empty()
+            && !args.model_scope_patterns.is_empty()
+            && !args.discovered_models.is_empty()
+        {
+            self.available_models = args
+                .discovered_models
+                .iter()
+                .map(|(provider, model)| format!("{provider}/{model}"))
+                .collect();
+        }
         if !self.available_models.is_empty() {
             let ids = openrouter_model_ids(args);
             replace_openrouter_models(&mut self.available_models, &ids);
@@ -2014,6 +2024,12 @@ impl View {
             discovery.rebase_openrouter = true;
         }
         self.refresh_catalog_picker(args, Some("openrouter"));
+        if autocomplete::model_argument_range(&self.editor, false).is_some() {
+            self.dynamic_autocomplete.invalidate();
+            if self.picker.as_ref().is_some_and(Picker::is_completion) {
+                self.picker = None;
+            }
+        }
     }
 
     fn poll_model_discovery(
@@ -2080,31 +2096,39 @@ impl View {
     }
 
     fn refresh_catalog_picker(&mut self, args: &mut Cli, updated_provider: Option<&str>) {
+        let models = self.cached_model_picker_rows(args);
+        if !args.model_scope_patterns.is_empty() {
+            let catalogs = super::model_selection::catalogs_from_references(args, &models);
+            args.model_scope = super::model_selection::scoped_choices(
+                args.model_scope_patterns.iter().map(String::as_str),
+                &catalogs,
+            )
+            .0;
+        }
         let Some(picker) = &self.picker else {
             return;
         };
         if picker.title == "Select model" {
-            let (replacement, _) =
-                model_selector_picker(args, self, self.cached_model_picker_rows(args), "");
+            let (replacement, _) = model_selector_picker(args, self, models, "");
             if let Some(picker) = &mut self.picker {
                 picker.refresh_model_selector(replacement);
             }
         } else if picker.model_scope().is_some() {
-            let models = self.cached_model_picker_rows(args);
             let enabled = model_scope_enabled(args, &models);
             let presentation = model_picker_presentation(args, &models);
             if let Some(picker) = &mut self.picker {
-                picker.refresh_scoped_models(models, enabled, presentation);
-                let (_, enabled) = picker.model_scope().expect("model scope picker");
-                let enabled: BTreeSet<_> = enabled.iter().map(String::as_str).collect();
-                // Keep the configured OpenRouter scope across account snapshots.
-                // Cycling filters it against the latest catalog.
-                let has_openrouter_catalog = args.model_profiles.has_openrouter_catalog();
-                args.model_scope.retain(|choice| {
-                    (has_openrouter_catalog && choice.provider.id() == "openrouter")
-                        || updated_provider.is_some_and(|provider| provider != choice.provider.id())
-                        || enabled.contains(choice.qualified().as_str())
-                });
+                picker.refresh_scoped_models(models, enabled, presentation, args.has_model_scope());
+                if args.model_scope_patterns.is_empty() {
+                    let (_, enabled) = picker.model_scope().expect("model scope picker");
+                    let enabled: BTreeSet<_> = enabled.iter().map(String::as_str).collect();
+                    let has_openrouter_catalog = args.model_profiles.has_openrouter_catalog();
+                    args.model_scope.retain(|choice| {
+                        (has_openrouter_catalog && choice.provider.id() == "openrouter")
+                            || updated_provider
+                                .is_some_and(|provider| provider != choice.provider.id())
+                            || enabled.contains(choice.qualified().as_str())
+                    });
+                }
             }
         }
     }
@@ -4389,6 +4413,9 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected
+            .model_scope_patterns
+            .clone_from(&args.model_scope_patterns);
         selected.model_profiles.clone_from(&args.model_profiles);
         selected
             .llama_chat_catalog
@@ -8386,7 +8413,7 @@ async fn run_terminal(
                         }
                     } else if models.is_empty()
                         && !matches!(&intent, ModelListIntent::Select { query }
-                            if !args.model_scope.is_empty()
+                            if args.has_model_scope()
                                 || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
                     {
                         view.cancel_model_discovery();
@@ -8467,7 +8494,7 @@ async fn run_terminal(
                     } else {
                         view.cancel_model_discovery();
                         if view.thinking_settings.is_some()
-                            || matches!(&intent, ModelListIntent::Select { .. } if !args.model_scope.is_empty())
+                            || matches!(&intent, ModelListIntent::Select { .. } if args.has_model_scope())
                         {
                             model_discovery_failed(
                                 &mut args,
@@ -9811,8 +9838,8 @@ async fn run_terminal(
                             }
                             view.picker = Some(picker);
                         }
-                        Input::UpdateModelScope { save } => {
-                            update_model_scope(&mut args, &mut picker, save);
+                        Input::UpdateModelScope { save, clear_all } => {
+                            update_model_scope(&mut args, &mut picker, save, clear_all);
                             view.picker = Some(picker);
                         }
                         Input::Save(selection) => {
@@ -11062,7 +11089,7 @@ fn model_scope_picker(args: &Cli, models: Vec<String>) -> Picker {
 }
 
 fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
-    if args.model_scope.is_empty() {
+    if !args.has_model_scope() {
         models.to_vec()
     } else {
         args.model_scope
@@ -11127,7 +11154,7 @@ fn exact_model_query(
         return Ok(exact.map(|model| (provider, model)));
     }
     let local;
-    let models = if !args.model_scope.is_empty() {
+    let models = if args.has_model_scope() {
         local = args
             .model_scope
             .iter()
@@ -11167,7 +11194,7 @@ fn model_discovery_failed(
     intent: &ModelListIntent,
     failure: &str,
 ) {
-    let has_scope = !args.model_scope.is_empty();
+    let has_scope = args.has_model_scope();
     if let ModelListIntent::Select { query } = intent
         && (has_scope
             || super::model_selection::qualified_model(query, &args.model_profiles).is_some())
@@ -11235,7 +11262,7 @@ fn model_selector_picker(
     let current = view.model_choice(args);
     let current = format!("{}/{}", current.provider.id(), current.model);
     let mut picker = Picker::select_models(models, presentation, query.into())
-        .with_model_picker_scope((!args.model_scope.is_empty()).then_some(scoped_models), current);
+        .with_model_picker_scope(args.has_model_scope().then_some(scoped_models), current);
     let has_match = super::model_selection::qualified_model(query, &args.model_profiles)
         .is_none_or(|(provider, _)| {
             // Keep qualified queries working across providers when the active scope has no match.
@@ -11352,7 +11379,7 @@ fn save_current_default_model(args: &mut Cli) -> Result<()> {
 
 fn save_default_model(args: &mut Cli, provider: &super::Provider, model: &str) -> Result<()> {
     let qualified = format!("{}/{model}", provider.id());
-    let add_to_scope = !args.model_scope.is_empty()
+    let add_to_scope = args.has_model_scope()
         && !args
             .model_scope
             .iter()
@@ -11368,12 +11395,16 @@ fn save_default_model(args: &mut Cli, provider: &super::Provider, model: &str) -
                 .iter()
                 .any(|value| value.eq_ignore_ascii_case(&qualified))
         {
-            enabled.push(qualified);
+            enabled.push(qualified.clone());
             values.push(("enabledModels".into(), json!(enabled)));
         }
     }
     args.settings.set_user_values(&values)?;
     if add_to_scope {
+        if !args.model_scope_patterns.is_empty() && !args.model_scope_patterns.contains(&qualified)
+        {
+            args.model_scope_patterns.push(qualified);
+        }
         args.model_scope.push(super::model_selection::ScopedChoice {
             provider: provider.clone(),
             model: model.into(),
@@ -11393,7 +11424,7 @@ fn cycle_model(
     view.supersede_model_selection();
     let current = view.model_choice(args);
     let discovered;
-    let choices = if args.model_scope.is_empty() {
+    let choices = if !args.has_model_scope() {
         if view.available_models.is_empty() {
             start_model_picker(args, view, ModelListIntent::Cycle { reverse });
             return Ok(());
@@ -11414,7 +11445,7 @@ fn cycle_model(
     };
     let Some(choice) = next_model_from(args, (&current.provider, &current.model), choices, reverse)
     else {
-        let text = if args.model_scope.is_empty() {
+        let text = if !args.has_model_scope() {
             "Only one model available"
         } else {
             "Only one model in scope"
@@ -12114,51 +12145,75 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
     });
 }
 
-fn update_model_scope(args: &mut Cli, picker: &mut Picker, save: bool) {
-    use super::model_selection::{ScopedChoice, qualified_model};
+fn update_model_scope(args: &mut Cli, picker: &mut Picker, save: bool, clear_all: bool) {
+    use super::model_selection::{
+        ScopedChoice, catalogs_from_references, qualified_model, scoped_choices,
+    };
+    let patterns = if args.model_scope_patterns.is_empty() {
+        args.model_scope.iter().map(ScopedChoice::pattern).collect()
+    } else {
+        args.model_scope_patterns.clone()
+    };
+    if save {
+        let feedback = args
+            .settings
+            .set_user("enabledModels", json!(patterns))
+            .map(|()| "Model selection saved to settings".into())
+            .map_err(|error| error.to_string());
+        picker.show_feedback(feedback);
+        return;
+    }
+    if clear_all {
+        args.model_scope_patterns.clear();
+        args.model_scope.clear();
+        return;
+    }
     let Some((catalog, enabled)) = picker.model_scope() else {
         return;
     };
-    let unrestricted = enabled.is_empty()
-        || (enabled == catalog
-            && args
+    let previous = model_scope_enabled(args, catalog);
+    if previous
+        .iter()
+        .filter(|id| catalog.contains(id))
+        .eq(enabled)
+    {
+        return;
+    }
+
+    let catalogs = catalogs_from_references(args, catalog);
+    let selected: Vec<_> = enabled
+        .iter()
+        .filter_map(|id| {
+            let (provider, model) = qualified_model(id, &args.model_profiles)?;
+            let previous = args
                 .model_scope
                 .iter()
-                .all(|choice| choice.thinking.is_none()));
-    let scope: Vec<_> = if unrestricted {
-        Vec::new()
-    } else {
-        let previous: std::collections::HashMap<_, _> = args
-            .model_scope
-            .iter()
-            .map(|choice| (choice.qualified(), choice))
-            .collect();
-        enabled
-            .iter()
-            .filter_map(|key| {
-                let (provider, model) = qualified_model(key, &args.model_profiles)?;
-                Some(previous.get(key).map_or_else(
-                    || ScopedChoice {
-                        provider,
-                        model: model.into(),
-                        thinking: None,
-                    },
-                    |choice| (*choice).clone(),
-                ))
+                .find(|choice| choice.provider == provider && choice.model == model);
+            Some(ScopedChoice {
+                provider,
+                model: model.into(),
+                thinking: previous.and_then(|choice| choice.thinking.clone()),
             })
-            .collect()
-    };
-    if save {
-        let patterns: Vec<_> = scope.iter().map(ScopedChoice::pattern).collect();
-        match args.settings.set_user("enabledModels", json!(patterns)) {
-            Ok(()) => picker.show_feedback(Ok("Model selection saved to settings".into())),
-            Err(error) => {
-                picker.show_feedback(Err(error.to_string()));
-                return;
-            }
+        })
+        .collect();
+    let mut remaining: Vec<_> = selected.iter().map(ScopedChoice::pattern).collect();
+    let mut edited = Vec::new();
+    for pattern in patterns {
+        let matches: Vec<_> = scoped_choices([pattern.as_str()], &catalogs)
+            .0
+            .iter()
+            .map(ScopedChoice::pattern)
+            .collect();
+        // Keep unavailable patterns and patterns that still describe the next
+        // selected rows. Use exact IDs for the rows an edit split or reordered.
+        if remaining.starts_with(&matches) {
+            drop(remaining.drain(..matches.len()));
+            edited.push(pattern);
         }
     }
-    args.model_scope = scope;
+    edited.extend(remaining);
+    args.model_scope_patterns = edited;
+    args.model_scope = selected;
 }
 
 fn reopen_tree(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
@@ -14375,15 +14430,40 @@ fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool
     true
 }
 
-fn complete_natural_input(args: &Cli, view: &mut View) {
-    if !complete_extension_input(args, view, false)
-        && autocomplete::natural_builtin(view)
-        && let Some((range, items)) = builtin_candidates(
+fn model_argument_items(args: &Cli, view: &View, query: &str) -> Vec<pi_rs::UiAutocompleteItem> {
+    let models = if args.has_model_scope() {
+        args.model_scope
+            .iter()
+            .filter(|choice| choice.in_openrouter_catalog(args))
+            .map(super::model_selection::ScopedChoice::qualified)
+            .collect()
+    } else {
+        view.cached_model_picker_rows(args)
+    };
+    let presentation = model_picker_presentation(args, &models);
+    Picker::select_models(models, presentation, query.to_owned()).model_completion_items()
+}
+
+fn native_editor_candidates(args: &Cli, view: &View, explicit: bool) -> Option<EditorCandidates> {
+    if let Some(range) = autocomplete::model_argument_range(&view.editor, false) {
+        let draft = view.autocomplete_draft();
+        let items = model_argument_items(args, view, &draft.text[range.clone()]);
+        return (!items.is_empty()).then_some((range, items));
+    }
+    if explicit || autocomplete::natural_builtin(view) {
+        return builtin_candidates(
             args,
             &view.editor,
             &view.resources,
             autocomplete::native_slash_name(&view.editor),
-        )
+        );
+    }
+    None
+}
+
+fn complete_natural_input(args: &Cli, view: &mut View) {
+    if !complete_extension_input(args, view, false)
+        && let Some((range, items)) = native_editor_candidates(args, view, false)
     {
         let draft = view.autocomplete_draft();
         let prefix = &draft.text[range.clone()];
@@ -14404,12 +14484,7 @@ fn complete_input(args: &Cli, view: &mut View) {
     if complete_extension_input(args, view, true) {
         return;
     }
-    if let Some((range, items)) = builtin_candidates(
-        args,
-        &view.editor,
-        &view.resources,
-        autocomplete::native_slash_name(&view.editor),
-    ) {
+    if let Some((range, items)) = native_editor_candidates(args, view, true) {
         let at_file = view.autocomplete_draft().text[range.clone()].starts_with('@');
         if items.len() == 1 {
             view.insert_native_completion(range, &items[0].value, at_file);
@@ -20398,11 +20473,11 @@ exit {exit}
         let cursor = picker.input_cursor(80, 10).unwrap();
         assert_eq!(cursor, (end.0, end.1 - 1));
         assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == selected));
-        let Input::UpdateModelScope { save } = picker.input(confirm, &keys) else {
+        let Input::UpdateModelScope { save, clear_all } = picker.input(confirm, &keys) else {
             panic!("expected to toggle a cached row");
         };
         assert!(!save);
-        update_model_scope(&mut args, picker, save);
+        update_model_scope(&mut args, picker, save, clear_all);
         assert_eq!(picker.model_scope().unwrap().1, [removed, relay]);
 
         replace_openrouter_models(
@@ -20434,11 +20509,11 @@ exit {exit}
         assert!(!rows.contains("fixture/chat-a"));
         assert!(!rows.contains("relay-only"));
 
-        let Input::UpdateModelScope { save } = picker.input(confirm, &keys) else {
+        let Input::UpdateModelScope { save, clear_all } = picker.input(confirm, &keys) else {
             panic!("expected to toggle a refreshed row");
         };
         assert!(!save);
-        update_model_scope(&mut args, &mut picker, save);
+        update_model_scope(&mut args, &mut picker, save, clear_all);
         let scope: Vec<_> = args
             .model_scope
             .iter()
@@ -20564,6 +20639,114 @@ exit {exit}
     }
 
     #[test]
+    fn startup_scope_resolves_against_the_refreshed_account_catalog() {
+        use super::*;
+        use clap::Parser;
+
+        let wanted = "openai/gpt-5.6-sol";
+        let outside = "openai/gpt-6.2-sol";
+        let pattern = "openrouter/openai/gpt-5.6-*:low".to_owned();
+        let mut args = Cli::parse_from(["pi", "--offline", "--models", &pattern]);
+        let profiles = args.model_profiles.clone();
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(outside): {}})))
+            .unwrap();
+        args.provider = profiles.provider("openrouter").unwrap();
+        args.model = outside.into();
+        args.discovered_models = vec![("openrouter".into(), outside.into())];
+        let initial_catalog = super::super::model_selection::Catalog::static_models(
+            &args,
+            args.provider.clone(),
+            vec![outside.into()],
+        );
+        args.resolve_model_scope(vec![pattern.clone()], &[initial_catalog]);
+        let mut view = View::default();
+        cycle_model(&mut args, &mut view, &mut None, false).unwrap();
+        assert!(
+            view.model_list.is_none(),
+            "an empty scope must not start an all-model cycle"
+        );
+        assert_eq!(args.model, outside);
+        assert!(args.model_scope.is_empty());
+
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(outside): {}, (wanted): {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].model, wanted);
+        assert_eq!(args.model_scope[0].thinking.as_deref(), Some("low"));
+        assert_eq!(args.model_scope_patterns, [pattern]);
+    }
+
+    #[test]
+    fn saving_an_account_scope_keeps_patterns_when_no_rows_are_available() {
+        use super::*;
+        use clap::Parser;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.settings = crate::config::Settings::load_from_paths(
+            home.path(),
+            false,
+            &home.path().join("settings.json"),
+        )
+        .unwrap();
+        let allowed = "openai/gpt-5.6-sol";
+        let outside = "openai/gpt-6.2-sol";
+        let patterns = [
+            "openrouter/openai/gpt-5.6-*:low",
+            "openrouter/openai/gpt-5.5",
+        ];
+        let profiles = args.model_profiles.clone();
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(allowed): {}, (outside): {}})))
+            .unwrap();
+        let provider = profiles.provider("openrouter").unwrap();
+        let mut view = View {
+            available_models: vec![
+                format!("openrouter/{allowed}"),
+                format!("openrouter/{outside}"),
+            ],
+            ..Default::default()
+        };
+        let catalog = super::super::model_selection::Catalog::static_models(
+            &args,
+            provider,
+            vec![allowed.into(), outside.into()],
+        );
+        args.resolve_model_scope(patterns.map(str::to_owned).to_vec(), &[catalog]);
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+
+        let keys = Keys::default();
+        let save_key = keys.first_binding("app.models.save").unwrap();
+        for (snapshot, enabled) in [
+            (json!({(allowed): {}, (outside): {}}), 1),
+            (json!({(outside): {}}), 0),
+            (json!({(allowed): {}, (outside): {}}), 1),
+        ] {
+            args.model_profiles = profiles.with_openrouter_catalog(Some(&snapshot)).unwrap();
+            view.adopt_openrouter_catalog(&mut args);
+            let picker = view.picker.as_mut().unwrap();
+            assert_eq!(picker.model_scope().unwrap().1.len(), enabled);
+            let Input::UpdateModelScope { save, clear_all } = picker.input(save_key, &keys) else {
+                panic!("expected Ctrl+S to save the scope");
+            };
+            update_model_scope(&mut args, picker, save, clear_all);
+            assert_eq!(args.settings.strings("enabledModels"), patterns);
+            assert_eq!(args.model_scope.len(), enabled);
+            assert!(args.has_model_scope());
+        }
+        let picker = view.picker.as_mut().unwrap();
+        let clear_key = keys.first_binding("app.models.clearAll").unwrap();
+        let Input::UpdateModelScope { save, clear_all } = picker.input(clear_key, &keys) else {
+            panic!("expected an explicit clear");
+        };
+        update_model_scope(&mut args, picker, save, clear_all);
+        assert!(!args.has_model_scope());
+    }
+
+    #[test]
     fn scoped_model_refresh_preserves_a_cleared_picker() {
         use super::*;
         use clap::Parser;
@@ -20577,11 +20760,11 @@ exit {exit}
         let keys = Keys::default();
         let picker = view.picker.as_mut().unwrap();
         let clear = keys.first_binding("app.models.clearAll").unwrap();
-        let Input::UpdateModelScope { save } = picker.input(clear, &keys) else {
+        let Input::UpdateModelScope { save, clear_all } = picker.input(clear, &keys) else {
             panic!("expected to clear the scoped models");
         };
         assert!(!save);
-        update_model_scope(&mut args, picker, save);
+        update_model_scope(&mut args, picker, save, clear_all);
         assert!(args.model_scope.is_empty());
 
         let added = "openrouter/fixture/new";

@@ -1038,6 +1038,24 @@ fn add_bare_scope(
     }
 }
 
+pub(super) fn catalogs_from_references(args: &Cli, references: &[String]) -> Vec<Catalog> {
+    let mut groups: Vec<(Provider, Vec<String>)> = Vec::new();
+    for reference in references {
+        let Some((provider, model)) = qualified_model(reference, &args.model_profiles) else {
+            continue;
+        };
+        if let Some((_, models)) = groups.iter_mut().find(|(known, _)| *known == provider) {
+            models.push(model.to_owned());
+        } else {
+            groups.push((provider, vec![model.to_owned()]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(provider, models)| Catalog::static_models(args, provider, models))
+        .collect()
+}
+
 pub fn scoped_choices<'a>(
     patterns: impl IntoIterator<Item = &'a str>,
     catalogs: &[Catalog],

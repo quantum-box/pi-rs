@@ -166,6 +166,8 @@ struct Cli {
     #[arg(skip)]
     model_scope: Vec<model_selection::ScopedChoice>,
     #[arg(skip)]
+    model_scope_patterns: Vec<String>,
+    #[arg(skip)]
     selection_events: Vec<pi_rs::LifecycleEvent>,
     #[arg(skip)]
     trusted: bool,
@@ -1292,6 +1294,24 @@ impl Cli {
         }
     }
 
+    fn resolve_model_scope(
+        &mut self,
+        patterns: Vec<String>,
+        catalogs: &[model_selection::Catalog],
+    ) -> Vec<String> {
+        let (scope, warnings) =
+            model_selection::scoped_choices(patterns.iter().map(String::as_str), catalogs);
+        self.model_scope = scope;
+        self.model_scope_patterns = patterns;
+        self.model_scope_patterns
+            .retain(|pattern| !pattern.trim().is_empty());
+        warnings
+    }
+
+    fn has_model_scope(&self) -> bool {
+        !self.model_scope.is_empty() || !self.model_scope_patterns.is_empty()
+    }
+
     fn apply_model_thinking_defaults(&mut self) {
         self.thinking = self
             .model_scope
@@ -1931,8 +1951,7 @@ impl Cli {
                     .map(|model| (catalog.provider.id().to_owned(), model.clone()))
             })
             .collect();
-        self.model_scope =
-            model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
+        self.resolve_model_scope(patterns, &catalogs);
 
         let missing_retired_default = !degraded
             && configured_model
@@ -3061,12 +3080,10 @@ async fn execute(
             args.thinking_explicit = true;
         }
     }
-    let (scope, warnings) =
-        model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs);
-    for warning in warnings {
+    for warning in args.resolve_model_scope(patterns, &catalogs) {
         eprintln!("Warning: {warning}");
     }
-    if has_patterns && scope.is_empty() && degraded {
+    if has_patterns && args.model_scope.is_empty() && degraded {
         let explicit_selection = args.model_explicit
             && (args.endpoint_explicit
                 || args
@@ -3078,7 +3095,6 @@ async fn execute(
             ));
         }
     }
-    args.model_scope = scope;
     if !args.model_explicit {
         let choices = args.model_scope.iter().filter(|choice| {
             choice.provider != args.provider

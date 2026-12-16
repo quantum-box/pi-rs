@@ -120,6 +120,25 @@ pub(super) fn native_slash_name(editor: &Editor) -> bool {
     completion_prefix(editor).is_some_and(|(boundary, prefix)| boundary == 0 && slash_name(&prefix))
 }
 
+pub(super) fn model_argument_range(editor: &Editor, delegated: bool) -> Option<Range<usize>> {
+    let (boundary, line) = completion_prefix(editor)?;
+    if (boundary != 0 && !(delegated && editor.completion_starts_at_line(boundary)))
+        || editor.removed_file_trigger().is_some()
+        || at_file_start(&line).is_some()
+    {
+        return None;
+    }
+    let arguments = line
+        .trim_start_matches(pi_whitespace)
+        .strip_prefix("/model")?;
+    if !arguments.starts_with(pi_whitespace) {
+        return None;
+    }
+    let query = arguments.trim_start_matches(pi_whitespace);
+    let end = boundary + line.len();
+    Some(end - query.len()..end)
+}
+
 /// Return the command name and the normalized command text for terminal submission.
 pub(super) fn slash_submission(input: &str) -> Option<(&str, &str)> {
     let command = input.trim_matches(pi_whitespace);
@@ -824,7 +843,9 @@ impl View {
         let Some((boundary, prefix)) = completion_prefix(&self.editor) else {
             return false;
         };
-        if boundary == 0 && slash_name(&prefix) {
+        if boundary == 0
+            && (slash_name(&prefix) || model_argument_range(&self.editor, false).is_some())
+        {
             return true;
         }
         if self.editor.removed_file_trigger().is_some() || at_file_start(&prefix).is_some() {
@@ -989,6 +1010,15 @@ impl View {
                     SlashCompletion::None
                 },
                 reply: AutocompleteReply::Suggestions { prefix, items },
+                file_completion: FileCompletion::None,
+            });
+        }
+        if let Some(range) = model_argument_range(editor, delegated) {
+            let prefix = draft_text[range].to_owned();
+            let items = super::model_argument_items(args, self, &prefix);
+            return (!items.is_empty()).then_some(SuggestionFallback {
+                reply: AutocompleteReply::Suggestions { prefix, items },
+                slash: SlashCompletion::None,
                 file_completion: FileCompletion::None,
             });
         }
@@ -1388,6 +1418,73 @@ mod tests {
         picker::{Input, Selection},
     };
     use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn model_argument_tab_and_extension_fallback_use_the_refreshed_scope() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let old = "openai/gpt-5.6-sol";
+        let new = "openai/gpt-6.2-sol";
+        let outside = "openai/gpt-5.5";
+        let profiles = args.model_profiles.clone();
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(old): {}})))
+            .unwrap();
+        let provider = profiles.provider("openrouter").unwrap();
+        let catalog =
+            crate::model_selection::Catalog::static_models(&args, provider, vec![old.into()]);
+        args.resolve_model_scope(vec!["openrouter/openai/*-sol".into()], &[catalog]);
+        let mut view = View {
+            available_models: vec![format!("openrouter/{old}")],
+            ..Default::default()
+        };
+        view.editor.replace("/model sol".into());
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, format!("/model openrouter/{old}"));
+        view.editor.replace("/model sol".into());
+        super::super::complete_natural_input(&args, &mut view);
+        assert!(view.picker.as_ref().is_some_and(Picker::is_completion));
+
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(new): {}, (outside): {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+        assert!(
+            view.picker.is_none(),
+            "refresh left a stale completion menu"
+        );
+        view.editor.replace("/model openai/".into());
+        let call = AutocompleteCall::GetSuggestions {
+            draft: view.autocomplete_draft(),
+            force: true,
+        };
+        let (reply, files) = view.delegated_fallback(&args, &call).unwrap();
+        assert!(files.is_none());
+        let AutocompleteReply::Suggestions { prefix, items } = reply else {
+            panic!("expected native model suggestions");
+        };
+        assert_eq!(prefix, "openai/");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, format!("openrouter/{new}"));
+        assert_eq!(items[0].label.as_deref(), Some(new));
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, format!("/model openrouter/{new}"));
+
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(outside): {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+        view.editor.replace("/model ".into());
+        let call = AutocompleteCall::GetSuggestions {
+            draft: view.autocomplete_draft(),
+            force: true,
+        };
+        assert!(view.delegated_fallback(&args, &call).is_none());
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/model ");
+        assert!(view.picker.is_none());
+    }
 
     fn set_pending(view: &mut View, call: AutocompleteCall) -> Uuid {
         let id = Uuid::new_v4();

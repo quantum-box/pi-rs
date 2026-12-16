@@ -256,7 +256,7 @@ pub enum Input {
     Save(Selection),
     CopyTreeRecord(u64),
     SetTreeLabel(u64, String),
-    UpdateModelScope { save: bool },
+    UpdateModelScope { save: bool, clear_all: bool },
 }
 pub enum MouseInput {
     Ignored,
@@ -595,6 +595,33 @@ impl Picker {
         }
     }
 
+    pub(crate) fn model_completion_items(&self) -> Vec<pi_rs::UiAutocompleteItem> {
+        self.matches()
+            .into_iter()
+            .filter_map(|item| {
+                let Selection::Model(reference) = &item.selection else {
+                    return None;
+                };
+                let (provider, model) = self.model_parts(reference);
+                let description = self
+                    .model_presentation
+                    .as_ref()
+                    .and_then(|items| items.get(reference))
+                    .and_then(|metadata| metadata.label.as_deref())
+                    .filter(|label| !label.is_empty())
+                    .map_or_else(
+                        || provider.to_owned(),
+                        |label| format!("{provider} · {label}"),
+                    );
+                Some(pi_rs::UiAutocompleteItem {
+                    value: reference.clone(),
+                    label: Some(model.to_owned()),
+                    description: Some(description),
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn with_model_picker_scope(
         mut self,
         models: Option<Vec<String>>,
@@ -679,7 +706,7 @@ impl Picker {
             }),
             ..Self::new("Model Configuration", vec![]).with_input_query(String::new())
         };
-        picker.refresh_scoped_models(catalog, enabled, presentation);
+        picker.refresh_scoped_models(catalog, enabled, presentation, false);
         picker
     }
 
@@ -688,13 +715,14 @@ impl Picker {
         catalog: Vec<String>,
         mut enabled: Vec<String>,
         presentation: BTreeMap<String, ModelPickerMetadata>,
+        has_scope: bool,
     ) {
         let selected = match self.selected() {
             Some(Selection::Model(model)) => Some(model),
             _ => None,
         };
         let scope = self.model_scope.as_mut().expect("model scope picker");
-        if scope.explicitly_empty {
+        if scope.explicitly_empty && !has_scope {
             enabled.clear();
         } else {
             let available: std::collections::HashSet<_> = catalog.iter().collect();
@@ -751,7 +779,10 @@ impl Picker {
             return Some(Input::Continue);
         }
         if keys.matches("app.models.save", key) {
-            return Some(Input::UpdateModelScope { save: true });
+            return Some(Input::UpdateModelScope {
+                save: true,
+                clear_all: false,
+            });
         }
         let toggle = activate || keys.matches("tui.select.confirm", key);
         let enable = keys.matches("app.models.enableAll", key);
@@ -826,8 +857,12 @@ impl Picker {
         // The session falls back to all models when the picker is cleared.
         scope.explicitly_empty =
             scope.enabled.is_empty() && (scope.explicitly_empty || had_enabled || clear);
+        let clear_all = clear && self.query.text.is_empty();
         self.refresh_model_scope(selected.map(String::as_str));
-        Some(Input::UpdateModelScope { save: false })
+        Some(Input::UpdateModelScope {
+            save: false,
+            clear_all,
+        })
     }
 
     pub fn show_feedback(&mut self, feedback: Result<String, String>) {
@@ -3533,7 +3568,7 @@ mod tests {
         ));
         assert!(matches!(
             picker.activate_mouse_selection(&keys),
-            Input::UpdateModelScope { save: false }
+            Input::UpdateModelScope { save: false, .. }
         ));
         assert!(picker.model_scope().unwrap().1.is_empty());
     }
@@ -4594,7 +4629,7 @@ mod tests {
         assert!(picker.query.text.is_empty());
         assert!(matches!(
             picker.input(keys::parse("enter").unwrap(), &keys),
-            Input::UpdateModelScope { save: false }
+            Input::UpdateModelScope { save: false, .. }
         ));
         assert_eq!(picker.model_scope().unwrap().1, ["ollama/chat-a"]);
         assert!(matches!(
@@ -4620,7 +4655,10 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
                 &keys
             ),
-            Input::UpdateModelScope { save: true }
+            Input::UpdateModelScope {
+                save: true,
+                clear_all: false
+            }
         ));
         picker.input(
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
