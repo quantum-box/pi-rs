@@ -3044,7 +3044,6 @@ fn rpc_restore_catalog(
 ) -> Option<CompleteCatalog> {
     if catalog.provider == Provider::Ollama {
         args.complete_catalog(catalog, generation)
-            .filter(|complete| complete.ollama_scope.is_some())
     } else {
         keeps_relay_catalog(args, &catalog.provider)
             .then(|| args.complete_catalog(catalog, generation))
@@ -5772,7 +5771,11 @@ mod tests {
         let alpha = "relay-fixture-alpha";
         let beta = "relay-fixture-beta";
         let gamma = "relay-fixture-gamma";
-        for ((reply, same_endpoint, same_profile, same_proxy, keep_scope), had_catalog) in [
+        for (
+            (reply, same_endpoint, same_profile, same_proxy, keep_scope),
+            had_catalog,
+            dynamic_header,
+        ) in [
             (ConnectionRefused, true, true, true, true),
             (CloseBeforeHeaders, true, true, true, true),
             (CloseDuringBody, true, true, true, true),
@@ -5785,9 +5788,11 @@ mod tests {
             (Http("200 OK"), true, true, true, false),
         ]
         .into_iter()
-        .map(|case| (case, true))
-        .chain([((Http("200 OK"), true, true, false, true), false)])
-        {
+        .map(|case| (case, true, false))
+        .chain([
+            ((Http("200 OK"), true, true, false, true), false, false),
+            ((Http("200 OK"), true, true, false, true), false, true),
+        ]) {
             let proxy_switch = !same_proxy && matches!(reply, Http("200 OK"));
             let next = if proxy_switch {
                 "relay-fixture-new"
@@ -5920,6 +5925,10 @@ mod tests {
             .unwrap();
             let profiles = |key| {
                 let mut providers = json!({"ollama":{"baseUrl":endpoint, "apiKey":key}});
+                if dynamic_header {
+                    providers["ollama"]["headers"] =
+                        json!({"X-Fixture-Auth": format!("${FIXTURE}")});
+                }
                 if !had_catalog {
                     providers["ollama"]["models"] = json!([{"id":alpha}]);
                 }
@@ -5940,6 +5949,7 @@ mod tests {
             args.no_extensions = true;
             args.endpoint = format!("{endpoint}/chat/completions");
             args.model_profiles = profiles("first-fixture");
+            assert_eq!(args.ollama_catalog_scope().is_none(), dynamic_header);
             args.model = alpha.into();
             args.connection_explicit = proxy_switch;
             args.provider_argument = proxy_switch.then(|| "ollama".into());
@@ -6086,7 +6096,17 @@ mod tests {
             old.list_response(&mut args);
             let advertised = args.advertised_models(&Provider::Ollama);
             if keep_scope {
-                assert_eq!(advertised.unwrap(), [alpha, next]);
+                if dynamic_header {
+                    assert!(advertised.is_none());
+                    assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
+                    assert!(
+                        args.complete_catalogs
+                            .iter()
+                            .all(|catalog| catalog.provider != Provider::Ollama)
+                    );
+                } else {
+                    assert_eq!(advertised.unwrap(), [alpha, next]);
+                }
                 let expected = if proxy_switch {
                     vec![alpha, next, "relay-scoped"]
                 } else {

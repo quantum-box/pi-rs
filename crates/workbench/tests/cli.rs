@@ -12047,6 +12047,54 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
 }
 
 #[test]
+fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
+    let provider = "qwen-token-plan-individual";
+    let tag = "qwen4-max-preview:high";
+    for configured in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut providers = json!({"ollama":{"baseUrl":"http://127.0.0.1:1/v1"}});
+        if configured {
+            providers[provider] = json!({"models":[{"id":tag,"reasoning":true}]});
+        }
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":providers}).to_string(),
+        )
+        .unwrap();
+        let server = if configured {
+            drop(listener);
+            None
+        } else {
+            Some(qwen_relay_catalog_fixture(listener, vec![Some(vec![tag])]))
+        };
+        let mut flags = vec![
+            "--provider",
+            provider,
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture",
+            "--model",
+            tag,
+        ];
+        if !configured {
+            flags.extend(["--models", tag]);
+        }
+        for state in saved_session_states(saved_model_rpc(root.path(), &flags, &[])) {
+            assert_eq!(state["model"]["id"], tag, "{state}");
+        }
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
 fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";

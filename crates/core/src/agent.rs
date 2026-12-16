@@ -448,10 +448,8 @@ pub(crate) async fn prepare_starting_images(
     let selection = if let Some(control) = session.live_model.clone() {
         control.commit_pending(session, observer);
         if let Some(next) = control.selection() {
-            if !next.journaled {
-                // Save the route before saving a prompt prepared for it.
-                session.apply_live_model_selection(&next.selection, observer)?;
-            }
+            // Save the route before saving a prompt prepared for it.
+            next.apply(session, observer)?;
             Some(next.selection)
         } else {
             None
@@ -3132,9 +3130,7 @@ impl<'agent> Agent<'agent> {
                 && pending.is_none()
                 && recovery.as_ref().is_none_or(|recovery| recovery.compacted)
             {
-                if !next.journaled {
-                    session.apply_live_model_selection(&next.selection, observer)?;
-                }
+                next.apply(session, observer)?;
                 selected = Some(next.selection);
             }
             let (model, model_name, limits) = selected.as_ref().map_or_else(

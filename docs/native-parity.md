@@ -564,12 +564,12 @@ mode checks the relay catalog for a retired model saved in that history when
 the route has no complete catalog and endpoint probes are allowed. If the
 saved ID still matches, restoration sends the relay's advertised spelling
 and keeps the saved ID in the session selection. Later resumes can resolve
-the current relay spelling and reuse the saved ID's overrides. An RPC thinking
-level change during a request preserves the saved ID even if the request fails
-before recording an assistant reply. During that run, image resizing and tool
-execution keep using the advertised model's effective settings. When the
-history has no recorded thinking level, restoration can use the saved model's
-configured level. Explicit RPC
+the current relay spelling and reuse the saved ID's overrides. A thinking
+level change during a request in interactive or RPC mode preserves the saved ID
+even if the request fails before recording an assistant reply. Image resizing
+and tool execution keep using the advertised model's effective settings. When
+the history has no recorded thinking level, restoration can use the saved
+model's configured level. Explicit RPC
 selection uses the advertised ID's
 own settings. A scope that excludes the saved model can select another model.
 RPC `new_session` uses
@@ -584,6 +584,8 @@ settings. Model listings show the relay compatibility metadata for advertised
 retired IDs without adding entries.
 An explicit retired model ID on a custom relay keeps the spelling supplied
 on the command line when there is no matching entry in the user catalog.
+A full ID with a colon suffix takes precedence over a thinking level when
+it matches a model in the configured or advertised catalog.
 User catalog entries keep their configured IDs. The international providers
 default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
@@ -5981,9 +5983,10 @@ list for the same endpoint, connection profile, and proxy setting. A new
 session in the same workspace rebuilds its scope from the latest successful
 list, including lists fetched through RPC. A proxy change during a session
 switch triggers fresh discovery for scoped Ollama models even in the same
-directory and after an initial lookup failure. If discovery triggered by this
-proxy change alone fails, the next switch in the same directory retries only
-Ollama. An authentication failure during workspace discovery discards the prior
+directory and after an initial lookup failure. This also applies when the
+route's authentication settings prevent catalog caching. If discovery triggered
+by this proxy change alone fails, the next switch in the same directory retries
+only Ollama. An authentication failure during workspace discovery discards the prior
 list. A successful response replaces it, including an empty model list. Older
 results cannot restore discarded IDs.
 

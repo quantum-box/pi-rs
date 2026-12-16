@@ -1586,7 +1586,7 @@ impl Cli {
             provider: catalog.provider.clone(),
             endpoint: self.endpoint_for(&catalog.provider).to_owned(),
             ollama_scope: if catalog.provider == Provider::Ollama {
-                self.ollama_catalog_scope()
+                Some(self.ollama_catalog_scope()?)
             } else {
                 None
             },
@@ -1988,7 +1988,7 @@ impl Cli {
         if workspace_changed {
             self.discovered_models.clear();
             self.model_scope.clear();
-        } else if discarded_ollama_catalog {
+        } else if proxy_changed || discarded_ollama_catalog {
             self.discovered_models
                 .retain(|(provider, _)| provider != Provider::Ollama.id());
             self.model_scope
@@ -2075,10 +2075,8 @@ impl Cli {
         let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
         let discovery = match self.selection_discovery_retry {
             _ if workspace_changed => SelectionDiscovery::Workspace,
-            // A proxy update can restore access even if discovery has never succeeded.
-            SelectionDiscovery::Idle
-                if (proxy_changed || discarded_ollama_catalog) && ollama_scope.is_some() =>
-            {
+            // Fresh discovery can use a route that has no cacheable identity.
+            SelectionDiscovery::Idle if proxy_changed || discarded_ollama_catalog => {
                 SelectionDiscovery::Ollama
             }
             retry => retry,
@@ -3408,8 +3406,15 @@ async fn execute(
     {
         let named = model_selection::unqualified(&args.model, args.provider.id());
         let id = model_selection::thinking_suffix(named).map_or(named, |(id, _)| id);
-        let selected = if args.model_explicit && args.is_retired_qwen_relay_model(&args.provider, id)
-        {
+        let keep_relay_spelling = args.model_explicit
+            && args.is_retired_qwen_relay_model(&args.provider, id)
+            && (id == named
+                || !available
+                    .iter()
+                    .map(String::as_str)
+                    .chain(args.model_profiles.configured_model_ids(&args.provider))
+                    .any(|candidate| candidate.eq_ignore_ascii_case(named)));
+        let selected = if keep_relay_spelling {
             model_selection::literal_choice(named, true)?
         } else {
             model_selection::split_with_profiles(

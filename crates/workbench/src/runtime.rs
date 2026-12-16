@@ -391,18 +391,17 @@ impl Runtime {
         set_read_image_policy(&self.read_image_model, args, &args.provider, &args.model);
     }
 
-    pub(super) fn live_tool_model_context<'a>(
+    pub(super) fn live_tool_model_context(
         &self,
-        args: &'a Cli,
+        args: &Cli,
         session: &Session,
-    ) -> impl FnMut(&str, &str, Option<&str>) + use<'a> {
+    ) -> impl FnMut(&Cli, &str, &str, Option<&str>) + use<> {
         let shell = self.shell.clone();
         let policy = self.read_image_model.clone();
-        let profiles = &args.model_profiles;
         let mut context = shell_session_context(args, session);
         let external_id = session.external_session_id();
-        move |provider, model, thinking| {
-            if let Some(provider) = profiles.provider(provider) {
+        move |args, provider, model, thinking| {
+            if let Some(provider) = args.model_profiles.provider(provider) {
                 set_read_image_policy(&policy, args, &provider, model);
             }
             context.provider = provider.into();

@@ -4106,6 +4106,7 @@ impl View {
             "thinking": selected.thinking,
             "reported_thinking": super::thinking::reported(&selected).is_some(),
             "reported_reasoning": super::thinking::adopted_reasoning(&selected),
+            "preserve_relay_model": selected.saved_relay_model().is_some(),
         }))?;
         self.live_model_choices.push_back(LiveModelChoice {
             id,
