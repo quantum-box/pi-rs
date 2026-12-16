@@ -208,7 +208,10 @@ pub fn tool_output_note(suffix: &str) -> Option<&str> {
     }
 
     let mut note = suffix;
-    while let Some(rest) = note.strip_prefix("\r\n").or_else(|| note.strip_prefix('\n')) {
+    while let Some(rest) = note
+        .strip_prefix("\r\n")
+        .or_else(|| note.strip_prefix('\n'))
+    {
         note = rest;
     }
     (note.len() < suffix.len()).then_some(note)
