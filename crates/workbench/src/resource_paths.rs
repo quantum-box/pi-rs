@@ -763,28 +763,38 @@ fn unresolved_pattern_before_parent(pattern: &PathPattern, glob: bool) -> bool {
 }
 
 fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
-    // `PathBuf::push` normalizes `..` on Windows verbatim bases. Keep glob
-    // components intact until the pattern has been expanded.
-    if cfg!(windows)
-        && !matches!(
-            path.components().next(),
-            Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
-        )
-        && path
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
+    #[cfg(windows)]
     {
-        let mut joined = base.as_os_str().to_os_string();
-        joined.push(std::path::MAIN_SEPARATOR_STR);
-        #[cfg(windows)]
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::Component;
+
+        // Joining onto a verbatim base normally collapses parent segments.
+        // Preserve them so glob selection can inspect the original components.
+        let first = path.components().next();
+        if !matches!(first, Some(Component::Prefix(_)))
+            && path.components().any(|part| part == Component::ParentDir)
         {
-            use std::os::windows::ffi::{OsStrExt, OsStringExt};
-            let separators = path.as_os_str().encode_wide().map(|ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch }).collect::<Vec<_>>();
-            joined.push(std::ffi::OsString::from_wide(&separators));
+            let mut joined = if first == Some(Component::RootDir) {
+                // A root-relative path inherits the volume prefix only.
+                match base.components().next() {
+                    Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim() => {
+                        prefix.as_os_str().to_os_string()
+                    }
+                    _ => return base.join(path),
+                }
+            } else {
+                let mut joined = base.as_os_str().to_os_string();
+                joined.push(std::path::MAIN_SEPARATOR_STR);
+                joined
+            };
+            let units: Vec<_> = path
+                .as_os_str()
+                .encode_wide()
+                .map(|unit| if unit == b'/' as u16 { b'\\' as u16 } else { unit })
+                .collect();
+            joined.push(std::ffi::OsString::from_wide(&units));
+            return PathBuf::from(joined);
         }
-        #[cfg(not(windows))]
-        joined.push(path.as_os_str());
-        return PathBuf::from(joined);
     }
     base.join(path)
 }

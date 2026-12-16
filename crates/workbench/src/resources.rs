@@ -1753,11 +1753,20 @@ mod tests {
             Resources::load(&args).unwrap().prompts["valid"].body,
             "available"
         );
+        #[cfg(windows)]
+        let rooted_workspace = {
+            use std::path::Component;
+            let mut components = workspace.components();
+            assert!(matches!(components.next(), Some(Component::Prefix(_))));
+            assert!(matches!(components.clone().next(), Some(Component::RootDir)));
+            components.as_path()
+        };
         let parent_globs = [PathBuf::from("missing/../*.md")];
         #[cfg(windows)]
         let parent_globs = parent_globs.into_iter().chain([
             PathBuf::from(format!(r"{}\missing\..\*.md", workspace.display())),
             PathBuf::from(format!("{}/missing/../*.md", workspace.display())),
+            rooted_workspace.join(r"missing\..\*.md"),
         ]);
         for pattern in parent_globs {
             args.prompt_template = vec![pattern.clone()];
@@ -1765,14 +1774,20 @@ mod tests {
                 Resources::load(&args).unwrap_or_else(|error| panic!("{pattern:?}: {error}"));
             assert_eq!(resources.prompts["valid"].body, "available", "{pattern:?}");
         }
-        for pattern in [
+        let unmatched_globs = [
             "no-match-*.md",
             "no-match-*/../valid.md",
             "no-match-*/../.",
             "[ab]/../valid.md",
             "{a,b}/../.",
-        ] {
-            args.prompt_template = vec![pattern.into()];
+        ]
+        .map(PathBuf::from);
+        #[cfg(windows)]
+        let unmatched_globs = unmatched_globs
+            .into_iter()
+            .chain([rooted_workspace.join(r"no-match-*\..\valid.md")]);
+        for pattern in unmatched_globs {
+            args.prompt_template = vec![pattern.clone()];
             assert!(
                 Resources::load(&args)
                     .err()
