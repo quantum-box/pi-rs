@@ -3084,7 +3084,7 @@ impl ProviderAdapter for MutableProfileAdapter {
                     validating,
                     withdrawn,
                 } => {
-                    assert!(request.request.request.messages.iter().any(|message| matches!(
+                    assert!(request.request.request.request.messages.iter().any(|message| matches!(
                         message,
                         pi_rs_core::Message::User { content } if content == "queued input to withdraw"
                     )));

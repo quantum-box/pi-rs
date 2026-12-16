@@ -5157,12 +5157,33 @@ pub(crate) struct TaskImageAdmissionGuard {
     adapter: Arc<dyn crate::model::ProviderAdapter>,
     model: String,
     profile: Option<crate::images::ModelImageProfile>,
+    requires_tool_blocks: bool,
     pub(crate) cancellation: crate::document::TaskImageCancellation,
     conversation_key: Vec<u8>,
     adapter_changed: bool,
 }
 
 impl TaskImageAdmissionGuard {
+    fn new(
+        adapter: Arc<dyn crate::model::ProviderAdapter>,
+        state: &Conversation,
+        profile: Option<crate::images::ModelImageProfile>,
+        cancellation: crate::document::TaskImageCancellation,
+    ) -> Self {
+        Self {
+            adapter,
+            model: state.config.model.clone(),
+            profile,
+            requires_tool_blocks: state
+                .content_blocks
+                .keys()
+                .any(|&index| matches!(state.messages.get(index), Some(Message::Tool { .. }))),
+            cancellation,
+            conversation_key: Harness::key(state.id),
+            adapter_changed: false,
+        }
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
     }
@@ -5173,7 +5194,8 @@ impl TaskImageAdmissionGuard {
         }
         // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
         self.adapter_changed |= self.adapter.image_profile(&self.model) != self.profile
-            || !self.adapter.supports_durable_blocks();
+            || !self.adapter.supports_durable_blocks()
+            || (self.requires_tool_blocks && !self.adapter.supports_durable_tool_blocks());
         if self.is_cancelled() {
             return Err(TaskInputPreparationError::Cancelled);
         }
@@ -6694,14 +6716,12 @@ impl Harness {
             DError::InvalidSessionAdmission("prepared image adapter is missing".into())
         })?;
         // The candidate already contains the new blocks and preceding admissions.
-        let mut guard = TaskImageAdmissionGuard {
-            adapter: adapter.clone(),
-            model: state.config.model.clone(),
+        let mut guard = TaskImageAdmissionGuard::new(
+            adapter.clone(),
+            &state,
             profile,
-            cancellation: crate::document::TaskImageCancellation::new(cancel),
-            conversation_key: Self::key(conversation),
-            adapter_changed: false,
-        };
+            crate::document::TaskImageCancellation::new(cancel),
+        );
         self.validate_task_fitted_candidate(&state, version, &mut guard)
             .map_err(|error| match error {
                 TaskInputPreparationError::Cancelled => DError::InvalidSessionAdmission(
@@ -6856,14 +6876,12 @@ impl Harness {
             let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
                 DError::InvalidSessionAdmission("prepared image adapter is missing".into())
             })?;
-            let mut guard = TaskImageAdmissionGuard {
-                adapter: adapter.clone(),
-                model: state.config.model.clone(),
+            let mut guard = TaskImageAdmissionGuard::new(
+                adapter.clone(),
+                &state,
                 profile,
-                cancellation: intent.image_cancellation(),
-                conversation_key: key.clone(),
-                adapter_changed: false,
-            };
+                intent.image_cancellation(),
+            );
             self.validate_task_fitted_candidate(&state, version, &mut guard)?;
             Some(guard)
         } else {
