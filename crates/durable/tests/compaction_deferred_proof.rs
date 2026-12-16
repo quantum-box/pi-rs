@@ -523,13 +523,6 @@ async fn foreground_receipt_requires_the_selected_route_and_current_owner() {
         .unwrap();
     scheduler.shutdown().await.unwrap();
 
-    // Persist the operation while paused so no provider call races admissions.
-    let mut harness = Harness::open_paused(&path, options()).unwrap();
-    let operation = harness
-        .request_manual_compaction_with_deferred_fence(id, 0, None, false)
-        .unwrap()
-        .unwrap();
-    drop(harness);
     let mut scheduler = open();
     assert!(
         scheduler
@@ -544,8 +537,14 @@ async fn foreground_receipt_requires_the_selected_route_and_current_owner() {
     let other_authority = scheduler
         .deferred_compaction_authority(other, validate)
         .unwrap();
+    // This current-thread test stages inputs and starts shutdown before the
+    // scheduled worker can run. Shutdown leaves the pending operation in place.
+    let operation = scheduler
+        .request_foreground_manual_compaction(&authority, 0, None, false)
+        .unwrap()
+        .unwrap();
     let submission = Uuid::new_v4();
-    let stage = |scheduler: &mut Scheduler, authority| {
+    let stage = |scheduler: &mut Scheduler, authority, submission| {
         scheduler.stage_foreground_compaction_input(
             authority,
             operation,
@@ -554,10 +553,10 @@ async fn foreground_receipt_requires_the_selected_route_and_current_owner() {
             InputMode::Steer,
         )
     };
-    assert!(stage(&mut scheduler, &stale).is_err());
-    assert!(stage(&mut scheduler, &other_authority).is_err());
-    stage(&mut scheduler, &authority).unwrap();
-    stage(&mut scheduler, &authority).unwrap();
+    assert!(stage(&mut scheduler, &stale, submission).is_err());
+    assert!(stage(&mut scheduler, &other_authority, submission).is_err());
+    stage(&mut scheduler, &authority, submission).unwrap();
+    stage(&mut scheduler, &authority, submission).unwrap();
     assert!(
         scheduler
             .foreground_detached_compaction_payload(&stale, operation, submission)
@@ -577,6 +576,25 @@ async fn foreground_receipt_requires_the_selected_route_and_current_owner() {
     );
     scheduler.shutdown().await.unwrap();
 
+    let mut scheduler = open();
+    let reopened = scheduler
+        .deferred_compaction_authority(id, validate)
+        .unwrap();
+    // Replaying the old receipt does not transfer its withdrawal grant. A new
+    // receipt from the reopened grant proves this call reaches the grant check.
+    stage(&mut scheduler, &reopened, submission).unwrap();
+    let new_submission = Uuid::new_v4();
+    stage(&mut scheduler, &reopened, new_submission).unwrap();
+    let (_, withdrawn) = scheduler
+        .clear_input_queue_with_pending_compaction(
+            &reopened,
+            operation,
+            &[submission, new_submission].into_iter().collect(),
+        )
+        .unwrap();
+    assert_eq!(withdrawn, [new_submission]);
+    scheduler.shutdown().await.unwrap();
+
     let mut harness = Harness::open_paused(&path, options()).unwrap();
     assert!(harness.deferred_compaction_input(submission).is_err());
     harness
@@ -588,6 +606,7 @@ async fn foreground_receipt_requires_the_selected_route_and_current_owner() {
         .unwrap()
         .unwrap();
     assert!(sealed.foreground_bound);
+    assert_eq!(sealed.receipt_versions.len(), 1);
     assert_eq!(sealed.receipt_versions[0].0, submission);
     let state = harness.conversation(id).unwrap();
     assert!(!state.submissions.iter().any(|input| input.id == submission));

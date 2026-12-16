@@ -3082,7 +3082,7 @@ impl NestedHost {
             }];
         }
         let before_rich_diagnostics = result.diagnostics.clone();
-        let (result, rich_rewritten, rich_output_replaced, reports) = hooks
+        let (result, rich_rewritten, rich_output_replaced, _, reports) = hooks
             .selected
             .after_tool_result_with_derived(&call, result, &context, &derived)
             .await;
@@ -3149,7 +3149,7 @@ impl NestedHost {
             extra,
         };
         let original_blocks = block_result.clone();
-        let (blocks, _, reports) = match hooks
+        let (blocks, _, _, reports) = match hooks
             .selected
             .runtime_after_tool_blocks_with_derived(&call, block_result, true, &context, &derived)
             .await

@@ -3600,6 +3600,14 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
 }
 
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
+    durable_retry_countdown_terminal_case(false);
+}
+
+fn durable_reconnected_retry_countdown_survives_compaction_before_history() {
+    durable_retry_countdown_terminal_case(true);
+}
+
+fn durable_retry_countdown_terminal_case(reconnect_during_compaction: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     for mode in ["regular", "fullscreen"] {
@@ -3617,15 +3625,30 @@ fn durable_retry_countdown_updates_without_input_or_rpc_events() {
         std::fs::write(
             &companion,
             r#"#!/usr/bin/env python3
-import json, sys, time
+import json, os, sys, time
 for command in ('get_state', 'get_messages'):
     assert json.loads(sys.stdin.readline())['type'] == command
 now = int(time.time() * 1000)
-for command, data in [
-    ('get_state', {'isStreaming':True, 'durableModelRetry':{'from':now,'at':now+30000}}),
-    ('get_messages', {'messages':[]}),
-]:
-    print(json.dumps(dict(type='response', command=command, success=True, data=data)), flush=True)
+model_retry = {'from':now,'at':now+30000,'attempt':2,'maxAttempts':3}
+def send(frame):
+    print(json.dumps(frame), flush=True)
+if os.environ['TEST_RECONNECT_DURING_COMPACTION'] == '1':
+    operation = '00000000-0000-0000-0000-000000000042'
+    submission = '00000000-0000-0000-0000-000000000043'
+    send({'type':'response','command':'get_state','success':True,'data':{
+        'isStreaming':False,'isCompacting':True,
+        'durableCompaction':{'version':1,'operationId':operation,'cancelWaiting':True},
+        'durableCompactionRetry':dict(model_retry, attempt=1)}})
+    send({'type':'durable_compaction_retry','operationId':operation,'window':None})
+    send({'type':'durable_compaction_end','operationId':operation,'status':'Applied',
+          'deferredInputs':{'operationId':operation,'disposition':'activated','submissionIds':[submission]}})
+    send({'type':'agent_start'})
+    # Send the generation window once, before the terminal can replay the compaction end.
+    send({'type':'durable_model_retry','window':model_retry})
+else:
+    send({'type':'response','command':'get_state','success':True,'data':{
+        'isStreaming':True,'durableModelRetry':model_retry}})
+send({'type':'response','command':'get_messages','success':True,'data':{'messages':[]}})
 sys.stdin.read()
 "#,
         )
@@ -3637,6 +3660,14 @@ sys.stdin.read()
             .env("HOME", &home)
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
+            .env(
+                "TEST_RECONNECT_DURING_COMPACTION",
+                if reconnect_during_compaction {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .args(["--durable", "--tui"]);
         set_fixture_intro_seen(&command).unwrap();
         let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 18, 100);
@@ -3651,7 +3682,7 @@ sys.stdin.read()
                         continue;
                     };
                     let text = completion_terminal_text(frame);
-                    let Some((_, status)) = text.split_once("再試行待ち ") else {
+                    let Some((_, status)) = text.split_once("再試行待ち (2/3) ") else {
                         continue;
                     };
                     let Some((seconds, _)) = status.split_once('s') else {
@@ -4063,6 +4094,190 @@ for line in sys.stdin:
 }
 
 fn durable_compaction_command_and_cancel_preserve_draft() {
+    for deferred in [false, true] {
+        durable_compaction_terminal_case(deferred, false);
+    }
+}
+
+fn durable_compaction_dequeue_and_recovery_use_late_capability() {
+    durable_compaction_terminal_case(true, true);
+}
+
+fn durable_legacy_dequeue_preserves_activated_follow_ups_across_reconnect() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const BLOCKED: &str =
+        "This companion cannot safely edit the queue with deferred inputs enabled.";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"tuiMode":"regular","quietStartup":true,"theme":"dark"}"#,
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(
+        &companion,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+session = '00000000-0000-0000-0000-000000000001'
+operation = '00000000-0000-0000-0000-000000000042'
+receipt = Path('receipt')
+reopened = receipt.exists()
+pending = json.loads(receipt.read_text()) if reopened else []
+queued = [] if reopened else [dict(message='ORDINARY-QUEUED', inputMode='steer')]
+running = None
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+def message(item):
+    return dict(role='user', content=[dict(type='text', text=item['message'])])
+
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request['type']
+    with open('requests', 'a') as log:
+        log.write(line)
+    if command == 'get_state':
+        active = operation if reopened else None
+        data = dict(sessionId=session, isStreaming=False, durablePendingInputs=1,
+                    pendingMessageCount=len(queued),
+                    durableCompaction=dict(version=1, operationId=active, cancelWaiting=True),
+                    durableDeferredCompactionInputs=dict(version=1, operationId=active,
+                        terminalStatus=True, statusQuery=True, detachedRecovery=True))
+    elif command == 'get_messages':
+        data = dict(messages=[])
+    elif command == 'durable_get_pending_inputs':
+        data = dict(sessionId=session, total=len(queued), inputs=[
+            dict(inputMode=item['inputMode'], text=item['message'], imageCount=0)
+            for item in queued])
+    elif command == 'durable_compact_with_retry':
+        assert not reopened
+        data = dict(operationId=operation, deferredInputAdmission=True)
+    elif command == 'durable_defer_compaction_input':
+        assert not reopened and request['operationId'] == operation
+        assert request['streamingBehavior'] == 'followUp'
+        pending.append(dict(request, inputMode='followUp'))
+        receipt.write_text(json.dumps(pending))
+        data = dict(disposition='deferred', submissionId=request['submissionId'])
+    elif command == 'clear_queue':
+        # The old handler ignores the scope and withdraws the waiting follow-up.
+        assert request['includeContent']
+        data = dict(inputs=[dict(message(item), inputMode=item['inputMode']) for item in queued])
+        queued = []
+    elif command == 'get_last_assistant_text':
+        assert reopened and running is not None
+        data = dict(text=None)
+    elif command == 'prompt':
+        assert reopened and running is not None and request['message'] == 'REOPENED-DRAFT'
+        assert [item['message'] for item in queued] == ['DEFERRED-SECOND']
+        data = dict(disposition='queued')
+    else:
+        raise AssertionError(command)
+    emit(type='response', command=command, success=True, id=request.get('id'), data=data)
+    if command == 'durable_compact_with_retry':
+        now = int(time.time() * 1000)
+        emit(type='durable_compaction_retry', operationId=operation,
+             window={'from':now, 'at':now + 60000})
+    if command == 'get_messages' and reopened:
+        # Apply after the startup state snapshot. Hold the events until after
+        # the first Alt+Up so the TUI still sees an in-progress compaction.
+        running, waiting = pending
+        queued.append(waiting)
+    if command == 'get_last_assistant_text':
+        emit(type='durable_compaction_end', operationId=operation, status='Applied',
+             deferredInputs=dict(operationId=operation, disposition='activated',
+                                 submissionIds=[item['submissionId'] for item in pending]))
+        emit(type='agent_start')
+        emit(type='message_start', durableSubmissionId=running['submissionId'],
+             message=message(running))
+    if command == 'prompt':
+        emit(type='message_end', message=dict(role='assistant',
+             content=[dict(type='text', text='DRAFT-VERIFIED')]))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .current_dir(root.path())
+        .args(["--durable", "--tui", "--resume-deferred-compaction-inputs"]);
+
+    let (mut master, process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Durable session ID"));
+    master.write_all(b"/compact\r").unwrap();
+    output_until(&mut master, |text| text.contains("再試行待ち"));
+    for input in ["DEFERRED-FIRST", "DEFERRED-SECOND"] {
+        master
+            .write_all(format!("{input}\x1b\r").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
+    master.write_all(b"UNSENT-DRAFT").unwrap();
+    output_until(&mut master, |text| text.contains("UNSENT-DRAFT"));
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up
+    output_until(&mut master, |text| {
+        text.contains(BLOCKED)
+            && completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Steering: ORDINARY-QUEUED")
+                    && frame.contains("UNSENT-DRAFT")
+                    && !frame.contains("to edit all queued messages")
+            })
+    });
+    drop(process);
+    drop(master);
+
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Durable session ID"));
+    master.write_all(b"REOPENED-DRAFT").unwrap();
+    output_until(&mut master, |text| text.contains("REOPENED-DRAFT"));
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up before the compaction event
+    output_until(&mut master, |text| text.contains(BLOCKED));
+    master.write_all(b"\x18").unwrap(); // Ctrl+X releases the fixture's events
+    output_until(&mut master, |text| {
+        text.contains("Compaction completed")
+            && text.contains("DEFERRED-FIRST")
+            && completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Follow-up: DEFERRED-SECOND") && frame.contains("REOPENED-DRAFT")
+            })
+    });
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up after the compaction event
+    output_until(&mut master, |text| text.contains(BLOCKED));
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("DRAFT-VERIFIED"));
+
+    let log = std::fs::read_to_string(root.path().join("requests")).unwrap();
+    let requests: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let staged: Vec<_> = requests
+        .iter()
+        .filter(|r| r["type"] == "durable_defer_compaction_input")
+        .collect();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[0]["message"], "DEFERRED-FIRST");
+    assert_eq!(staged[1]["message"], "DEFERRED-SECOND");
+    assert!(!requests.iter().any(|r| r["type"] == "clear_queue"));
+}
+
+fn durable_compaction_terminal_case(deferred: bool, dequeue: bool) {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -4078,28 +4293,77 @@ fn durable_compaction_command_and_cancel_preserve_draft() {
     std::fs::write(&companion, r##"#!/usr/bin/env python3
 import json, os, sys, time
 operation = '00000000-0000-0000-0000-000000000042'
+detached_operation = '00000000-0000-0000-0000-000000000043'
+detached_submission = '00000000-0000-0000-0000-000000000044'
+run_settled = False
+deferred = '--resume-deferred-compaction-inputs' in sys.argv
+dequeue = os.environ['TEST_DEQUEUE'] == '1'
+receipts = []
+queries = 0
 for line in sys.stdin:
     r = json.loads(line)
     with open(os.environ['TEST_REQUEST_LOG'], 'a') as f:
         f.write(json.dumps(r) + '\n')
     t = r['type']
     if t == 'get_state':
-        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':False,'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True}}
+        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':dequeue and not run_settled,
+                'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True},
+                'durableClearQueuePreservesActivated':1}
+        if deferred and (not dequeue or run_settled):
+            data['durableDeferredCompactionInputs'] = {'version':1,'operationId':None,'terminalStatus':True,'statusQuery':True,'detachedRecovery':True}
     elif t == 'get_messages':
         data = {'messages':[]}
     elif t == 'durable_compact_with_retry':
-        data = {'operationId':operation}
+        data = {'operationId':operation,'deferredInputAdmission':deferred}
+    elif t == 'durable_defer_compaction_input':
+        receipts.append(r['submissionId'])
+        data = {'disposition':'deferred','submissionId':r['submissionId']}
+    elif t == 'clear_queue' and dequeue:
+        scope = r['deferredCompaction']
+        assert r['includeContent'] and scope['operationId'] == operation and scope['submissionIds'] == receipts
+        assert scope['draftRequestSize']['hasText'] and not scope['draftRequestSize']['hasImages']
+        data = {'inputs':[], 'deferredCompaction':{'operationId':operation, 'submissionIds':receipts}}
+        receipts = []
     elif t == 'durable_cancel_compaction':
         data = {'cancelled':True}
+    elif t == 'prompt':
+        assert not deferred and r['message'] == '/recover-deferred'
+        data = {'disposition':'started'}
+    elif t == 'durable_list_detached_compaction_batches':
+        assert deferred and run_settled
+        data = {'operationIds':[detached_operation],'nextCursor':None}
+    elif t == 'durable_get_deferred_compaction_status' and r['operationId'] == detached_operation:
+        data = {'operationId':detached_operation,'disposition':'detached','submissionIds':[detached_submission]}
+    elif t == 'durable_get_detached_compaction_input':
+        assert (r['operationId'], r['submissionId']) == (detached_operation, detached_submission)
+        data = {'operationId':detached_operation,'submissionId':detached_submission,
+            'payload':{'type':'text','content':'RESTORED_AFTER_ADAPTER'}}
+    elif t == 'durable_get_deferred_compaction_status':
+        queries += 1
+        data = {'operationId':operation,'disposition':'detached','submissionIds':receipts}
     else:
         data = None
     response = {'type':'response','command':t,'success':True,'id':r.get('id'),'data':data}
+    if t == 'durable_get_deferred_compaction_status' and r['operationId'] == operation and queries == 1:
+        response.update(success=False, data=None, error='temporary read failure')
     print(json.dumps(response), flush=True)
+    if t == 'get_messages' and dequeue:
+        run_settled = True
+        print(json.dumps({'type':'agent_end','success':True}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'RECOVERED_TURN'}]}}), flush=True)
+    if t == 'clear_queue' and dequeue:
+        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Applied','error':None,
+            'deferredInputs':{'operationId':operation,'disposition':'detached','submissionIds':receipts}}), flush=True)
     if t == 'durable_compact_with_retry':
         now = int(time.time() * 1000)
-        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000,'attempt':1,'maxAttempts':3}}), flush=True)
+    if t == 'prompt':
+        print(json.dumps({'type':'agent_end','success':True}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant',
+            'content':[{'type':'text','text':'RECOVERY_LITERAL_RECEIVED'}]}}), flush=True)
     if t == 'durable_cancel_compaction':
-        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}), flush=True)
+        end = {'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}
+        print(json.dumps(end), flush=True)
 "##).unwrap();
     std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
     let log = root.path().join("requests");
@@ -4109,17 +4373,73 @@ for line in sys.stdin:
         .env("PI_RS_HOME", &home)
         .env("TERM", "xterm-256color")
         .env("TEST_REQUEST_LOG", &log)
+        .env("TEST_DEQUEUE", if dequeue { "1" } else { "0" })
         .args(["--durable", "--tui"]);
+    if deferred {
+        command.arg("--resume-deferred-compaction-inputs");
+    }
     let (mut master, _process) = spawn_capability_test_terminal(&mut command);
-    output_until(&mut master, |text| text.contains("Durable session ID"));
+    output_until(&mut master, |text| {
+        text.contains("Durable session ID") && (!dequeue || text.contains("RECOVERED_TURN"))
+    });
+    if dequeue {
+        master.write_all(b"/recover-deferred\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Restored detached input")
+                && completed_frame(text, |frame| {
+                    completion_terminal_text(frame).contains("RESTORED_AFTER_ADAPTER")
+                })
+        });
+        master.write_all(b"\x03").unwrap();
+    } else if !deferred {
+        master.write_all(b"/recover-deferred\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("RECOVERY_LITERAL_RECEIVED")
+        });
+    }
     master.write_all(b"/compact instructions\r").unwrap();
-    output_until(&mut master, |text| text.contains("再試行待ち"));
+    output_until(&mut master, |text| text.contains("再試行待ち (1/3)"));
+    if deferred {
+        master.write_all(b"deferred draft\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
+    if dequeue {
+        master.write_all(b"deferred follow-up\x1b\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
     master.write_all(b"unsent draft").unwrap();
     output_until(&mut master, |text| text.contains("unsent draft"));
-    master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |text| {
-        text.contains("Compaction cancelled") && text.contains("unsent draft")
-    });
+    if dequeue {
+        master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up
+        output_until(&mut master, |text| {
+            text.contains("Compaction completed")
+                && completed_frame(text, |frame| {
+                    let frame = completion_terminal_text(frame);
+                    let Some((_, remaining)) = frame.split_once("deferred draft") else {
+                        return false;
+                    };
+                    let Some((_, remaining)) = remaining.split_once("deferred follow-up") else {
+                        return false;
+                    };
+                    remaining.contains("unsent draft")
+                        && frame.matches("deferred draft").count() == 1
+                        && frame.matches("deferred follow-up").count() == 1
+                })
+        });
+    } else {
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Compaction cancelled")
+                && text.contains("unsent draft")
+                && (!deferred
+                    || (text.contains("Restored deferred input")
+                        && text.contains("deferred draft")))
+        });
+    }
     let requests = std::fs::read_to_string(log).unwrap();
     let requests: Vec<serde_json::Value> = requests
         .lines()
@@ -4130,6 +4450,101 @@ for line in sys.stdin:
         .find(|r| r["type"] == "durable_compact_with_retry")
         .unwrap();
     assert_eq!(compact["customInstructions"], "instructions");
+    if dequeue {
+        let staged: Vec<_> = requests
+            .iter()
+            .filter(|request| request["type"] == "durable_defer_compaction_input")
+            .collect();
+        assert_eq!(staged.len(), 2);
+        assert_eq!(staged[0]["streamingBehavior"], "steer");
+        assert_eq!(staged[1]["streamingBehavior"], "followUp");
+        let clear = requests
+            .iter()
+            .find(|request| request["type"] == "clear_queue")
+            .unwrap();
+        // Rebuild the follow-up as it would appear on the wire, including the delimiter.
+        let mut draft = (*staged[1]).clone();
+        draft["message"] =
+            serde_json::json!("deferred draft\n\ndeferred follow-up\n\nunsent draft");
+        assert_eq!(
+            clear["deferredCompaction"],
+            serde_json::json!({
+                "operationId":staged[0]["operationId"],
+                "submissionIds":[staged[0]["submissionId"], staged[1]["submissionId"]],
+                "draftRequestSize":{
+                    "bytes":serde_json::to_vec(&draft).unwrap().len() + 1,
+                    "hasText":true,
+                    "hasImages":false
+                }
+            })
+        );
+        let commands: Vec<_> = requests
+            .iter()
+            .map(|request| request["type"].as_str().unwrap())
+            .collect();
+        assert!(commands.starts_with(&[
+            "get_state",
+            "get_messages",
+            "get_state",
+            "durable_list_detached_compaction_batches",
+            "durable_get_deferred_compaction_status",
+            "durable_get_detached_compaction_input",
+            "durable_get_deferred_compaction_status",
+            "durable_compact_with_retry",
+        ]));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|&&command| command == "get_state")
+                .count(),
+            2
+        );
+        assert!(!requests.iter().any(|request| matches!(
+            request["type"].as_str(),
+            Some("abort" | "durable_cancel_compaction" | "prompt" | "follow_up")
+        )));
+
+        return;
+    }
+    if deferred {
+        let staged = requests
+            .iter()
+            .find(|r| r["type"] == "durable_defer_compaction_input")
+            .unwrap();
+        assert_eq!(staged["streamingBehavior"], "steer");
+        assert_eq!(staged["message"], "deferred draft");
+        assert_eq!(staged["id"], staged["submissionId"]);
+        assert_eq!(
+            staged["operationId"],
+            "00000000-0000-0000-0000-000000000042"
+        );
+        let queries: Vec<_> = requests
+            .iter()
+            .filter(|r| r["type"] == "durable_get_deferred_compaction_status")
+            .collect();
+        assert!(queries.len() >= 2);
+        assert!(
+            queries
+                .iter()
+                .all(|query| query["operationId"] == staged["operationId"])
+        );
+        assert_ne!(queries[0]["id"], queries[1]["id"]);
+    } else {
+        let commands: Vec<_> = requests
+            .iter()
+            .map(|request| request["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "get_state",
+                "get_messages",
+                "prompt",
+                "durable_compact_with_retry",
+                "durable_cancel_compaction",
+            ]
+        );
+    }
     let cancel = requests
         .iter()
         .find(|r| r["type"] == "durable_cancel_compaction")
@@ -16807,10 +17222,13 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
         durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
+        durable_reconnected_retry_countdown_survives_compaction_before_history,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_early_interrupt_restores_legacy_companion_input,
         durable_empty_snapshot_keeps_overtaking_events,
         durable_compaction_command_and_cancel_preserve_draft,
+        durable_compaction_dequeue_and_recovery_use_late_capability,
+        durable_legacy_dequeue_preserves_activated_follow_ups_across_reconnect,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         package_config_picker_saves_only_the_selected_scope,

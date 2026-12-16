@@ -1780,7 +1780,7 @@ struct View {
     history_index: Option<usize>,
     request_started: Option<Instant>,
     phase: Option<&'static str>,
-    durable_retry_deadline_ms: Option<u64>,
+    durable_retry: Option<durable::RetryWindow>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
     durable_queue: durable::InputQueue,
@@ -2633,7 +2633,7 @@ impl View {
         }
     }
     fn working_phase(&self) -> &'static str {
-        if self.durable_retry_deadline_ms.is_some() {
+        if self.durable_retry.is_some() {
             return "再試行待ち";
         }
         match (
@@ -2653,7 +2653,7 @@ impl View {
         !self.shell_running
             && self.tree_navigation.is_none()
             && !self.summarizing
-            && self.durable_retry_deadline_ms.is_none()
+            && self.durable_retry.is_none()
             && self.phase != Some("再試行待ち")
     }
 
@@ -2668,7 +2668,7 @@ impl View {
     }
 
     fn durable_retry_seconds(&self) -> Option<u128> {
-        let deadline = self.durable_retry_deadline_ms?;
+        let deadline = self.durable_retry?.deadline_ms;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -2721,6 +2721,13 @@ impl View {
             let label = crate::ui::keys::binding_hint(Some(key));
             let _ = write!(suffix, "· {label}で取消 ");
         }
+        if let Some((attempt, max)) = self.durable_retry.and_then(|retry| retry.attempts) {
+            let progress = format!(" ({attempt}/{max})");
+            // Leave room for the countdown and the bound cancel key.
+            if text_width(&label) + progress.len() + 1 + text_width(&suffix) <= width {
+                label.push_str(&progress);
+            }
+        }
         if agent && (working.message.is_some() || working.indicator.is_some()) {
             let suffix_width = text_width(&suffix);
             if suffix_width > width {
@@ -2755,6 +2762,19 @@ impl View {
     ) -> &'a str {
         let default = keys.action(key, empty).unwrap_or("");
         editor.map_or(default, |editor| editor.action(key, default))
+    }
+
+    fn draft_editor_action(&mut self, action: &str, key: KeyEvent) -> bool {
+        if self.editor.jump_key(action, key) {
+            return true;
+        }
+        if action == "tui.editor.deleteCharBackward"
+            && key.kind == KeyEventKind::Press
+            && self.editor.text.is_empty()
+        {
+            self.draft_images.pop();
+        }
+        self.editor.action(action)
     }
 
     fn draft_receives_interrupt(&self, args: &Cli, keys: &Keys, key: KeyEvent) -> bool {
@@ -2812,7 +2832,7 @@ impl View {
 
     fn input_border(&self, status: &str, width: usize, theme: &Theme) -> Line {
         let rule = "─".repeat(width.saturating_sub(text_width(status)));
-        if self.durable_retry_deadline_ms.is_none() {
+        if self.durable_retry.is_none() {
             return Line::themed(&format!("{status}{rule}"), theme, "border");
         }
         let mut line = Line::themed(status, theme, "warning");
@@ -5906,7 +5926,7 @@ render_call_id: None,
             lines = picker_lines;
         }
         let modal_cursor = if let Some(dialog) = self.dialog() {
-            lines = dialog.render(theme, width, body_height, keys);
+            lines = dialog.render_with_transcript_options(theme, width, body_height, keys, output);
             dialog.cursor(width, body_height)
         } else {
             self.picker
@@ -6373,7 +6393,13 @@ render_call_id: None,
         if let Some(dialog) = self.dialog() {
             return RegularOverlay {
                 widgets: Vec::new(),
-                rows: dialog.render(theme, width, dialog_height, keys),
+                rows: dialog.render_with_transcript_options(
+                    theme,
+                    width,
+                    dialog_height,
+                    keys,
+                    self.base_transcript_options(args, false),
+                ),
                 cursor: dialog.cursor(width, dialog_height),
             };
         }
@@ -6728,18 +6754,19 @@ fn tool_result_parts(blocks: &[Value], omit_text: bool) -> Vec<ToolPart> {
             Some("text") if !omit_text => value["text"]
                 .as_str()
                 .map(|text| ToolPart::Text(text.into())),
-            Some("image") => {
-                let image = serde_json::from_value::<pi_rs::ImageContent>(value.clone())
-                    .ok()
-                    .map(InlineAttachment::new);
-                Some(match image {
-                    Some(image) => ToolPart::Image(image),
-                    None => ToolPart::Text("[image unavailable]".into()),
-                })
-            }
+            Some("image") => Some(tool_result_image(value).map_or_else(
+                || ToolPart::Text("[image unavailable]".into()),
+                ToolPart::Image,
+            )),
             _ => None,
         })
         .collect()
+}
+
+fn tool_result_image(block: &Value) -> Option<std::sync::Arc<InlineAttachment>> {
+    serde_json::from_value::<pi_rs::ImageContent>(block.clone())
+        .ok()
+        .map(InlineAttachment::new)
 }
 
 fn codemode_progress_text(details: &Value) -> Option<String> {
@@ -6779,14 +6806,18 @@ fn display_tool_blocks(blocks: &[Value], omit_text: bool) -> String {
         .iter()
         .filter_map(|block| match block["type"].as_str() {
             Some("text") if !omit_text => block["text"].as_str().map(str::to_owned),
-            Some("image") => Some(format!(
-                "[image · {}]",
-                block["mimeType"].as_str().unwrap_or("image")
-            )),
+            Some("image") => Some(tool_image_placeholder(block)),
             _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn tool_image_placeholder(block: &Value) -> String {
+    format!(
+        "[image · {}]",
+        block["mimeType"].as_str().unwrap_or("image")
+    )
 }
 
 fn edit_result_details(outcome: &pi_rs::Outcome) -> Option<&Value> {
@@ -10253,9 +10284,7 @@ async fn run_terminal(
                 if action != "app.interrupt" || is_busy(&worker) {
                     last_idle_interrupt = None;
                 }
-                if completion_submit_action.is_none()
-                    && (view.editor.jump_key(action, key) || view.editor.action(action))
-                {
+                if completion_submit_action.is_none() && view.draft_editor_action(action, key) {
                     let resume_file_completion = action.starts_with("tui.editor.delete")
                         && view.editor.removed_file_trigger().is_some();
                     if (refresh_extension_completion || resume_file_completion)
@@ -25164,6 +25193,46 @@ exit {exit}
     }
 
     use super::*;
+    #[test]
+    fn backward_delete_edits_text_before_removing_draft_images() {
+        let mut view = View::default();
+        let mut keys = Keys::default();
+        keys.set_test_binding("tui.editor.deleteCharBackward", "alt+h");
+        let key = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT);
+        let action = keys.action(key, false).unwrap();
+        let first = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "YWJj".into(),
+        };
+        let last = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "ZGVm".into(),
+        };
+        view.draft_images = vec![first.clone(), last.clone()];
+        view.editor.replace("a".into());
+
+        view.editor.cursor = 0;
+        assert!(view.draft_editor_action(action, key));
+        assert_eq!(view.editor.text, "a");
+        assert_eq!(view.draft_images, [first.clone(), last.clone()]);
+
+        view.editor.cursor = 1;
+        assert!(view.draft_editor_action(action, key));
+        assert!(view.editor.text.is_empty());
+        let repeat = KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key
+        };
+        assert!(view.draft_editor_action(action, repeat));
+        assert_eq!(view.draft_images, [first.clone(), last]);
+
+        assert!(view.draft_editor_action(action, key));
+        assert!(view.draft_editor_action(action, repeat));
+        assert_eq!(view.draft_images, [first]);
+        assert!(view.draft_editor_action(action, key));
+        assert!(view.draft_images.is_empty());
+    }
+
     #[test]
     fn clipboard_results_update_the_draft_and_keep_image_only_input_valid() {
         let mut view = View::default();
