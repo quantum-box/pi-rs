@@ -366,7 +366,7 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
     let output = image_shaped_outcome().tool_content();
     let old_data = json!({"value":7, "secret":"schema-secret"});
     let no_follow_ups: &[FollowUp] = &[];
-    let notes = ["\nnote\n", "note", "\nnote"];
+    let notes = ["\r\nnote\r\n", "continued", "\nnote\n", "continued"];
     let append_result: &[FollowUp] = &notes.map(FollowUp::AppendResultText);
     let append_block_text: &[FollowUp] = &notes.map(FollowUp::AppendBlockText);
     for (mode, new_data, saved_data, follow_ups, structured, block_backed) in [

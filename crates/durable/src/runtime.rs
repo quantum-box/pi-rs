@@ -7445,7 +7445,8 @@ impl Harness {
             .zip(structured_projection.as_deref())
             .is_some_and(|(text, projection)| {
                 text.strip_prefix(projection)
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
+                    .and_then(pi_rs_core::tool_output_note)
+                    .is_some()
             });
         if simple && !self.status_aware(c) {
             let text = result.output[0]["text"]
@@ -28103,10 +28104,11 @@ impl Harness {
                                 "attachments": metadata.attachments,
                             })
                             .to_string();
-                            is_structured =
-                                Some(text.strip_prefix(envelope.as_str()).is_some_and(|suffix| {
-                                    suffix.is_empty() || suffix.starts_with('\n')
-                                }));
+                            is_structured = Some(
+                                text.strip_prefix(envelope.as_str())
+                                    .and_then(pi_rs_core::tool_output_note)
+                                    .is_some(),
+                            );
                         }
                         if retained_output_unchanged
                             && let Some(diagnostic) = truncation.or(interrupted_truncation)

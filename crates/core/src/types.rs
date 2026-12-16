@@ -201,6 +201,22 @@ impl ImageContent {
     }
 }
 
+/// Read the suffix after a complete tool output. A note starts with LF or CRLF.
+pub fn tool_output_note(suffix: &str) -> Option<&str> {
+    if suffix.is_empty() {
+        return Some(suffix);
+    }
+
+    let mut note = suffix;
+    while let Some(rest) = note
+        .strip_prefix("\r\n")
+        .or_else(|| note.strip_prefix('\n'))
+    {
+        note = rest;
+    }
+    (note.len() < suffix.len()).then_some(note)
+}
+
 /// Resolve provenance for tool messages written before the structured flag existed.
 /// Unknown legacy messages retain the historical structured-envelope detection.
 pub fn tool_content_is_structured(content: &str, is_structured: Option<bool>) -> bool {

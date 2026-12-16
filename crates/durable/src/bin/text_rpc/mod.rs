@@ -1634,9 +1634,8 @@ fn foreground_subagent_view(
                                 block["type"] == "text"
                                     && block["text"].as_str().is_some_and(|text| {
                                         text.strip_prefix(envelope.to_string().as_str())
-                                            .is_some_and(|suffix| {
-                                                suffix.is_empty() || suffix.starts_with('\n')
-                                            })
+                                            .and_then(pi_rs_core::tool_output_note)
+                                            .is_some()
                                     })
                             })
                         });
