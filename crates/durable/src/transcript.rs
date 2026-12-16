@@ -875,11 +875,15 @@ fn valid_block_bindings(value: &Value, blocks: &[MessageContentBlocks]) -> bool 
                         match message.get("role").and_then(Value::as_str) {
                             Some("user") => object.len() == 2,
                             Some("tool") => {
-                                object.len() == 3
-                                    && message
-                                        .get("call_id")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|s| !s.is_empty())
+                                // Typed tool results add exactly one boolean field.
+                                object
+                                    .get("call_id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.is_empty())
+                                    && matches!(
+                                        (object.len(), object.get("is_structured")),
+                                        (3, None) | (4, Some(Value::Bool(_)))
+                                    )
                             }
                             _ => false,
                         }
@@ -1394,6 +1398,10 @@ mod tests {
             json!({"role":"tool", "call_id":"", "content":""}),
             json!({"role":"tool", "call_id":"c", "content":"hidden"}),
             json!({"role":"tool", "call_id":"c", "content":"", "extra":1}),
+            json!({"role":"tool", "call_id":"c", "content":"", "is_structured":null}),
+            json!({"role":"tool", "call_id":"c", "content":"", "is_structured":"false"}),
+            json!({"role":"tool", "call_id":"c", "content":"", "is_structured":false, "extra":1}),
+            json!({"role":"tool", "call_id":"c", "content":"", "is_structured":true, "is_error":true}),
         ] {
             let value = json!({"AppendV2":{"ids":[message_id], "messages":[message]}});
             assert!(matches!(
@@ -1401,17 +1409,32 @@ mod tests {
                 Err(Error::Corrupt)
             ));
         }
-        let value = json!({"AppendV2":{"ids":[message_id], "messages":[{"role":"tool", "call_id":"c", "content":""}]}});
-        commit(
-            &db,
-            transcript
-                .prepare_append_with_blocks(&value, vec![binding.clone()])
-                .unwrap(),
-        );
-        let page = transcript
-            .read_with_blocks(&transcript.snapshot().unwrap(), NonZeroUsize::MIN)
-            .unwrap();
-        assert_eq!(page.records[0].content_blocks, Some(vec![binding]));
+        for is_structured in [None, Some(false), Some(true)] {
+            let binding = MessageContentBlocks {
+                message_id: Uuid::new_v4(),
+                ..binding.clone()
+            };
+            let message = pi_rs_core::Message::Tool {
+                call_id: "c".into(),
+                content: String::new(),
+                is_error: false,
+                is_structured,
+            };
+            let value = json!({
+                "AppendV2": {"ids": [binding.message_id], "messages": [message]}
+            });
+            commit(
+                &db,
+                transcript
+                    .prepare_append_with_blocks(&value, vec![binding.clone()])
+                    .unwrap(),
+            );
+            let page = transcript
+                .read_with_blocks(&transcript.snapshot().unwrap(), NonZeroUsize::MIN)
+                .unwrap();
+            assert_eq!(page.records[0].value, value);
+            assert_eq!(page.records[0].content_blocks, Some(vec![binding]));
+        }
     }
 
     #[test]
