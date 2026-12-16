@@ -995,6 +995,19 @@ pub struct ForegroundSubagentRequest {
     pub allowed_tools: Vec<String>,
 }
 
+/// Image-aware input staged with the currently executing task step.
+pub struct FittedTaskInput {
+    /// `None` targets the owning conversation; another target requires the
+    /// host to have enrolled both conversations in the same session.
+    pub target: Option<uuid::Uuid>,
+    pub request_id: Option<String>,
+    pub blocks: Vec<serde_json::Value>,
+    pub admission: Arc<crate::images::UserImageAdmission>,
+    pub options: crate::state::AdmissionOptions,
+    pub notify: Option<crate::runtime::SubmissionNotify>,
+    pub entry: Option<crate::input_entry::InputEntry>,
+}
+
 /// One call to a tool under a namespace authorized for this Durable parent.
 pub struct NamespacedChildRequest {
     pub namespace: String,
@@ -1025,6 +1038,18 @@ pub enum NamespacedChild {
 /// every operation against the current parent reservation and abort state.
 #[async_trait::async_trait]
 pub trait DurableTaskHost: Send + Sync {
+    /// Stage a fitted input atomically with the task transition. The caller's
+    /// cancellation token is supplied by the host and cannot be overridden.
+    ///
+    /// Await this admission before staging a new child with [`Self::start_child`]
+    /// in the same step. Staging a new child first returns
+    /// [`ReadAfterWrite`](crate::document::Error::ReadAfterWrite) as a string
+    /// before fitting the input. With admission first, the input and child
+    /// creation can commit together with the task transition. Reattaching to
+    /// an existing keyed child can precede admission in the same step.
+    async fn submit_fitted_user_blocks(&self, _input: FittedTaskInput) -> Result<(), String> {
+        Err("task image admission is unavailable".into())
+    }
     /// Atomically admit and wake a task-owned foreground conversation. A
     /// replay-safe conversation tool can reattach using the same request key.
     async fn start_foreground_subagent(
@@ -1194,7 +1219,7 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
-    fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
+    async fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
         Err("durable Code Mode child settlement is unavailable".into())
     }
 
@@ -1204,7 +1229,7 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
-    fn admitted_code_mode_child(
+    async fn admitted_code_mode_child(
         &self,
         _key: &str,
         _namespace: Option<&str>,
@@ -1283,6 +1308,10 @@ pub trait DurableAsyncTool: Tool {
         }
     }
 
+    /// Run one durable attempt. Returning a completed `Outcome::Failed` result
+    /// marks the tool result as an error and uses the normal task commit for
+    /// effects staged in this step. Returning `Err` fails the task and
+    /// discards effects staged in this step.
     async fn execute_durable(
         &self,
         arguments: serde_json::Value,
@@ -1796,7 +1825,7 @@ impl CheckpointableTool {
                             }
                             if dispatch.is_none() {
                                 let start = script_start.as_ref().ok_or("missing Code Mode startup")?;
-                                host.cancel_code_mode_children_on_completion()?;
+                                host.cancel_code_mode_children_on_completion().await?;
                                 let child_timeout = self.child_timeout.ok_or("missing Code Mode child timeout")?;
                                 dispatch = Some(CodeModeDispatch::load(host, start, child_timeout).await?);
                             }
