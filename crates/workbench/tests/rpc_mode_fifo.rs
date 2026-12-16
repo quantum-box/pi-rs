@@ -5700,6 +5700,9 @@ fn rpc_history_leaves_finalized_image_preflight_pending_until_prompt() {
         let response = rpc.next();
         assert_eq!(response["id"], "history", "{response}");
         assert_eq!(response["success"], true, "{response}");
+        // Inspect the controller while stdin is open, before EOF can stop a worker.
+        let child_pid = rpc_child_pid(&rpc);
+        assert_eq!(child_pid, None, "get_messages started a child process");
         drop(rpc.input.take());
         assert!(rpc.child.wait().unwrap().success());
         assert_eq!(
@@ -7060,21 +7063,57 @@ impl Drop for PausedWorker {
     }
 }
 
-#[cfg(unix)]
-fn pause_rpc_worker(rpc: &Rpc) -> PausedWorker {
+#[cfg(target_os = "macos")]
+fn rpc_child_pid(rpc: &Rpc) -> Option<i32> {
+    let parent = rpc.child.id().try_into().unwrap();
+    let mut child: libc::pid_t = 0;
+    let buffer_size = std::mem::size_of_val(&child) as libc::c_int;
+    // A one-PID buffer suffices. libproc returns zero on both error and no match.
+    let count = unsafe {
+        *libc::__error() = 0;
+        libc::proc_listchildpids(parent, std::ptr::from_mut(&mut child).cast(), buffer_size)
+    };
+    match count {
+        1 => Some(child),
+        0 if std::io::Error::last_os_error().raw_os_error() == Some(0) => None,
+        _ => panic!(
+            "could not list RPC children: {}",
+            std::io::Error::last_os_error()
+        ),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn rpc_child_pid(rpc: &Rpc) -> Option<i32> {
+    let parent_pid = rpc.child.id();
     let children = Command::new("pgrep")
         .arg("-P")
-        .arg(rpc.child.id().to_string())
+        .arg(parent_pid.to_string())
         .output()
-        .unwrap();
-    assert!(children.status.success());
-    let pid: i32 = std::str::from_utf8(&children.stdout)
+        .expect("run pgrep to find RPC child processes");
+    if children.status.code() == Some(1) && children.stdout.is_empty() && children.stderr.is_empty()
+    {
+        return None;
+    }
+    assert!(
+        children.status.success(),
+        "pgrep -P {parent_pid} failed ({}): {}",
+        children.status,
+        String::from_utf8_lossy(&children.stderr)
+    );
+    let pid = std::str::from_utf8(&children.stdout)
         .unwrap()
         .lines()
         .next()
-        .unwrap()
+        .expect("pgrep reported a match without a PID")
         .parse()
         .unwrap();
+    Some(pid)
+}
+
+#[cfg(unix)]
+fn pause_rpc_worker(rpc: &Rpc) -> PausedWorker {
+    let pid = rpc_child_pid(rpc).expect("RPC worker process");
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     PausedWorker(pid)
 }
