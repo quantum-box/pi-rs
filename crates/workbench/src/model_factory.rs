@@ -1,11 +1,36 @@
 //! Explicit native provider clients for hosts that own endpoints and credentials.
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use pi_rs::{
-    CatalogModelInfo, Error, HostAuthSnapshot, HostCredentialKind, Model, ModelCatalog,
+    CatalogModelInfo, ChatPrice, Error, HostAuthSnapshot, HostCredentialKind, Model, ModelCatalog,
     ModelCatalogBuilder, Result,
 };
+use serde::Deserialize;
+
+/// Published rates for an exact model ID in the bundled OpenAI chat catalog.
+pub fn builtin_openai_chat_price(model: &str) -> Option<&'static ChatPrice> {
+    #[derive(Deserialize)]
+    struct ModelPrice {
+        id: String,
+        cost: Option<ChatPrice>,
+    }
+
+    #[derive(Deserialize)]
+    struct Catalog {
+        openai: Vec<ModelPrice>,
+    }
+
+    static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../assets/builtin-chat-models.json"))
+            .expect("bundled Pi chat prices")
+    });
+    CATALOG
+        .openai
+        .iter()
+        .find(|entry| entry.id == model)
+        .and_then(|entry| entry.cost.as_ref())
+}
 
 /// Provider protocol selected by the host. This is not inferred from a model or
 /// from session history.

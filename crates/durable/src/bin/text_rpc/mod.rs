@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
+use pi_rs_durable::extension::BranchSummaryDecision;
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
-    Error, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
+    Error, GeneratedBranchSummary, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
     SessionBranchSummaryPlan, Status, Submission, ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
@@ -26,6 +27,7 @@ use uuid::Uuid;
 use super::{RoutedModel, emit};
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+const REQUEST_QUEUE_CAPACITY: usize = 16;
 // This RPC loop emits user events and reads snapshots serially. A watermark
 // lets the terminal distinguish identical inputs across the snapshot boundary.
 static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -493,8 +495,18 @@ fn publish_compaction_end(
 
 pub(super) async fn run(
     scheduler: &mut Scheduler,
+    id: Uuid,
+    model: &RoutedModel,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_input(scheduler, id, model, input_reader(), emit).await
+}
+
+async fn run_with_input(
+    scheduler: &mut Scheduler,
     mut id: Uuid,
     model: &RoutedModel,
+    mut input: tokio::sync::mpsc::Receiver<Result<Value, String>>,
+    mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut inputs = RpcInputContext::new(model);
     let state = inputs.prepare(scheduler, id, model)?;
@@ -509,7 +521,7 @@ pub(super) async fn run(
         .running_submission()
         .map(|input| {
             seen.insert(input.id);
-            let mut turn = Turn::start(input, emit)?;
+            let mut turn = Turn::start(input, &mut output)?;
             turn.update_retry_backoff(state.model_retry_backoff())?;
             Ok::<_, io::Error>(turn)
         })
@@ -526,24 +538,29 @@ pub(super) async fn run(
     if watching {
         scheduler.schedule(id);
     }
-    let mut input = input_reader();
     let mut input_open = true;
+    let mut queued = VecDeque::new();
     let mut summary: Option<PendingSummary> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(50));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    while input_open || watching || summary.is_some() {
+    while input_open || !queued.is_empty() || watching || summary.is_some() {
         let switched = tokio::select! {
             result = &mut interrupt => {
                 result?;
                 return Err("interrupted".into());
             }
-            received = input.recv(), if input_open => {
+            received = async {
+                match queued.pop_front() {
+                    Some(request) => Some(request),
+                    None => input.recv().await,
+                }
+            }, if input_open || !queued.is_empty() => {
                 if let Some(Ok(request)) = &received
                     && request["type"] == "get_tree"
                 {
-                    reply_tree(scheduler, id, request)?;
+                    reply_tree(scheduler, id, request, &mut output)?;
                     continue;
                 }
                 match received {
@@ -551,30 +568,70 @@ pub(super) async fn run(
                         && !matches!(request["type"].as_str(), Some("get_state" | "get_messages" | "get_entries" | "get_tree")) => {
                         if request["type"] == "abort" {
                             let pending = summary.take().unwrap();
-                            reply(&pending.request, Err("Branch summary cancelled".into()))?;
-                            reply(&request, Ok(None))?;
+                            output(&response(&pending.request, Err("Branch summary cancelled".into())))?;
+                            output(&response(&request, Ok(None)))?;
                         } else {
-                            reply(&request, Err("Wait for the branch summary to finish".into()))?;
+                            output(&response(&request, Err("Wait for the branch summary to finish".into())))?;
                         }
                         None
                     }
                     Some(Ok(request)) if request["type"] == "navigate_entry" && request["summarize"] == true => {
                         match start_summary(scheduler, model, id, watching, &request) {
                             Ok(pending) => summary = Some(pending),
-                            Err(error) => reply(&request, Err(error))?,
+                            Err(error) => output(&response(&request, Err(error)))?,
                         }
                         None
                     }
                     Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry" | "navigate_entry")) => {
-                        let result = switch_session_entry(scheduler, model, id, watching, &request);
-                        Some((request, result))
+                        let result = {
+                            let navigation = switch_session_entry(scheduler, model, id, watching, &request);
+                            tokio::pin!(navigation);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    result = &mut interrupt => {
+                                        result?;
+                                        return Err("interrupted".into());
+                                    }
+                                    result = &mut navigation => break Ok(result),
+                                    received = input.recv(), if request["type"] == "navigate_entry"
+                                        && input_open => {
+                                        match received {
+                                            Some(Ok(abort)) if abort["type"] == "abort" => break Err(abort),
+                                            // Accepted requests observe the settled navigation in arrival order.
+                                            Some(request) if queued.len() < REQUEST_QUEUE_CAPACITY => {
+                                                queued.push_back(request);
+                                            }
+                                            Some(request) => {
+                                                // Keep reading so abort can reach the pending hook.
+                                                let rejection = match validate_request(request) {
+                                                    Ok(request) => response(&request, Err("Navigation request queue is full".into())),
+                                                    Err(error) => response(&Value::Null, Err(error)),
+                                                };
+                                                output(&rejection)?;
+                                            }
+                                            None => input_open = false,
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        match result {
+                            Ok(result) => Some((request, result)),
+                            Err(abort) => {
+                                // Dropping navigation cancels its hook before we reply.
+                                output(&response(&request, Err("Branch summary cancelled".into())))?;
+                                output(&response(&abort, Ok(None)))?;
+                                None
+                            }
+                        }
                     }
                     Some(request) => {
                         #[cfg(feature = "experimental-compaction-deferred")]
                         if matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                             inputs.prepare(scheduler, id, model)?;
                         }
-                        watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request, emit).await?;
+                        watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request, &mut output).await?;
                         None
                     }
                     None => {
@@ -586,7 +643,8 @@ pub(super) async fn run(
             result = async { (&mut summary.as_mut().unwrap().task).await }, if summary.is_some() => {
                 let pending = summary.take().unwrap();
                 let result = result.map_err(|error| error.to_string()).and_then(|(plan, result)| {
-                    let draft = scheduler.finish_session_branch_summary(plan, result?)
+                    let (extension, generated) = result?;
+                    let draft = scheduler.finish_session_branch_summary_with_accounting(plan, generated, extension)
                         .map_err(|error| error.to_string())?
                         .as_ref().map(session_history::editor_draft);
                     let state = scheduler.conversation(id).map_err(|error| error.to_string())?;
@@ -595,7 +653,7 @@ pub(super) async fn run(
                 Some((pending.request.clone(), result))
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, emit).await?;
+                watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, &mut output).await?;
                 #[cfg(feature = "experimental-compaction-deferred")]
                 if !watching && matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                     inputs.prepare(scheduler, id, model)?;
@@ -631,7 +689,7 @@ pub(super) async fn run(
                 }
                 Ok(Some(data))
             });
-            reply(&request, result)?;
+            output(&response(&request, result))?;
         }
     }
     Ok(())
@@ -654,15 +712,20 @@ struct SessionSwitch {
     draft: Option<Value>,
 }
 
-type SummaryResult = (SessionBranchSummaryPlan, Result<Option<String>, String>);
+type SummaryResult = (
+    SessionBranchSummaryPlan,
+    Result<(BranchSummaryDecision, Option<GeneratedBranchSummary>), String>,
+);
 
 struct PendingSummary {
     request: Value,
+    cancellation: CancellationToken,
     task: tokio::task::JoinHandle<SummaryResult>,
 }
 
 impl Drop for PendingSummary {
     fn drop(&mut self) {
+        self.cancellation.cancel();
         self.task.abort();
     }
 }
@@ -685,22 +748,48 @@ fn start_summary(
         .map_err(|error| error.to_string())?
         .to_owned();
     let instructions = request["instructions"].as_str().map(str::to_owned);
+    let replace_instructions = request["replaceInstructions"] == true;
     let reserve_tokens = request["reserve_tokens"].as_u64().unwrap_or(16_384);
     let client = model.client.clone();
+    let cancellation = CancellationToken::new();
+    let task_cancellation = cancellation.clone();
     let task = tokio::spawn(async move {
-        let result = branch_summary::generate(
-            client,
-            name,
-            plan.config().max_output_tokens,
-            instructions,
-            reserve_tokens,
-            plan.messages(),
-        )
+        let result = async {
+            let extension = plan
+                .before_summary_with_accounting(
+                    instructions.as_deref(),
+                    replace_instructions,
+                    &task_cancellation,
+                )
+                .await?;
+            let decision = &extension.decision;
+            let generated = if decision.summary.is_some() {
+                None
+            } else {
+                branch_summary::generate(
+                    client,
+                    branch_summary::Options {
+                        model_name: name,
+                        max_output_tokens: plan.config().max_output_tokens,
+                        instructions: decision.custom_instructions.clone().or(instructions),
+                        replace_instructions: decision
+                            .replace_instructions
+                            .unwrap_or(replace_instructions),
+                        reserve_tokens,
+                    },
+                    plan.messages(),
+                    &task_cancellation,
+                )
+                .await?
+            };
+            Ok((extension, generated))
+        }
         .await;
         (plan, result)
     });
     Ok(PendingSummary {
         request: request.clone(),
+        cancellation,
         task,
     })
 }
@@ -712,7 +801,7 @@ fn requested_entry(request: &Value) -> Result<Uuid, String> {
         .ok_or_else(|| "Invalid session entry ID".into())
 }
 
-fn switch_session_entry(
+async fn switch_session_entry(
     scheduler: &mut Scheduler,
     model: &RoutedModel,
     source: Uuid,
@@ -728,8 +817,20 @@ fn switch_session_entry(
     let entry = requested_entry(request)?;
     let (id, draft) = match request["type"].as_str() {
         Some("navigate_entry") => {
+            let plan = scheduler
+                .plan_session_navigation(source, entry, false)
+                .map_err(|error| error.to_string())?;
+            let cancel = CancellationToken::new();
+            let _cancel_on_exit = cancel.clone().drop_guard();
+            let decision = plan
+                .before_summary_with_accounting(
+                    request["instructions"].as_str(),
+                    request["replaceInstructions"] == true,
+                    &cancel,
+                )
+                .await?;
             let draft = scheduler
-                .navigate_session_entry(source, entry)
+                .finish_session_branch_summary_with_accounting(plan, None, decision)
                 .map_err(|error| error.to_string())?
                 .as_ref()
                 .map(session_history::editor_draft);
@@ -787,7 +888,7 @@ fn session_switch(
 }
 
 fn input_reader() -> tokio::sync::mpsc::Receiver<Result<Value, String>> {
-    let (sender, receiver) = tokio::sync::mpsc::channel(16);
+    let (sender, receiver) = tokio::sync::mpsc::channel(REQUEST_QUEUE_CAPACITY);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         loop {
@@ -818,6 +919,16 @@ fn input_reader() -> tokio::sync::mpsc::Receiver<Result<Value, String>> {
     receiver
 }
 
+fn validate_request(request: Result<Value, String>) -> Result<Value, String> {
+    request.and_then(|request| {
+        if request.is_object() {
+            Ok(request)
+        } else {
+            Err("RPC request must be an object".into())
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn respond(
     scheduler: &mut Scheduler,
@@ -831,15 +942,8 @@ async fn respond(
     request: Result<Value, String>,
     mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let request = match request {
-        Ok(request) if request.is_object() => request,
-        Ok(_) => {
-            output(&response(
-                &Value::Null,
-                Err("RPC request must be an object".into()),
-            ))?;
-            return Ok(false);
-        }
+    let request = match validate_request(request) {
+        Ok(request) => request,
         Err(error) => {
             output(&response(&Value::Null, Err(error)))?;
             return Ok(false);
@@ -1591,7 +1695,12 @@ fn publish_compaction_and_turns(
 
 // A deeply nested tree must stay encoded throughout the response. Passing it
 // through the ordinary Value output would reconstruct a recursive tree.
-fn reply_tree(scheduler: &Scheduler, id: Uuid, request: &Value) -> io::Result<()> {
+fn reply_tree(
+    scheduler: &Scheduler,
+    id: Uuid,
+    request: &Value,
+    output: impl FnOnce(&Value) -> io::Result<()>,
+) -> io::Result<()> {
     #[derive(serde::Serialize)]
     struct TreeResponse<'a> {
         #[serde(flatten)]
@@ -1604,12 +1713,8 @@ fn reply_tree(scheduler: &Scheduler, id: Uuid, request: &Value) -> io::Result<()
             response: response(request, Ok(None)),
             data: &data,
         }),
-        Err(error) => reply(request, Err(error)),
+        Err(error) => output(&response(request, Err(error))),
     }
-}
-
-fn reply(request: &Value, result: Result<Option<Value>, String>) -> io::Result<()> {
-    emit(&response(request, result))
 }
 
 fn message_update(message: Value, mut event: Value) -> io::Result<()> {
@@ -2586,6 +2691,654 @@ mod compaction_publication_tests {
 #[cfg(test)]
 mod occurrence_tests {
     use super::*;
+    use pi_rs_core::{ModelMetadata, TreeSummary, Usage, UsageCostBreakdown};
+    use pi_rs_durable::runtime::{Harness, Options, SessionTree};
+
+    struct BranchSummaryFixtureModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs_core::Model for BranchSummaryFixtureModel {
+        async fn stream(
+            &self,
+            _: pi_rs_core::ModelRequest,
+        ) -> pi_rs_core::Result<pi_rs_core::ModelStream> {
+            use futures_util::{StreamExt, stream};
+            use pi_rs_core::ModelEvent;
+
+            Ok(stream::iter([
+                Ok(ModelEvent::Text("Recorded answer".into())),
+                Ok(ModelEvent::Complete {
+                    calls: Vec::new(),
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    fn branch_summary_options() -> Options {
+        Options {
+            model: Arc::new(BranchSummaryFixtureModel),
+            tools: Vec::new(),
+            restart_limit: 3,
+            max_turns: 5,
+            uncertain_policy: pi_rs_durable::recovery::UncertainPolicy::RequireReconciliation,
+        }
+    }
+
+    async fn recorded_branch(db: &std::path::Path) -> (Harness, Uuid, SessionTree) {
+        let mut harness = Harness::open_paused(db, branch_summary_options()).unwrap();
+        let id = harness
+            .create_conversation(pi_rs_durable::runtime::Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        harness
+            .submit_and_run(
+                id,
+                None,
+                "Recorded prompt".into(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let tree = harness
+            .session_tree(&harness.session_entries_start(id).unwrap())
+            .unwrap();
+        (harness, id, tree)
+    }
+
+    fn branch_summary_fixture_route() -> RoutedModel {
+        RoutedModel {
+            client: Arc::new(BranchSummaryFixtureModel),
+            suffix: String::new(),
+            has_coding_tools: false,
+            has_image_adapter: false,
+            #[cfg(feature = "experimental-compaction-deferred")]
+            resume_deferred_compaction_inputs: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_navigation_applies_selected_hooks_and_preserves_the_editor_draft() {
+        use pi_rs_core::TreeDecision;
+        use pi_rs_durable::extension::{BranchSummaryRequest, Extension, Hook};
+        use std::sync::atomic::AtomicBool;
+
+        struct Guard {
+            target: Uuid,
+            cancel: Arc<AtomicBool>,
+            calls: Arc<AtomicU64>,
+        }
+
+        #[async_trait::async_trait]
+        impl Hook for Guard {
+            async fn before_branch_summary(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                cancel: &CancellationToken,
+            ) -> Result<Option<TreeDecision>, String> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(request.target, self.target);
+                assert_eq!(request.messages.len(), 2);
+                if request.instructions == Some("cancel token") {
+                    cancel.cancel();
+                }
+                Ok(Some(TreeDecision {
+                    cancel: self.cancel.load(Ordering::Relaxed),
+                    label: Some("Reopened prompt".into()),
+                    summary: Some(TreeSummary {
+                        summary: "The user skipped this summary".into(),
+                        details: None,
+                        usage: None,
+                    }),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (harness, id, original) = recorded_branch(&db).await;
+        drop(harness);
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let model = branch_summary_fixture_route();
+        let prompt = original.entries[0].entry.id();
+        let leaf = original.leaf_id.unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicU64::new(0));
+        scheduler
+            .install_extension(Extension {
+                name: "navigation-guard".into(),
+                hooks: vec![Arc::new(Guard {
+                    target: prompt,
+                    cancel: cancel.clone(),
+                    calls: calls.clone(),
+                })],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let request = json!({
+            "type":"navigate_entry", "id":"navigate", "entryId":prompt, "summarize":false
+        });
+        let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .unwrap();
+        assert_eq!(switched.state.id, id);
+        assert!(switched.history.is_empty());
+        let draft = switched.draft.unwrap();
+        assert_eq!(draft["content"][0]["text"], "Recorded prompt");
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+        scheduler
+            .select_extensions(id, vec!["navigation-guard".into()])
+            .unwrap();
+
+        let before_cancel = scheduler.session_entries_start(id).unwrap();
+        assert!(
+            scheduler
+                .navigate_session_entry(id, leaf)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            scheduler.navigate_session_entry(id, prompt),
+            Err(Error::Invalid(reason)) if reason.contains("plan_session_navigation")
+        ));
+
+        let plan = scheduler.plan_session_branch_summary(id, prompt).unwrap();
+        assert!(matches!(
+            scheduler.finish_session_branch_summary(plan, Some("Supplied summary".into())),
+            Err(Error::Invalid(reason)) if reason.contains("before_summary_with_accounting")
+        ));
+
+        let same_leaf = json!({"type":"navigate_entry", "entryId":leaf, "summarize":false});
+        let unchanged = switch_session_entry(&mut scheduler, &model, id, false, &same_leaf)
+            .await
+            .unwrap();
+        assert!(unchanged.draft.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(scheduler.session_entries_start(id).unwrap(), before_cancel);
+        let error = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .err()
+            .expect("the selected hook should cancel plain navigation");
+        assert_eq!(
+            response(&request, Err(error)),
+            json!({
+                "type":"response", "command":"navigate_entry", "id":"navigate",
+                "success":false, "error":"Branch summary cancelled"
+            })
+        );
+        assert_eq!(scheduler.session_entries_start(id).unwrap(), before_cancel);
+        assert_eq!(scheduler.session_tree(&before_cancel).unwrap(), original);
+
+        cancel.store(false, Ordering::Relaxed);
+        let mut cancel_in_hook = request.clone();
+        cancel_in_hook["instructions"] = json!("cancel token");
+        let cancelled =
+            switch_session_entry(&mut scheduler, &model, id, false, &cancel_in_hook).await;
+        assert_eq!(cancelled.err().as_deref(), Some("Branch summary cancelled"));
+        assert_eq!(scheduler.session_entries_start(id).unwrap(), before_cancel);
+
+        let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .unwrap();
+        assert_eq!(switched.draft, Some(draft.clone()));
+        assert!(switched.history.is_empty());
+        let history = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), original.entries.len() + 1);
+        assert_eq!(entries.last().unwrap()["type"], "label");
+        assert_eq!(entries.last().unwrap()["targetId"], json!(prompt));
+        assert_eq!(entries.last().unwrap()["label"], "Reopened prompt");
+
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+        scheduler.shutdown().await.unwrap();
+
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let sdk_draft = scheduler
+            .navigate_session_entry(id, prompt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session_history::editor_draft(&sdk_draft), draft);
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+
+        let request = json!({"type":"navigate_entry", "entryId":prompt});
+        let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .unwrap();
+        assert_eq!(switched.draft, Some(draft.clone()));
+        assert!(switched.history.is_empty());
+
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+        let request = json!({"type":"navigate_entry", "entryId":prompt, "summarize":true});
+        let mut pending = start_summary(&scheduler, &model, id, false, &request).unwrap();
+        let (plan, result) = (&mut pending.task).await.unwrap();
+        let (decision, generated) = result.unwrap();
+        assert!(decision.decision.summary.is_none());
+        assert!(generated.is_some());
+        let returned_draft = scheduler
+            .finish_session_branch_summary_with_accounting(plan, generated, decision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session_history::editor_draft(&returned_draft), draft);
+        let history = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let summary = history["entries"].as_array().unwrap().last().unwrap();
+        assert_eq!(summary["id"], history["leafId"]);
+        assert_eq!(summary["type"], "branch_summary");
+        assert_eq!(summary["summary"], "Recorded answer");
+        assert!(summary.get("fromHook").is_none());
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_abort_cancels_navigation_while_the_hook_is_pending() {
+        assert_rpc_abort_cancels_navigation(1, false).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_abort_cancels_navigation_with_a_full_request_queue() {
+        assert_rpc_abort_cancels_navigation(REQUEST_QUEUE_CAPACITY, false).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_abort_cancels_navigation_after_rejecting_queue_overflow() {
+        assert_rpc_abort_cancels_navigation(REQUEST_QUEUE_CAPACITY, true).await;
+    }
+
+    async fn assert_rpc_abort_cancels_navigation(queued_count: usize, test_overflow: bool) {
+        use pi_rs_core::TreeDecision;
+        use pi_rs_durable::extension::{BranchSummaryRequest, Extension, Hook};
+        use tokio::sync::mpsc;
+
+        struct LabelHook(mpsc::Sender<CancellationToken>);
+
+        #[async_trait::async_trait]
+        impl Hook for LabelHook {
+            async fn before_session_navigation(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                user_wants_summary: bool,
+                cancel: &CancellationToken,
+            ) -> Result<Option<BranchSummaryDecision>, String> {
+                assert!(!user_wants_summary);
+                if request.instructions == Some("pause") {
+                    self.0.send(cancel.clone()).await.unwrap();
+                    std::future::pending::<()>().await;
+                }
+                Ok(Some(
+                    TreeDecision {
+                        label: Some("Edited prompt".into()),
+                        ..Default::default()
+                    }
+                    .into(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (harness, id, original) = recorded_branch(&db).await;
+        drop(harness);
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let (started, mut hook_started) = mpsc::channel(1);
+        scheduler
+            .install_extension(Extension {
+                name: "navigation-label".into(),
+                hooks: vec![Arc::new(LabelHook(started))],
+                ..Default::default()
+            })
+            .unwrap();
+        scheduler
+            .select_extensions(id, vec!["navigation-label".into()])
+            .unwrap();
+
+        let target = original.entries[0].entry.id();
+        let before = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let model = branch_summary_fixture_route();
+        let (requests, input) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
+        let (output, mut replies) = mpsc::unbounded_channel::<Value>();
+        let rpc = run_with_input(&mut scheduler, id, &model, input, |frame| {
+            output.send(frame.clone()).map_err(io::Error::other)
+        });
+        let client = async {
+            for summarize in [Some(false), None] {
+                let mut request = json!({
+                    "type":"navigate_entry", "id":"navigate", "entryId":target,
+                    "instructions":"pause"
+                });
+                if let Some(summarize) = summarize {
+                    request["summarize"] = json!(summarize);
+                }
+                requests.send(Ok(request.clone())).await.unwrap();
+                let cancellation = hook_started.recv().await.unwrap();
+                let queued: Vec<_> = (0..queued_count)
+                    .map(|id| json!({"type":"get_entries", "id":id}))
+                    .collect();
+                for list in &queued {
+                    requests.send(Ok(list.clone())).await.unwrap();
+                }
+                if test_overflow {
+                    let overflow = json!({
+                        "type":"set_session_name", "id":"overflow", "name":"Do not rename"
+                    });
+                    requests.send(Ok(overflow.clone())).await.unwrap();
+                    requests.send(Ok(json!([]))).await.unwrap();
+                    let invalid = serde_json::from_str::<Value>("{").unwrap_err().to_string();
+                    requests.send(Err(invalid.clone())).await.unwrap();
+
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&overflow, Err("Navigation request queue is full".into()))
+                    );
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&Value::Null, Err("RPC request must be an object".into()))
+                    );
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&Value::Null, Err(invalid))
+                    );
+                    assert!(!cancellation.is_cancelled());
+                }
+                let abort = json!({"type":"abort", "id":"stop"});
+                requests.send(Ok(abort.clone())).await.unwrap();
+
+                assert_eq!(
+                    replies.recv().await.unwrap(),
+                    response(&request, Err("Branch summary cancelled".into()))
+                );
+                assert_eq!(replies.recv().await.unwrap(), response(&abort, Ok(None)));
+                assert!(cancellation.is_cancelled());
+                for list in queued {
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&list, Ok(Some(before.clone())))
+                    );
+                }
+            }
+
+            // A later navigation still returns the draft and writes its label.
+            requests
+                .send(Ok(json!({
+                    "type":"navigate_entry", "id":"retry", "entryId":target, "summarize":false
+                })))
+                .await
+                .unwrap();
+            requests
+                .send(Ok(json!({"type":"get_entries", "id":"after"})))
+                .await
+                .unwrap();
+            drop(requests);
+            let moved = replies.recv().await.unwrap();
+            assert_eq!(moved["id"], "retry");
+            assert_eq!(moved["success"], true);
+            assert_eq!(
+                moved["data"]["editorDraft"]["content"][0]["text"],
+                "Recorded prompt"
+            );
+            assert_eq!(moved["data"]["messages"], json!([]));
+            let after = replies.recv().await.unwrap();
+            assert_eq!(after["id"], "after");
+            let entries = after["data"]["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), original.entries.len() + 1);
+            let label = entries.last().unwrap();
+            assert_eq!(label["type"], "label");
+            assert_eq!(label["targetId"], json!(target));
+            assert_eq!(label["label"], "Edited prompt");
+        };
+
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(rpc, client) })
+                .await
+                .expect("the RPC should handle abort before the waiting hook times out");
+        result.unwrap();
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn extension_summary_from_empty_root_reopens_in_rpc_history_and_messages() {
+        use pi_rs_core::TreeDecision;
+        use pi_rs_durable::extension::{BranchSummaryRequest, Extension, Hook};
+
+        struct FailingHook;
+        #[async_trait::async_trait]
+        impl Hook for FailingHook {
+            async fn before_branch_summary(
+                &self,
+                _: &BranchSummaryRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<Option<TreeDecision>, String> {
+                Err("summary source unavailable".into())
+            }
+        }
+
+        struct Summarizer;
+        #[async_trait::async_trait]
+        impl Hook for Summarizer {
+            async fn before_branch_summary_with_accounting(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<Option<BranchSummaryDecision>, String> {
+                assert_eq!(request.old_leaf, None);
+                assert_eq!(request.common_ancestor, None);
+                assert!(request.messages.is_empty());
+                Ok(Some(BranchSummaryDecision {
+                    decision: serde_json::from_value(json!({
+                        "summary": {
+                            "summary": "Summary from the empty root",
+                            "details": null,
+                            "usage": {"input_tokens": 80, "output_tokens": 20}
+                        }
+                    }))
+                    .map_err(|error| error.to_string())?,
+                    usage_metadata: Some(ModelMetadata {
+                        cached_input_tokens: Some(30),
+                        cache_creation_input_tokens: Some(40),
+                        cache_write_1h_tokens: Some(4),
+                        reasoning_output_tokens: Some(5),
+                        cost_breakdown: UsageCostBreakdown::new(0.1, 0.2, 0.3, 0.4),
+                        cost_usd: serde_json::Number::from_f64(1.0),
+                        cost_from_provider: Some(true),
+                        ..Default::default()
+                    }),
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (mut harness, id, recorded) = recorded_branch(&db).await;
+        let [prompt, answer] = recorded.entries.as_slice() else {
+            panic!("expected a recorded prompt and answer");
+        };
+        let target = answer.entry.id();
+        let draft = harness
+            .navigate_session_entry(id, prompt.entry.id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft.history.id, prompt.entry.id());
+        drop(harness);
+
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        assert_eq!(
+            scheduler
+                .session_tree(&scheduler.session_entries_start(id).unwrap())
+                .unwrap()
+                .leaf_id,
+            None
+        );
+        scheduler
+            .install_extension(Extension {
+                name: "failing-hook".into(),
+                hooks: vec![Arc::new(FailingHook)],
+                ..Default::default()
+            })
+            .unwrap();
+        scheduler
+            .install_extension(Extension {
+                name: "root-summarizer".into(),
+                hooks: vec![Arc::new(Summarizer)],
+                ..Default::default()
+            })
+            .unwrap();
+        scheduler
+            .install_extension(Extension {
+                name: "unavailable".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        scheduler
+            .select_extensions(
+                id,
+                vec![
+                    "failing-hook".into(),
+                    "unavailable".into(),
+                    "root-summarizer".into(),
+                ],
+            )
+            .unwrap();
+        scheduler.uninstall_extension("unavailable").unwrap();
+        let model = branch_summary_fixture_route();
+        let request = json!({"type":"navigate_entry","entryId":target,"summarize":true});
+        let mut pending = start_summary(&scheduler, &model, id, false, &request).unwrap();
+        let (plan, result) = (&mut pending.task).await.unwrap();
+        let (decision, generated) = result.unwrap();
+        assert!(generated.is_none());
+        assert!(
+            scheduler
+                .finish_session_branch_summary_with_accounting(plan, generated, decision)
+                .unwrap()
+                .is_none()
+        );
+        scheduler.shutdown().await.unwrap();
+
+        let scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let subscription = scheduler.subscribe_extension_reports().unwrap();
+        let batches = subscription.read(0, 10).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0].batch;
+        assert_eq!(batch.conversation_id, id);
+        assert_eq!(batch.phase, "before_branch_summary");
+        assert_eq!(
+            batch.reports,
+            [pi_rs_durable::extension::Report {
+                extension: "failing-hook".into(),
+                operation: "before_branch_summary".into(),
+                error: "summary source unavailable".into(),
+            }]
+        );
+        let snapshot = session_history::snapshot(&scheduler, id).unwrap();
+        let tree: Value = serde_json::from_str(snapshot.nested().unwrap().get()).unwrap();
+        let history = snapshot.entries_after(None).unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        let summary = entries.last().unwrap();
+        assert_eq!(entries.len(), recorded.entries.len() + 1);
+        assert_eq!(summary["id"], history["leafId"]);
+        assert_eq!(summary["parentId"], json!(target));
+        assert_eq!(summary["type"], "branch_summary");
+        assert_eq!(summary["fromId"], "root");
+        assert_eq!(summary["fromHook"], true);
+        assert_eq!(summary.get("details"), Some(&Value::Null));
+        assert_eq!(
+            summary["usage"],
+            json!({
+                "input":10, "output":20, "cacheRead":30, "cacheWrite":40,
+                "cacheWrite1h":4, "reasoning":5, "totalTokens":100,
+                "cost":{
+                    "input":0.1, "output":0.2, "cacheRead":0.3, "cacheWrite":0.4,
+                    "total":1.0, "totalFromProvider":true
+                }
+            })
+        );
+        assert_eq!(
+            tree["tree"][0]["children"][0]["children"][0]["entry"],
+            *summary
+        );
+
+        let state = scheduler.conversation(id).unwrap();
+        let messages = displayed_messages(&scheduler, &state).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["role"], "branchSummary");
+        assert_eq!(messages[2]["fromId"], "root");
+        assert_eq!(messages[2]["content"][0]["text"], summary["summary"]);
+        assert_eq!(summary["summary"], "Summary from the empty root");
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generated_summary_uses_breakdown_total_and_preserves_reported_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (mut harness, id, recorded) = recorded_branch(&db).await;
+        let prompt = recorded.entries[0].entry.id();
+        let source = recorded.leaf_id.unwrap();
+        let cost_breakdown = UsageCostBreakdown::new(0.002, 0.008, 0.0, 0.0);
+        let cases = [(None, 0.01, false), (Some(0.03), 0.03, true)];
+        for (reported_total, _, _) in cases {
+            harness.checkout_session_entry(id, source).unwrap();
+            let plan = harness.plan_session_branch_summary(id, prompt).unwrap();
+            let generated = GeneratedBranchSummary {
+                summary: TreeSummary {
+                    summary: "Generated summary".into(),
+                    details: None,
+                    usage: Some(Usage {
+                        input_tokens: 17,
+                        output_tokens: 3,
+                    }),
+                },
+                model_metadata: ModelMetadata {
+                    cost_breakdown: cost_breakdown.clone(),
+                    cost_usd: reported_total.and_then(serde_json::Number::from_f64),
+                    cost_from_provider: reported_total.map(|_| true),
+                    ..Default::default()
+                },
+            };
+            harness
+                .finish_session_branch_summary_with_generation(
+                    plan,
+                    Some(generated),
+                    Default::default(),
+                )
+                .unwrap();
+        }
+        drop(harness);
+
+        let scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let snapshot = session_history::snapshot(&scheduler, id).unwrap();
+        let tree: Value = serde_json::from_str(snapshot.nested().unwrap().get()).unwrap();
+        let history = snapshot.entries_after(None).unwrap();
+        let summaries = &history["entries"].as_array().unwrap()[recorded.entries.len()..];
+        assert_eq!(summaries.len(), cases.len());
+        let roots = tree["tree"].as_array().unwrap();
+        for (index, (summary, (_, total, from_provider))) in summaries.iter().zip(cases).enumerate()
+        {
+            assert_eq!(summary["fromId"], json!(source));
+            assert!(summary.get("fromHook").is_none());
+            assert!(summary.get("details").is_none());
+            let cost = &summary["usage"]["cost"];
+            assert_eq!(cost["input"], 0.002);
+            assert_eq!(cost["output"], 0.008);
+            assert!((cost["total"].as_f64().unwrap() - total).abs() < 1e-12);
+            assert_eq!(cost["totalFromProvider"], from_provider);
+            assert_eq!(roots[index + 1]["entry"], *summary);
+        }
+        scheduler.shutdown().await.unwrap();
+    }
 
     // The public CLI currently does not expose custom keyed tools.
     #[tokio::test]

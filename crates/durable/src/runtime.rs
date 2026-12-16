@@ -7,6 +7,7 @@ pub use crate::state::{AdmissionError, AdmissionOptions, InputMode, OnAbort};
 /// They must change whenever dispatch or request-ID settlement semantics change.
 pub use crate::summary_store::ProviderIdentity as SummaryProviderIdentity;
 use crate::{
+    extension::BranchSummaryDecision,
     model::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
@@ -3564,14 +3565,61 @@ pub struct SessionMessageEntry {
     pub branch_summary: Option<Box<SessionBranchSummary>>,
 }
 
+/// The previous leaf of a branch summary, or the empty session root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionBranchSummarySource {
+    Entry(Uuid),
+    Root,
+}
+
+impl Serialize for SessionBranchSummarySource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Entry(id) => serializer.collect_str(&id.hyphenated()),
+            Self::Root => serializer.serialize_str("root"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionBranchSummarySource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let source = String::deserialize(deserializer)?;
+        if source == "root" {
+            return Ok(Self::Root);
+        }
+        Uuid::parse_str(&source)
+            .map(Self::Entry)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBranchSummary {
     pub id: Uuid,
-    pub from_id: Uuid,
+    pub from_id: SessionBranchSummarySource,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_extension: bool,
+    #[serde(
+        default,
+        deserialize_with = "SessionBranchSummary::deserialize_details",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub details: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<pi_rs_core::Usage>,
+    /// Cache, reasoning, and cost fields when reported for this summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_metadata: Option<pi_rs_core::ModelMetadata>,
 }
 
 impl SessionBranchSummary {
+    fn deserialize_details<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(Some)
+    }
+
     const PREFIX: &str =
         "The user navigated away from the following branch. Summary of the abandoned branch:\n\n";
 
@@ -3582,6 +3630,12 @@ impl SessionBranchSummary {
     }
 }
 
+/// A generated branch summary and the provider metadata used to project its usage.
+pub struct GeneratedBranchSummary {
+    pub summary: pi_rs_core::TreeSummary,
+    pub model_metadata: pi_rs_core::ModelMetadata,
+}
+
 /// A snapshot of the abandoned entries and the session version they came from.
 /// A host may generate a summary without holding the session's writer gate.
 pub struct SessionBranchSummaryPlan {
@@ -3589,8 +3643,20 @@ pub struct SessionBranchSummaryPlan {
     target: Uuid,
     version: u64,
     leaf: Option<Uuid>,
+    common_ancestor: Option<Uuid>,
     config: Config,
     messages: Vec<SessionMessageEntry>,
+    user_wants_summary: bool,
+    // A selection that stays at the current entry needs no extension decision.
+    extensions: Option<crate::extension::Resolved>,
+    report_owner: std::sync::Weak<OwnedStore>,
+    storage_failed: Arc<AtomicBool>,
+}
+
+struct SessionBranchTransition {
+    version: u64,
+    summary: Option<SessionBranchSummary>,
+    label: Option<String>,
 }
 
 impl SessionBranchSummaryPlan {
@@ -3600,6 +3666,62 @@ impl SessionBranchSummaryPlan {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Evaluate the selected hooks and return their tree decision.
+    pub async fn before_summary(
+        &self,
+        instructions: Option<&str>,
+        replace_instructions: bool,
+        cancel: &CancellationToken,
+    ) -> Result<pi_rs_core::TreeDecision, String> {
+        self.before_summary_with_accounting(instructions, replace_instructions, cancel)
+            .await
+            .map(|result| result.decision)
+    }
+
+    /// Evaluate the selected hooks and retain the winning summary's accounting.
+    pub async fn before_summary_with_accounting(
+        &self,
+        instructions: Option<&str>,
+        replace_instructions: bool,
+        cancel: &CancellationToken,
+    ) -> Result<BranchSummaryDecision, String> {
+        let Some(extensions) = &self.extensions else {
+            return Ok(BranchSummaryDecision::default());
+        };
+        if cancel.is_cancelled() {
+            return Err("Branch summary cancelled".into());
+        }
+        extensions
+            .before_branch_summary(
+                &crate::extension::BranchSummaryRequest {
+                    conversation: self.conversation,
+                    target: self.target,
+                    old_leaf: self.leaf,
+                    common_ancestor: self.common_ancestor,
+                    messages: &self.messages,
+                    instructions,
+                    replace_instructions,
+                },
+                self.user_wants_summary,
+                cancel,
+                |report| {
+                    let owner = self
+                        .report_owner
+                        .upgrade()
+                        .ok_or_else(|| "Branch summary host is closed".to_owned())?;
+                    ExtensionReportBatch {
+                        conversation_id: self.conversation,
+                        operation_id: Uuid::new_v4(),
+                        phase: report.operation.clone(),
+                        reports: vec![report],
+                    }
+                    .record(&owner, &self.storage_failed)
+                    .map_err(|error| error.to_string())
+                },
+            )
+            .await
     }
 }
 
@@ -3771,6 +3893,28 @@ pub struct ExtensionReportBatch {
     pub operation_id: Uuid,
     pub phase: String,
     pub reports: Vec<crate::extension::Report>,
+}
+
+impl ExtensionReportBatch {
+    fn record(&self, owner: &OwnedStore, storage_failed: &AtomicBool) -> Result<(), Error> {
+        let key = format!(
+            "runtime/extension-report/{}/{}/{}",
+            self.conversation_id, self.operation_id, self.phase
+        )
+        .into_bytes();
+        let result = crate::report::index(owner.store(), key, self, false);
+        poison_on_report_storage_error(storage_failed, &result);
+        result
+    }
+}
+
+fn poison_on_report_storage_error<T>(storage_failed: &AtomicBool, result: &Result<T, Error>) {
+    if matches!(
+        result,
+        Err(Error::Storage(_)) | Err(Error::Observer(crate::observer::Error::Store(_)))
+    ) {
+        storage_failed.store(true, Ordering::Release);
+    }
 }
 
 struct RuntimeStreamOutput {
@@ -6963,7 +7107,7 @@ impl Harness {
     /// Subscribe to committed extension batches, including batches from older databases.
     pub fn subscribe_extension_reports(&self) -> Result<crate::report::Subscription<'_>, Error> {
         let result = crate::report::Subscription::open(self.owner.store());
-        self.poison_on_report_storage_error(&result);
+        poison_on_report_storage_error(&self.storage_failed, &result);
         result
     }
 
@@ -6979,17 +7123,8 @@ impl Harness {
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
         let result = crate::report::Dispatcher::start(self.owner.clone(), cursor, poll, listener);
-        self.poison_on_report_storage_error(&result);
+        poison_on_report_storage_error(&self.storage_failed, &result);
         result
-    }
-
-    fn poison_on_report_storage_error<T>(&self, result: &Result<T, Error>) {
-        if matches!(
-            result,
-            Err(Error::Storage(_)) | Err(Error::Observer(crate::observer::Error::Store(_)))
-        ) {
-            self.storage_failed.store(true, Ordering::Release);
-        }
     }
 
     fn record_extension_reports(
@@ -7002,17 +7137,13 @@ impl Harness {
         if reports.is_empty() {
             return Ok(());
         }
-        let key = format!("runtime/extension-report/{conversation_id}/{operation_id}/{phase}")
-            .into_bytes();
-        let batch = ExtensionReportBatch {
+        ExtensionReportBatch {
             conversation_id,
             operation_id,
             phase: phase.into(),
             reports,
-        };
-        let result = crate::report::index(self.owner.store(), key, &batch, false);
-        self.poison_on_report_storage_error(&result);
-        result
+        }
+        .record(&self.owner, &self.storage_failed)
     }
 
     fn compaction_hook_input(
@@ -7486,6 +7617,14 @@ impl Harness {
         }
     }
     fn selected_extensions(&self, c: &Conversation) -> Result<crate::extension::Resolved, Error> {
+        self.resolve_session_extensions(c, true)
+    }
+
+    fn resolve_session_extensions(
+        &self,
+        c: &Conversation,
+        require_all: bool,
+    ) -> Result<crate::extension::Resolved, Error> {
         if c.extensions.iter().any(|name| {
             (name.starts_with(crate::subagent_management::EXTENSION_PREFIX)
                 && name != &crate::subagent_management::extension_name(c.id))
@@ -7501,6 +7640,11 @@ impl Harness {
             .read()
             .map_err(|_| Error::Failed)?
             .snapshot();
+        if !require_all {
+            // History navigation can reopen with a partial registry. Execution
+            // still requires every selected extension.
+            return Ok(snapshot.resolve(Some(&c.extensions)));
+        }
         let available = snapshot.names();
         if let Some(missing) = c
             .extensions
@@ -12958,18 +13102,36 @@ impl Harness {
     /// Move to a recorded entry, or to the parent of a user input and return
     /// that input as a draft. A root user input retains any authenticated
     /// unnumbered predecessor.
+    ///
+    /// If a selected, registered extension has hooks, use
+    /// [Self::plan_session_navigation] with `false`, await
+    /// [SessionBranchSummaryPlan::before_summary_with_accounting], then pass its
+    /// decision to [Self::finish_session_branch_summary_with_accounting] with
+    /// no generated summary. Propagate a hook error or cancellation before
+    /// calling finish.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
         entry_id: Uuid,
     ) -> Result<Option<SessionMessageEntry>, Error> {
-        self.move_session_entry(id, entry_id, true, None)
+        let plan = self.plan_session_navigation(id, entry_id, false)?;
+        self.finish_session_branch_summary(plan, None)
     }
 
     pub fn plan_session_branch_summary(
         &self,
         id: Uuid,
         entry_id: Uuid,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
+        self.plan_session_navigation(id, entry_id, true)
+    }
+
+    /// Capture the navigation and its available hooks, including when skipping a summary.
+    pub fn plan_session_navigation(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+        user_wants_summary: bool,
     ) -> Result<SessionBranchSummaryPlan, Error> {
         use crate::fork::Error::InvalidCursor;
 
@@ -12982,7 +13144,13 @@ impl Harness {
             .map(|node| (node.entry.id(), node))
             .collect();
         let selected = nodes.get(&entry_id).ok_or(InvalidCursor)?;
-        let (mut current, _) = selected.navigation_target();
+        let (new_leaf, _) = selected.navigation_target();
+        let extensions = if tree.leaf_id == Some(entry_id) && new_leaf == tree.leaf_id {
+            None
+        } else {
+            Some(self.resolve_session_extensions(&state, false)?)
+        };
+        let mut current = new_leaf;
         let mut retained_path = HashSet::new();
         while let Some(entry) = current {
             retained_path.insert(entry);
@@ -13005,34 +13173,188 @@ impl Harness {
             target: entry_id,
             version,
             leaf: tree.leaf_id,
+            common_ancestor: current,
+            user_wants_summary,
+            extensions,
             config: state.config,
             messages,
+            report_owner: Arc::downgrade(&self.owner),
+            storage_failed: self.storage_failed.clone(),
         })
     }
 
+    /// Commit a navigation plan without a hook decision when it has no available hooks.
     pub fn finish_session_branch_summary(
         &mut self,
         plan: SessionBranchSummaryPlan,
         summary: Option<String>,
     ) -> Result<Option<SessionMessageEntry>, Error> {
-        let summary = match (plan.leaf, summary, plan.messages.is_empty()) {
-            (Some(from_id), Some(summary), false)
-                if !summary.trim().is_empty() && summary.len() <= 256 * 1024 =>
+        if plan
+            .extensions
+            .as_ref()
+            .is_some_and(crate::extension::Resolved::has_hooks)
+        {
+            return Err(Error::Invalid(
+                "Selected hooks require async navigation. Use plan_session_navigation, \
+                 before_summary_with_accounting, and finish_session_branch_summary_with_accounting"
+                    .into(),
+            ));
+        }
+        self.finish_session_branch_summary_with_decision(plan, summary, Default::default())
+    }
+
+    /// Commit an extension decision and the navigation using the same session version.
+    pub fn finish_session_branch_summary_with_decision(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<String>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let generated = generated.map(|summary| pi_rs_core::TreeSummary {
+            summary,
+            details: None,
+            usage: None,
+        });
+        self.finish_session_branch_summary_with_metadata(plan, generated, decision)
+    }
+
+    /// Finish a model summary and its metadata against the frozen selection.
+    /// A supplied extension summary takes precedence over the model result.
+    pub fn finish_session_branch_summary_with_metadata(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<pi_rs_core::TreeSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let generated = generated.map(|summary| GeneratedBranchSummary {
+            summary,
+            model_metadata: Default::default(),
+        });
+        self.finish_session_branch_summary_with_generation(plan, generated, decision)
+    }
+
+    /// Keep provider accounting metadata with a generated summary.
+    pub fn finish_session_branch_summary_with_generation(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.finish_session_branch_summary_with_accounting(plan, generated, decision.into())
+    }
+
+    /// Commit navigation and the accounting for the selected summary.
+    pub fn finish_session_branch_summary_with_accounting(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        mut generated: Option<GeneratedBranchSummary>,
+        extension: BranchSummaryDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let BranchSummaryDecision {
+            mut decision,
+            usage_metadata,
+        } = extension;
+        // SDK callers can pass summaries directly. Dispose of over-deep details safely
+        // even if cancellation, a stale plan, or summary precedence discards them.
+        let extension_depth = decision
+            .summary
+            .as_mut()
+            .map(crate::extension::check_branch_summary_details_depth);
+        let generated_depth = generated.as_mut().map(|generation| {
+            crate::extension::check_branch_summary_details_depth(&mut generation.summary)
+        });
+        if plan.extensions.is_some() && decision.cancel {
+            return Err(Error::WaitCancelled);
+        }
+        let gate = self.extension_selection_gate.clone();
+        let _selection = gate.lock().map_err(|_| Error::Failed)?;
+        let (state, version) = self.load(plan.conversation)?;
+        if version != plan.version {
+            return Err(Error::Invalid(
+                "Session changed during branch summarization".into(),
+            ));
+        }
+        let Some(extensions) = &plan.extensions else {
+            return Ok(None);
+        };
+        if extensions.registration_evidence()
+            != self
+                .resolve_session_extensions(&state, false)?
+                .registration_evidence()
+        {
+            return Err(Error::Invalid(
+                "Extensions changed during branch summarization".into(),
+            ));
+        }
+
+        let from_extension = plan.user_wants_summary && decision.summary.is_some();
+        let (summary, metadata) = if !plan.user_wants_summary {
+            (None, Default::default())
+        } else if let Some(summary) = decision.summary {
+            (Some(summary), usage_metadata.unwrap_or_default())
+        } else {
+            let needs_model = !plan.messages.is_empty();
+            if generated.is_some() != needs_model {
+                return Err(Error::Invalid("Invalid branch summary".into()));
+            }
+            generated
+                .map(|generation| (Some(generation.summary), generation.model_metadata))
+                .unwrap_or_default()
+        };
+        let summary = match summary {
+            Some(summary)
+                if !summary.summary.trim().is_empty() && summary.summary.len() <= 256 * 1024 =>
             {
+                extension_depth
+                    .or(generated_depth)
+                    .transpose()
+                    .map_err(|error| Error::Invalid(error.into()))?;
+                if serde_json::to_vec(&summary.details)?.len() > 256 * 1024 {
+                    return Err(Error::Invalid(
+                        "Branch summary details are too large".into(),
+                    ));
+                }
+                let usage_metadata = pi_rs_core::ModelMetadata {
+                    cached_input_tokens: metadata.cached_input_tokens,
+                    cache_creation_input_tokens: metadata.cache_creation_input_tokens,
+                    cache_write_1h_tokens: metadata.cache_write_1h_tokens,
+                    reasoning_output_tokens: metadata.reasoning_output_tokens,
+                    cost_usd: metadata.cost_usd,
+                    cost_breakdown: metadata.cost_breakdown,
+                    cost_from_provider: metadata.cost_from_provider,
+                    ..Default::default()
+                };
                 Some(SessionBranchSummary {
                     id: Uuid::new_v4(),
-                    from_id,
-                    summary,
+                    from_id: plan.leaf.map_or(
+                        SessionBranchSummarySource::Root,
+                        SessionBranchSummarySource::Entry,
+                    ),
+                    summary: summary.summary,
+                    from_extension,
+                    details: summary.details,
+                    usage: summary.usage,
+                    usage_metadata: (summary.usage.is_some()
+                        && usage_metadata != Default::default())
+                    .then_some(usage_metadata),
                 })
             }
-            (_, None, true) => None,
-            _ => return Err(Error::Invalid("Invalid branch summary".into())),
+            None => None,
+            Some(_) => return Err(Error::Invalid("Invalid branch summary".into())),
         };
+        let label = decision.label.filter(|value| !value.is_empty());
+        if label.as_ref().is_some_and(|label| label.len() > 4096) {
+            return Err(Error::Invalid("Branch summary label is too large".into()));
+        }
         self.move_session_entry(
             plan.conversation,
             plan.target,
             true,
-            Some((plan.version, summary)),
+            Some(SessionBranchTransition {
+                version: plan.version,
+                summary,
+                label,
+            }),
         )
     }
 
@@ -13098,20 +13420,20 @@ impl Harness {
         id: Uuid,
         entry_id: Uuid,
         reedit_user: bool,
-        summary_plan: Option<(u64, Option<SessionBranchSummary>)>,
+        summary_plan: Option<SessionBranchTransition>,
     ) -> Result<Option<SessionMessageEntry>, Error> {
         use crate::fork::Error::{InvalidCursor, InvalidSnapshot};
 
         let (mut state, version) = self.load(id)?;
         Self::ensure_session_can_checkout(&state)?;
-        let summary = match summary_plan {
-            Some((expected, summary)) if expected == version => summary,
+        let (summary, label) = match summary_plan {
+            Some(plan) if plan.version == version => (plan.summary, plan.label),
             Some(_) => {
                 return Err(Error::Invalid(
                     "Session changed during branch summarization".into(),
                 ));
             }
-            None => None,
+            None => (None, None),
         };
         let tree = self.session_tree(&self.session_entries_start(id)?)?;
         let selected = tree
@@ -13125,11 +13447,28 @@ impl Harness {
             (Some(entry_id), None)
         };
         let draft = draft.cloned();
+        let label_changed = label.is_some();
+        if let Some(label) = label {
+            state.last_session_label = Some(SessionLabelEntry {
+                id: Uuid::new_v4(),
+                target_id: summary.as_ref().map_or(entry_id, |summary| summary.id),
+                label: Some(label),
+                timestamp_ms: (self.clock)(),
+            });
+            state.has_session_labels = true;
+        }
         let legacy_root_checks = match (target, &draft) {
             (None, Some(draft)) => self.load_checkout_legacy_root(&mut state, draft)?,
             _ => None,
         };
         if legacy_root_checks.is_none() && tree.leaf_id == target && summary.is_none() {
+            if label_changed {
+                let merge = self.merge_admissions;
+                self.merge_admissions = false;
+                let result = self.save(&state, Expected::Version(version));
+                self.merge_admissions = merge;
+                result?;
+            }
             return Ok(draft);
         }
         let checks = if let Some(checks) = legacy_root_checks {
@@ -30494,6 +30833,7 @@ impl Scheduler {
     pub fn checkout_session_entry(&mut self, id: Uuid, entry_id: Uuid) -> Result<(), Error> {
         self.harness.checkout_session_entry(id, entry_id)
     }
+    /// See [Harness::navigate_session_entry] for the asynchronous hook flow.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
@@ -30510,12 +30850,66 @@ impl Scheduler {
         self.harness.plan_session_branch_summary(id, entry_id)
     }
 
+    /// Capture the navigation and its available hooks, including when skipping a summary.
+    pub fn plan_session_navigation(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+        user_wants_summary: bool,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
+        self.harness
+            .plan_session_navigation(id, entry_id, user_wants_summary)
+    }
+
     pub fn finish_session_branch_summary(
         &mut self,
         plan: SessionBranchSummaryPlan,
         summary: Option<String>,
     ) -> Result<Option<SessionMessageEntry>, Error> {
         self.harness.finish_session_branch_summary(plan, summary)
+    }
+
+    pub fn finish_session_branch_summary_with_decision(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<String>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_decision(plan, generated, decision)
+    }
+
+    /// Commit the generated summary together with its file details and token counts.
+    pub fn finish_session_branch_summary_with_metadata(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<pi_rs_core::TreeSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_metadata(plan, generated, decision)
+    }
+
+    /// Commit model accounting metadata with the generated summary.
+    pub fn finish_session_branch_summary_with_generation(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_generation(plan, generated, decision)
+    }
+
+    /// Commit navigation and the accounting for the selected summary.
+    pub fn finish_session_branch_summary_with_accounting(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        extension: BranchSummaryDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_accounting(plan, generated, extension)
     }
 
     pub fn active_branch_summaries(
