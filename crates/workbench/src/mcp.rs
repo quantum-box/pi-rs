@@ -3167,7 +3167,9 @@ impl McpToolNameOwners {
             let extension = Arc::make_mut(&mut server);
             for (index, previous) in restore {
                 let tool = Arc::make_mut(&mut extension.tools[index]);
-                tool.exclusions.aliases.extend(previous.aliases.iter().cloned());
+                tool.exclusions
+                    .aliases
+                    .extend(previous.aliases.iter().cloned());
                 if tool.exclusions.shared.is_none() {
                     tool.exclusions.shared.clone_from(&previous.shared);
                 }
@@ -3192,7 +3194,9 @@ impl McpToolNameOwners {
             let owner = McpToolOwner::new(&server.server_name, tool);
             if !tool.exclusions.aliases.is_empty() || tool.exclusions.shared.is_some() {
                 let history = self.exclusions.entry(owner.clone()).or_default();
-                history.aliases.extend(tool.exclusions.aliases.iter().cloned());
+                history
+                    .aliases
+                    .extend(tool.exclusions.aliases.iter().cloned());
                 if tool.exclusions.shared.is_some() {
                     history.shared.clone_from(&tool.exclusions.shared);
                 }
