@@ -466,6 +466,21 @@ struct Configured {
 }
 
 impl Configured {
+    fn normalize_image_request_limit(&mut self) {
+        if let Some(Value::Number(limit)) = self
+            .input_limits
+            .as_mut()
+            .and_then(|limits| limits.get_mut("images"))
+            .and_then(|images| images.get_mut("maxPerRequest"))
+            && limit.is_f64()
+            && let Some(number) = limit.as_f64()
+            && number.fract() == 0.0
+            && (0.0..u64::MAX as f64).contains(&number)
+        {
+            *limit = (number as u64).into();
+        }
+    }
+
     fn apply_image_request_cap(&mut self, cap: u64) {
         let mut limits = match self.input_limits.take() {
             Some(Value::Object(limits)) => limits,
@@ -696,6 +711,9 @@ impl Catalogue {
                     }
                 };
                 let (base, endpoint) = endpoint_for(base)?;
+                if matches!(api, Api::SystemOne | Api::WorkersAiSystemOne) {
+                    configured.normalize_image_request_limit();
+                }
                 if matches!(api, Api::WorkersAiSystemOne)
                     && let Some(&cap) = workers_ai_image_caps.get(&configured.id)
                     && (cloudflare || official_cloudflare_endpoint(&endpoint))
@@ -4707,20 +4725,29 @@ mod tests {
             ("@cf/cloudflare/clef-2", None, 32),
             (
                 "@cf/cloudflare/clef-flash",
-                Some(json!({"resize":{"maxWidth":640}})),
+                Some(r#"{"resize":{"maxWidth":640}}"#),
                 4,
             ),
+            ("@cf/cloudflare/clef-omni", Some(r#"{"maxPerRequest":2}"#), 2),
+            ("@cf/cloudflare/clef-omni", Some(r#"{"maxPerRequest":2.0}"#), 2),
+            ("@cf/cloudflare/clef-omni", Some(r#"{"maxPerRequest":2e0}"#), 2),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":10}"#), 4),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":1e1}"#), 4),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":0}"#), 0),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":0e0}"#), 0),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":2.5}"#), 4),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":-1.0}"#), 4),
             (
-                "@cf/cloudflare/clef-omni",
-                Some(json!({"maxPerRequest":2})),
-                2,
+                "@cf/cloudflare/clef",
+                Some(r#"{"maxPerRequest":18446744073709551616.0}"#),
+                4,
             ),
-            ("@cf/cloudflare/clef", Some(json!({"maxPerRequest":10})), 4),
         ] {
             let mut model = json!({"type":"classifier","id":id,"input":["text","image"],
                 "api":"cloudflare-workers-ai-system-one","name":"Configured Clef"});
             let mut expected_limits = json!({"images":{"maxPerRequest":expected}});
             if let Some(images) = configured_limits {
+                let images: Value = serde_json::from_str(images).unwrap();
                 model["inputLimits"] = json!({"maxRequestBytes":4096,"images":images});
                 expected_limits = model["inputLimits"].clone();
                 expected_limits["images"]["maxPerRequest"] = json!(expected);
@@ -4735,11 +4762,18 @@ mod tests {
             assert!(matches.next().is_none(), "{id}");
             let descriptor = entry.descriptor();
             assert_eq!(descriptor["name"], "Configured Clef");
-            assert_eq!(descriptor["inputLimits"], expected_limits, "{id}");
+            assert_eq!(
+                descriptor["inputLimits"], expected_limits,
+                "{id}, {configured_limits:?}"
+            );
 
             context["images"] = json!(vec![image.clone(); expected]);
             let (body, _) = classifier_payload(entry, &context).unwrap();
-            assert_eq!(body["input"]["images"].as_array().unwrap().len(), expected);
+            if expected == 0 {
+                assert!(body["input"].get("images").is_none());
+            } else {
+                assert_eq!(body["input"]["images"].as_array().unwrap().len(), expected);
+            }
 
             context["images"] = json!(vec![image.clone(); expected + 1]);
             let error = classifier_payload(entry, &context).unwrap_err().to_string();
@@ -4751,6 +4785,55 @@ mod tests {
                 "{id}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn configured_image_request_limit_normalization_is_scoped_to_system_one() {
+        let config: Value = serde_json::from_str(
+            r#"{"relay":{"baseUrl":"http://127.0.0.1:1234/v1","models":[
+                {"type":"classifier","id":"@cf/cloudflare/clef","api":"cloudflare-workers-ai-system-one",
+                    "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":2e0}}},
+                {"type":"classifier","id":"jev","api":"typesafe-system-one",
+                    "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":2.0}}},
+                {"type":"image","id":"paint","api":"openrouter-images",
+                    "inputLimits":{"images":{"maxPerRequest":2.0}}}
+            ]}}"#,
+        )
+        .unwrap();
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let mut context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+        });
+        for id in ["@cf/cloudflare/clef", "jev"] {
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == "relay" && entry.model.id == id)
+                .unwrap();
+            assert_eq!(
+                entry.descriptor()["inputLimits"]["images"]["maxPerRequest"].as_u64(),
+                Some(2),
+                "{id}"
+            );
+            context["images"] = json!(vec![image.clone(); 2]);
+            classifier_payload(entry, &context).unwrap();
+
+            context["images"] = json!(vec![image.clone(); 3]);
+            let error = classifier_payload(entry, &context).unwrap_err().to_string();
+            assert!(error.contains("accepts at most 2 images, got 3"), "{error}");
+        }
+        let image_entry = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "relay" && entry.model.id == "paint")
+            .unwrap();
+        assert_eq!(
+            image_entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+            json!(2.0)
+        );
     }
 
     #[test]
