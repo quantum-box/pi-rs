@@ -179,7 +179,7 @@ impl Stream {
             }
             Some("compaction_end") => self.summary = false,
             Some("auto_retry_start" | "auto_retry_end") => {
-                self.retry(event.clone(), &mut events);
+                self.retry(event.clone(), args, &mut events);
             }
             Some("record") => {
                 if event["_boundary_draft"] != true
@@ -290,6 +290,7 @@ impl Stream {
             Notification::Retry(event) => {
                 self.retry(
                     serde_json::to_value(event).expect("retry event"),
+                    args,
                     &mut events,
                 );
             }
@@ -363,7 +364,7 @@ impl Stream {
         Some(event)
     }
 
-    fn retry(&mut self, event: Value, events: &mut Vec<Value>) {
+    fn retry(&mut self, event: Value, args: &Cli, events: &mut Vec<Value>) {
         if event["type"] == "auto_retry_start" {
             let response_failed = std::mem::take(&mut self.retryable_failure);
             let preparation_failed = std::mem::take(&mut self.preparation_retry_scheduled);
@@ -375,9 +376,26 @@ impl Stream {
                     self.retry_attempt,
                     RetryAttempt::Initial | RetryAttempt::Resumed
                 );
+            if active_preparation_failed && self.turn && self.assistant.is_null() {
+                // Mirror Pi's failure response when preparation rejects before dispatch.
+                self.assistant = json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": ""}],
+                    "api": args.model_profiles.model_adapter(&args.provider, &args.model).api(),
+                    "provider": args.provider.id(),
+                    "model": args.model,
+                    "usage": usage_value(Usage::default(), &ModelMetadata::default()),
+                    "stopReason": "error",
+                    "errorMessage": event["errorMessage"],
+                    "timestamp": timestamp(),
+                });
+                self.started = false;
+                // Pi reports only the failure response in this agent_end.
+                self.messages.clear();
+                self.finish_message(None, events);
+            }
             if response_failed || active_preparation_failed {
                 self.finish_turn(events);
-                self.turn = false;
                 events.push(self.agent_end(false, true));
                 self.retry_attempt = RetryAttempt::Waiting;
             }
@@ -1481,8 +1499,8 @@ mod streaming_tool_tests {
             let end = json!({"type":"auto_retry_end","success":false,"attempt":1});
             let mut events = Vec::new();
             stream.record(preparation_retry(), &args, &mut events);
-            stream.retry(start.clone(), &mut events);
-            stream.retry(end.clone(), &mut events);
+            stream.retry(start.clone(), &args, &mut events);
+            stream.retry(end.clone(), &args, &mut events);
             assert_eq!(events, [start, end]);
         }
 
@@ -1492,13 +1510,14 @@ mod streaming_tool_tests {
         };
         let mut events = Vec::new();
         let restored = json!({"type":"auto_retry_start","attempt":1,"delayMs":0});
-        stream.retry(restored.clone(), &mut events);
+        stream.retry(restored.clone(), &args, &mut events);
         assert_eq!(events, [restored]);
         events.clear();
         for attempt in [1, 2] {
             stream.record(preparation_retry(), &args, &mut events);
             stream.retry(
                 json!({"type":"auto_retry_start","attempt":attempt}),
+                &args,
                 &mut events,
             );
         }
@@ -1510,20 +1529,28 @@ mod streaming_tool_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rpc_preparation_backoff_cancellation_preserves_activity_boundaries() {
+    async fn rpc_preparation_retries_preserve_turn_and_activity_boundaries() {
         use pi_rs::{
             Error, Message, Model, ModelEvent, ModelRequest, ModelStream, RetryEvent,
             RetrySettings, SessionBuilder, Usage,
         };
         use std::sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicU32, Ordering},
         };
         use std::time::Duration;
 
-        #[derive(Default)]
+        const PREPARATION_ERROR: &str = "temporary preparation outage";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Backoff {
+            Wait,
+            CancelRetry,
+            AbortRun,
+        }
+
         struct PreparingModel {
-            failed_preparation: AtomicBool,
+            failures_remaining: AtomicU32,
             requests: Mutex<Vec<Vec<Message>>>,
         }
 
@@ -1533,11 +1560,15 @@ mod streaming_tool_tests {
                 &'a self,
                 _: &ModelRequest,
             ) -> pi_rs::Result<Option<Arc<dyn Model + 'a>>> {
-                if self.failed_preparation.swap(true, Ordering::SeqCst) {
-                    Ok(None)
-                } else {
-                    Err(Error::RetryableModel("temporary preparation outage".into()))
+                let failure = self.failures_remaining.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |remaining| remaining.checked_sub(1),
+                );
+                if failure.is_ok() {
+                    return Err(Error::RetryableModel(PREPARATION_ERROR.into()));
                 }
+                Ok(None)
             }
 
             async fn stream(&self, request: ModelRequest) -> pi_rs::Result<ModelStream> {
@@ -1555,8 +1586,18 @@ mod streaming_tool_tests {
             }
         }
 
-        for abort_run in [false, true] {
-            let model = Arc::new(PreparingModel::default());
+        for (failures, backoff) in [
+            (0, Backoff::Wait),
+            (1, Backoff::Wait),
+            (2, Backoff::Wait),
+            (2, Backoff::CancelRetry),
+            (2, Backoff::AbortRun),
+        ] {
+            let abort_run = backoff == Backoff::AbortRun;
+            let model = Arc::new(PreparingModel {
+                failures_remaining: AtomicU32::new(failures),
+                requests: Mutex::default(),
+            });
             let mut session = SessionBuilder::new(model.clone(), "fixture")
                 .in_memory()
                 .unwrap();
@@ -1564,14 +1605,14 @@ mod streaming_tool_tests {
             control
                 .set_retry_settings(RetrySettings {
                     enabled: true,
-                    max_retries: 1,
-                    base_delay_ms: 60_000,
-                    max_agent_delay_ms: 60_000,
+                    max_retries: 2,
+                    base_delay_ms: 100,
+                    max_agent_delay_ms: 100,
                 })
                 .unwrap();
             let mut settlements = session.subscribe_run_settlement();
             let waiting = tokio::sync::Notify::new();
-            let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+            let args = Cli::parse_from(["pi", "--mode", "rpc", "--model", "fixture"]);
             let mut stream = Stream::default();
             assert!(stream.start_rpc_agent().is_empty());
             let mut events = vec![json!({"type":"agent_start"})];
@@ -1579,7 +1620,8 @@ mod streaming_tool_tests {
                 let event = match notification {
                     Notification::Committed(record) => json!({"type":"record","record":record}),
                     Notification::Retry(event) => {
-                        if matches!(event, RetryEvent::Start { .. }) {
+                        if matches!(event, RetryEvent::Start { attempt, .. } if attempt == failures)
+                        {
                             waiting.notify_one();
                         }
                         serde_json::to_value(event).unwrap()
@@ -1592,12 +1634,14 @@ mod streaming_tool_tests {
                 tokio::join!(
                     session.prompt_with_observer("initial", &mut observer),
                     async {
-                        waiting.notified().await;
-                        control.follow_up("queued").await.unwrap();
-                        if abort_run {
-                            control.abort();
-                        } else {
-                            control.abort_retry().unwrap();
+                        if backoff != Backoff::Wait {
+                            waiting.notified().await;
+                            control.follow_up("queued").await.unwrap();
+                            if abort_run {
+                                control.abort();
+                            } else {
+                                control.abort_retry().unwrap();
+                            }
                         }
                     },
                 )
@@ -1611,31 +1655,31 @@ mod streaming_tool_tests {
             events.extend(stream.settle(settlement.aborted, result.is_ok()));
             events.push(json!({"type":"agent_settled","aborted":stream.aborted()}));
 
-            let mut expected = vec![
-                "agent_start",
-                "agent_end",
-                "auto_retry_start",
-                "auto_retry_end",
-            ];
-            let requests = model.requests.lock().unwrap();
-            if abort_run {
-                assert!(matches!(result, Err(Error::Cancelled)));
-                assert!(requests.is_empty());
-            } else {
-                assert_eq!(result.unwrap(), "continued");
-                assert_eq!(requests.len(), 1);
-                assert!(
-                    matches!(requests[0].last(), Some(Message::User { content }) if content == "queued")
-                );
-                expected.extend(["agent_start", "agent_end"]);
+            let mut expected = vec!["agent_start", "turn_start"];
+            if failures > 0 {
+                expected.extend(["turn_end", "agent_end"]);
+                expected.extend(std::iter::repeat_n("auto_retry_start", failures as usize));
+                if backoff == Backoff::Wait {
+                    expected.extend(["agent_start", "turn_start"]);
+                }
+                expected.push("auto_retry_end");
+                if backoff == Backoff::CancelRetry {
+                    expected.extend(["agent_start", "turn_start"]);
+                }
+            }
+            if !abort_run {
+                expected.extend(["turn_end", "agent_end"]);
             }
             expected.push("agent_settled");
-            let lifecycle: Vec<_> = events
+
+            let boundaries: Vec<_> = events
                 .iter()
                 .filter(|event| {
                     matches!(
                         event["type"].as_str().unwrap(),
                         "agent_start"
+                            | "turn_start"
+                            | "turn_end"
                             | "agent_end"
                             | "auto_retry_start"
                             | "auto_retry_end"
@@ -1644,18 +1688,80 @@ mod streaming_tool_tests {
                 })
                 .collect();
             assert_eq!(
-                lifecycle
+                boundaries
                     .iter()
                     .map(|event| event["type"].as_str().unwrap())
                     .collect::<Vec<_>>(),
                 expected,
-                "{events:?}"
+                "failures={failures}, backoff={backoff:?}, events={events:?}"
             );
-            assert_eq!(lifecycle[1]["willRetry"], true);
-            assert_eq!(lifecycle[3]["finalError"], "Retry cancelled");
-            assert_eq!(lifecycle.last().unwrap()["aborted"], abort_run);
-            if !abort_run {
-                assert_eq!(lifecycle[5]["success"], true);
+            assert_eq!(boundaries.last().unwrap()["aborted"], abort_run);
+
+            let requests = model.requests.lock().unwrap();
+            if abort_run {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(requests.is_empty());
+            } else {
+                assert_eq!(result.unwrap(), "continued");
+                assert_eq!(requests.len(), 1);
+                assert_eq!(boundaries[boundaries.len() - 2]["success"], true);
+                let last_input = if backoff == Backoff::CancelRetry {
+                    "queued"
+                } else {
+                    "initial"
+                };
+                assert!(
+                    matches!(requests[0].last(), Some(Message::User { content }) if content == last_input)
+                );
+            }
+
+            if failures == 0 {
+                continue;
+            }
+            let failure = &boundaries[2]["message"];
+            assert_eq!(
+                failure,
+                &json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": ""}],
+                    "api": args.model_profiles.model_adapter(&args.provider, &args.model).api(),
+                    "provider": args.provider.id(),
+                    "model": "fixture",
+                    "usage": {
+                        "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.0},
+                    },
+                    "stopReason": "error",
+                    "errorMessage": PREPARATION_ERROR,
+                    "timestamp": failure["timestamp"].as_u64().unwrap(),
+                })
+            );
+            assert_eq!(boundaries[2]["toolResults"], json!([]));
+            assert_eq!(boundaries[3]["messages"], json!([failure]));
+            assert_eq!(boundaries[3]["willRetry"], true);
+            assert_eq!(boundaries[3]["success"], false);
+
+            let turn_end = events
+                .iter()
+                .position(|event| event["type"] == "turn_end")
+                .unwrap();
+            assert_eq!(
+                events[turn_end - 2..turn_end],
+                [
+                    json!({"type": "message_start", "message": failure}),
+                    json!({"type": "message_end", "message": failure}),
+                ],
+            );
+            let retry_end = events
+                .iter()
+                .find(|event| event["type"] == "auto_retry_end")
+                .unwrap();
+            assert_eq!(retry_end["success"], backoff == Backoff::Wait);
+            assert_eq!(retry_end["attempt"], failures);
+            if backoff != Backoff::Wait {
+                assert_eq!(retry_end["finalError"], "Retry cancelled");
+            }
+            if backoff == Backoff::CancelRetry {
                 let start = events
                     .iter()
                     .rposition(|event| event["type"] == "agent_start")
@@ -1664,6 +1770,7 @@ mod streaming_tool_tests {
                     .iter()
                     .position(|event| {
                         event["type"] == "message_end"
+                            && event["message"]["role"] == "user"
                             && event["message"]["content"][0]["text"] == "queued"
                     })
                     .unwrap();

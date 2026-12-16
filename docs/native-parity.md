@@ -821,9 +821,12 @@ wait and clears it when the run settles. Manual compaction reports
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start` at dispatch. Each `agent_end` carries the
-messages from that attempt. An RPC activity that already emitted `agent_start`
-also emits `agent_end` if request preparation schedules a retry before dispatch.
-Further preparation failures while waiting have no new activity to close.
+messages from that attempt. When request preparation schedules a retry before
+dispatch, RPC closes the active activity. If its turn already started and has
+no assistant response, RPC emits an assistant error with empty text and zero
+usage, followed by `turn_end`. In this case, `agent_end.messages` contains the
+assistant error. Further preparation failures while waiting emit
+`auto_retry_start` for each scheduled retry.
 pi-rs acknowledges `abort_retry` when the backend handles the command. The
 cancelled wait emits `auto_retry_end` and allows the usual settlement boundary
 to run. An explicit `abort` prevents
@@ -9609,10 +9612,14 @@ automatically. [Pinned Pi session reload](https://github.com/earendil-works/pi/b
 Native extensions can cancel new sessions, resumes, and forks through
 `session_before_switch` and `session_before_fork`. When native extensions
 are configured, the terminal and RPC start a worker for the first
-transition even before a model request. A veto keeps the active journal and skips creating
-the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the fork hook through
-`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+transition even before a model request. A veto keeps the active journal and
+skips creating the destination. RPC reports the veto as a successful response
+with `cancelled: true`. Executable switch hooks receive `targetSessionFile`
+in the v2 duplex request. The v1 request uses `target_session_file` unless
+the extension advertises `pi_lifecycle_fields`. Fork hooks distinguish the
+selected entry from the position immediately before it. The owned SDK exposes
+the fork hook through `AgentSession::fork_with_hooks` and checks
+`session_before_switch` through
 `new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
 `Error::Cancelled` before destination journal I/O. After an accepted switch,
 `session_shutdown` on the source precedes `session_start` on the destination.

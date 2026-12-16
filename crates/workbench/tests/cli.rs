@@ -5203,8 +5203,10 @@ if request['type'] == 'describe':
               'lifecycle_host_calls':True, 'session_transition_hook':True,
               'transition_hook_host_calls':mixed_entries}
 elif request['type'] == 'before_session_transition':
-    target = request['event'].get('target_session_file') or ''
-    result = os.path.basename(target) == 'blocked-switch.jsonl'
+    event = request['event']
+    target_key = 'targetSessionFile' if duplex else 'target_session_file'
+    target = event[target_key] if event['type'] == 'session_before_switch' else None
+    result = target is not None and os.path.basename(target) == 'blocked-switch.jsonl'
     if mixed_entries and not result:
         assert frame['has_custom_entries']
         print(json.dumps({'type':'append_entry','entry':{'customType':'before-switch','data':{'marker':1}}}),flush=True)
@@ -7930,6 +7932,7 @@ fn rpc_switch_session_forwards_outgoing_entries_in_commit_order_before_reply() {
     let mut input = child.stdin.take().unwrap();
     for request in [
         json!({"id":"blocked","type":"switch_session","sessionPath":blocked}),
+        json!({"id":"after-veto","type":"get_state"}),
         json!({"id":"switch","type":"switch_session","sessionPath":target}),
         json!({"id":"entries","type":"get_entries"}),
     ] {
@@ -7962,6 +7965,15 @@ fn rpc_switch_session_forwards_outgoing_entries_in_commit_order_before_reply() {
     assert_eq!(switch_reply["data"]["cancelled"], false, "{switch_reply}");
 
     let source_session = Session::open_existing(&source).unwrap();
+    let (state_index, state_reply) = reply("after-veto");
+    assert_eq!(state_reply["success"], true, "{state_reply}");
+    assert_eq!(
+        state_reply["data"]["sessionId"],
+        json!(source_session.external_session_id()),
+        "{state_reply}"
+    );
+    assert!(blocked_index < state_index && state_index < switch_index);
+
     let source_entries = pi_rs::pi_session::entries::project_entries(&source_session)
         .unwrap()
         .0;
