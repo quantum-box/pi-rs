@@ -3662,7 +3662,11 @@ sys.stdin.read()
             .env("TERM", "xterm-256color")
             .env(
                 "TEST_RECONNECT_DURING_COMPACTION",
-                if reconnect_during_compaction { "1" } else { "0" },
+                if reconnect_during_compaction {
+                    "1"
+                } else {
+                    "0"
+                },
             )
             .args(["--durable", "--tui"]);
         set_fixture_intro_seen(&command).unwrap();
