@@ -2142,7 +2142,7 @@ async fn run_worker(
                 control.rpc_prompt_preparing = rpc_agent;
                 Ok(())
             };
-            let mark_command_run_started = |id: Uuid| {
+            let accept_prompt_start = || {
                 let mut control = active.lock().expect("worker control");
                 // Serialize accepting the start with shutdown. Once accepted,
                 // the operation follows the normal worker shutdown path.
@@ -2150,11 +2150,6 @@ async fn run_worker(
                     return Err(Error::Cancelled);
                 }
                 control.rpc_prompt_preparing = false;
-                if let Some(phase) = &rpc_phase
-                    && let Some(run) = control.model_run.as_ref().filter(|run| run.id == id)
-                {
-                    phase.mark_model_run_started(run.generation);
-                }
                 Ok(())
             };
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
@@ -2279,8 +2274,8 @@ async fn run_worker(
                         None,
                         &mut queued,
                         &cancel,
-                        &mut |run_id| {
-                            mark_command_run_started(run_id)?;
+                        &mut |_| {
+                            accept_prompt_start()?;
                             if rpc_agent && !started {
                                 started = true;
                                 output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
@@ -2499,8 +2494,8 @@ async fn run_worker(
                             session.records().last().expect("appended user input"),
                         ));
                     }
-                    let mut on_started = |run_id| {
-                        mark_command_run_started(run_id)?;
+                    let mut on_started = |_| {
+                        accept_prompt_start()?;
                         if rpc_agent && !started {
                             if let Some(id) = prompt_response.take() {
                                 control_response(
@@ -2816,16 +2811,29 @@ async fn run_worker(
         );
         let operation_phase = rpc_phase.clone();
         let operation_control = active.clone();
-        let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
-            move |active| {
+        let mut operation = Box::pin(pi_rs::with_agent_run_activity_callback(
+            move |activity| {
                 let mut control = operation_control.lock().expect("worker control");
-                if active {
-                    control.set_agent_input_active(extension_input_enabled);
-                } else {
-                    control.clear_model_run(operation_phase.as_deref());
-                }
-                if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
-                    phase.set_phase(operation, if active { 1 } else { 2 });
+                let phase = match activity {
+                    pi_rs::AgentRunActivity::Active => {
+                        control.set_agent_input_active(extension_input_enabled);
+                        1
+                    }
+                    pi_rs::AgentRunActivity::StartHooksCompleted(id) => {
+                        if let Some(phase) = &operation_phase
+                            && let Some(run) = control.model_run.as_ref().filter(|run| run.id == id)
+                        {
+                            phase.mark_model_run_started(run.generation);
+                        }
+                        return;
+                    }
+                    pi_rs::AgentRunActivity::Settled => {
+                        control.clear_model_run(operation_phase.as_deref());
+                        2
+                    }
+                };
+                if let (Some(rpc_phase), Some(operation)) = (&operation_phase, rpc_operation) {
+                    rpc_phase.set_phase(operation, phase);
                 }
             },
             operation,

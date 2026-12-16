@@ -3825,6 +3825,167 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
 #[cfg(unix)]
 #[test]
+fn rpc_normal_commands_wait_for_agent_start_hooks_for_text_and_image_prompts() {
+    use pi_rs::{Event, Session};
+    use std::os::unix::fs::PermissionsExt;
+
+    for with_image in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let extension = root.join("start-gate.py");
+        let journal = root.join("session.jsonl");
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+
+request = json.load(sys.stdin)
+root = pathlib.Path(os.environ["PI_RS_HOME"])
+
+def wait_for_release(name):
+    (root / (name + "-entered")).touch()
+    deadline = time.monotonic() + 30
+    while not (root / (name + "-release")).exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("callback gate timed out: " + name)
+        time.sleep(0.01)
+
+result = None
+if request["type"] == "describe":
+    result = {"id":"start-gate","dependencies":[],"commands":["probe","send"],"tools":[],
+              "lifecycle_hook":True,"command_effects":True,"active_input_commands":["send"]}
+elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start":
+    wait_for_release("start")
+elif request["type"] == "command_effects" and request["name"] == "send":
+    result = {"actions":[{"type":"send_user_message",
+                         "message":{"content":"accepted startup steering","deliverAs":"steer"}}]}
+elif request["type"] == "command_effects":
+    argument = request["arguments"]
+    (root / (argument + "-called")).touch()
+    if argument == "pending":
+        wait_for_release("command")
+    result = {"state":{"version":1,"data":argument},
+              "actions":[{"type":"entry","entry":{"customType":argument}}]}
+print(json.dumps({"version":1,"response":{"Ok":result}}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = loopback_model_with_input(root, &["text", "image"]);
+        let (send_request, requests) = mpsc::channel();
+        let (release, model_gate) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, request) = read_loopback_request(&listener);
+            write!(
+                socket,
+                concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"working\"}},\"finish_reason\":null}}]}}\n\n"
+                )
+            )
+            .unwrap();
+            socket.flush().unwrap();
+            send_request.send(request).unwrap();
+            let _ = model_gate.recv_timeout(Duration::from_secs(30));
+        });
+        let mut rpc = Rpc::start_inner(
+            root,
+            false,
+            &[
+                "--offline",
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-model",
+                "--session",
+                journal.to_str().unwrap(),
+                "--extension",
+                extension.to_str().unwrap(),
+            ],
+        );
+        let mut prompt = json!({"type":"prompt","id":"start","message":"start run"});
+        if with_image {
+            // Synthetic 1x1 RGB PNG.
+            const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+            prompt["images"] = json!([{"type":"image","mimeType":"image/png","data":PNG}]);
+        }
+        rpc.send(prompt);
+        wait_for_callback_file(
+            root,
+            "agent_start",
+            "start-entered",
+            Duration::from_secs(20),
+        );
+        if with_image {
+            assert_eq!(rpc.response("start")["data"]["disposition"], "started");
+        }
+
+        rpc.send(json!({"type":"prompt","id":"early","message":"/probe early"}));
+        let rejected = rpc.response("early");
+        assert_eq!(rejected["success"], false, "{rejected}");
+        assert_eq!(
+            rejected["error"], "streamingBehavior is required while running",
+            "{rejected}"
+        );
+        assert!(!root.join("early-called").exists());
+        rpc.send(json!({"type":"prompt","id":"send","message":"/send"}));
+        assert_eq!(rpc.response("send")["data"]["disposition"], "handled");
+
+        std::fs::write(root.join("start-release"), "").unwrap();
+        if !with_image {
+            assert_eq!(rpc.response("start")["data"]["disposition"], "started");
+        }
+        let request = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            request["messages"]
+                .to_string()
+                .contains("accepted startup steering")
+        );
+        rpc.send(json!({"type":"prompt","id":"committed","message":"/probe committed"}));
+        assert_eq!(rpc.response("committed")["data"]["disposition"], "handled");
+
+        rpc.send(json!({"type":"prompt","id":"pending","message":"/probe pending"}));
+        wait_for_callback_file(root, "command", "command-entered", Duration::from_secs(20));
+        rpc.send(json!({"type":"abort","id":"abort"}));
+        let mut pending = std::collections::BTreeSet::from(["abort", "pending"]);
+        while !pending.is_empty() {
+            let event = rpc.next();
+            if event["type"] == "response"
+                && let Some(id) = event["id"].as_str()
+                && pending.remove(id)
+            {
+                if id == "abort" {
+                    assert_abort_response(&event, json!(id));
+                } else {
+                    assert_eq!(event["success"], false, "{event}");
+                    assert_eq!(event["error"], "execution cancelled", "{event}");
+                }
+            }
+        }
+
+        let snapshot = Session::snapshot(&journal).unwrap();
+        assert_eq!(snapshot.extension_states()["start-gate"].data, "committed");
+        let entries: Vec<_> = snapshot
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::CustomEntry { entry } => Some(entry.custom_type.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries, ["committed"]);
+
+        release.send(()).unwrap();
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(rpc.response("shutdown")["success"], true);
+        assert!(rpc.child.wait().unwrap().success());
+        server.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_active_extension_commands_bypass_queue_without_interrupting_the_turn() {
     use pi_rs::Event;
     use std::net::TcpListener;

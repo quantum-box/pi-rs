@@ -204,7 +204,7 @@ impl ClearQueue {
 enum Work {
     Request(Box<(Request, Option<PendingActiveInput>)>),
     IdleClear(oneshot::Sender<oneshot::Sender<()>>),
-    ActiveClear(ClearQueue, oneshot::Sender<()>),
+    ActiveClear(Box<ClearQueue>, oneshot::Sender<()>),
 }
 
 pub(super) struct Dispatcher {
@@ -265,7 +265,7 @@ impl Dispatcher {
             // settles before those controls reach it.
             let (ready, wait) = oneshot::channel();
             command.send(Request::WaitForQueueClear { ready: wait });
-            Work::ActiveClear(clear, ready)
+            Work::ActiveClear(Box::new(clear), ready)
         };
         work.send((item, self.pending.clone()));
     }
@@ -286,7 +286,7 @@ impl Processor {
                     }
                 }
                 Work::ActiveClear(clear, ready) => {
-                    self.clear(clear);
+                    self.clear(*clear);
                     let _ = ready.send(());
                 }
             }

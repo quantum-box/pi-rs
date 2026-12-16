@@ -825,8 +825,15 @@ type ImagePreparer = dyn Fn(
     + Send
     + Sync;
 
+#[doc(hidden)]
+pub enum AgentRunActivity {
+    Active,
+    StartHooksCompleted(Uuid),
+    Settled,
+}
+
 tokio::task_local! {
-    static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(bool) + Send + Sync>;
+    static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(AgentRunActivity) + Send + Sync>;
     static USER_IMAGE_PREPARER: Arc<ImagePreparer>;
 }
 
@@ -909,6 +916,22 @@ pub(crate) async fn prepare_starting_images(
 /// Observe an agent run becoming active and entering its settled lifecycle hook.
 pub async fn with_agent_activity_callback<F: std::future::Future>(
     callback: impl Fn(bool) + Send + Sync + 'static,
+    operation: F,
+) -> F::Output {
+    with_agent_run_activity_callback(
+        move |activity| match activity {
+            AgentRunActivity::Active => callback(true),
+            AgentRunActivity::StartHooksCompleted(_) => {}
+            AgentRunActivity::Settled => callback(false),
+        },
+        operation,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn with_agent_run_activity_callback<F: std::future::Future>(
+    callback: impl Fn(AgentRunActivity) + Send + Sync + 'static,
     operation: F,
 ) -> F::Output {
     AGENT_ACTIVITY_CALLBACK
@@ -2247,7 +2270,7 @@ impl<'agent> Agent<'agent> {
                 .and_then(|(_, limits)| limits.clone())
                 .unwrap_or_else(|| self.limits.clone()),
         };
-        let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
+        let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(AgentRunActivity::Active));
         let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
         let checked_out_handoff_recovery = run_events.is_some()
             && handoff.is_none()
@@ -2388,7 +2411,7 @@ impl<'agent> Agent<'agent> {
                     .and_then(|(_, limits)| limits.clone())
                     .unwrap_or_else(|| self.limits.clone()),
             };
-            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
+            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(AgentRunActivity::Active));
             let mut completion = RunCompletion::default();
             let trigger_start = session.records().len();
             let trigger_result = branch_agent
@@ -2714,6 +2737,12 @@ impl<'agent> Agent<'agent> {
                 start
             };
 
+            // A direct image prompt may already have been acknowledged. Normal
+            // commands become eligible only after the start hooks have completed.
+            if start.is_ok() && !in_process_continuation {
+                let _ = AGENT_ACTIVITY_CALLBACK
+                    .try_with(|callback| callback(AgentRunActivity::StartHooksCompleted(run_id)));
+            }
             let start = if in_process_continuation || image_admitted {
                 start
             } else {
@@ -3006,7 +3035,8 @@ impl<'agent> Agent<'agent> {
         let aborted = run_cancellation.map_or(cancelled, CancellationToken::is_cancelled);
         if terminal {
             session.run_status.settle();
-            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
+            let _ =
+                AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(AgentRunActivity::Settled));
         }
         if lifecycle && terminal {
             let before_hooks = session.records().len();
@@ -20096,7 +20126,7 @@ mod tree_tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(sdk.queued_inputs(), [second.clone()]);
+        assert_eq!(sdk.queued_inputs(), std::slice::from_ref(&second));
 
         assert!(
             agent

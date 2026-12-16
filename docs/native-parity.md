@@ -792,8 +792,9 @@ choice governs each message, including when the RPC request supplies
 session owner checks admission once for the command and records its prepared
 queue entries in order. Once the run is recorded, opted-in
 input commands can submit input while the start hooks are pending. Other
-commands become eligible after those hooks finish. A terminal run record
-closes command admission before the idle `agent_end` hook starts.
+commands become eligible after those hooks finish for both text and image
+prompts, even when RPC has already acknowledged the image prompt. A terminal
+run record closes command admission before the idle `agent_end` hook starts.
 Other commands can steer with an explicit custom message (`TriggerMessage`)
 or add context after tool results (`Message`). When a run would otherwise
 finish successfully, steering accepted by the final
