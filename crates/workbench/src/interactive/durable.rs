@@ -110,6 +110,7 @@ impl Drop for Companion {
 
 #[derive(Default)]
 struct Conversation {
+    session_id: Option<String>,
     active: bool,
     abort_restores_queue: bool,
     compaction_capability: Option<bool>,
@@ -120,7 +121,6 @@ struct Conversation {
     tree: Option<TerminalTree>,
     tree_request: Option<Uuid>,
     tree_leaf_check: Option<(Uuid, Uuid)>,
-    fork_pending: bool,
     keybindings_warning: Option<String>,
     awaiting_history: bool,
     pending_events: Vec<Value>,
@@ -130,6 +130,15 @@ struct Conversation {
     history_assistant_messages: HashSet<Uuid>,
     history_tool_invocations: HashSet<Uuid>,
     copy_request: Option<CopyRequest>,
+    navigation_pending: bool,
+    tree_action: TreeAction,
+}
+
+#[derive(Clone, Copy, Default)]
+enum TreeAction {
+    #[default]
+    Checkout,
+    Fork,
 }
 
 struct CopyRequest {
@@ -172,7 +181,10 @@ impl CopyRequest {
 
 impl Conversation {
     fn busy(&self) -> bool {
-        self.active || self.fork_pending || self.compaction_busy() || !self.submissions.is_empty()
+        self.active
+            || self.navigation_pending
+            || self.compaction_busy()
+            || !self.submissions.is_empty()
     }
 
     fn compaction_busy(&self) -> bool {
@@ -202,6 +214,15 @@ impl Conversation {
         // A newer clipboard action supersedes any pending assistant response.
         self.copy_request = None;
         view.copy_selected_text(text);
+    }
+
+    fn set_session_identity(&mut self, view: &mut View, data: &Value) {
+        self.session_id = data["sessionId"].as_str().map(str::to_owned);
+        view.session_name = data["sessionName"]
+            .as_str()
+            .map(pi_rs::sanitize_session_name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.session_id.clone());
     }
 
     fn event(&mut self, view: &mut View, args: &mut Cli, event: Value) {
@@ -313,15 +334,15 @@ impl Conversation {
                     }
                     return;
                 }
-                if command == Some("fork_at_entry") {
-                    self.fork_pending = false;
+                if matches!(command, Some("fork_at_entry" | "checkout_entry")) {
+                    self.navigation_pending = false;
                     if event["success"] == true {
                         self.tree = None;
                         self.copy_request = None;
                         view.picker = None;
                         view.clear_streaming_markdown_cache();
                         view.streaming.clear();
-                        view.session_name = event["data"]["sessionId"].as_str().map(str::to_owned);
+                        self.set_session_identity(view, &event["data"]);
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
@@ -331,15 +352,19 @@ impl Conversation {
                         view.regular.committed_rows = 0;
                         view.regular.live_prefix.clear();
                         view.regular.max_rows = 0;
-                        restore_messages(view, &event["data"]);
-                        view.append("Forked to new session");
+                        restore_messages(view, self.session_id.as_deref(), &event["data"]);
+                        view.append(if command == Some("fork_at_entry") {
+                            "Forked to new session"
+                        } else {
+                            "Moved to selected entry"
+                        });
                         view.viewport.follow();
                         return;
                     }
                     if let Some(picker) = view.picker.as_mut() {
                         picker.show_feedback(Err(event["error"]
                             .as_str()
-                            .unwrap_or("Durable fork failed")
+                            .unwrap_or("Durable session navigation failed")
                             .into()));
                         return;
                     }
@@ -381,15 +406,18 @@ impl Conversation {
                         if let Some(model) = event["data"]["model"]["id"].as_str() {
                             args.model = model.to_owned();
                         }
-                        if let Some(session) = event["data"]["sessionId"].as_str()
-                            && view.session_name.as_deref() != Some(session)
-                        {
-                            view.clear_streaming_markdown_cache();
-                            if view.session_name.is_some() {
-                                self.copy_request = None;
+                        if let Some(session) = event["data"]["sessionId"].as_str() {
+                            let changed = self.session_id.as_deref() != Some(session);
+                            if changed {
+                                view.clear_streaming_markdown_cache();
+                                if self.session_id.is_some() {
+                                    self.copy_request = None;
+                                }
                             }
-                            view.session_name = Some(session.to_owned());
-                            append_session_reference(view);
+                            self.set_session_identity(view, &event["data"]);
+                            if changed {
+                                append_session_reference(view, self.session_id.as_deref());
+                            }
                         }
                     }
                     Some("get_messages") => {
@@ -439,7 +467,7 @@ impl Conversation {
                                 && view.regular.committed > 0;
                             if !preserve_scrollback {
                                 view.lines.clear();
-                                append_session_reference(view);
+                                append_session_reference(view, self.session_id.as_deref());
                             }
                             for message in messages {
                                 append_message(view, message);
@@ -671,7 +699,7 @@ impl Conversation {
         follow_up: bool,
         send: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        if view.clipboard.is_some() || self.fork_pending {
+        if view.clipboard.is_some() || self.navigation_pending {
             return Ok(());
         }
         let text = &view.editor.text;
@@ -707,11 +735,12 @@ impl Conversation {
         Ok(())
     }
 
-    fn request_tree(&mut self, worker: &mut Companion) -> Result<()> {
-        if self.tree_request.is_none() && !self.fork_pending {
+    fn request_tree(&mut self, worker: &mut Companion, action: TreeAction) -> Result<()> {
+        if self.tree_request.is_none() && !self.navigation_pending {
             let id = Uuid::new_v4();
             worker.send(json!({"type":"get_entries","id":id}))?;
             self.tree_request = Some(id);
+            self.tree_action = action;
         }
         Ok(())
     }
@@ -729,7 +758,12 @@ impl Conversation {
             ))
         };
         match result {
-            Ok(Some((picker, tree))) => {
+            Ok(Some((mut picker, tree))) => {
+                picker.title = match self.tree_action {
+                    TreeAction::Checkout => "Session tree",
+                    TreeAction::Fork => "Session tree (Enter to fork)",
+                }
+                .into();
                 self.tree = Some(tree);
                 if let (Some(focus), Some(old_picker)) = (focus, view.picker.as_mut()) {
                     old_picker.refresh_tree(picker, focus);
@@ -761,7 +795,7 @@ impl Conversation {
         let Some(mut picker) = view.picker.take() else {
             return Ok(false);
         };
-        if self.fork_pending {
+        if self.navigation_pending {
             view.picker = Some(picker);
             return Ok(true);
         }
@@ -776,18 +810,24 @@ impl Conversation {
             }
             Input::Select(Selection::Checkout(record)) => {
                 if let Some(row) = tree.row(record) {
-                    if Some(row.id) == tree.leaf {
+                    if matches!(self.tree_action, TreeAction::Checkout) && Some(row.id) == tree.leaf
+                    {
                         // The picker can outlive the turn that produced its snapshot.
                         let request = Uuid::new_v4();
                         send(json!({"type":"get_entries","id":request,"since":row.id}))?;
                         self.tree_leaf_check = Some((request, row.id));
-                        self.fork_pending = true;
+                        self.navigation_pending = true;
                     } else if self.busy() {
-                        picker
-                            .show_feedback(Err("Wait for the current turn before forking".into()));
+                        picker.show_feedback(Err(
+                            "Wait for the current turn before changing the session position".into(),
+                        ));
                     } else {
-                        send(json!({"type":"fork_at_entry","entryId":row.id}))?;
-                        self.fork_pending = true;
+                        let command = match self.tree_action {
+                            TreeAction::Checkout => "checkout_entry",
+                            TreeAction::Fork => "fork_at_entry",
+                        };
+                        send(json!({"type":command,"entryId":row.id}))?;
+                        self.navigation_pending = true;
                     }
                 }
             }
@@ -831,7 +871,7 @@ impl Conversation {
             return Ok(false);
         }
         self.tree_leaf_check = None;
-        self.fork_pending = false;
+        self.navigation_pending = false;
         if response["success"] != true {
             if let Some(picker) = view.picker.as_mut() {
                 picker.show_feedback(Err(response["error"]
@@ -845,11 +885,13 @@ impl Conversation {
             view.append("Already at this point");
         } else if self.busy() {
             if let Some(picker) = view.picker.as_mut() {
-                picker.show_feedback(Err("Wait for the current turn before forking".into()));
+                picker.show_feedback(Err(
+                    "Wait for the current turn before changing the session position".into(),
+                ));
             }
         } else {
-            send(json!({"type":"fork_at_entry","entryId":selected}))?;
-            self.fork_pending = true;
+            send(json!({"type":"checkout_entry","entryId":selected}))?;
+            self.navigation_pending = true;
         }
         Ok(true)
     }
@@ -859,10 +901,10 @@ fn entry_id(value: &Value) -> Option<Uuid> {
     Uuid::parse_str(value.as_str()?).ok()
 }
 
-fn restore_messages(view: &mut View, data: &Value) {
+fn restore_messages(view: &mut View, session_id: Option<&str>, data: &Value) {
     if let Some(messages) = data["messages"].as_array() {
         view.lines.clear();
-        append_session_reference(view);
+        append_session_reference(view, session_id);
         for message in messages {
             append_message(view, message);
         }
@@ -981,16 +1023,19 @@ impl TerminalTree {
             .and_then(|id| ids.get(&id).copied())
             .unwrap_or_default();
         let mut picker = Picker::tree(items, parents, labels, head, filter);
-        picker.title = "Session tree (Enter to fork)".into();
         picker.set_tree_descriptions(descriptions);
         picker.set_label_timestamps(timestamps);
         Ok(Some((picker, Self { rows, leaf })))
     }
 }
 
-fn append_session_reference(view: &mut View) {
-    if let Some(session) = &view.session_name {
-        view.append(&format!("Durable session ID {session}"));
+fn append_session_reference(view: &mut View, session_id: Option<&str>) {
+    if let Some(session) = session_id {
+        let label = match view.session_name.as_deref() {
+            Some(name) if name != session => format!("Durable session ID {session} · {name}"),
+            _ => format!("Durable session ID {session}"),
+        };
+        view.append(&label);
     }
 }
 
@@ -1415,7 +1460,12 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             view.draft_images.clear();
                         }
                         "app.tools.expand" => view.set_expand_tools(!view.expand_tools),
-                        "app.session.tree" => conversation.request_tree(&mut worker)?,
+                        "app.session.tree" => {
+                            conversation.request_tree(&mut worker, TreeAction::Checkout)?
+                        }
+                        "app.session.fork" => {
+                            conversation.request_tree(&mut worker, TreeAction::Fork)?
+                        }
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
                             worker.send(json!({"type":"clear_queue","includeContent":true}))?
@@ -1432,11 +1482,15 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             conversation.request_copy(&mut worker, false)?;
                         }
                         "tui.input.submit"
-                            if view.editor.text.trim() == "/tree"
+                            if matches!(view.editor.text.trim(), "/tree" | "/fork")
                                 && view.draft_images.is_empty() =>
                         {
-                            view.editor.take();
-                            conversation.request_tree(&mut worker)?;
+                            let action = if view.editor.take().trim() == "/fork" {
+                                TreeAction::Fork
+                            } else {
+                                TreeAction::Checkout
+                            };
+                            conversation.request_tree(&mut worker, action)?;
                         }
                         "tui.input.submit" | "app.message.followUp" => {
                             if action == "tui.input.submit"
@@ -1846,7 +1900,7 @@ for line in sys.stdin:
         );
 
         conversation.copy_request = Some(request());
-        view.session_name = Some(Uuid::new_v4().to_string());
+        conversation.session_id = Some(Uuid::new_v4().to_string());
         conversation.event(
             &mut view,
             &mut args,
@@ -2923,9 +2977,10 @@ for line in sys.stdin:
         let mut view = View::default();
         let state = json!({
             "type":"response","command":"get_state","success":true,
-            "data":{"sessionId":session}
+            "data":{"sessionId":session,"sessionName":"Later title"}
         });
         conversation.event(&mut view, &mut args, state.clone());
+        assert_eq!(view.session_name.as_deref(), Some("Later title"));
         conversation.event(
             &mut view,
             &mut args,
@@ -2938,8 +2993,29 @@ for line in sys.stdin:
         conversation.event(&mut view, &mut args, state);
         assert!(matches!(
             &view.lines[..],
-            [Entry::Notice(text), Entry::User(_)] if text == &format!("Durable session ID {session}")
+            [Entry::Notice(text), Entry::User(_)]
+                if text == &format!("Durable session ID {session} · Later title")
         ));
+
+        for (command, name, expected) in [
+            ("checkout_entry", json!("Earlier title"), "Earlier title"),
+            ("fork_at_entry", Value::Null, session.as_str()),
+        ] {
+            let mut data = json!({"sessionId":session,"messages":[]});
+            if !name.is_null() {
+                data["sessionName"] = name;
+            }
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":command,"success":true,"data":data}),
+            );
+            assert_eq!(view.session_name.as_deref(), Some(expected));
+            assert!(matches!(
+                view.lines.first(),
+                Some(Entry::Notice(text)) if text.starts_with(&format!("Durable session ID {session}"))
+            ));
+        }
     }
 
     #[test]
@@ -2969,7 +3045,7 @@ for line in sys.stdin:
         let selected = Uuid::from_u128(1);
         let next = Uuid::from_u128(2);
         let snapshot = json!({"success":true,"data":{"leafId":selected,"entries":[
-            {"id":selected,"type":"message","message":{"role":"user","content":"Previous leaf"}}
+            {"id":selected,"type":"message","message":{"role":"assistant","content":"Previous leaf"}}
         ]}});
         for leaf in [selected, next] {
             let mut args = Cli::try_parse_from(["pi"]).unwrap();
@@ -3010,17 +3086,17 @@ for line in sys.stdin:
             if leaf == selected {
                 assert_eq!(requests.len(), 1);
                 assert!(view.picker.is_none());
-                assert!(!conversation.fork_pending);
+                assert!(!conversation.navigation_pending);
                 assert!(view.lines.iter().any(|entry| matches!(
                     entry, Entry::Notice(text) if text == "Already at this point"
                 )));
             } else {
                 assert_eq!(
                     requests[1],
-                    json!({"type":"fork_at_entry","entryId":selected})
+                    json!({"type":"checkout_entry","entryId":selected})
                 );
                 assert!(view.picker.is_some());
-                assert!(conversation.fork_pending);
+                assert!(conversation.navigation_pending);
             }
         }
     }

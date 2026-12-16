@@ -544,22 +544,25 @@ pub(super) async fn run(
                     continue;
                 }
                 match received {
-                    Some(Ok(request)) if request["type"] == "fork_at_entry" => {
+                    Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry")) => {
                         let mut child_inputs = RpcInputContext::new(model);
-                        let result = fork_at_entry(scheduler, model, &mut child_inputs, id, watching, &request)
+                        let result = switch_session_entry(scheduler, model, &mut child_inputs, id, watching, &request)
                             .and_then(|(child, state, child_model)| {
                                 let child_tools = if model.has_coding_tools {
                                     Some(ToolEvents::new(scheduler, child, &state).map_err(|error| error.to_string())?)
                                 } else {
                                     None
                                 };
+                                if child != id {
+                                    inputs = child_inputs;
+                                }
                                 id = child;
-                                inputs = child_inputs;
                                 provider_model = child_model;
-                                seen.clear();
+                                seen = settled_submissions(&state);
                                 tools = child_tools;
                                 Ok(Some(json!({
                                     "sessionId": id,
+                                    "sessionName": state.session_name(),
                                     "model": {"id": provider_model},
                                     "messages": messages(&state)
                                 })))
@@ -588,7 +591,16 @@ pub(super) async fn run(
     Ok(())
 }
 
-fn fork_at_entry(
+fn settled_submissions(state: &Conversation) -> HashSet<Uuid> {
+    state
+        .submissions
+        .iter()
+        .filter(|input| !matches!(input.status, Status::Queued | Status::Running))
+        .map(|input| input.id)
+        .collect()
+}
+
+fn switch_session_entry(
     scheduler: &mut Scheduler,
     model: &RoutedModel,
     inputs: &mut RpcInputContext,
@@ -600,18 +612,28 @@ fn fork_at_entry(
         .conversation(source)
         .map_err(|error| error.to_string())?;
     if watching || current.input_run_active() {
-        return Err("Wait for the current turn before forking".into());
+        return Err("Wait for the current turn before changing the session position".into());
     }
     let entry = request["entryId"]
         .as_str()
         .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or("Invalid entry ID for forking")?;
-    let child = scheduler
-        .fork_by_entry_id(source, entry)
-        .map_err(|error| error.to_string())?;
-    let state = inputs
-        .prepare(scheduler, child, model)
-        .map_err(|error| error.to_string())?;
+        .ok_or("Invalid session entry ID")?;
+    let child = if request["type"] == "checkout_entry" {
+        scheduler
+            .checkout_session_entry(source, entry)
+            .map_err(|error| error.to_string())?;
+        source
+    } else {
+        scheduler
+            .fork_by_entry_id(source, entry)
+            .map_err(|error| error.to_string())?
+    };
+    let state = if child == source {
+        scheduler.conversation(source)
+    } else {
+        inputs.prepare(scheduler, child, model)
+    }
+    .map_err(|error| error.to_string())?;
     let provider_model = model
         .provider_model(&state.config.model)
         .map_err(|error| error.to_string())?
