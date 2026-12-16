@@ -2697,7 +2697,12 @@ fn render_api(
                 _ => None,
             }
         };
-        let is_scoped_tool = mixed_path.is_some() || explicit_owner;
+        // A flat API selector can have more than one pending server/member
+        // boundary. Their pre-wait owner set already excludes folded peers
+        // at each exact boundary. Only discovery may list these candidates.
+        let flat_targets = matches!(target, Some(discovery::ApiToolTarget::Owners(_)))
+            && !name.contains(['.', '/']);
+        let is_scoped_tool = (mixed_path.is_some() && !flat_targets) || explicit_owner;
         let mut matches: Vec<_> = if is_namespace {
             documents
                 .iter()

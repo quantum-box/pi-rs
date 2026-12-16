@@ -190,7 +190,8 @@ impl Discovery {
                 registered_owner = Some(owner);
             }
         }
-        registered_owner.ok_or_else(|| format!("no callable tool named {name}"))
+        registered_owner
+            .ok_or_else(|| format!("ambiguous namespace for {name}: use an exact flat tool name"))
     }
 
     pub(super) async fn call_pending(
