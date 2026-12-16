@@ -16549,12 +16549,12 @@ fn external_editor_replays_the_fullscreen_transcript_once_per_launch() {
             };
             if index % 2 == 0 {
                 pi_rs::Event::User {
-                    content: format!("{message}{filler}").into(),
+                    content: format!("{message}{filler}"),
                     input_id: None,
                 }
             } else {
                 pi_rs::Event::Assistant {
-                    content: format!("**{message}**{filler}").into(),
+                    content: format!("**{message}**{filler}"),
                     invocations: vec![],
                     request_id: None,
                     usage: None,
