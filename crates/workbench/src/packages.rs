@@ -20,8 +20,8 @@ use pi_rs_workbench::package_manifest::{
     MAX_PACKAGE_MANIFEST_BYTES, read_optional_pi_package_json,
 };
 use pi_rs_workbench::package_manifest::{
-    extension_stem_matches, has_resource_fields, local_startup_manifest, manifest_pi,
-    resource_patterns, select_resource_with, select_resource_with_includes,
+    extension_stem_matches, has_resource_fields, literal_theme_path, local_startup_manifest,
+    manifest_pi, resource_patterns, select_resource_with, select_resource_with_includes,
     validate_resource_patterns,
 };
 use pi_rs_workbench::package_pattern::{has_path_glob, is_literal_theme_source};
@@ -677,21 +677,11 @@ fn collect_package_themes_with_home(
     pi: &Value,
     home: impl Fn() -> Option<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
-    let explicit = ["extensions", "skills", "prompts", "themes"]
-        .iter()
-        .any(|name| pi.get(name).is_some());
-    let mut patterns = pi
-        .get("themes")
-        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-        .transpose()?
-        .unwrap_or_else(|| {
-            if explicit {
-                Vec::new()
-            } else {
-                vec!["themes".into()]
-            }
-        });
-    validate_patterns(&patterns)?;
+    let mut patterns = if has_resource_fields(pi) {
+        resource_patterns(pi, "themes")?
+    } else {
+        vec!["themes".into()]
+    };
     if patterns.is_empty() {
         return Ok(Vec::new());
     }
@@ -718,19 +708,17 @@ fn collect_package_themes_with_home(
         select_resource_with_includes(
             patterns,
             |pattern| {
-                if is_literal_theme_source(pattern) {
-                    let source = normalize_filter_path(&root.join(package_glob_path(pattern)));
-                    path.starts_with(source)
-                } else {
-                    (visible_to_globs || !is_package_theme_glob(pattern)) && matches(pattern, false)
-                }
+                !is_literal_theme_source(pattern)
+                    && (visible_to_globs || !is_package_theme_glob(pattern))
+                    && matches(pattern, false)
             },
             matches,
         )
     };
     let mut themes = Vec::new();
-    // Explicit files are authoritative: ignore files and symlink traversal
-    // rules for directory scans must not hide a named manifest entry.
+    let package_root = normalize_filter_path(root);
+    // Resolve named sources before applying manifest overrides. Enumerating a
+    // literal directory from its own spelling preserves filesystem lookup rules.
     for pattern in &patterns {
         let candidate = pattern.strip_prefix('+').unwrap_or(pattern);
         // A real file named by the manifest wins over braces, brackets or
@@ -738,35 +726,36 @@ fn collect_package_themes_with_home(
         if pattern.starts_with(['!', '-']) || is_package_theme_glob(candidate) {
             continue;
         }
-        // Resolve dot components before checking the file or applying overrides.
-        let path = normalize_filter_path(&root.join(candidate.replace('\\', "/")));
-        if path.is_file()
-            && path.extension().is_some_and(|ext| ext == "json")
-            && select_resource_with_includes(
-                &patterns,
-                |entry| entry == pattern,
-                |filter, exact| matches_theme(&path, filter, exact),
-            )
+        let source = literal_theme_path(root, candidate);
+        let mut add = |path: PathBuf| {
+            if path.extension().is_some_and(|ext| ext == "json")
+                && select_resource_with_includes(
+                    &patterns,
+                    |entry| entry == pattern,
+                    |filter, exact| matches_theme(&path, filter, exact),
+                )
+            {
+                themes.push(path);
+            }
+        };
+        if source.is_file() {
+            add(source);
+        } else if is_literal_theme_source(pattern)
+            && source.starts_with(&package_root)
+            && source.is_dir()
         {
-            themes.push(path);
+            for entry in walk_package_theme_tree(&source, true).flatten() {
+                if entry.depth() != 0 && entry.path().is_file() {
+                    add(entry.into_path());
+                }
+            }
         }
     }
     let patterns: Vec<_> = patterns
         .into_iter()
         .map(|pattern| normalize_package_theme_glob(root, pattern))
         .collect();
-    for entry in ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(false)
-        .filter_entry(|entry| {
-            !matches!(
-                entry.file_name().to_str(),
-                Some(".git" | "target" | "node_modules")
-            )
-        })
-        .build()
-        .flatten()
-    {
+    for entry in walk_package_theme_tree(root, false).flatten() {
         if entry.file_type().is_some_and(|kind| kind.is_file())
             && entry.file_name().to_string_lossy().ends_with(".json")
             && selects(
@@ -785,6 +774,19 @@ fn collect_package_themes_with_home(
     let mut seen = std::collections::HashSet::new();
     themes.retain(|path| seen.insert(dunce::simplified(path).to_path_buf()));
     Ok(themes)
+}
+
+fn walk_package_theme_tree(root: &Path, skip_hidden: bool) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(skip_hidden)
+        .git_ignore(false)
+        .filter_entry(|entry| {
+            !matches!(
+                entry.file_name().to_str(),
+                Some(".git" | "target" | "node_modules")
+            )
+        })
+        .build()
 }
 
 struct ResourceFilter {
@@ -1598,7 +1600,6 @@ fn collect_package_resources(
     for (name, target, suffix) in [
         ("skills", &mut resources.skills, "SKILL.md"),
         ("prompts", &mut resources.prompts, ".md"),
-        ("themes", &mut resources.themes, ".json"),
     ] {
         let patterns = pi
             .get(name)
@@ -1612,10 +1613,6 @@ fn collect_package_resources(
                 }
             });
         validate_patterns(&patterns)?;
-        if name == "themes" {
-            *target = collect_package_themes(root, pi)?;
-            continue;
-        }
         if name == "prompts" {
             *target = collect_package_prompts(root, &patterns);
             continue;
@@ -1640,6 +1637,7 @@ fn collect_package_resources(
             }
         }
     }
+    resources.themes = collect_package_themes(root, pi)?;
     Ok(resources)
 }
 
@@ -3501,6 +3499,9 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             ".themes/@(fallback(inner)).json",
             "assets/[ab].json",
             "assets/a.json",
+            "assets/brand[.json",
+            "assets/brand{.json",
+            "assets/brand}.json",
             "assets/{one,two}/named.json",
             "assets/one/other.json",
         ] {
@@ -3547,6 +3548,19 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             ),
             ("themes", &["themes/@(one)*.json"], &["themes/one.json"]),
             ("themes", &["assets/[ab].json"], &["assets/[ab].json"]),
+            ("themes", &["assets/brand[.json"], &["assets/brand[.json"]),
+            ("themes", &["assets/brand{.json"], &["assets/brand{.json"]),
+            ("themes", &["assets/brand}.json"], &["assets/brand}.json"]),
+            (
+                "themes",
+                &["assets/brand[.json", "-assets/brand[.json"],
+                &[],
+            ),
+            (
+                "themes",
+                &["assets/a.json", "assets/[ab].json", "!assets/[ab].json"],
+                &["assets/[ab].json"],
+            ),
             (
                 "themes",
                 &["assets/{one,two}"],
@@ -3590,6 +3604,69 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             assert_eq!(native, expected, "native {pi}");
             assert_eq!(sdk, expected, "SDK {pi}");
         }
+    }
+
+    #[test]
+    fn malformed_theme_globs_still_fail_manifest_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for pattern in ["themes/draft[*.json", "!themes/draft[.json"] {
+            let pi = json!({ "themes": [pattern] });
+            std::fs::write(
+                root.join("pi-package.json"),
+                json!({ "pi": pi }).to_string(),
+            )
+            .unwrap();
+            let native = collect_package_resources(root, &pi, Vec::new())
+                .err()
+                .expect("native discovery must reject malformed theme globs");
+            let sdk = pi_rs_workbench::package_resources::PackageResourcePaths::discover(&[
+                root.to_path_buf()
+            ])
+            .unwrap_err();
+            assert!(
+                native.to_string().contains("invalid resource pattern"),
+                "{native}"
+            );
+            assert!(
+                sdk.to_string().contains("invalid resource pattern"),
+                "{sdk}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn literal_theme_directory_uses_windows_lookup_spelling() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let disk_directory = root.join("themes/@(one)");
+        let source = root.join("themes/@(ONE)");
+        std::fs::create_dir_all(&disk_directory).unwrap();
+        if !source.is_dir() {
+            // NTFS can enable case-sensitive lookup per directory.
+            return;
+        }
+        std::fs::write(disk_directory.join("named.json"), "{}").unwrap();
+        std::fs::write(disk_directory.join(".draft.json"), "{}").unwrap();
+        let sibling = root.join("themes/ONE");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("other.json"), "{}").unwrap();
+
+        let pi = json!({ "themes": ["themes/@(ONE)"] });
+        std::fs::write(
+            root.join("pi-package.json"),
+            json!({ "pi": pi }).to_string(),
+        )
+        .unwrap();
+        let native = collect_package_resources(root, &pi, Vec::new()).unwrap();
+        let sdk = pi_rs_workbench::package_resources::PackageResourcePaths::discover(&[
+            root.to_path_buf()
+        ])
+        .unwrap();
+        let expected = [source.join("named.json")];
+        assert_eq!(native.themes, expected);
+        assert_eq!(sdk.themes, expected);
     }
 
     #[test]
@@ -3828,6 +3905,28 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             .replace('\\', "/");
         let cases = [
             ("../shared/theme.json", "*/{..,*}/theme.json", true),
+            ("../shared/one.json", "../shared/@(one).json", true),
+            ("../shared/one.json", "../shared/@(one|two).json", true),
+            ("../shared/one.json", "../shared/!(two).json", true),
+            ("../shared/two.json", "../shared/!(two).json", false),
+            (
+                "../.shared/one.json",
+                "@(..|themes)/@(.shared|shared)/missing/../@(one|two).json",
+                true,
+            ),
+            (
+                "../.shared/one.json",
+                "@(.?|themes)/@(.shared|shared)/@(one|two).json",
+                false,
+            ),
+            (
+                "../.shared/one.json",
+                "../@(.*shared|shared)/@({one,two}|three).json",
+                true,
+            ),
+            ("../shared/.one.json", "../shared/@(.one|two).json", true),
+            ("../shared/.one.json", "../shared/@(*.one|two).json", false),
+            ("../shared/.one.json", "../shared/.@(one|two).json", true),
             (
                 "../.shared/theme.json",
                 "{*,themes}/{..,.other,*}/theme{,s}.[j]son",

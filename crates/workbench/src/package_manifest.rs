@@ -1,10 +1,13 @@
 //! Shared read-only package manifest parsing for the CLI and SDK.
 use std::fs::{File, Metadata};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
 use pi_rs::{Error, Result};
 use serde_json::{Value, json};
+
+use crate::package_filter::normalize_filter_path;
+use crate::package_pattern::is_literal_theme_source;
 
 pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
@@ -206,8 +209,21 @@ pub fn resource_patterns(pi: &Value, name: &str) -> Result<Vec<String>> {
         .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
         .transpose()?
         .unwrap_or_default();
-    validate_patterns(&patterns)?;
+    validate_resource_pattern_entries(
+        patterns
+            .iter()
+            .map(String::as_str)
+            .filter(|pattern| name != "themes" || !is_literal_theme_source(pattern)),
+        false,
+    )?;
     Ok(patterns)
+}
+
+/// Resolve an explicit theme source using its manifest spelling.
+#[doc(hidden)]
+pub fn literal_theme_path(root: &Path, source: &str) -> PathBuf {
+    let source = source.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+    normalize_filter_path(&root.join(source))
 }
 
 fn validate_pi(pi: &Value) -> Result<()> {
@@ -254,10 +270,14 @@ pub fn validate_patterns(patterns: &[String]) -> Result<()> {
 }
 
 pub fn validate_resource_patterns(patterns: &[String], settings_filter: bool) -> Result<()> {
-    for pattern in patterns
-        .iter()
-        .filter(|pattern| !pattern.starts_with(['+', '-']))
-    {
+    validate_resource_pattern_entries(patterns.iter().map(String::as_str), settings_filter)
+}
+
+fn validate_resource_pattern_entries<'a>(
+    patterns: impl Iterator<Item = &'a str>,
+    settings_filter: bool,
+) -> Result<()> {
+    for pattern in patterns.filter(|pattern| !pattern.starts_with(['+', '-'])) {
         let pattern = pattern
             .strip_prefix('!')
             .unwrap_or(pattern)

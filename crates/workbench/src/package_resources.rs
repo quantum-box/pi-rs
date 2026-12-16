@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use crate::package_filter::{self, ResourceLocation};
 use crate::package_manifest::{
-    extension_stem_matches, has_resource_fields, is_native_executable, local_startup_manifest,
-    manifest_pi, resource_patterns, select_resource_with, select_resource_with_includes,
-    validate_resource_patterns,
+    extension_stem_matches, has_resource_fields, is_native_executable, literal_theme_path,
+    local_startup_manifest, manifest_pi, resource_patterns, select_resource_with,
+    select_resource_with_includes, validate_resource_patterns,
 };
 
 use crate::package_pattern::{
@@ -606,7 +606,13 @@ fn literal_sources<'a>(
                     _ => !has_path_glob(pattern) && !has_extglob(pattern),
                 }
         })
-        .map(|pattern| root.join(pattern))
+        .map(move |pattern| {
+            if kind == Kind::Theme && is_literal_theme_source(pattern) {
+                literal_theme_path(root, pattern)
+            } else {
+                root.join(pattern)
+            }
+        })
 }
 
 fn is_override(pattern: &str) -> bool {
@@ -648,7 +654,7 @@ impl<'a> ManifestMatcher<'a> {
                 patterns,
                 |pattern| {
                     if is_literal_theme_source(pattern) {
-                        path.starts_with(root.join(pattern))
+                        path.starts_with(literal_theme_path(root, pattern))
                     } else {
                         self.matches(path, root, pattern, false)
                     }

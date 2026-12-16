@@ -207,7 +207,7 @@ impl<'a> ResourceMatcher<'a> {
             candidates.push(path);
             candidates.extend(skill_directory(path));
         }
-        let external = inside.is_none() && relative.is_some();
+        let external = allow_external_relative && inside.is_none();
         let mut candidates = candidates.into_iter().map(normalize).chain(
             skill_parent
                 .and_then(Path::file_name)
@@ -233,19 +233,12 @@ impl<'a> ResourceMatcher<'a> {
     }
 
     fn matches_external_candidates(&self, candidates: impl Iterator<Item = String>) -> bool {
-        if self.glob.is_none() && self.positive_extglob.is_none() && self.negative_extglob.is_none()
-        {
+        if self.glob.is_none() {
             return false;
         }
         let pattern = protect_dollar_braces(self.pattern);
         let variants = expand_braces(&pattern, true);
         candidates.into_iter().any(|candidate| {
-            if let Some(matched) = self.matches_translated_extglob(&candidate) {
-                return matched != self.negated;
-            }
-            if self.glob.is_none() {
-                return false;
-            }
             let matched = if let Some(variants) = &variants {
                 variants
                     .iter()
@@ -313,7 +306,9 @@ pub fn has_extglob(pattern: &str) -> bool {
 /// Ordinary names retain the native package directory and basename rules.
 #[doc(hidden)]
 pub fn is_literal_theme_source(pattern: &str) -> bool {
-    !pattern.contains(['*', '?']) && (has_path_glob(pattern) || has_extglob(pattern))
+    !pattern.starts_with(['!', '+', '-'])
+        && !pattern.contains(['*', '?'])
+        && (has_path_glob(pattern) || has_extglob(pattern) || pattern.contains('}'))
 }
 
 // Minimatch requires a leading dot in the pattern segment that matches a
@@ -354,7 +349,8 @@ fn split_external_path(path: &str) -> Vec<&str> {
 
 fn matches_external_segments(candidate: &str, pattern: &str, expand_segments: bool) -> bool {
     let parts = split_external_path(pattern);
-    let root_len = external_glob_root_len(&parts);
+    let pattern_root = external_windows_root(&parts);
+    let root_len = pattern_root.as_ref().map_or(0, |root| root.end);
     let mut normalized = Vec::with_capacity(parts.len());
     for segment in parts {
         let previous = normalized.last().copied();
@@ -373,22 +369,50 @@ fn matches_external_segments(candidate: &str, pattern: &str, expand_segments: bo
         }
     }
     let components = split_external_path(candidate);
-    matches_filter_segments(&components, normalized.into_iter(), true, expand_segments)
+    let patterns = normalized.into_iter();
+    if let (Some(pattern_root), Some(candidate_root)) =
+        (pattern_root, external_windows_root(&components))
+    {
+        // Minimatch compares the drive or host/share without case and accepts
+        // the corresponding Win32 and verbatim spellings of the same root.
+        let candidate_start = candidate_root.end;
+        let root_matches = pattern_root.len() == candidate_root.len()
+            && patterns.as_slice()[pattern_root]
+                .iter()
+                .zip(&components[candidate_root])
+                .all(|(pattern, candidate)| pattern.to_lowercase() == candidate.to_lowercase());
+        return root_matches
+            && matches_filter_segments(
+                &components[candidate_start..],
+                patterns.skip(root_len),
+                true,
+                expand_segments,
+            );
+    }
+    matches_filter_segments(&components, patterns, true, expand_segments)
 }
 
-fn external_glob_root_len(parts: &[&str]) -> usize {
+fn external_windows_root(parts: &[&str]) -> Option<std::ops::Range<usize>> {
     if !cfg!(windows) {
-        return 0;
+        return None;
     }
-    let is_drive = |part: &str| {
-        let bytes = part.as_bytes();
-        matches!(bytes, [letter, b':'] if letter.is_ascii_alphabetic())
+    let is_drive =
+        |part: &str| matches!(part.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    let literal_unc = |server: &str, share: &str| {
+        [server, share]
+            .iter()
+            .all(|part| !part.is_empty() && !has_path_glob(part) && !has_extglob(part))
     };
     match parts {
-        ["", "", "?", unc, _, _, ..] if unc.eq_ignore_ascii_case("UNC") => 6,
-        ["", "", _, _, ..] => 4,
-        [drive, ..] if is_drive(drive) => 1,
-        _ => 0,
+        ["", "", "?", drive, ..] if is_drive(drive) => Some(3..4),
+        ["", "", "?", unc, server, share, ..]
+            if unc.eq_ignore_ascii_case("UNC") && literal_unc(server, share) =>
+        {
+            Some(4..6)
+        }
+        ["", "", server, share, ..] if literal_unc(server, share) => Some(2..4),
+        [drive, ..] if is_drive(drive) => Some(0..1),
+        _ => None,
     }
 }
 
@@ -424,28 +448,21 @@ fn matches_filter_segments<'a>(
         let matchers = alternatives
             .into_iter()
             .filter_map(|part| {
-                let glob = if external {
-                    external_segment_glob(part)
-                } else {
-                    resource_glob(part, true)
-                }
-                .ok()?;
+                let matcher = SegmentMatcher::new(part, external)?;
                 let dot = part.starts_with('.')
                     || (part.starts_with("[.]") && (!external || is_literal_segment(part)));
                 let parent =
                     part == ".." || (external && matches!(part, ".[.]" | "[.]." | "[.][.]"));
-                Some((part, parent, dot, glob.compile_matcher()))
+                Some((part, parent, dot, matcher))
             })
             .collect::<Vec<_>>();
         for (index, component) in components.iter().enumerate().rev() {
             matched[index + 1] = matched[index]
                 && matchers.iter().any(|(part, parent, dot, matcher)| {
-                    if *component == ".." {
-                        *parent
-                    } else if external && component.is_empty() {
+                    if external && component.is_empty() {
                         part.is_empty()
                     } else {
-                        (*dot || !component.starts_with('.')) && matcher.is_match(component)
+                        matcher.matches(component, *parent, *dot)
                     }
                 });
         }
@@ -455,6 +472,90 @@ fn matches_filter_segments<'a>(
         }
     }
     matched[components.len()]
+}
+
+enum SegmentMatcher {
+    Glob(globset::GlobMatcher),
+    PositiveExtglob {
+        visible: regex::Regex,
+        hidden: Option<fancy_regex::Regex>,
+        dots: Option<regex::Regex>,
+    },
+    NegativeExtglob(fancy_regex::Regex),
+}
+
+impl SegmentMatcher {
+    fn new(pattern: &str, external: bool) -> Option<Self> {
+        if external && has_extglob(pattern) {
+            if let Some(visible) = extglob_regex(pattern).flatten() {
+                // Mark only the initial dot when matching a hidden name.
+                // A literal dot can consume it; a wildcard cannot even skip
+                // it with a zero-length match. For "." and "..", wildcards
+                // are disallowed at every position.
+                let hidden =
+                    extglob_expression(pattern, [r"(?!\x00)[^/\x00]*", r"[^/\x00]", r"[.\x00]"])
+                        .and_then(|expression| bounded_segment_regex(&expression));
+                let dots = extglob_expression(pattern, [r"\x00", r"\x00", r"\."])
+                    .and_then(|expression| regex::Regex::new(&expression).ok());
+                return Some(Self::PositiveExtglob {
+                    visible,
+                    hidden,
+                    dots,
+                });
+            }
+            if let Some(regex) = negative_extglob_regex(pattern) {
+                return Some(Self::NegativeExtglob(regex));
+            }
+        }
+        let glob = if external {
+            external_segment_glob(pattern)
+        } else {
+            resource_glob(pattern, true)
+        }
+        .ok()?;
+        Some(Self::Glob(glob.compile_matcher()))
+    }
+
+    fn matches(&self, component: &str, parent: bool, dot: bool) -> bool {
+        match self {
+            Self::Glob(glob) => {
+                if component == ".." {
+                    parent
+                } else {
+                    (dot || !component.starts_with('.')) && glob.is_match(component)
+                }
+            }
+            Self::PositiveExtglob {
+                visible,
+                hidden,
+                dots,
+            } => {
+                if matches!(component, "." | "..") {
+                    return dots.as_ref().is_some_and(|regex| regex.is_match(component));
+                }
+                if let Some(tail) = component.strip_prefix('.') {
+                    return hidden.as_ref().is_some_and(|regex| {
+                        regex.is_match(&format!("\0{tail}")).unwrap_or(false)
+                    });
+                }
+                visible.is_match(component)
+            }
+            Self::NegativeExtglob(regex) => {
+                component != ".."
+                    && (dot || !component.starts_with('.'))
+                    && regex.is_match(component).unwrap_or(false)
+            }
+        }
+    }
+}
+
+fn bounded_segment_regex(expression: &str) -> Option<fancy_regex::Regex> {
+    fancy_regex::RegexBuilder::new(expression)
+        .backtrack_limit(NEGATIVE_BACKTRACK_LIMIT)
+        .delegate_size_limit(1024 * 1024)
+        .delegate_dfa_size_limit(1024 * 1024)
+        .build()
+        .ok()
 }
 
 // brace-expansion preserves a balanced group immediately after a dollar.
@@ -754,7 +855,7 @@ fn expand_braces(pattern: &str, allow_empty: bool) -> Option<Vec<String>> {
         }
         Some(())
     }
-    if (!allow_empty && pattern.contains(['[', ']'])) || has_extglob(pattern) {
+    if !allow_empty && (pattern.contains(['[', ']']) || has_extglob(pattern)) {
         return None;
     }
     let mut out = Vec::new();
@@ -842,22 +943,26 @@ pub fn negative_extglob_regex(pattern: &str) -> Option<fancy_regex::Regex> {
         .join("|");
     let expression =
         format!(r"\A{prefix}(?!(?:{alternatives}){suffix}(?:/|\z))[^/]*?{suffix}{rest}\z");
-    fancy_regex::RegexBuilder::new(&expression)
-        .backtrack_limit(NEGATIVE_BACKTRACK_LIMIT)
-        .delegate_size_limit(1024 * 1024)
-        .delegate_dfa_size_limit(1024 * 1024)
-        .build()
-        .ok()
+    bounded_segment_regex(&expression)
 }
 
 // This deliberately supports a bounded subset. In particular negated extglobs,
 // classes, braces and globstars require Node-specific semantics; falling back
 // is preferable to reporting a partial or incorrectly empty candidate set.
 pub fn extglob_regex(pattern: &str) -> Option<Option<regex::Regex>> {
-    let bytes = pattern.as_bytes();
     if !has_extglob(pattern) {
         return Some(None);
     }
+    let expression = extglob_expression(pattern, [r"[^/]*", r"[^/]", r"\."])?;
+    let regex = regex::RegexBuilder::new(&expression)
+        .size_limit(1024 * 1024)
+        .build()
+        .ok()?;
+    Some(Some(regex))
+}
+
+fn extglob_expression(pattern: &str, syntax: [&str; 3]) -> Option<String> {
+    let bytes = pattern.as_bytes();
     if bytes.len() > MAX_EXTGLOB_PATTERN
         || !pattern.is_ascii()
         || pattern.contains(['[', ']', '{', '}'])
@@ -865,7 +970,8 @@ pub fn extglob_regex(pattern: &str) -> Option<Option<regex::Regex>> {
     {
         return None;
     }
-    fn sequence(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<String> {
+    fn sequence(bytes: &[u8], pos: &mut usize, depth: usize, syntax: [&str; 3]) -> Option<String> {
+        let [star, any, dot] = syntax;
         if depth > MAX_EXTGLOB_DEPTH {
             return None;
         }
@@ -883,7 +989,7 @@ pub fn extglob_regex(pattern: &str) -> Option<Option<regex::Regex>> {
                 *pos += 2;
                 let mut alternatives = Vec::new();
                 loop {
-                    alternatives.push(sequence(bytes, pos, depth + 1)?);
+                    alternatives.push(sequence(bytes, pos, depth + 1, syntax)?);
                     match bytes.get(*pos) {
                         Some(b'|') => *pos += 1,
                         Some(b')') => {
@@ -909,8 +1015,9 @@ pub fn extglob_regex(pattern: &str) -> Option<Option<regex::Regex>> {
                 }
                 *pos += 1;
                 match ch {
-                    b'*' => out.push_str("[^/]*"),
-                    b'?' => out.push_str("[^/]"),
+                    b'*' => out.push_str(star),
+                    b'?' => out.push_str(any),
+                    b'.' => out.push_str(dot),
                     b'/' if depth > 0 => return None,
                     _ => out.push_str(&regex::escape(&(ch as char).to_string())),
                 }
@@ -919,15 +1026,8 @@ pub fn extglob_regex(pattern: &str) -> Option<Option<regex::Regex>> {
         Some(out)
     }
     let mut pos = 0;
-    let expression = sequence(bytes, &mut pos, 0)?;
-    if pos != bytes.len() {
-        return None;
-    }
-    let regex = regex::RegexBuilder::new(&format!("\\A{expression}\\z"))
-        .size_limit(1024 * 1024)
-        .build()
-        .ok()?;
-    Some(Some(regex))
+    let expression = sequence(bytes, &mut pos, 0, syntax)?;
+    (pos == bytes.len()).then(|| format!("\\A{expression}\\z"))
 }
 
 #[cfg(all(test, windows))]
@@ -953,6 +1053,27 @@ mod unc_tests {
         let glob = ResourceMatcher::new("prompts/*.md", false, true);
         assert!(glob.matches_relative_glob(&path, root));
         assert!(glob.matches_relative_glob(&root.join(r"prompts\review.md"), verbatim_root));
+    }
+
+    #[test]
+    fn external_theme_extglobs_compare_windows_roots_separately() {
+        let root = Path::new(r"C:\package");
+        let theme = Path::new(r"D:\shared\one.json");
+        let matches = |pattern| {
+            ResourceMatcher::new(pattern, false, false).matches_package_theme(theme, root)
+        };
+        assert!(matches("d:/shared/@(one|two).json"));
+        assert!(matches("//?/d:/shared/@(one|two).json"));
+        assert!(!matches("C:/shared/@(one|two).json"));
+        assert!(!matches("../shared/@(one|two).json"));
+
+        let share_root = Path::new(r"\\host\share\package");
+        let shared = Path::new(r"\\host\share\shared\one.json");
+        let matches = |pattern| {
+            ResourceMatcher::new(pattern, false, false).matches_package_theme(shared, share_root)
+        };
+        assert!(matches("//?/UNC/HOST/SHARE/shared/@(one).json"));
+        assert!(!matches("//host/other/shared/@(one).json"));
     }
 
     #[test]

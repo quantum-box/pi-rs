@@ -2678,9 +2678,12 @@ theme glob skips files with a dot-prefixed component below the package root.
 Explicit file and directory entries can still select such paths, subject to
 manifest exclusions and exact overrides. In native and SDK theme manifests,
 source entries without an asterisk or question mark treat extglob, bracket and
-brace punctuation as part of the literal path, as in Pi. Explicit theme file
-paths resolve dot components against the package root before file lookup and
-override matching, without resolving symlink targets during normalization.
+brace punctuation as part of the literal path, as in Pi. Literal delimiters may
+be unpaired. Manifest exclusions and settings filters still use glob matching.
+Explicit theme file paths resolve dot components against the package root before
+file lookup and override matching, without resolving symlink targets during
+normalization. Explicit directories with literal glob punctuation are
+enumerated using filesystem lookup, including case-insensitive Windows lookup.
 Manifest overrides and package settings filters can match an explicitly listed
 external theme by its package-relative path on the same filesystem root. Across
 Windows drives or shares, use an absolute path for a path-specific filter.
@@ -3399,10 +3402,12 @@ bounded expansion retain native glob matching. For a theme with a relative
 path outside its package, the relative path, absolute path and basename use
 the same bounded brace expansion and segment matching. Braces and commas in
 balanced dollar-prefixed groups are literal. Each expanded pattern resolves
-ordinary segments followed by `/..` before matching. Matching a
-hidden component requires an explicit leading dot in the corresponding
-pattern segment. A leading parent component can match `..` or its literal
-bracket spellings.
+ordinary segments followed by `/..` before matching. Supported extglobs are
+matched within their own components, including after leading parent components
+and inside brace alternatives. Matching a hidden component requires a literal
+leading dot in the matching branch. A parent component can match `..` and its
+literal bracket or extglob spellings. Windows drive and UNC roots in absolute
+external globs are compared without case, including equivalent verbatim roots.
 Settings filters treat an unclosed character class as literal text and ignore
 ordinary glob patterns that start with `#`. Exact overrides can select a path
 containing `#`.
