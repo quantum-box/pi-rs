@@ -21,7 +21,7 @@ use rmcp::{
         ServiceError,
     },
     transport::{
-        StreamableHttpClientTransport, Transport,
+        Transport,
         async_rw::AsyncRwTransport,
         streamable_http_client::{
             InsufficientScopeError, StreamableHttpClient, StreamableHttpClientTransportConfig,
@@ -29,15 +29,16 @@ use rmcp::{
         },
     },
 };
+#[cfg(test)]
+use rmcp::transport::StreamableHttpClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::mcp_lifecycle::{
-    DiscoveryTransport, HttpStartupClient, HttpStartupClose, InitializeObservation,
+    DiscoveryTransport, HttpStartupClient, HttpStartupClose, HttpTransport, InitializeObservation,
     InitializeTransport, Protocol, Rejection, STARTUP_LIMIT, ServerRequestCancellation,
-    TRANSPORT_CLOSE_LIMIT,
 };
 use crate::mcp_progress::{self, ProgressTransport, ToolProgress};
 use crate::mcp_provider_auth::ProviderClient;
@@ -564,7 +565,8 @@ impl Connection {
                 eprintln!("MCP {} subprocess cleanup failed: {error}", self.name);
             }
         } else {
-            let _ = service.close_with_timeout(TRANSPORT_CLOSE_LIMIT).await;
+            // The HTTP transport drains its worker and joins its bounded session cleanup.
+            let _ = service.close().await;
         }
     }
 }
@@ -2123,7 +2125,7 @@ fn http_transport<C: StreamableHttpClient>(
     config: StreamableHttpClientTransportConfig,
 ) -> impl Transport<RoleClient, Error = StreamableHttpError<C::Error>> + use<C> {
     let transport = crate::mcp_log::LoggingTransport::new(
-        StreamableHttpClientTransport::with_client(client, config),
+        HttpTransport::new(client, config),
         native.server_name.clone(),
     );
     native.progress_transport(ResourceCompatibility(transport))
@@ -2896,8 +2898,25 @@ impl Tool for McpTool {
     }
 }
 struct OwnedStdio {
-    pipe: AsyncRwTransport<RoleClient, tokio::process::ChildStdout, tokio::process::ChildStdin>,
+    pipe: AsyncRwTransport<RoleClient, StdioOutput, tokio::process::ChildStdin>,
+    stdout: StdioOutput,
     process: Process,
+}
+
+// Share the read half with the raw shutdown drain. The transport reads it
+// during normal operation and only the drain reads it after closing stdin.
+#[derive(Clone)]
+struct StdioOutput(Arc<Mutex<tokio::process::ChildStdout>>);
+
+impl tokio::io::AsyncRead for StdioOutput {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut stdout = self.0.lock().expect("MCP stdout");
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut *stdout), cx, buf)
+    }
 }
 
 impl OwnedStdio {
@@ -2913,8 +2932,10 @@ impl OwnedStdio {
                 child.stdin().take().expect("piped MCP stdin"),
             )
         })?;
+        let stdout = StdioOutput(Arc::new(Mutex::new(stdout)));
         Ok(Self {
-            pipe: AsyncRwTransport::new(stdout, stdin),
+            pipe: AsyncRwTransport::new(stdout.clone(), stdin),
+            stdout,
             process,
         })
     }
@@ -2936,9 +2957,22 @@ impl Transport<RoleClient> for OwnedStdio {
 
     async fn close(&mut self) -> std::io::Result<()> {
         // A blocked write can hold rmcp's stdin lock after its response drain.
-        match tokio::time::timeout(Duration::from_secs(1), self.pipe.close()).await {
-            Ok(Ok(())) => self.process.close_stdio().await,
-            _ => self.process.terminate().await,
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), self.pipe.close()).await,
+            Ok(Ok(()))
+        ) {
+            return self.process.terminate().await;
+        }
+
+        // A server can write before exiting on EOF. Read without decoding,
+        // and let process cleanup win even if a descendant holds stdout open.
+        let close = self.process.close_stdio();
+        tokio::pin!(close);
+        let mut sink = tokio::io::sink();
+        tokio::select! {
+            biased;
+            result = &mut close => result,
+            _ = tokio::io::copy(&mut self.stdout, &mut sink) => close.await,
         }
     }
 }

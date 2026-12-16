@@ -407,3 +407,97 @@ async fn cancelled_oauth_initialize_closes_only_the_observed_session() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn initialized_http_close_joins_delete_after_response_drain() {
+    use tokio::time::{Instant, sleep_until};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = serde_json::from_value(json!({
+        "url": format!("http://{}/mcp", listener.local_addr().unwrap()),
+        "oauth": false,
+    }))
+    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (reply_seen, wait_for_reply) = oneshot::channel();
+    let (closing, wait_for_close) = oneshot::channel();
+    let (delete_released, wait_for_delete) = oneshot::channel();
+
+    let app = async {
+        let server = McpExtension::connect("fixture", &config, workspace.path())
+            .await
+            .unwrap();
+        wait_for_reply.await.unwrap();
+        closing.send(Instant::now()).unwrap();
+        let close = server.close();
+        tokio::pin!(close);
+        tokio::select! {
+            biased;
+            result = wait_for_delete => result.unwrap(),
+            _ = &mut close => panic!("close returned while DELETE was still pending"),
+        }
+        close.await;
+    };
+    let fixture = async {
+        let mut initialize = Request::accept(&listener).await;
+        assert_eq!(initialize.method, "POST");
+        assert_eq!(initialize.body["method"], "initialize");
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": initialize.body["id"],
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "serverInfo": {"name": "fixture", "version": "1"},
+            }
+        })
+        .to_string();
+        initialize
+            .send(&format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: draining\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            ))
+            .await;
+        let mut initialized = Request::accept(&listener).await;
+        assert_eq!(initialized.body["method"], "notifications/initialized");
+        initialized
+            .send("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut events = Request::accept(&listener).await;
+        assert_eq!(events.method, "GET");
+        assert_eq!(events.session(), Some("draining"));
+        events
+            .send(concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "event: message\ndata: ",
+                r#"{"jsonrpc":"2.0","id":"fixture-roots","method":"roots/list","params":{}}"#,
+                "\n\n",
+            ))
+            .await;
+
+        // Keep the reply POST unanswered during rmcp's two-second response drain.
+        let reply = Request::accept(&listener).await;
+        assert_eq!(reply.method, "POST");
+        assert_eq!(reply.body["id"], "fixture-roots");
+        assert!(reply.body["result"]["roots"].is_array(), "{:?}", reply.body);
+        reply_seen.send(()).unwrap();
+        let started = wait_for_close.await.unwrap();
+        let mut delete = Request::accept(&listener).await;
+        assert_eq!(delete.method, "DELETE");
+        assert_eq!(delete.session(), Some("draining"));
+
+        // Cross the old service-level deadline while the worker still owns
+        // its DELETE. Its own five-second budget starts after draining.
+        sleep_until(started + Duration::from_millis(5_300)).await;
+        delete_released.send(()).unwrap();
+        delete
+            .send("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await;
+    };
+
+    timeout(Duration::from_secs(20), async {
+        tokio::join!(app, fixture);
+    })
+    .await
+    .expect("HTTP shutdown fixture did not settle");
+}

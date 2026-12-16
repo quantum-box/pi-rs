@@ -1902,17 +1902,21 @@ The manager retains the current screen and selection through discovery updates.
 Failure details identify the connection stage or local I/O issue without
 including transport URLs, credentials, or server-provided error bodies.
 Enable and Reconnect start connections in the background. A replacement
-connection waits for cleanup of the same server's previous session. The manager
-shows a background HTTP tool discovery failure after session cleanup. Users
-can inspect or manage other servers during the wait and connection. The
+connection waits for cleanup of the same server's previous session, including
+the bounded HTTP DELETE attempt after pending replies drain. If the manager's
+wait expires, it reports the delay and a later reconnect can wait for the
+same cleanup. The manager shows a background HTTP tool discovery failure
+after session cleanup. Users can manage other servers during the wait and
+connection. The
 manager shows the connection progress and the latest failure. Exposure
 changes saved in the manager apply to the pending connection. The catalog checks the current
 configuration before adopting the connection. Disabling a pending server
 cancels its connection attempt and removes it from the model's catalog.
 For stdio, cancelling a handshake joins the child before cleanup completes.
-Closing an initialized connection gives the server stdin EOF, then terminates
-any remaining members of its process group or job and waits for the direct
-child. The manager waits for this cleanup before starting a replacement. On
+Closing a stdio connection gives the server stdin EOF and drains stdout
+during its shutdown grace period. Native then terminates any remaining
+members of its process group or job and waits for the direct child. The
+same cleanup runs before respawning after a protocol rejection. On
 Unix, the adopting process reaps orphaned descendants. A runtime configuration
 error cancels pending discovery and waits for startup cleanup, including a
 bounded DELETE for an assigned HTTP session, before returning.

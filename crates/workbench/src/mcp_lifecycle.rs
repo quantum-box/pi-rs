@@ -24,7 +24,7 @@ use rmcp::{
         Transport,
         streamable_http_client::{
             SseError, StreamableHttpClient, StreamableHttpClientTransportConfig,
-            StreamableHttpError, StreamableHttpPostResponse,
+            StreamableHttpClientTransport, StreamableHttpError, StreamableHttpPostResponse,
         },
     },
 };
@@ -516,6 +516,38 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for HttpStartupClient<
                 max,
             )
             .await
+    }
+}
+
+/// Wait for the HTTP worker's own cancellation and bounded DELETE. Draining
+/// its output lets it reach cleanup even when the service stopped reading
+/// with a full response queue.
+pub(super) struct HttpTransport<C: StreamableHttpClient>(StreamableHttpClientTransport<C>);
+
+impl<C: StreamableHttpClient> HttpTransport<C> {
+    pub(super) fn new(client: C, config: StreamableHttpClientTransportConfig) -> Self {
+        Self(StreamableHttpClientTransport::with_client(client, config))
+    }
+}
+
+impl<C: StreamableHttpClient> Transport<RoleClient> for HttpTransport<C> {
+    type Error = StreamableHttpError<C::Error>;
+
+    fn send(
+        &mut self,
+        message: ClientJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.0.send(message)
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        self.0.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.0.cancel_token().cancel();
+        while self.0.receive().await.is_some() {}
+        self.0.close().await
     }
 }
 
