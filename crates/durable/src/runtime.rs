@@ -3712,6 +3712,32 @@ enum SessionCheckout {
     },
 }
 
+enum CheckoutBatch {
+    Append { stable_prefix: usize, added: usize },
+    BlockReset { messages: usize },
+}
+
+impl CheckoutBatch {
+    fn prefix_lengths(&self, count: usize) -> Result<(usize, usize), Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let (base, added) = match *self {
+            Self::Append {
+                stable_prefix,
+                added,
+            } => (stable_prefix, added),
+            Self::BlockReset { messages } => (0, messages),
+        };
+        if count == 0 || count >= added {
+            return Err(InvalidSnapshot.into());
+        }
+        Ok((
+            base.checked_add(count).ok_or(InvalidSnapshot)?,
+            base.checked_add(added).ok_or(InvalidSnapshot)?,
+        ))
+    }
+}
+
 struct SessionMessageBatch {
     starts_context: bool,
     entries: Vec<SessionMessageEntry>,
@@ -12471,7 +12497,8 @@ impl Harness {
             return Err(InvalidSnapshot.into());
         }
         let prefix_histories = if let Some((_, Some(count))) = position {
-            let (retain, batch_len) = self.checkout_prefix_len(&source, count)?;
+            let batch = self.checkout_batch(&source, observation.0, &mut checks)?;
+            let (retain, batch_len) = batch.prefix_lengths(count)?;
             if batch_len != messages.len()
                 || occurrences[..retain]
                     .iter()
@@ -12525,18 +12552,19 @@ impl Harness {
         Ok(checks)
     }
 
-    fn checkout_prefix_len(
+    fn checkout_batch(
         &self,
         source: &crate::transcript::Cursor,
-        count: usize,
-    ) -> Result<(usize, usize), Error> {
+        observation: u64,
+        checks: &mut Vec<Check>,
+    ) -> Result<CheckoutBatch, Error> {
         use crate::fork::Error::InvalidSnapshot;
 
         let transcript =
             crate::transcript::Transcript::new(self.owner.store(), source.transcript_id());
         let page = transcript.read_with_blocks(source, std::num::NonZeroUsize::MIN)?;
         let entry = page.records.into_iter().next().ok_or(InvalidSnapshot)?;
-        let (stable_prefix, appended) = match serde_json::from_value(entry.value)? {
+        match serde_json::from_value(entry.value)? {
             TranscriptChange::AppendV3 {
                 stable_prefix,
                 messages,
@@ -12546,16 +12574,21 @@ impl Harness {
                 stable_prefix,
                 messages,
                 ..
-            } => (stable_prefix, messages.len()),
-            _ => return Err(InvalidSnapshot.into()),
-        };
-        if count == 0 || count >= appended {
-            return Err(InvalidSnapshot.into());
+            } => Ok(CheckoutBatch::Append {
+                stable_prefix,
+                added: messages.len(),
+            }),
+            TranscriptChange::ReplaceV2 { messages, .. } => {
+                let (_, evidence) = self
+                    .anchored_block_reset(source.transcript_id(), observation, source)?
+                    .ok_or(InvalidSnapshot)?;
+                checks.extend(evidence);
+                Ok(CheckoutBatch::BlockReset {
+                    messages: messages.len(),
+                })
+            }
+            _ => Err(InvalidSnapshot.into()),
         }
-        Ok((
-            stable_prefix.checked_add(count).ok_or(InvalidSnapshot)?,
-            stable_prefix.checked_add(appended).ok_or(InvalidSnapshot)?,
-        ))
     }
 
     /// Read result statuses at their original observations, even when the

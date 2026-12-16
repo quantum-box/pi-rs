@@ -2142,6 +2142,89 @@ fn limit_failures_keep_staged_reset_path() {
 }
 
 #[test]
+fn checkout_prefix_requires_a_strict_interior_cut_and_checked_lengths() {
+    let append = CheckoutBatch::Append {
+        stable_prefix: 3,
+        added: 2,
+    };
+    let reset = CheckoutBatch::BlockReset { messages: 2 };
+    assert_eq!(append.prefix_lengths(1).unwrap(), (4, 5));
+    assert_eq!(reset.prefix_lengths(1).unwrap(), (1, 2));
+    for batch in [append, reset] {
+        for count in [0, 2, 3] {
+            assert!(matches!(
+                batch.prefix_lengths(count),
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+        }
+    }
+    for stable_prefix in [usize::MAX - 1, usize::MAX] {
+        let batch = CheckoutBatch::Append {
+            stable_prefix,
+            added: 2,
+        };
+        assert!(matches!(
+            batch.prefix_lengths(1),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+    }
+}
+
+#[test]
+fn standalone_block_reset_checkout_keeps_inherited_blocks_and_the_original_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let selected = vec![serde_json::json!({"type":"text","text":"selected"})];
+    let later = vec![
+        serde_json::json!({"type":"text","text":"later"}),
+        serde_json::json!({"type":"image","mimeType":"image/png","data":"aW1hZ2U="}),
+    ];
+    let (_, entries) = harness
+        .reset_with_blocks(
+            id,
+            Some("handoff".into()),
+            vec![selected.clone(), later.clone()],
+        )
+        .unwrap();
+    let child = harness.fork_by_entry_id(id, entries[1]).unwrap();
+    let draft = harness
+        .navigate_session_entry(child, entries[1])
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.history.id, entries[1]);
+    assert_eq!(draft.blocks, Some(later.clone()));
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let state = harness.conversation(child).unwrap();
+    assert_eq!(state.messages.len(), 2);
+    assert_eq!(state.content_blocks.len(), 1);
+    assert_eq!(state.content_blocks[&1].message_id, entries[0]);
+    assert_eq!(state.content_blocks[&1].blocks, selected);
+    let tree = harness
+        .session_tree(&harness.session_entries_start(child).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(entries[0]));
+    assert!(
+        tree.entries
+            .iter()
+            .any(|entry| entry.entry.id() == entries[1])
+    );
+    harness.checkout_session_entry(child, entries[1]).unwrap();
+    let restored = harness.conversation(child).unwrap();
+    assert_eq!(restored.messages.len(), 3);
+    assert_eq!(restored.content_blocks[&2].blocks, later);
+}
+
+#[test]
 fn atomic_failure_fork_preserves_writes_at_each_reset() {
     use crate::document::{ConversationDocument, DefinedDocumentFork};
     use std::num::NonZeroU32;

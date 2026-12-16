@@ -200,6 +200,8 @@ The Durable terminal uses `navigate_entry` for `/tree`. Selecting a user message
 
 The terminal verifies the current leaf with the companion before treating a selection as a no-op. Checkout requires a settled conversation with no queued inputs or pending resets. It restores the active transcript, session title and tool-result presentation. Navigation, inclusive checkout, and fork return the selected session name, and the terminal displays it alongside the Durable session ID. The previous paths, current application documents and existing task effects remain available.
 
+An authenticated standalone block reset can be reopened at an interior message. Checkout keeps occurrence IDs and input block order. The later path can still be selected.
+
 An interior append cut requires evidence for the exact prefix and its document boundary. The restored prefix keeps the ordered blocks. Missing evidence and incomplete tool exchanges reject the cut.
 
 **Defined session documents:** The same checked host transaction can read and
