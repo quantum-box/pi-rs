@@ -399,8 +399,10 @@ handling is unchanged.
 Native extensions can opt into a pre-summary compaction hook for manual,
 threshold, and supported overflow compaction. A supplied summary bypasses the summary model, carries
 optional details and usage into the journal, and emits the normal lifecycle
-notification; cancellation leaves the branch unchanged. Executable extensions
-negotiate this hook before receiving the new request. Existing post-summary
+notification; cancellation leaves the branch unchanged. The Durable Rust host
+exposes input kind and data on the selected user occurrences in
+`before_compact`. The default summary request uses the model-visible content.
+Executable extensions negotiate this hook before receiving the new request. Existing post-summary
 compaction hooks continue to run. The detailed compaction lifecycle callback and
 negotiated executable protocol carry the `overflow` trigger; legacy lifecycle
 callbacks receive `threshold` so their closed Rust enum remains source compatible.
@@ -864,6 +866,12 @@ Set `includeNative: true` for the native entries or tree and the native
 leaf ID. Newly committed entries are emitted as `entry_appended` with those
 same IDs. Full malformed-JSON preview fidelity and additional session events
 remain in progress.
+
+The experimental Durable companion RPC accepts optional `durableInputEntry`
+metadata on `prompt`, `steer` and `follow_up`. Its `kind` is a nonempty
+string and may start with `pi.`, following Pi Durable's input admission rules.
+History returns the metadata on the user message entry. The model receives
+the user content.
 
 `get_commands` identifies discovered skills and prompt templates with their
 extension source, temporary scope, resolved file path, and executable base
@@ -4150,6 +4158,144 @@ derives from jsdiff 8.0.4; its BSD license is in
 
 A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
+
+The local built-in `edit` also shows a pre-execution preview in the interactive
+terminal using Pi's numbered diff and tool panel theme roles. Upstream computes
+its preview asynchronously when call arguments are complete. pi-rs computes the
+preview for a standalone edit after argument normalization and authorization,
+after preceding sequential tools have run. The live heading uses the authorized
+path, including any extension rewrite, and keeps it when the tool finishes.
+Custom call and result renderers receive the same normalized, authorized
+arguments used for execution. The result renderer receives the committed
+result, including any result hook changes. When the authorized preview arrives,
+the frontend drops earlier call rendering and uses the standard heading with
+the authorized path while waiting for the custom renderer. A worker with an
+edit renderer retains at most 64 recent calls and 8 MiB of encoded authorized
+arguments. If the arguments exceed the budget or leave the cache, the standard
+heading and result use the authorized path and committed output. A shell
+override applies independently of the argument cache. A declaration with
+`shell: "self"` alone uses the standard rows without panel background or
+padding during the authorized preview, after completion, and on redraw.
+Reopened history uses the recorded invocation.
+The preview reads the authorized target without write access and uses the same
+replacement and numbered diff logic as execution.
+[Pi edit renderer](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/renderers/edit.ts#L173-L233)
+Arrays, single objects,
+JSON-encoded edits and legacy oldText/newText arguments use the same normalization
+as execution. A readable, read-only file can therefore show a diff before execution
+reports the permissions error. Fully formed calls with match errors show the
+diagnostic in the call panel.
+
+The bounded diff appears with either `expandTools` setting in regular and
+fullscreen terminal modes, including new edits in an OSC 7577-restored session.
+A standalone edit waits for the frontend to flush preview rows to the visible
+transcript or to regular terminal scrollback. Regular mode flushes a fresh
+preview even if its rows match rows already in scrollback. During normal
+fullscreen transcript display, the frame shifts to an awaiting preview if
+later planned calls would otherwise push it out of view. The frame reserves
+transcript rows for the authorized heading together with the diff, diagnostic,
+or omission notice. When a custom call renderer supplies the heading, the
+live frame skips leading spacers if needed to show the heading and makes
+room for both change markers
+when three or more rows fit. A live fullscreen frame uses the standard heading
+when the custom call renders only blank rows. Settled calls use the full custom
+rendering. In a short frame the standard heading can show just the end of the
+authorized path, and the diagnostic or notice can be clipped to the rows below
+it. The frontend acknowledges the frame when at least one nonblank heading or
+preview row remains visible. If the terminal dimensions change between layout
+and the post-flush check, the frontend schedules another frame and defers
+acknowledgement. With the transcript in focus, a one- or two-row fullscreen
+frame reserves its rows for input and leaves the edit waiting for a larger
+frame, timeout, or cancellation.
+If the diff exceeds the space beneath its heading, the live frame shows a
+numbered excerpt including both additions and deletions when present. If
+the wrapped rows would hide the first changed text of a replacement, the excerpt
+preserves the line numbers and shows the change within the available columns.
+This applies when a long word moves to a continuation row, including on the
+first removed and added rows of a multiline replacement. When a diff contains
+only additions or only deletions, the excerpt shows the start of the changed
+text beside its line number.
+The preview and execution result share the 50 KiB numbered diff limit and retain
+both kinds of changes when present. When one side uses less of the byte budget,
+the other side can use the remainder. If two clipped change rows share a long
+prefix that would hide their first difference, the excerpt starts near that
+difference. The user's scroll position is preserved. A picker,
+dialog, or active fullscreen transcript search lets a covered edit proceed
+after the frontend draws the current view. Fresh scrollback rows can still show
+the preview in regular mode. If the frontend does not respond within two seconds,
+the worker reports the preview as omitted and proceeds. Cancellation during the
+wait prevents dispatch.
+Nested edits use their execution result for the diff, so preview computation and
+drawing do not consume the parent script's deadline. Upstream Pi shows nested
+calls in their parent's row. The standard rows use a numbered diff supplied by a
+successful result. If a hook removes the diff, the rows retain a preview only
+when its full numbered diff matches execution before hooks for the same
+operation. A verified numbered diff can stand in for the unchanged built-in
+patch when the patch has no end-of-file newline markers. This also applies to
+a byte-limited patch when the numbered excerpt includes all the changed rows
+that survived in the patch. When reopening history, the standard renderer
+uses the completed edit's standard status to identify its executed path when
+available. It checks the first line of the result text or the first text block
+in a structured result, and falls back to the recorded path. It compares the
+patch headers, line positions, and row text with the saved numbered diff. It
+shows matching rows once, including when the patch ends at the output limit.
+It retains patches with extra or changed rows, different file headers, or end-of-file
+newline markers. During live execution it also retains any patch rewritten by a
+result hook. Result text stays visible alongside the numbered diff, including
+structured result content and text added by result hooks. The numbered panel
+replaces a standalone standard completion status when its heading already
+names the executed path. Use Ctrl+O to expand result text and retained patch
+lines hidden by the ordinary tool output limit.
+[Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
+An identical preview and execution error appears once with either a call-only
+or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),
+the comparison joins all text blocks with newlines. The standard rows show
+an exact match once, keep the full result when it adds detail and preserve
+the image attachments. Directory
+edits and invalid UTF-8 use the same diagnostic before and after dispatch,
+so the standard rows show it once.
+A rendered final result replaces the preview diagnostic. The standard rows keep the diagnostic
+with a shell-only override. Inactive or replaced tools, tools excluded from the current turn
+(including read-only plan mode), RPC, JSON and print modes, and resumed history
+do not compute live previews. Preview computation runs in a separate child process with a five-second
+deadline, independent of the pre-tool hook timeout. On timeout the worker can
+report the omission while the preview supervisor terminates and reaps the child.
+One preview process runs at a time per terminal worker. The child watches its
+input pipe so it exits when the worker dies. The slot is held until the child
+is reaped after timeout, cancellation, or a dropped request.
+Linux limits the child's address space to 2 GiB. Windows uses a job with a
+256 MiB process commit limit. On macOS the child samples peak resident memory
+every 10 ms and exits above 256 MiB. That sampled threshold can be exceeded
+between checks, and separate workers can still run previews concurrently.
+The terminal reports when a preview is omitted because the process is busy,
+exceeds the deadline, or cannot start or complete, including after completion
+and when a custom tool renderer is active. Unlike upstream, a slow
+preview may therefore be omitted. There is no additional file-size limit.
+Validation errors rejected before authorization appear as execution diagnostics.
+
+PTY checks cover all eight previews of a batch in short regular and fullscreen
+terminals, a preview reaching scrollback under the settings picker, and a single
+diagnostic for a directory edit in regular mode. They also cover fast
+sequential edits in regular and restored fullscreen sessions and edits
+redirected by an authorization hook with both standard and custom headings.
+These fixtures suppress the final diff to exercise the preview. A shell-only
+override fixture also checks that the matching diff remains visible on
+success in both terminal modes. The result-only renderer fixture observes the
+live error before releasing the result hook, then checks for a single settled
+diagnostic in both modes. Seven-row fullscreen fixtures keep a two-line draft and the
+filename visible during a failed match or a diagnostic that wraps at 28
+columns. They verify that the edit proceeds after the diagnostic frame.
+Another seven-row fixture checks that the redirected path and both sides of
+a replacement appear alongside the two-line draft.
+The fullscreen picker test serves a local model list
+while the fixture holds the tool calls, then verifies that both a standalone
+edit and a short-deadline Codemode edit finish with the picker open.
+A worker protocol check holds the frame acknowledgement to verify that the
+file has not changed and that cancellation prevents mutation. A PTY fixture
+holds the same acknowledgement to check long additions and long deletions
+before mutation, after execution, and after expanding output in both terminal
+modes. A short fullscreen fixture checks that both changed endings of a line
+with a long shared prefix appear before mutation.
 
 ### Terminal input and redraw checkpoint
 

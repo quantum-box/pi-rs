@@ -3395,7 +3395,7 @@ for line in sys.stdin:
             }),
         );
         assert!(
-            matches!(&view.lines[..], [Entry::Tool {output, numbered_diff: true, finished: true, ..}] if output == "- old\n+ new")
+            matches!(&view.lines[..], [Entry::Tool {numbered_diff: Some(diff), finished: true, ..}] if diff == "- old\n+ new")
         );
     }
 

@@ -943,16 +943,21 @@ fn read_terminal_output_until(
     let deadline = Instant::now() + timeout;
     let mut buffer = [0; 8192];
     while Instant::now() < deadline {
-        match master.read(&mut buffer) {
-            Ok(count) => output.extend_from_slice(&buffer[..count]),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        let drained = match master.read(&mut buffer) {
+            Ok(count) => {
+                output.extend_from_slice(&buffer[..count]);
+                count == 0
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => true,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => panic!("terminal read failed: {error}"),
-        }
+        };
         if predicate(output) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if drained {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     let tail = output.len().saturating_sub(8192);
     panic!(
@@ -3171,25 +3176,115 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
     server.join().unwrap();
 }
 
+// A download starts a stream and a mutation concurrently. A connection may
+// arrive before its request, so waiting for its first byte here would block
+// another complete request. Keep idle connections for the next call.
+#[cfg(debug_assertions)]
+fn ready_llama_request(
+    listener: &std::net::TcpListener,
+    pending: &mut Vec<std::net::TcpStream>,
+) -> std::net::TcpStream {
+    llama_request_until(listener, pending, || false).expect("fixture request")
+}
+
+#[cfg(debug_assertions)]
+fn llama_request_until(
+    listener: &std::net::TcpListener,
+    pending: &mut Vec<std::net::TcpStream>,
+    finished: impl Fn() -> bool,
+) -> Option<std::net::TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if finished() {
+            return None;
+        }
+        let accepted = match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(true).unwrap();
+                pending.push(socket);
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => panic!("Waiting for llama.cpp fixture connection: {error}"),
+        };
+        let mut index = 0;
+        while index < pending.len() {
+            match pending[index].peek(&mut [0]) {
+                Ok(0) => {
+                    pending.remove(index);
+                }
+                Ok(_) => {
+                    let socket = pending.remove(index);
+                    prepare_gate(&socket);
+                    return Some(socket);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => index += 1,
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {
+                    pending.remove(index);
+                }
+                Err(error) => panic!("Reading llama.cpp fixture request: {error}"),
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Waiting for llama.cpp fixture request"
+        );
+        if !accepted {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn llama_fixture_keeps_idle_connections_without_blocking_requests() {
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut first = TcpStream::connect(address).unwrap();
+    let mut second = TcpStream::connect(address).unwrap();
+    second.write_all(b"second\r\n").unwrap();
+    let mut pending = Vec::new();
+    let mut read = || {
+        let socket = ready_llama_request(&listener, &mut pending);
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).unwrap();
+        line
+    };
+    assert_eq!(read(), "second\r\n");
+    first.write_all(b"first\r\n").unwrap();
+    assert_eq!(read(), "first\r\n");
+
+    let (done, observed) = std::sync::mpsc::channel();
+    let finished = || observed.try_recv().is_ok();
+    let mut extra = TcpStream::connect(address).unwrap();
+    extra.write_all(b"final catalog\r\n").unwrap();
+    let socket = llama_request_until(&listener, &mut pending, finished).unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    assert_eq!(line, "final catalog\r\n");
+    done.send(()).unwrap();
+    assert!(llama_request_until(&listener, &mut pending, finished).is_none());
+}
+
 #[cfg(debug_assertions)]
 fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target() {
     use serde_json::{Value, json};
     use std::net::{TcpListener, TcpStream};
 
-    fn next(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error)
-                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("Waiting for llama.cpp fixture request: {error}"),
-            }
-        };
-        prepare_gate(&socket);
+    const COMPLETED_DOWNLOAD: &str = "org/public-model:Q4_K_M";
+    const POLL_STOP: &str = "org/stop-poll";
+    const SSE_STOP: &str = "org/stop-sse";
+
+    fn next(
+        listener: &TcpListener,
+        pending: &mut Vec<TcpStream>,
+    ) -> (TcpStream, String, Option<Value>) {
+        request(ready_llama_request(listener, pending))
+    }
+
+    fn request(socket: TcpStream) -> (TcpStream, String, Option<Value>) {
         let mut socket = BufReader::new(socket);
         let mut line = String::new();
         socket.read_line(&mut line).unwrap();
@@ -3224,7 +3319,11 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     }
 
     fn catalog(socket: TcpStream, target: Option<(&str, &str)>) {
-        let mut rows = vec![json!({"id":"other-live","status":{"value":"loaded"}})];
+        catalog_with_live_model(socket, target, "other-live");
+    }
+
+    fn catalog_with_live_model(socket: TcpStream, target: Option<(&str, &str)>, live_model: &str) {
+        let mut rows = vec![json!({"id":live_model,"status":{"value":"loaded"}})];
         if let Some((model, status)) = target {
             rows.push(json!({"id":model,"status":{"value":status}}));
         }
@@ -3251,20 +3350,22 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     .unwrap();
 
     let (finish, ready) = std::sync::mpsc::channel();
+    let (rendered, complete_frame) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
+        let mut pending = Vec::new();
         let get = "GET /router/models HTTP/1.1";
         let reload = "GET /router/models?reload=1 HTTP/1.1";
         let sse = "GET /router/models/sse HTTP/1.1";
         let start = "POST /router/models HTTP/1.1";
         let stop = "POST /router/models/unload HTTP/1.1";
 
-        let (socket, route, body) = next(&listener);
+        let (socket, route, body) = next(&listener, &mut pending);
         assert_eq!((route.as_str(), body), (get, None));
         catalog(socket, None);
 
         // The first staged download was declined. The next HTTP request is
         // a public Hub search with neither the router key nor the Hub token.
-        let (socket, route, body) = next(&listener);
+        let (socket, route, body) = next(&listener, &mut pending);
         assert_eq!(
             route,
             "GET /hub/api/models?search=public+model&filter=gguf&sort=downloads&direction=-1&limit=20 HTTP/1.1"
@@ -3276,15 +3377,16 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
             r#"[{"id":"org/public-model"},{"id":"org/private-model","private":true},{"id":"bad/../repo"}]"#,
         );
 
-        for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
-            let (socket, route, body) = next(&listener);
+        for model in [COMPLETED_DOWNLOAD, POLL_STOP, SSE_STOP] {
+            let complete = model == COMPLETED_DOWNLOAD;
+            let (socket, route, body) = next(&listener, &mut pending);
             assert_eq!((route.as_str(), body), (get, None));
             catalog(
                 socket,
-                (!complete).then_some(("org/public-model:Q4_K_M", "unloaded")),
+                (!complete).then_some((COMPLETED_DOWNLOAD, "unloaded")),
             );
-            let mut watcher = next(&listener);
-            let mut mutation = next(&listener);
+            let mut watcher = next(&listener, &mut pending);
+            let mut mutation = next(&listener, &mut pending);
             if watcher.1 == start {
                 std::mem::swap(&mut watcher, &mut mutation);
             }
@@ -3311,7 +3413,7 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
             }
             let mut published = false;
             loop {
-                let (socket, route, body) = next(&listener);
+                let (socket, route, body) = next(&listener, &mut pending);
                 if complete && !published && ready.try_recv().is_ok() {
                     write!(
                         stream,
@@ -3336,17 +3438,57 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
                     }
                     path if path == stop && !complete => {
                         assert_eq!(body, Some(json!({"model":model})));
-                        write!(
-                            stream,
-                            "data: {}\n\n",
-                            json!({"event":"download_failed","model":model,"data":{"stopped":true}})
-                        )
-                        .unwrap();
+                        let sse_first = model == SSE_STOP;
+                        let (status, refreshed_row) = if sse_first {
+                            write!(
+                                stream,
+                                "data: {}\n\n",
+                                json!({"event":"download_failed","model":model,"data":{"stopped":true}})
+                            )
+                            .unwrap();
+                            ("downloading", "sse-live")
+                        } else {
+                            // Leave the stream open without a terminal event through the refresh.
+                            ("incomplete", "poll-live")
+                        };
                         reply(socket, "application/json", "{}");
-                        for status in ["downloading", "incomplete"] {
-                            let (socket, route, body) = next(&listener);
+
+                        if !sse_first {
+                            // A successful unload request does not confirm the stop.
+                            // Require another poll before advertising the new status.
+                            let (socket, route, body) = next(&listener, &mut pending);
                             assert_eq!((route.as_str(), body), (get, None));
-                            catalog(socket, Some((model, status)));
+                            catalog(socket, Some((model, "downloading")));
+                        }
+                        let (socket, route, body) = next(&listener, &mut pending);
+                        assert_eq!((route.as_str(), body), (get, None));
+                        catalog(socket, Some((model, status)));
+
+                        if sse_first {
+                            // Keep the catalog stale so only SSE can confirm the stop.
+                            // The watcher may need another poll to observe the event.
+                            while let Some(socket) =
+                                llama_request_until(&listener, &mut pending, || {
+                                    !matches!(
+                                        complete_frame.try_recv(),
+                                        Err(std::sync::mpsc::TryRecvError::Empty)
+                                    )
+                                })
+                            {
+                                let (socket, route, body) = request(socket);
+                                assert_eq!((route.as_str(), body), (get, None));
+                                catalog_with_live_model(
+                                    socket,
+                                    Some((model, status)),
+                                    refreshed_row,
+                                );
+                            }
+                        } else {
+                            // The incomplete poll settles the stop. The next read is
+                            // the catalog refresh, with a row absent from the poll.
+                            let (socket, route, body) = next(&listener, &mut pending);
+                            assert_eq!((route.as_str(), body), (get, None));
+                            catalog_with_live_model(socket, Some((model, status)), refreshed_row);
                         }
                         break;
                     }
@@ -3423,34 +3565,37 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
         frame.contains("Downloaded org/public-model:Q4_K_M") && frame.contains("other-live")
     });
 
-    master.write_all(b"Download GGUF by repository\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Hugging Face GGUF repository")
-    });
-    master.write_all(b"org/stop-model\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Download GGUF? · org/stop-model")
-    });
-    master.write_all(b"\x1b[B\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
-    master.write_all(b"\x1b[27u").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Stop download? · org/stop-model")
-    });
-    master.write_all(b"\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Downloading org/stop-model")
-    });
-    master.write_all(b"\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Stop download? · org/stop-model")
-    });
-    master.write_all(b"\x1b[B\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Paused download of org/stop-model")
-            && frame.contains("incomplete")
-            && frame.contains("other-live")
-    });
+    for (model, refreshed_row) in [(POLL_STOP, "poll-live"), (SSE_STOP, "sse-live")] {
+        master.write_all(b"Download GGUF by repository\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Hugging Face GGUF repository")
+        });
+        write!(master, "{model}\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Download GGUF? · {model}"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+        master.write_all(b"\x1b[27u").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Stop download? · {model}"))
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Downloading {model}"))
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Stop download? · {model}"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Paused download of {model}"))
+                && frame.contains(refreshed_row)
+                && (model == SSE_STOP || frame.contains("incomplete"))
+        });
+    }
+    rendered.send(()).unwrap();
     server.join().unwrap();
 }
 
@@ -5859,11 +6004,19 @@ fn markdown_links_follow_restored_imported_session_workspaces() {
 }
 
 fn spawn_capability_test_terminal(command: &mut Command) -> (File, Process) {
+    spawn_capability_test_terminal_sized(command, 110, 32)
+}
+
+fn spawn_capability_test_terminal_sized(
+    command: &mut Command,
+    columns: u16,
+    rows: u16,
+) -> (File, Process) {
     let mut master_fd = -1;
     let mut slave_fd = -1;
     let mut size = libc::winsize {
-        ws_row: 32,
-        ws_col: 110,
+        ws_row: rows,
+        ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -16677,6 +16830,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         llama_status_picker_reads_configured_router_and_cancels_in_flight,
         llama_model_changes_require_confirmation_and_wait_for_the_selected_model,
         #[cfg(debug_assertions)]
+        llama_fixture_keeps_idle_connections_without_blocking_requests,
+        #[cfg(debug_assertions)]
         llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
         auth_login_sigint_exits_while_waiting_for_browser_authorization,
@@ -16808,6 +16963,31 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_editor_timeout_disconnects_reparented_terminal_reader,
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
+        fast_edit_previews_render_in_regular_and_restored_fullscreen,
+        edit_preview_preserves_eof_and_rewritten_patches_in_both_modes,
+        large_edit_keeps_both_sides_before_and_after_execution_in_both_modes,
+        short_fullscreen_preview_shows_the_change_after_a_shared_prefix,
+        batched_edit_previews_in_short_regular_terminal_are_acknowledged,
+        batched_edit_previews_in_short_fullscreen_are_acknowledged,
+        oversized_edit_preview_shows_both_sides_in_short_fullscreen,
+        fullscreen_edit_preview_waits_for_a_visible_row_in_tiny_panes,
+        edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft,
+        wrapped_edit_preview_error_shows_its_file_in_seven_row_fullscreen,
+        redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen,
+        edit_previews_settle_without_moving_fullscreen_search,
+        invalid_utf8_edit_preview_error_is_shown_once,
+        regular_edit_preview_reaches_scrollback_under_settings,
+        edits_finish_under_the_fullscreen_model_picker,
+        edit_preview_and_execution_resolve_parent_from_relative_workspace,
+        edit_preview_heading_follows_the_authorized_path,
+        edit_preview_custom_renderers_use_authorized_arguments,
+        edit_preview_error_is_shown_once_with_a_result_only_renderer,
+        directory_edit_preview_error_is_shown_once_in_regular_terminal,
+        edit_preview_keeps_a_shell_only_override_in_both_modes,
+        edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch,
+        large_edit_preview_matches_the_full_execution_diff,
+        edit_preview_stays_out_of_public_json_and_rpc,
+        slow_large_edit_reports_omitted_preview_before_mutation,
     };
     if std::env::var_os("PI_RS_RUN_DURABLE_PTY").is_some() {
         cases.push((
@@ -16820,4 +17000,2342 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         ));
     }
     cases
+}
+
+fn edit_preview_model(
+    edits: Vec<serde_json::Value>,
+    edit_requests: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    edit_preview_model_before_reply(edits, edit_requests, || {})
+}
+
+fn edit_preview_model_before_reply(
+    edits: Vec<serde_json::Value>,
+    edit_requests: usize,
+    before_first_reply: impl FnOnce() + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
+    tool_model_before_reply(
+        "edit",
+        edits,
+        edit_requests,
+        move |_| before_first_reply(),
+        |_| {},
+    )
+}
+
+fn tool_model_before_reply(
+    name: &str,
+    arguments: Vec<serde_json::Value>,
+    tool_requests: usize,
+    before_first_reply: impl FnOnce(&[u8]) + Send + 'static,
+    on_followup: impl FnOnce(&[u8]) + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
+    use serde_json::json;
+    let calls: Vec<_> = arguments
+        .into_iter()
+        .enumerate()
+        .map(|(index, args)| {
+            json!({"index":index,"id":format!("{name}-call-{index}"),"type":"function",
+               "function":{"name":name,"arguments":args.to_string()}})
+        })
+        .collect();
+    let tool_calls = json!({"tool_calls":calls});
+    let mut replies = vec![(tool_calls, "tool_calls"); tool_requests];
+    replies.push((json!({"content":"Edit fixture finished"}), "stop"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut gate = Some(before_first_reply);
+            let mut on_followup = Some(on_followup);
+            let mut replies = replies.into_iter();
+            while replies.len() > 0 {
+                let mut socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("waiting for model request: {error}"),
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request = line.trim_end().to_owned();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                if request.starts_with("GET /v1/models ") {
+                    let models = json!({"data":[{"id":"fixture"},{"id":"picker-fixture"}]});
+                    let body = models.to_string();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                } else if request.starts_with("POST /v1/chat/completions ") {
+                    let (delta, finish) = replies.next().unwrap();
+                    let before_reply = gate.take();
+                    if replies.len() == 0 {
+                        on_followup.take().unwrap()(&request_body);
+                    }
+                    // Keep serving the model catalog while the first chat response is gated.
+                    scope.spawn(move || {
+                        if let Some(before_reply) = before_reply {
+                            before_reply(&request_body);
+                        }
+                        let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                        let events = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                    });
+                } else {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                }
+            }
+        });
+    });
+    (endpoint, server)
+}
+
+fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    configure_edit_preview_command(&mut command, root, endpoint);
+    command
+}
+
+fn configure_edit_preview_command(command: &mut Command, root: &std::path::Path, endpoint: &str) {
+    command
+        .current_dir(root)
+        .env("PI_RS_HOME", root.join("home"))
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("TERM", "xterm-256color")
+        .args([
+            "--no-trust",
+            "--no-mcp",
+            "--offline",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture",
+            "--endpoint",
+            endpoint,
+        ]);
+}
+
+fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Exercise both retained previews and patches supplied by the result hook.
+    let extension = workspace.join("edit-preview-fixture.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+redirect = os.environ.get("PI_RS_TEST_EDIT_REDIRECT")
+renderer = os.environ.get("PI_RS_TEST_EDIT_RENDERER")
+custom_renderer = renderer == "1"
+patch_mode = os.environ.get("PI_RS_TEST_EDIT_PATCH")
+request = json.load(sys.stdin)
+result = None
+if request["type"] == "describe":
+    result = {"id":"hide-result-diff","dependencies":[],"tools":[],"commands":[],
+              "tool_result_hook":True,"tool_call_hook":redirect is not None}
+    if patch_mode == "rewrite":
+        result.update(text_result_v2=True, structured_text_result=True)
+    if custom_renderer:
+        result["tool_renderer_overrides"] = [{
+            "id":"edit-args","selector":{"kind":"exact","value":"edit"},
+            "call":"replace","result":"replace"
+        }]
+    elif renderer == "result":
+        result["tool_renderer_overrides"] = [{
+            "id":"edit-error","selector":{"kind":"exact","value":"edit"},"result":"replace"
+        }]
+    elif renderer == "shell":
+        result["tool_renderer_overrides"] = [{
+            "id":"edit-shell","selector":{"kind":"exact","value":"edit"},"shell":"self"
+        }]
+elif request["type"] == "before_request":
+    result = request["request"]
+elif request["type"] == "before_tool":
+    result = {"allow":True,"reason":None}
+elif request["type"] == "tool_call":
+    args = request["arguments"]
+    if request["name"] == "edit" and redirect is not None:
+        args["path"] = redirect
+        if custom_renderer:
+            args["edits"][0]["newText"] = "authorized-new"
+    result = [args, {"allow":True,"reason":None}]
+elif request["type"] == "render_tool_override":
+    context = request["context"]
+    args = context["args"]
+    if request["section"] == "call":
+        text = "custom edit " + args.get("path", "?")
+    elif renderer == "result":
+        text = "Custom error: " + context["result"]["content"][0]["text"]
+    else:
+        expected = {"path":redirect,"edits":[{"oldText":"old","newText":"authorized-new"}]}
+        if args == expected:
+            text = "authorized edit result: " + context["result"]["content"][0]["text"]
+        else:
+            text = "unexpected edit arguments: " + json.dumps(args)
+    result = {"lines":[[{"text":text,"color":"accent"}]]}
+elif request["type"] == "tool_result":
+    if request["outcome"]["status"] == "succeeded_with_details":
+        if os.environ.get("PI_RS_TEST_CAPTURE_EDIT_DETAILS"):
+            target = os.path.join(os.path.dirname(__file__), "edit-details.json")
+            with open(target, "w") as f:
+                json.dump(request["outcome"]["detail"]["details"], f)
+        if patch_mode == "keep":
+            result = request["outcome"]
+            details = result["detail"]["details"]
+            assert details.pop("diff") and details["patch"]
+            result["detail"]["output"] = "Fixture edit committed"
+        elif patch_mode == "rewrite":
+            details = request["outcome"]["detail"]["details"]
+            path = details["patch"].splitlines()[0].removeprefix("--- ")
+            if path != "newline.txt":
+                stem = path.removesuffix(".txt")
+                after = "+" + stem + "-after\n"
+                assert after in details["patch"]
+                details["patch"] = details["patch"].replace(after, "+hook-" + stem + "-after\n")
+                if path == "rewritten.txt":
+                    assert details["diff"]
+                    result = request["outcome"]
+                elif path == "structured.txt":
+                    assert details.pop("diff")
+                    result = {"status":"structured_with_details","detail":{
+                        "data":{"content":[{"type":"text","text":"Structured edit committed"}]},
+                        "attachments":[],"details":details
+                    }}
+                else:
+                    assert path == "structured-text.txt" and details["diff"]
+                    result = {"status":"text_result_with_structured_content","detail":{
+                        "output":"Structured text edit committed","is_error":False,
+                        "structured_content":{"committed":True},"details":details
+                    }}
+        else:
+            result = {"status":"succeeded","detail":"Fixture edit committed"}
+    elif renderer == "result":
+        # The test releases the result only after it sees the live diagnostic.
+        deadline = time.monotonic() + 20
+        release = os.path.join(os.path.dirname(__file__), "release-edit-result")
+        while not os.path.exists(release):
+            if time.monotonic() >= deadline:
+                sys.exit("timed out waiting for the live edit error")
+            time.sleep(0.01)
+print(json.dumps({"version":1,"response":{"Ok":result}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o700)).unwrap();
+    extension
+}
+
+fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
+    use serde_json::json;
+
+    let sgr = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    for (mode, edit_enabled) in [("regular", true), ("fullscreen", true), ("regular", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        if mode == "fullscreen" && !osc_test_mount_supported(&workspace) {
+            continue;
+        }
+        let home = workspace.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            json!({"expandTools":mode == "fullscreen"}).to_string(),
+        )
+        .unwrap();
+        let target = workspace.join("sample.txt");
+        std::fs::write(&target, "original-value\n").unwrap();
+        let extension = edit_preview_extension(&workspace);
+
+        let (endpoint, server) = edit_preview_model(
+            vec![
+                json!({"path":"sample.txt","edits":[{"oldText":"original-value","newText":"updated-value"}]}),
+                json!({"path":"sample.txt","edits":{"oldText":"updated-value","newText":"final-value"}}),
+                json!({"path":"sample.txt","oldText":"missing-match","newText":"unused"}),
+            ],
+            1,
+        );
+        let mut command = edit_preview_command(&workspace, &endpoint);
+        command
+            .args(["--tui-mode", mode, "--extension"])
+            .arg(&extension);
+        if mode == "fullscreen" {
+            let session_path = workspace.join("restored.jsonl");
+            let mut session = pi_rs::Session::open(&session_path).unwrap();
+            session.set_working_directory(&workspace).unwrap();
+            session
+                .append_user_with_images("Restored fullscreen anchor".into(), vec![], None)
+                .unwrap();
+            drop(session);
+            command
+                .env("OSC7577_TOKEN", "edit-preview-restore-token")
+                .arg("--terminal-resume")
+                .arg("--workspace")
+                .arg(&workspace)
+                .arg("--session")
+                .arg(&session_path);
+        }
+        if edit_enabled {
+            command.env("PI_RS_TEST_EDIT_PATCH", "keep");
+        }
+        if edit_enabled && mode == "regular" {
+            command.arg("--no-session");
+        } else if !edit_enabled {
+            let session_path = root.path().join("plan.jsonl");
+            let events = [
+                pi_rs::Event::Created {
+                    session_id: uuid::Uuid::new_v4(),
+                },
+                pi_rs::Event::ExtensionStates {
+                    states: [(
+                        "plan-mode".into(),
+                        pi_rs::ExtensionState {
+                            version: 1,
+                            data: json!({"mode":"planning","plan":"Inspect the workspace"}),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                },
+            ];
+            let records = events
+                .into_iter()
+                .zip(1..)
+                .map(|(event, id)| pi_rs::Record {
+                    id,
+                    parent: (id > 1).then_some(id - 1),
+                    run_id: None,
+                    version: 3,
+                    timestamp: None,
+                    event,
+                });
+            pi_rs::Session::from_records(records.collect())
+                .unwrap()
+                .export_jsonl(&session_path)
+                .unwrap();
+            command.arg("--session").arg(session_path);
+        }
+
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "preview terminal startup",
+            |text| {
+                text.contains("Ctrl+O")
+                    && (mode != "fullscreen" || text.contains("Restored fullscreen anchor"))
+            },
+            String::new,
+        );
+        master.write_all(b"edit sample file\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "preview and settled edits",
+            |text| {
+                let plain = sgr.replace_all(text, "");
+                let first = plain.find("-1 original-value");
+                if edit_enabled {
+                    let Some(first) = first else {
+                        return false;
+                    };
+                    let Some(second) = plain.find("-1 updated-value") else {
+                        return false;
+                    };
+                    assert!(first < second);
+                    assert!(!plain.contains("@@ -"), "duplicate unified edit patch");
+                    plain.contains("+1 updated-value")
+                        && plain.contains("+1 final-value")
+                        && plain.contains("Fixture edit committed")
+                        && plain.contains("Could not find")
+                        && plain.contains("Edit fixture finished")
+                } else {
+                    assert!(first.is_none(), "read-only plan rendered an edit preview");
+                    plain.contains("Edit fixture finished")
+                }
+            },
+            String::new,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            if edit_enabled {
+                "final-value\n"
+            } else {
+                "original-value\n"
+            },
+        );
+        server.join().unwrap();
+    }
+}
+
+fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let newline = workspace.join("newline.txt");
+        let context = "context-1\ncontext-2\ncontext-3\ncontext-4\n";
+        std::fs::write(&newline, format!("first-before\n{context}last-before")).unwrap();
+        let mut edits = vec![json!({"path":"newline.txt","edits":[
+            {"oldText":"first-before","newText":"first-after"},
+            {"oldText":"last-before","newText":"last-after\n"},
+        ]})];
+        for stem in ["rewritten", "structured", "structured-text"] {
+            let path = format!("{stem}.txt");
+            let before = format!("{stem}-before");
+            let after = format!("{stem}-after");
+            std::fs::write(workspace.join(&path), format!("{before}\n")).unwrap();
+            edits.push(json!({"path":path,"oldText":before,"newText":after}));
+        }
+        let extension = edit_preview_extension(workspace);
+        let (endpoint, server) = edit_preview_model(edits, 1);
+        let mut command = edit_preview_command(workspace, &endpoint);
+        command
+            .env("PI_RS_TEST_EDIT_PATCH", "rewrite")
+            .args(["--tui-mode", mode, "--no-session", "--extension"])
+            .arg(extension);
+        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 110, 100);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit all files\r").unwrap();
+        let eof = r"\ No newline at end of file";
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "committed diff, rewritten patches and collapsed EOF patch",
+            |text| {
+                assert!(!text.contains("Edit preview omitted"));
+                assert!(!completion_terminal_text(text).contains(eof));
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    plain.contains("Edit fixture finished")
+                        && plain.contains("+1 rewritten-after")
+                        && plain.contains("+1 hook-rewritten-after")
+                        && plain.contains("Structured edit committed")
+                        && plain.contains("+1 hook-structured-after")
+                        && plain.contains("Structured text edit committed")
+                        && plain.matches("+1 structured-text-after").count() == 1
+                        && plain.contains("+1 hook-structured-text-after")
+                        && plain.contains("more lines (ctrl+o to expand)")
+                })
+            },
+            || format!("terminal mode: {mode}"),
+        );
+
+        master.write_all(b"\x0f").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            "expanded EOF patch",
+            |text| {
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    plain.contains("Edit fixture finished")
+                        && plain.contains("Structured text edit committed")
+                        && plain.matches("+1 structured-text-after").count() == 1
+                        && plain
+                            .split_once(eof)
+                            .is_some_and(|(_, tail)| tail.contains("+6 last-after"))
+                })
+            },
+            || format!("terminal mode: {mode}"),
+        );
+        assert_eq!(
+            std::fs::read_to_string(newline).unwrap(),
+            format!("first-after\n{context}last-after\n")
+        );
+        for stem in ["rewritten", "structured", "structured-text"] {
+            assert_eq!(
+                std::fs::read_to_string(workspace.join(format!("{stem}.txt"))).unwrap(),
+                format!("{stem}-after\n")
+            );
+        }
+        server.join().unwrap();
+    }
+}
+
+fn gated_edit_preview_command(
+    root: &std::path::Path,
+    endpoint: &str,
+    release: &std::path::Path,
+) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Route the real worker through a proxy that holds only the frame acknowledgement.
+    let proxy = root.join("edit-preview-worker.py");
+    std::fs::write(
+        &proxy,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+
+source = sys.stdin.buffer
+release = pathlib.Path(os.environ["PI_RS_TEST_PREVIEW_ACK_RELEASE"])
+with subprocess.Popen([os.environ["PI_RS_TEST_PREVIEW_WORKER"], *sys.argv[1:]],
+                      stdin=subprocess.PIPE) as worker:
+    if "--worker-settings-stdin" in sys.argv:
+        size = source.read(8)
+        assert len(size) == 8
+        settings = source.read(int.from_bytes(size, "big"))
+        assert len(settings) == int.from_bytes(size, "big")
+        worker.stdin.write(size + settings)
+        worker.stdin.flush()
+    for line in source:
+        if json.loads(line)["type"] == "edit_preview_ready":
+            deadline = time.monotonic() + 10
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    worker.terminate()
+                    sys.exit("timed out waiting to forward the edit preview acknowledgement")
+                time.sleep(0.005)
+        worker.stdin.write(line)
+        worker.stdin.flush()
+    worker.stdin.close()
+    sys.exit(worker.wait())
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = terminal_fixture_command(root, "success");
+    configure_edit_preview_command(&mut command, root, endpoint);
+    command
+        .env("PI_RS_TEST_TERMINAL_WORKER", proxy)
+        .env("PI_RS_TEST_PREVIEW_WORKER", env!("CARGO_BIN_EXE_pi"))
+        .env("PI_RS_TEST_PREVIEW_ACK_RELEASE", release);
+    command
+}
+
+fn large_edit_keeps_both_sides_before_and_after_execution_in_both_modes() {
+    let long = format!(
+        "long-line {} LONG-MARKER {}",
+        "x".repeat(30 * 1024),
+        "y".repeat(30 * 1024)
+    );
+    let short = "short-line";
+    for mode in ["regular", "fullscreen"] {
+        assert_large_edit_keeps_both_sides(mode, &long, short);
+        assert_large_edit_keeps_both_sides(mode, short, &long);
+    }
+}
+
+fn assert_large_edit_keeps_both_sides(mode: &str, old: &str, new: &str) {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.txt");
+    let release = root.path().join("release-preview-ack");
+    let original = format!("{old}\n");
+    let updated = format!("{new}\n");
+    std::fs::write(&path, &original).unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"large.txt","oldText":old,"newText":new})],
+        1,
+    );
+    let mut command = gated_edit_preview_command(root.path(), &endpoint, &release);
+    command.args(["--tui-mode", mode, "--no-session"]);
+    // Leave room for the whole 50 KiB excerpt in both terminal modes.
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 480, 140);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"replace the large line\r").unwrap();
+
+    let removed = format!("-1 {}", old.split(' ').next().unwrap());
+    let added = format!("+1 {}", new.split(' ').next().unwrap());
+    let has_one_diff = |text: &str| {
+        text.matches(removed.as_str()).count() == 1
+            && text.matches(added.as_str()).count() == 1
+            && text.contains("LONG-MARKER")
+            && text.matches("[Output truncated at 50 KiB]").count() == 1
+            && !text.contains("@@ -")
+    };
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "large numbered diff before dispatch",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            !plain.contains("Edit fixture finished") && has_one_diff(&plain)
+        },
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{mode}");
+    std::fs::write(&release, "").unwrap();
+
+    let settled_diff = |frame: &str| {
+        let plain = completion_terminal_text(frame);
+        assert!(!plain.contains("Edit preview omitted"), "{mode}");
+        plain.contains("Edit fixture finished") && has_one_diff(&plain)
+    };
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "large numbered diff after execution",
+        settled_diff,
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), updated, "{mode}");
+    master.write_all(b"\x0f").unwrap();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "large numbered diff after expansion",
+        |frame| frame.contains("Tool output: expanded") && settled_diff(frame),
+    );
+    server.join().unwrap();
+}
+
+fn short_fullscreen_preview_shows_the_change_after_a_shared_prefix() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sample.txt");
+    let release_ack = root.path().join("release-preview-ack");
+    let prefix = "猫".repeat(4096);
+    let original = format!("{prefix}変更前\nsecond-before\n");
+    let updated = format!("{prefix}変更後\nsecond-after\n");
+    std::fs::write(&path, &original).unwrap();
+    let (started, request) = std::sync::mpsc::channel();
+    let (release_model, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({
+            "path":"sample.txt",
+            "oldText":"変更前\nsecond-before",
+            "newText":"変更後\nsecond-after"
+        })],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = gated_edit_preview_command(root.path(), &endpoint, &release_ack);
+    command.args(["--tui-mode", "fullscreen", "--no-session"]);
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, 80, 7);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("pi v"))
+    });
+    master.write_all(b"edit both lines\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "the blocked model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+
+    master
+        .write_all(b"\x1b[200~first draft line\nsecond draft line\x1b[201~")
+        .unwrap();
+    let has_draft =
+        |text: &str| text.contains("first draft line") && text.contains("second draft line");
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| has_draft(&completion_terminal_text(frame)))
+    });
+    release_model.send(()).unwrap();
+
+    let mut output = Vec::new();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "both changed endings and the draft before dispatch",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            has_draft(&plain)
+                && plain.contains("edit sample.txt")
+                && plain.contains("-1 … ")
+                && plain.contains("+1 … ")
+                && plain.contains("変更前")
+                && plain.contains("変更後")
+                && !plain.contains("Edit preview omitted")
+                && !plain.contains("Edit fixture finished")
+        },
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    std::fs::write(&release_ack, "").unwrap();
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "the draft after applying the shared-prefix edit",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            assert!(!plain.contains("Edit preview omitted"), "{plain}");
+            // At seven rows the editor and footer can occupy the whole viewport.
+            // Check the assistant reply with the expanded transcript below.
+            has_draft(&plain) && std::fs::read_to_string(&path).is_ok_and(|text| text == updated)
+        },
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
+
+    resize_widget_terminal(&master, &process, 60, 480);
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut output,
+        "both committed changes in the larger fullscreen frame",
+        |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("Edit fixture finished")
+                && has_draft(&plain)
+                && !plain.contains("Edit preview omitted")
+                && plain.matches("変更前").count() == 1
+                && plain.matches("変更後").count() == 1
+                && plain.matches("-2 second-before").count() == 1
+                && plain.matches("+2 second-after").count() == 1
+                && !plain.contains("@@ -")
+        },
+    );
+    server.join().unwrap();
+}
+
+fn batched_edit_previews_in_short_regular_terminal_are_acknowledged() {
+    assert_batched_edit_previews_in_short_terminal("regular");
+}
+
+fn batched_edit_previews_in_short_fullscreen_are_acknowledged() {
+    assert_batched_edit_previews_in_short_terminal("fullscreen");
+}
+
+fn assert_batched_edit_previews_in_short_terminal(mode: &str) {
+    use serde_json::json;
+    use std::cell::Cell;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sample.txt");
+    let original: String = (1..=8).map(|index| format!("original-{index}\n")).collect();
+    let expected: String = (1..=8).map(|index| format!("updated-{index}\n")).collect();
+    std::fs::write(&path, original).unwrap();
+    let edits = (1..=8)
+        .map(|index| json!({
+            "path": "sample.txt",
+            "edits": [{"oldText": format!("original-{index}"), "newText": format!("updated-{index}")}],
+        }))
+        .collect();
+    let expected_diffs: Vec<_> = (1..=8)
+        .map(|index| {
+            (
+                format!("-{index} original-{index}"),
+                format!("+{index} updated-{index}"),
+            )
+        })
+        .collect();
+    let extension = edit_preview_extension(root.path());
+    let (endpoint, server) = edit_preview_model(edits, 1);
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command
+        .args(["--tui-mode", mode, "--no-session", "--extension"])
+        .arg(extension);
+    // Pending call panels fill the viewport. The earlier previews need scrollback
+    // in regular mode or a viewport adjustment in fullscreen.
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit all eight lines\r").unwrap();
+
+    let consumed = Cell::new(0);
+    let previews = Cell::new(0);
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "all eight edits to finish without a frame timeout",
+        |text| {
+            // Scan each completed frame once so parsing does not hold up the PTY reader
+            // as more of the transcript is redrawn into scrollback.
+            const FRAME_END: &str = "\x1b[?2026l";
+            let Some((frames, _)) = text[consumed.get()..].rsplit_once(FRAME_END) else {
+                return false;
+            };
+            let end = consumed.get() + frames.len() + FRAME_END.len();
+            let settled = completed_frame(&text[consumed.get()..end], |frame| {
+                let plain = completion_terminal_text(frame);
+                assert!(
+                    !plain.contains("terminal did not display it before the deadline"),
+                    "preview frame timeout after {} of {} diffs:\n{plain}",
+                    previews.get(),
+                    expected_diffs.len()
+                );
+                if let Some((old, new)) = expected_diffs.get(previews.get())
+                    && plain.contains(old)
+                    && plain.contains(new)
+                {
+                    previews.set(previews.get() + 1);
+                }
+                plain.contains("Edit fixture finished")
+            });
+            consumed.set(end);
+            settled
+        },
+        || {
+            format!(
+                "\nObserved {} of {} edit diffs",
+                previews.get(),
+                expected_diffs.len()
+            )
+        },
+    );
+    assert_eq!(previews.get(), expected_diffs.len());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    server.join().unwrap();
+}
+
+fn oversized_edit_preview_shows_both_sides_in_short_fullscreen() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sample.txt");
+    let original: String = (1..=16).map(|i| format!("original-{i:02}\n")).collect();
+    let updated: String = (1..=16).map(|i| format!("updated-{i:02}\n")).collect();
+    std::fs::write(&path, &original).unwrap();
+    let extension = edit_preview_extension(root.path());
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":original,"newText":updated})],
+        1,
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command
+        .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the sixteen lines\r").unwrap();
+    output_until(&mut master, |text| {
+        let live = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("- 1 original-01")
+                && plain.contains("+ 1 updated-01")
+                && plain.contains("...")
+                && !plain.contains("Fixture edit committed")
+        });
+        let settled = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(plain.contains("Fixture edit committed"), "{plain}");
+            assert!(
+                !plain.contains("terminal did not display it before the deadline"),
+                "{plain}"
+            );
+            true
+        });
+        live && settled
+    });
+    assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
+    server.join().unwrap();
+}
+
+fn fullscreen_edit_preview_waits_for_a_visible_row_in_tiny_panes() {
+    use serde_json::json;
+
+    // This fixture has no scrollbar or images, so each fullscreen draw starts
+    // at column one and replaces a whole row. Replay the cursor positions,
+    // including moves past the bottom that a terminal clamps to its last row.
+    let cursor = regex::Regex::new(r"\x1b\[(\d+);(\d+)H").unwrap();
+    let screen_rows = |frame: &str, height: u16| {
+        let mut screen = vec![String::new(); usize::from(height)];
+        let mut moves = cursor.captures_iter(frame).peekable();
+        while let Some(position) = moves.next() {
+            let start = position.get(0).unwrap().end();
+            let end = moves
+                .peek()
+                .map_or(frame.len(), |next| next.get(0).unwrap().start());
+            let row_text = completion_terminal_text(&frame[start..end]);
+            if !row_text.is_empty() {
+                assert_eq!(&position[2], "1");
+                let row = position[1].parse::<u16>().unwrap().clamp(1, height);
+                screen[usize::from(row - 1)] = row_text.into_owned();
+            }
+        }
+        screen
+    };
+
+    for height in 1..=6 {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let target = workspace.join("sample.txt");
+        std::fs::write(workspace.join("requested.txt"), "original-value\n").unwrap();
+        std::fs::write(&target, "original-value\n").unwrap();
+        std::fs::create_dir_all(workspace.join("home")).unwrap();
+        std::fs::write(
+            workspace.join("home/settings.json"),
+            r#"{"fullscreenScrollbar":"hidden"}"#,
+        )
+        .unwrap();
+
+        let (started, request) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (endpoint, server) = edit_preview_model_before_reply(
+            vec![json!({
+                "path": "requested.txt", "oldText": "original-value", "newText": "updated-value"
+            })],
+            1,
+            move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(30)).unwrap();
+            },
+        );
+        let mut command = edit_preview_command(&workspace, &endpoint);
+        // Only the authorized preview and its result can name sample.txt.
+        // The fixture suppresses the execution diff.
+        command
+            .env("PI_RS_TEST_EDIT_REDIRECT", "sample.txt")
+            .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+            .arg(edit_preview_extension(&workspace));
+        let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, 80, 24);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("pi v"))
+        });
+        master.write_all(b"edit the sample\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "the blocked model request",
+            |_| request.try_recv().is_ok(),
+            String::new,
+        );
+        resize_widget_terminal(&master, &process, height, 80);
+        release.send(()).unwrap();
+
+        let has_preview = |frame: &str| {
+            let screen = screen_rows(frame, height);
+            screen.iter().any(|row| row.contains("edit sample.txt"))
+                && (height < 6
+                    || (screen.iter().any(|row| row.contains("-1 original-value"))
+                        && screen.iter().any(|row| row.contains("+1 updated-value"))))
+        };
+        if height >= 3 {
+            read_terminal_until(
+                &mut master,
+                Duration::from_secs(15),
+                "the authorized preview in the final screen rows",
+                |text| completed_frame(text, has_preview),
+                || format!("\nPane height: {height}"),
+            );
+        }
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(15),
+            "the follow-up while the pane is still short",
+            |text| {
+                if height <= 2 {
+                    assert!(!completed_frame(text, has_preview), "height {height}");
+                }
+                server.is_finished()
+            },
+            || format!("\nPane height: {height}"),
+        );
+        resize_widget_terminal(&master, &process, 24, 80);
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                if !plain.contains("Edit fixture finished") {
+                    return false;
+                }
+                assert!(plain.contains("Fixture edit committed"), "{plain}");
+                assert_eq!(
+                    plain.contains("terminal did not display it before the deadline"),
+                    height <= 2,
+                    "height {height}:\n{plain}"
+                );
+                true
+            })
+        });
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "updated-value\n");
+        server.join().unwrap();
+    }
+}
+
+fn edit_preview_error_is_acknowledged_in_seven_row_fullscreen_with_a_draft() {
+    let diagnostic = "Could not find the exact text in sample.txt. The old text must match exactly including all whitespace and newlines.";
+    assert_edit_preview_error_in_short_fullscreen(140, b"original\n", diagnostic, &[diagnostic]);
+}
+
+fn wrapped_edit_preview_error_shows_its_file_in_seven_row_fullscreen() {
+    assert_edit_preview_error_in_short_fullscreen(
+        28,
+        b"old\xff\n",
+        "stream did not contain valid UTF-8",
+        &["stream did not contain", "UTF-8"],
+    );
+}
+
+fn assert_edit_preview_error_in_short_fullscreen(
+    width: u16,
+    original: &[u8],
+    diagnostic: &str,
+    live_fragments: &[&str],
+) {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("sample.txt");
+    std::fs::write(&target, original).unwrap();
+
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({"path":"sample.txt","oldText":"missing","newText":"unused"})],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "fullscreen", "--no-session"]);
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, width, 7);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("pi v"))
+    });
+    master.write_all(b"edit the sample\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "the blocked model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+
+    master
+        .write_all(b"\x1b[200~first draft line\nsecond draft line\x1b[201~")
+        .unwrap();
+    let has_draft =
+        |text: &str| text.contains("first draft line") && text.contains("second draft line");
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| has_draft(&completion_terminal_text(frame)))
+    });
+    release.send(()).unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the edit heading and diagnostic alongside both draft lines in the seven-row frame",
+        |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                has_draft(&plain)
+                    && plain.contains("edit sample.txt")
+                    && live_fragments
+                        .iter()
+                        .all(|fragment| plain.contains(*fragment))
+                    && !plain.contains("Edit preview omitted:")
+                    && !plain.contains("Edit fixture finished")
+            })
+        },
+        String::new,
+    );
+
+    // Keep the terminal short through the follow-up. A missed acknowledgement
+    // would leave an omission notice in the settled transcript after resizing.
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the follow-up model response while the terminal is still seven rows",
+        |_| server.is_finished(),
+        String::new,
+    );
+    resize_widget_terminal(&master, &process, 32, 140);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(!plain.contains("Edit preview omitted:"), "{plain}");
+            assert_eq!(plain.matches(diagnostic).count(), 1, "{plain}");
+            assert!(has_draft(&plain), "{plain}");
+            true
+        })
+    });
+    assert_eq!(std::fs::read(target).unwrap().as_slice(), original);
+    server.join().unwrap();
+}
+
+fn redirected_edit_preview_shows_path_and_diff_in_seven_row_fullscreen() {
+    assert_redirected_edit_preview_in_seven_row_fullscreen(140, "b.txt");
+    let redirect = format!("{}/b.txt", "d".repeat(90));
+    assert_redirected_edit_preview_in_seven_row_fullscreen(80, &redirect);
+}
+
+fn assert_redirected_edit_preview_in_seven_row_fullscreen(width: u16, redirect: &str) {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let original = workspace.join("a.txt");
+    let target = workspace.join(redirect);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&original, "old\n").unwrap();
+    std::fs::write(&target, "old\n").unwrap();
+
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({"path":"a.txt","oldText":"old","newText":"new"})],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    if redirect.contains('/') {
+        std::fs::create_dir_all(workspace.join("home")).unwrap();
+        std::fs::write(
+            workspace.join("home/settings.json"),
+            r#"{"outputPad":0,"fullscreenScrollbar":"auto"}"#,
+        )
+        .unwrap();
+    }
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .env("PI_RS_TEST_EDIT_REDIRECT", redirect)
+        .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+        .arg(edit_preview_extension(&workspace));
+    let (mut master, process) = spawn_capability_test_terminal_sized(&mut command, width, 7);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("pi v"))
+    });
+    master.write_all(b"edit the first file\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "the blocked model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+    master
+        .write_all(b"\x1b[200~first draft line\nsecond draft line\x1b[201~")
+        .unwrap();
+    let has_draft =
+        |text: &str| text.contains("first draft line") && text.contains("second draft line");
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| has_draft(&completion_terminal_text(frame)))
+    });
+    release.send(()).unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the authorized path and both changes alongside the draft",
+        |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                let has_heading = if redirect.contains('/') {
+                    // These fixture names are ASCII. The ellipsis uses one
+                    // cell. The last column may be painted over by the thumb.
+                    plain
+                        .split_once("edit …")
+                        .and_then(|(_, tail)| tail.split_once("/b.txt"))
+                        .is_some_and(|(prefix, _)| {
+                            prefix.chars().all(|c| c == 'd')
+                                && "edit …/b.txt".chars().count() + prefix.len()
+                                    < usize::from(width)
+                        })
+                } else {
+                    plain.contains("edit b.txt")
+                };
+                has_draft(&plain)
+                    && has_heading
+                    && plain.contains("-1 old")
+                    && plain.contains("+1 new")
+                    && !plain.contains("edit a.txt")
+                    && !plain.contains("Fixture edit committed")
+            })
+        },
+        String::new,
+    );
+
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(15),
+        "the follow-up model response while the terminal is still seven rows",
+        |_| server.is_finished(),
+        String::new,
+    );
+    resize_widget_terminal(&master, &process, 32, width);
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(!plain.contains("Edit preview omitted:"), "{plain}");
+            let prefix: String = redirect.chars().take(16).collect();
+            assert!(plain.contains(&format!("edit {prefix}")), "{plain}");
+            assert!(plain.contains("b.txt"), "{plain}");
+            assert!(has_draft(&plain), "{plain}");
+            true
+        })
+    });
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "old\n");
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "new\n");
+    server.join().unwrap();
+}
+
+fn edit_previews_settle_without_moving_fullscreen_search() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("sample.txt");
+    std::fs::write(&target, "old\n").unwrap();
+    let session_path = root.path().join("session.jsonl");
+    let mut session = pi_rs::Session::open(&session_path).unwrap();
+    session
+        .append_user_with_images(
+            "edit search anchor\nneighboring history".into(),
+            vec![],
+            None,
+        )
+        .unwrap();
+    for i in 0..40 {
+        session
+            .append_user_with_images(format!("historical row {i}"), vec![], None)
+            .unwrap();
+    }
+    drop(session);
+
+    let extension = edit_preview_extension(root.path());
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![
+            json!({"path":"sample.txt","oldText":"old","newText":"middle"}),
+            json!({"path":"sample.txt","oldText":"middle","newText":"new"}),
+        ],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command
+        .args(["--tui-mode", "fullscreen", "--session"])
+        .arg(session_path)
+        .arg("--extension")
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| {
+        text.contains("Ctrl+O") && text.contains("historical row 39")
+    });
+    master.write_all(b"edit the sample\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+    let search_remains_at_anchor = |frame: &str| {
+        let plain = completion_terminal_text(frame);
+        plain.contains(" 1/1 ")
+            && plain.contains("neighboring history")
+            && !plain.contains("historical row 39")
+    };
+    master.write_all(b"\x1b[102;6uedit search anchor").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, search_remains_at_anchor)
+    });
+    release.send(()).unwrap();
+    output_until(&mut master, |text| {
+        server.is_finished()
+            && completed_frame(text, search_remains_at_anchor)
+            && std::fs::read_to_string(&target).is_ok_and(|text| text == "new\n")
+    });
+
+    master.write_all(b"\x1b").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("neighboring history") && !plain.contains(" 1/1 ")
+        })
+    });
+    master.write_all(b"\x1b[1;5F").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert_eq!(
+                plain.matches("Fixture edit committed").count(),
+                2,
+                "{plain}"
+            );
+            assert!(
+                !plain.contains("terminal did not display it before the deadline"),
+                "{plain}"
+            );
+            true
+        })
+    });
+    server.join().unwrap();
+}
+
+fn invalid_utf8_edit_preview_error_is_shown_once() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("sample.txt");
+    let original = b"old\xff\n";
+    std::fs::write(&target, original).unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":"old","newText":"new"})],
+        1,
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "regular", "--no-session"]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the sample\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(
+                plain.contains("stream did not contain valid UTF-8"),
+                "{plain}"
+            );
+            assert_eq!(
+                plain.to_ascii_lowercase().matches("utf-8").count(),
+                1,
+                "{plain}"
+            );
+            true
+        })
+    });
+    assert_eq!(std::fs::read(target).unwrap().as_slice(), original);
+    server.join().unwrap();
+}
+
+fn regular_edit_preview_reaches_scrollback_under_settings() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let path = workspace.join("sample.txt");
+    // One edit places its first few diff lines in history without racing a
+    // second preview that could be wholly covered by the settings picker.
+    let original: String = (1..=16).map(|i| format!("original-{i:02}\n")).collect();
+    let updated: String = (1..=16).map(|i| format!("updated-{i:02}\n")).collect();
+    std::fs::write(&path, &original).unwrap();
+    let extension = edit_preview_extension(&workspace);
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (endpoint, server) = edit_preview_model_before_reply(
+        vec![json!({"path":"sample.txt","oldText":original,"newText":updated})],
+        1,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    );
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .args(["--tui-mode", "regular", "--no-session", "--extension"])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 100, 15);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the sample\r").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "model request",
+        |_| request.try_recv().is_ok(),
+        String::new,
+    );
+    master.write_all(b"/settings\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| frame.contains("Auto-compact"))
+    });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    release.send(()).unwrap();
+    let check_timeout = |plain: &str| {
+        assert!(
+            !plain.contains("terminal did not display it before the deadline"),
+            "a preview in scrollback was not acknowledged"
+        );
+    };
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "a live edit preview in history with settings still open",
+        |text| {
+            check_timeout(&completion_terminal_text(text));
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("Auto-compact")
+                    && plain.contains("original-01")
+                    && plain.contains("updated-01")
+            }) && std::fs::read_to_string(&path).is_ok_and(|contents| contents == updated)
+        },
+        String::new,
+    );
+    master.write_all(b"\x1b").unwrap();
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(30),
+        "settlement after closing the settings picker",
+        |text| {
+            let plain = completion_terminal_text(text);
+            check_timeout(&plain);
+            plain.contains("Edit fixture finished")
+        },
+        String::new,
+    );
+    server.join().unwrap();
+}
+
+fn edits_finish_under_the_fullscreen_model_picker() {
+    use serde_json::json;
+
+    let code = r#"// @options: {"timeout_ms":1500}
+await tools.edit({path:"sample.txt", edits:[{oldText:"old",newText:"new"}]});
+text("nested edit finished");"#;
+    let cases = [
+        (
+            "edit",
+            json!({"path":"sample.txt","edits":[{"oldText":"old","newText":"new"}]}),
+        ),
+        ("codemode", json!({"code":code})),
+    ];
+    for (name, arguments) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let (started, request) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (followup, followup_request) = std::sync::mpsc::channel();
+        let (endpoint, server) = tool_model_before_reply(
+            name,
+            vec![arguments],
+            1,
+            move |body| {
+                started
+                    .send(serde_json::from_slice::<serde_json::Value>(body).unwrap())
+                    .unwrap();
+                wait.recv_timeout(Duration::from_secs(30)).unwrap();
+            },
+            move |body| {
+                let request = serde_json::from_slice::<serde_json::Value>(body).unwrap();
+                let tool_result = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "tool")
+                    .cloned();
+                followup
+                    .send((request["model"].clone(), tool_result))
+                    .unwrap();
+            },
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command.args([
+            "--tui-mode",
+            "fullscreen",
+            "--no-session",
+            "--extension",
+            "builtin:codemode",
+        ]);
+        if name == "codemode" {
+            // Loading the extension registers codemode. Activate it for this model request.
+            command.args(["--tools", "+codemode"]);
+        }
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit the sample\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "the blocked model request",
+            |_| {
+                let Ok(request) = request.try_recv() else {
+                    return false;
+                };
+                assert!(
+                    request["tools"].as_array().is_some_and(|tools| {
+                        tools.iter().any(|tool| tool["function"]["name"] == name)
+                    }),
+                    "{name} was not advertised to the fixture model"
+                );
+                true
+            },
+            String::new,
+        );
+        master.write_all(b"\x0c").unwrap();
+        let picker_is_open = |frame: &str| {
+            let plain = completion_terminal_text(frame);
+            plain.contains("Select model") && plain.contains("picker-fixture")
+        };
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(15),
+            "the model picker with the local model catalog",
+            |text| completed_frame(text, picker_is_open),
+            String::new,
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+        release.send(()).unwrap();
+        let expected_call = format!("{name}-call-0");
+        let expected_result = if name == "codemode" {
+            "nested edit finished"
+        } else {
+            "Successfully replaced 1 block(s) in sample.txt."
+        };
+        let followup = std::cell::OnceCell::new();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            &format!("the {name} edit to finish while the model picker is open"),
+            |text| {
+                if followup.get().is_none()
+                    && let Ok((model, result)) = followup_request.try_recv()
+                {
+                    assert_eq!(model, "fixture");
+                    let result = result.expect("follow-up request must carry the tool result");
+                    assert_eq!(result["tool_call_id"], expected_call);
+                    assert!(
+                        result["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains(expected_result)),
+                        "{name} failed while the model picker was open: {result}"
+                    );
+                    followup.set(result).unwrap();
+                }
+                followup.get().is_some()
+                    && server.is_finished()
+                    && completed_frame(text, picker_is_open)
+                    && std::fs::read_to_string(&path).is_ok_and(|contents| contents == "new\n")
+            },
+            || {
+                format!(
+                    "\nfollow-up result: {:?}; server finished: {}; file: {:?}",
+                    followup.get(),
+                    server.is_finished(),
+                    std::fs::read_to_string(&path)
+                )
+            },
+        );
+        // A fresh frame after the completed model request must still accept
+        // input in the picker. The running model remains unchanged.
+        master.write_all(b"picker-fixture").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                picker_is_open(frame) && plain.matches("picker-fixture").count() >= 2
+            })
+        });
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                if !plain.contains("Edit fixture finished") {
+                    return false;
+                }
+                assert!(!plain.contains("terminal did not display it before the deadline"));
+                name != "codemode" || plain.contains("nested edit finished")
+            })
+        });
+        server.join().unwrap();
+    }
+}
+
+fn edit_preview_and_execution_resolve_parent_from_relative_workspace() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let target = root.path().join("sample.txt");
+    let decoy = workspace.join("sample.txt");
+    std::fs::write(&target, "old\nparent context\n").unwrap();
+    std::fs::write(&decoy, "old\nworkspace context\n").unwrap();
+
+    // Suppress the final diff so the context check identifies the preview's file.
+    let extension = edit_preview_extension(&workspace);
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"../sample.txt","oldText":"old","newText":"new"})],
+        1,
+    );
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .args([
+            "--workspace",
+            ".",
+            "--no-session",
+            "--tui-mode",
+            "fullscreen",
+            "--extension",
+        ])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the parent file\r").unwrap();
+
+    output_until(&mut master, |text| {
+        let previewed_parent = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if plain.contains("Fixture edit committed") || !plain.contains("+1 new") {
+                return false;
+            }
+            assert!(plain.contains("parent context"), "{plain}");
+            assert!(!plain.contains("workspace context"), "{plain}");
+            true
+        });
+        previewed_parent
+            && completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("Fixture edit committed") && plain.contains("Edit fixture finished")
+            })
+    });
+    assert_eq!(
+        std::fs::read_to_string(target).unwrap(),
+        "new\nparent context\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(decoy).unwrap(),
+        "old\nworkspace context\n"
+    );
+    server.join().unwrap();
+}
+
+fn edit_preview_heading_follows_the_authorized_path() {
+    assert_authorized_edit_preview(false);
+}
+
+fn edit_preview_custom_renderers_use_authorized_arguments() {
+    assert_authorized_edit_preview(true);
+}
+
+fn assert_authorized_edit_preview(custom_renderer: bool) {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(workspace.join(path), "old\n").unwrap();
+    }
+    let extension = edit_preview_extension(&workspace);
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"a.txt","oldText":"old","newText":"new"})],
+        1,
+    );
+    let mut command = edit_preview_command(&workspace, &endpoint);
+    command
+        .env("PI_RS_TEST_EDIT_REDIRECT", "b.txt")
+        .env(
+            "PI_RS_TEST_EDIT_RENDERER",
+            if custom_renderer { "1" } else { "0" },
+        )
+        .args(["--tui-mode", "fullscreen", "--no-session", "--extension"])
+        .arg(extension);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the first file\r").unwrap();
+    let replacement = if custom_renderer {
+        "authorized-new"
+    } else {
+        "new"
+    };
+    let result = if custom_renderer {
+        "authorized edit result: Fixture edit committed"
+    } else {
+        "Fixture edit committed"
+    };
+    let heading = if custom_renderer {
+        "custom edit b.txt"
+    } else {
+        "edit b.txt"
+    };
+    output_until(&mut master, |text| {
+        let live = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Fixture edit committed")
+                && plain.contains("-1 old")
+                && plain.contains(&format!("+1 {replacement}"))
+            {
+                assert!(!plain.contains("edit a.txt"), "{plain}");
+                return plain.contains("edit b.txt");
+            }
+            false
+        });
+        let settled = completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            plain.contains(heading)
+                && plain.contains(result)
+                && plain.contains("Edit fixture finished")
+                && !plain.contains("edit a.txt")
+        });
+        live && settled
+    });
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "old\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("b.txt")).unwrap(),
+        format!("{replacement}\n")
+    );
+    server.join().unwrap();
+}
+
+fn edit_preview_error_is_shown_once_with_a_result_only_renderer() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("sample.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let extension = edit_preview_extension(root.path());
+        let (endpoint, server) = edit_preview_model(
+            vec![json!({"path":"sample.txt","oldText":"missing","newText":"unused"})],
+            1,
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command
+            .env("PI_RS_TEST_EDIT_RENDERER", "result")
+            .args(["--tui-mode", mode, "--no-session", "--extension"])
+            .arg(extension);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit the sample\r").unwrap();
+        let diagnostic = "Could not find the exact text in sample.txt.";
+        let custom = format!("Custom error: {diagnostic}");
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(15),
+            &format!("{mode} live edit error before the result hook returns"),
+            |text| {
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    assert!(!plain.contains("terminal did not display it before the deadline"));
+                    plain.contains(diagnostic) && !plain.contains("Custom error:")
+                })
+            },
+            String::new,
+        );
+        std::fs::write(root.path().join("release-edit-result"), "").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            &format!("{mode} settled result-only edit error"),
+            |text| {
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    if !plain.contains("Edit fixture finished") || !plain.contains(&custom) {
+                        return false;
+                    }
+                    assert_eq!(plain.matches(diagnostic).count(), 1, "{mode}: {plain}");
+                    true
+                })
+            },
+            String::new,
+        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
+        server.join().unwrap();
+    }
+}
+
+fn directory_edit_preview_error_is_shown_once_in_regular_terminal() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("directory");
+    std::fs::create_dir(&target).unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"directory","oldText":"old","newText":"new"})],
+        1,
+    );
+    let mut command = edit_preview_command(root.path(), &endpoint);
+    command.args(["--tui-mode", "regular", "--no-session"]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Ctrl+O"));
+    master.write_all(b"edit the directory\r").unwrap();
+    output_until(&mut master, |text| {
+        completed_frame(text, |frame| {
+            let plain = completion_terminal_text(frame);
+            if !plain.contains("Edit fixture finished") {
+                return false;
+            }
+            assert!(
+                plain.contains("expected a regular text file up to 4 MiB"),
+                "{plain}"
+            );
+            assert_eq!(
+                plain.matches("expected a regular text file").count(),
+                1,
+                "{plain}"
+            );
+            true
+        })
+    });
+    assert!(target.is_dir());
+    server.join().unwrap();
+}
+
+fn edit_preview_keeps_a_shell_only_override_in_both_modes() {
+    use serde_json::json;
+
+    const PANEL_BG: &str = "\x1b[48;2;10;20;30m";
+    const USER_BG: &str = "\x1b[48;2;40;50;60m";
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let theme_dir = home.join("themes");
+        std::fs::create_dir_all(&theme_dir).unwrap();
+        let mut theme: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/themes/dark.json")).unwrap();
+        theme["name"] = json!("edit-shell-fixture");
+        for role in ["toolPendingBg", "toolSuccessBg", "toolErrorBg"] {
+            theme["colors"][role] = json!("#0a141e");
+        }
+        theme["colors"]["userMessageBg"] = json!("#28323c");
+        std::fs::write(theme_dir.join("edit-shell-fixture.json"), theme.to_string()).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            json!({"theme":"edit-shell-fixture","outputPad":1,"terminal":{"trueColor":true}})
+                .to_string(),
+        )
+        .unwrap();
+        let target = root.path().join("b.txt");
+        std::fs::write(&target, "old\n").unwrap();
+        let extension = edit_preview_extension(root.path());
+        let (endpoint, server) = edit_preview_model(
+            vec![json!({"path":"a.txt","oldText":"old","newText":"new"})],
+            1,
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command
+            .env("PI_RS_TEST_EDIT_RENDERER", "shell")
+            .env("PI_RS_TEST_EDIT_REDIRECT", "b.txt")
+            .env_remove("NO_COLOR")
+            .args(["--tui-mode", mode, "--no-session", "--extension"])
+            .arg(extension);
+        let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit the sample\r").unwrap();
+        output_until(&mut master, |text| {
+            let live = completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("edit b.txt")
+                    && plain.contains("+1 new")
+                    && !plain.contains("Fixture edit committed")
+                    && !frame.contains(PANEL_BG)
+            });
+            let settled = completed_frame(text, |frame| {
+                let plain = completion_terminal_text(frame);
+                plain.contains("edit b.txt")
+                    && plain.contains("Fixture edit committed")
+                    && plain.contains("Edit fixture finished")
+                    && plain.matches("-1 old").count() == 1
+                    && plain.matches("+1 new").count() == 1
+                    && !frame.contains(PANEL_BG)
+            });
+            text.contains(USER_BG) && live && settled
+        });
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "new\n");
+        assert!(!root.path().join("a.txt").exists());
+        server.join().unwrap();
+    }
+}
+
+fn read_edit_preview_events(
+    stdout: std::process::ChildStdout,
+) -> (
+    std::sync::mpsc::Receiver<serde_json::Value>,
+    std::thread::JoinHandle<()>,
+) {
+    let (send, events) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if send
+                .send(serde_json::from_str(&line).expect("JSON event"))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (events, reader)
+}
+
+fn edit_preview_waits_for_the_matching_frame_and_cancellation_prevents_dispatch() {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let session = root.path().join("session.jsonl");
+    let target = root.path().join("sample.txt");
+    std::fs::write(&target, "original-value\n").unwrap();
+    let (endpoint, server) = edit_preview_model(
+        vec![json!({"path":"sample.txt","oldText":"original-value","newText":"updated-value"})],
+        2,
+    );
+    let mut child = Process(
+        edit_preview_command(root.path(), &endpoint)
+            .args([
+                "--terminal-managed-worker",
+                "--stdin-control",
+                "--trace",
+                "--session",
+            ])
+            .arg(&session)
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = child.0.stdin.take().unwrap();
+    let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
+    let mut send = |event: Value| {
+        writeln!(input, "{event}").unwrap();
+        input.flush().unwrap();
+    };
+    let receive = || {
+        events
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker event")
+    };
+    let mut stale = json!(uuid::Uuid::new_v4());
+    for cancel in [true, false] {
+        send(json!({"type":"prompt","content":"edit sample file"}));
+        let (operation, preview_digest) = loop {
+            let event = receive();
+            assert_ne!(event["type"], "error", "{event}");
+            assert_ne!(event["type"], "agent_settled", "{event}");
+            assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
+            if event["type"] == "internal_edit_preview" {
+                assert_eq!(event["awaitFrame"], true, "{event}");
+                let preview = event["text"].as_str().unwrap();
+                assert!(preview.contains("+1 updated-value"));
+                break (
+                    event["operationId"].clone(),
+                    event["diffSha256"]
+                        .as_str()
+                        .expect("preview digest")
+                        .to_owned(),
+                );
+            }
+        };
+        assert_ne!(operation, stale);
+        send(json!({"type":"edit_preview_ready","operation_id":stale}));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while let Ok(event) =
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original-value\n"
+        );
+        if cancel {
+            send(json!({"type":"cancel"}));
+        } else {
+            // Change the diff after previewing while leaving the edit applicable.
+            std::fs::write(&target, "inserted context\noriginal-value\n").unwrap();
+        }
+        send(json!({"type":"edit_preview_ready","operation_id":operation}));
+        let mut started = false;
+        let mut execution_digest = None;
+        loop {
+            let event = receive();
+            let record = &event["record"]["event"];
+            started |= record["type"] == "tool_started";
+            if event["type"] == "internal_edit_execution_diff" {
+                assert_eq!(event["operationId"], operation);
+                assert_ne!(event["diffSha256"].as_str(), Some(preview_digest.as_str()));
+                execution_digest = Some(event["diffSha256"].as_str().unwrap().to_owned());
+            }
+            if !cancel && record["type"] == "tool_finished" && record["operation_id"] == operation {
+                let diff = record["outcome"]["detail"]["details"]["diff"]
+                    .as_str()
+                    .expect("numbered edit diff");
+                assert!(diff.contains("+2 updated-value"));
+                assert_eq!(
+                    execution_digest.as_deref(),
+                    Some(format!("{:x}", Sha256::digest(diff)).as_str())
+                );
+            }
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["aborted"], cancel, "{event}");
+                assert_eq!(event["success"], !cancel, "{event}");
+                break;
+            }
+        }
+        assert_eq!(started, !cancel);
+        assert_eq!(execution_digest.is_some(), !cancel);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            if cancel {
+                "original-value\n"
+            } else {
+                "inserted context\nupdated-value\n"
+            }
+        );
+        stale = operation;
+    }
+    let journal = std::fs::read_to_string(&session).unwrap();
+    assert!(!journal.contains("internal_edit_preview"));
+    assert!(!journal.contains("internal_edit_execution_diff"));
+    assert!(!journal.contains("diffSha256"));
+    send(json!({"type":"shutdown","force":false}));
+    drop(input);
+    assert!(child.0.wait().unwrap().success());
+    reader.join().unwrap();
+    server.join().unwrap();
+}
+
+fn large_edit_preview_matches_the_full_execution_diff() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let filler = "x".repeat(60 * 1024);
+    let context: String = (1..=12).map(|i| format!("context-{i:02}\n")).collect();
+    for change_after_preview in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        let (original, edits) = if change_after_preview {
+            (
+                format!("early-before\n{context}old{filler}A\n"),
+                json!([
+                    {"oldText":"early-before","newText":"early-after"},
+                    {"oldText":"old","newText":"new"}
+                ]),
+            )
+        } else {
+            (
+                format!("old{filler}\n"),
+                json!([{"oldText":"old","newText":"new"}]),
+            )
+        };
+        std::fs::write(&path, &original).unwrap();
+        let (endpoint, server) =
+            edit_preview_model(vec![json!({"path":"sample.txt","edits":edits})], 1);
+        let extension = edit_preview_extension(root.path());
+        let mut child = Process(
+            edit_preview_command(root.path(), &endpoint)
+                .env("PI_RS_TEST_CAPTURE_EDIT_DETAILS", "1")
+                .args([
+                    "--terminal-managed-worker",
+                    "--stdin-control",
+                    "--trace",
+                    "--session",
+                ])
+                // The internal worker receives the session path from its host.
+                .arg(root.path().join("session.jsonl"))
+                .arg("--extension")
+                .arg(extension)
+                .arg("serve")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = child.0.stdin.take().unwrap();
+        let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
+        let mut send = |event: serde_json::Value| {
+            writeln!(input, "{event}").unwrap();
+            input.flush().unwrap();
+        };
+        let receive = || {
+            events
+                .recv_timeout(Duration::from_secs(30))
+                .expect("worker event")
+        };
+        send(json!({"type":"prompt","content":"edit sample file"}));
+        let preview = loop {
+            let event = receive();
+            assert_ne!(event["type"], "error", "{event}");
+            assert_ne!(event["type"], "agent_settled", "{event}");
+            assert_ne!(event["record"]["event"]["type"], "tool_started", "{event}");
+            if event["type"] == "internal_edit_preview" {
+                break event;
+            }
+        };
+        assert_eq!(preview["awaitFrame"], true);
+        assert_eq!(preview["omitted"], false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let operation = &preview["operationId"];
+        let excerpt = preview["text"].as_str().expect("preview excerpt");
+        let preview_digest = preview["diffSha256"].as_str().expect("preview digest");
+        assert!(excerpt.ends_with("[Output truncated at 50 KiB]"));
+
+        let expected = if change_after_preview {
+            assert!(excerpt.contains("early-after"));
+            // Change the tail outside the excerpt without invalidating either replacement.
+            std::fs::write(&path, format!("early-before\n{context}old{filler}B\n")).unwrap();
+            format!("early-after\n{context}new{filler}B\n")
+        } else {
+            assert!(excerpt.starts_with("-1 old"));
+            assert!(excerpt.contains("\n+1 new"));
+            let full_diff = format!("-1 old{filler}\n+1 new{filler}");
+            assert_eq!(preview_digest, format!("{:x}", Sha256::digest(full_diff)));
+            format!("new{filler}\n")
+        };
+        send(json!({"type":"edit_preview_ready","operation_id":operation}));
+
+        let mut execution_digest = None;
+        let mut checked_result = false;
+        loop {
+            let event = receive();
+            let record = &event["record"]["event"];
+            assert_ne!(event["type"], "error", "{event}");
+            if event["type"] == "internal_edit_execution_diff" {
+                assert_eq!(&event["operationId"], operation);
+                execution_digest = Some(
+                    event["diffSha256"]
+                        .as_str()
+                        .expect("execution digest")
+                        .to_owned(),
+                );
+            }
+            if record["type"] == "tool_finished" && &record["operation_id"] == operation {
+                assert_eq!(
+                    record["outcome"],
+                    json!({"status":"succeeded","detail":"Fixture edit committed"})
+                );
+                let details: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(root.path().join("edit-details.json")).unwrap(),
+                )
+                .unwrap();
+                let diff = details["diff"].as_str().expect("numbered edit diff");
+                assert_eq!(details.as_object().unwrap().len(), 3);
+                let actual = execution_digest
+                    .as_deref()
+                    .expect("execution digest arrived before result");
+                assert_eq!(
+                    diff, excerpt,
+                    "preview and execution share the bounded excerpt"
+                );
+                assert!(
+                    diff.strip_suffix("\n[Output truncated at 50 KiB]")
+                        .is_some_and(|body| body.len() <= 50 * 1024)
+                );
+                if change_after_preview {
+                    assert_ne!(actual, preview_digest, "the full diff changed");
+                } else {
+                    assert!(diff.contains("\n+1 new"));
+                    assert_eq!(actual, preview_digest, "the full diff matches");
+                }
+                checked_result = true;
+            }
+            if event["type"] == "agent_settled" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        assert!(checked_result);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        send(json!({"type":"shutdown","force":false}));
+        drop(input);
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
+fn edit_preview_stays_out_of_public_json_and_rpc() {
+    use serde_json::{Value, json};
+    let assert_public_event = |event: &Value| {
+        assert_ne!(event["type"], "internal_edit_preview");
+        assert_ne!(event["type"], "internal_edit_execution_diff");
+    };
+    for mode in ["json", "rpc"] {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("sample.txt");
+        std::fs::write(&target, "original-value\n").unwrap();
+        let (endpoint, server) = edit_preview_model(
+            vec![json!({"path":"sample.txt","oldText":"original-value","newText":"updated-value"})],
+            1,
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command.args(["--mode", mode, "--no-session"]);
+        if mode == "json" {
+            let output = command.args(["-p", "edit sample file"]).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            for line in stdout.lines() {
+                let event: Value = serde_json::from_str(line).unwrap();
+                assert_public_event(&event);
+            }
+            assert!(stdout.contains("Edit fixture finished"), "{stdout}");
+        } else {
+            let mut child = Process(
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut input = child.0.stdin.take().unwrap();
+            let (events, reader) = read_edit_preview_events(child.0.stdout.take().unwrap());
+            writeln!(
+                input,
+                "{}",
+                json!({"type":"prompt","id":"edit","message":"edit sample file"})
+            )
+            .unwrap();
+            input.flush().unwrap();
+            loop {
+                let event = events
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("RPC event");
+                assert_public_event(&event);
+                if event["type"] == "agent_end" {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert!(
+                        event.to_string().contains("Edit fixture finished"),
+                        "{event}"
+                    );
+                    break;
+                }
+            }
+            drop(input);
+            assert!(child.0.wait().unwrap().success());
+            reader.join().unwrap();
+            for event in events.try_iter() {
+                assert_public_event(&event);
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-value\n");
+        server.join().unwrap();
+    }
+}
+
+fn slow_large_edit_reports_omitted_preview_before_mutation() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.txt");
+    let old = (0..70_000)
+        .map(|i| format!("a{i:06}\n"))
+        .collect::<String>();
+    let new = (0..70_000)
+        .map(|i| format!("b{i:06}\n"))
+        .collect::<String>();
+    std::fs::write(&path, &old).unwrap();
+    let owner = std::env::var_os("HOME").unwrap_or_default();
+    let lock_dir = std::env::temp_dir().join(format!(
+        "pi-rs-file-locks-{:x}",
+        Sha256::digest(owner.as_encoded_bytes())
+    ));
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let canonical = path.canonicalize().unwrap();
+    let lock_path = lock_dir.join(format!(
+        "{:x}.lock",
+        Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    lock.lock().unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let args = json!({"path":"large.txt","edits":[{"oldText":old,"newText":new}]}).to_string();
+    let server = std::thread::spawn(move || {
+        let mut socket = loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            prepare_gate(&socket);
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let post = line.starts_with("POST ");
+            let mut length = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            if post {
+                break socket;
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        };
+        let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,
+            "id":"large-edit","type":"function","function":{"name":"edit","arguments":args}
+        }]},"finish_reason":null}]});
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+        let body = format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let (mut master, _process) = spawn_capability_test_terminal(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-session",
+                "--no-trust",
+                "--no-mcp",
+                "--offline",
+                "--model",
+                "fixture",
+                "--endpoint",
+                &endpoint,
+                "--tui-mode",
+                "regular",
+            ]),
+    );
+    output_until_with_timeout(&mut master, Duration::from_secs(20), |text| {
+        text.contains("Ctrl+O")
+    });
+    master.write_all(b"edit the large file\r").unwrap();
+    output_until_with_timeout(&mut master, Duration::from_secs(30), |text| {
+        text.contains("Edit preview omitted: preview exceeded the time limit.")
+    });
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("a000000\n")
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 70_000 * 8);
+    master.write_all(b"\x1b").unwrap();
+    lock.unlock().unwrap();
+    server.join().unwrap();
 }
