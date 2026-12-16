@@ -1053,11 +1053,10 @@ impl Profiles {
     /// Apply a saved /models/user catalog to this profile snapshot.
     /// None restores the bundled list. A saved empty map filters out all bundled chat models.
     pub(super) fn with_openrouter_catalog(&self, catalog: Option<&Value>) -> Result<Self> {
-        let mut profiles = self.clone();
         let Some(catalog) = catalog else {
-            profiles.openrouter_catalog = None;
-            return Ok(profiles);
+            return Ok(self.without_openrouter_catalog());
         };
+        let mut profiles = self.clone();
         let updates: BTreeMap<String, OpenRouterCatalogUpdate> =
             serde_json::from_value(catalog.clone())
                 .map_err(|_| Error::Config("invalid saved OpenRouter catalog".into()))?;
@@ -1093,6 +1092,12 @@ impl Profiles {
             revision: format!("{:x}", revision.finalize()),
         }));
         Ok(profiles)
+    }
+
+    pub(super) fn without_openrouter_catalog(&self) -> Self {
+        let mut profiles = self.clone();
+        profiles.openrouter_catalog = None;
+        profiles
     }
 
     pub fn load(keys: &super::model_auth::Keys) -> Result<Self> {

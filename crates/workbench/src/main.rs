@@ -134,7 +134,7 @@ struct Cli {
     #[arg(skip)]
     model_profiles: model_profiles::Profiles,
     #[arg(skip)]
-    openrouter_session_catalog: bool,
+    openrouter_session_catalog: Option<openrouter_catalog::SessionCatalog>,
     #[arg(skip)]
     model_keys: model_auth::Keys,
     #[arg(skip)]
@@ -409,21 +409,28 @@ struct InitialSelection {
     relay_model_override: Option<model_profiles::RelayModelOverride>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct QwenCatalogConfiguration {
+    profiles_revision: String,
+    auth_revision: String,
+    proxy_fingerprint: Option<String>,
+}
+
 #[derive(Clone)]
 struct CompleteCatalog {
     provider: Provider,
     endpoint: String,
     ollama_scope: Option<rpc::ModelCacheScope>,
-    qwen_proxy_fingerprint: Option<String>,
+    qwen_configuration: Option<QwenCatalogConfiguration>,
     // None records a rejected discovery without treating it as an empty success.
     models: Option<Vec<String>>,
     generation: u64,
 }
 
 impl CompleteCatalog {
-    fn matches_proxy(&self, proxy_fingerprint: Option<&str>) -> bool {
+    fn matches_qwen_configuration(&self, configuration: &QwenCatalogConfiguration) -> bool {
         !model_selection::is_qwen_token_plan(&self.provider)
-            || self.qwen_proxy_fingerprint.as_deref() == proxy_fingerprint
+            || self.qwen_configuration.as_ref() == Some(configuration)
     }
 }
 
@@ -1140,10 +1147,13 @@ impl Cli {
 
     fn replace_model_keys(&mut self, keys: model_auth::Keys) -> Result<()> {
         let previous = openrouter_catalog::account(self, &self.model_profiles);
+        if self.model_keys.openrouter_revision() != keys.openrouter_revision() {
+            self.openrouter_session_catalog = None;
+        }
         self.model_keys = keys;
         if previous != openrouter_catalog::account(self, &self.model_profiles) {
-            self.model_profiles = self.model_profiles.with_openrouter_catalog(None)?;
-            self.openrouter_session_catalog = false;
+            self.model_profiles = self.model_profiles.without_openrouter_catalog();
+            self.openrouter_session_catalog = None;
             self.thinking_profile = None;
         }
         if self.model_profiles.cloudflare_gateway_route()
@@ -1151,9 +1161,11 @@ impl Cli {
             || self.model_profiles.cloudflare_saved_account()
                 != self.model_keys.cloudflare_chat_account()
         {
-            self.apply_model_profiles(model_profiles::Profiles::load(&self.model_keys)?)?;
+            self.apply_model_profiles(model_profiles::Profiles::load(&self.model_keys)?)
+        } else {
+            self.clear_stale_qwen_catalog_selections(&self.qwen_catalog_configuration());
+            Ok(())
         }
-        Ok(())
     }
 
     fn reload_model_profiles(&mut self) -> Result<()> {
@@ -1161,20 +1173,7 @@ impl Cli {
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
-        let overridden = openrouter_catalog::overridden(self, &profiles);
-        let keep_session_catalog = self.openrouter_session_catalog
-            && !overridden
-            && profiles.warning().is_none()
-            && profiles.base_revision() == self.model_profiles.base_revision()
-            && openrouter_catalog::account(self, &profiles)
-                == openrouter_catalog::account(self, &self.model_profiles);
-        let mut profiles = if overridden {
-            profiles
-        } else if keep_session_catalog {
-            profiles.with_openrouter_catalog(self.model_profiles.openrouter_snapshot())?
-        } else {
-            openrouter_catalog::cached(self, profiles)
-        };
+        let mut profiles = openrouter_catalog::reuse(self, profiles);
         profiles.relay_model_override = self.model_profiles.relay_model_override.clone();
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
@@ -1246,8 +1245,8 @@ impl Cli {
         }
         self.provider = provider;
         self.model_profiles = profiles;
-        self.openrouter_session_catalog = keep_session_catalog;
         self.thinking_profile = None;
+        self.clear_stale_qwen_catalog_selections(&self.qwen_catalog_configuration());
         Ok(())
     }
 
@@ -1296,6 +1295,11 @@ impl Cli {
         }
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
+        selected.model_is_literal = true;
+        openrouter_catalog::reconcile_route(
+            &mut selected,
+            openrouter_catalog::account(self, &self.model_profiles),
+        );
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
         let cache = operation_models::LlamaCachePolicy::ReadWrite;
         match mode {
@@ -1616,6 +1620,56 @@ impl Cli {
         self.stored_catalog(provider)?.models.as_deref()
     }
 
+    fn qwen_catalog_configuration(&self) -> QwenCatalogConfiguration {
+        QwenCatalogConfiguration {
+            profiles_revision: self.model_profiles.base_revision().to_owned(),
+            auth_revision: self.model_keys.revision().to_owned(),
+            proxy_fingerprint: http_proxy::fingerprint(&self.settings),
+        }
+    }
+
+    fn clear_stale_qwen_catalog_selections(
+        &mut self,
+        configuration: &QwenCatalogConfiguration,
+    ) -> std::collections::BTreeSet<String> {
+        // Keep stale entries until the next scope refresh can schedule discovery.
+        // Catalog reads and publication already require the current configuration.
+        let stale: std::collections::BTreeSet<_> = self
+            .complete_catalogs
+            .iter()
+            .filter(|catalog| !catalog.matches_qwen_configuration(configuration))
+            .map(|catalog| catalog.provider.id().to_owned())
+            .collect();
+        if stale.is_empty() {
+            return stale;
+        }
+
+        self.discovered_models.retain(|(id, _)| !stale.contains(id));
+        self.model_scope.retain(|choice| {
+            !stale.contains(choice.provider.id())
+                || self
+                    .model_profiles
+                    .has_model_definition(&choice.provider, &choice.model)
+        });
+        if let Some(alias) = self.model_profiles.relay_model_override.as_ref()
+            && stale.contains(&alias.provider)
+        {
+            if self.provider.id() == alias.provider && self.model == alias.advertised {
+                self.model.clone_from(&alias.saved);
+                self.thinking_profile = None;
+            }
+            self.model_profiles.relay_model_override = None;
+        }
+        if let Some(initial) = &mut self.initial_selection
+            && let Some(alias) = initial.relay_model_override.as_ref()
+            && stale.contains(&alias.provider)
+        {
+            initial.model.clone_from(&alias.saved);
+            initial.relay_model_override = None;
+        }
+        stale
+    }
+
     fn stored_catalog(&self, provider: &Provider) -> Option<&CompleteCatalog> {
         let endpoint = self.endpoint_for(provider);
         let ollama_scope = if *provider == Provider::Ollama {
@@ -1623,12 +1677,12 @@ impl Cli {
         } else {
             None
         };
-        let proxy_fingerprint = http_proxy::fingerprint(&self.settings);
+        let qwen_configuration = self.qwen_catalog_configuration();
         self.complete_catalogs.iter().find(|catalog| {
             &catalog.provider == provider
                 && catalog.endpoint == endpoint
                 && catalog.ollama_scope == ollama_scope
-                && catalog.matches_proxy(proxy_fingerprint.as_deref())
+                && catalog.matches_qwen_configuration(&qwen_configuration)
         })
     }
 
@@ -1645,9 +1699,8 @@ impl Cli {
             } else {
                 None
             },
-            qwen_proxy_fingerprint: model_selection::is_qwen_token_plan(&catalog.provider)
-                .then(|| http_proxy::fingerprint(&self.settings))
-                .flatten(),
+            qwen_configuration: model_selection::is_qwen_token_plan(&catalog.provider)
+                .then(|| self.qwen_catalog_configuration()),
             models: Some(catalog.advertised_models.clone()?),
             generation,
         })
@@ -1657,7 +1710,7 @@ impl Cli {
         if catalog.endpoint != self.endpoint_for(&catalog.provider)
             || (catalog.provider == Provider::Ollama
                 && catalog.ollama_scope != self.ollama_catalog_scope())
-            || !catalog.matches_proxy(http_proxy::fingerprint(&self.settings).as_deref())
+            || !catalog.matches_qwen_configuration(&self.qwen_catalog_configuration())
         {
             return;
         }
@@ -1875,6 +1928,17 @@ impl Cli {
         session: &Session,
         refresh_workspace: bool,
     ) -> Result<()> {
+        let previous = openrouter_catalog::account(self, &self.model_profiles);
+        self.restore_session_model_inner(session, refresh_workspace)?;
+        openrouter_catalog::reconcile_route(self, previous);
+        Ok(())
+    }
+
+    fn restore_session_model_inner(
+        &mut self,
+        session: &Session,
+        refresh_workspace: bool,
+    ) -> Result<()> {
         use session_import::BranchSelection;
 
         // Pi treats a journal with no projected messages as a new session,
@@ -2030,9 +2094,11 @@ impl Cli {
                 && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
                     (Ok(previous), Ok(current)) if previous == current)
         });
-        let proxy_fingerprint = http_proxy::fingerprint(&self.settings);
+        let qwen_configuration = self.qwen_catalog_configuration();
+        let proxy_fingerprint = qwen_configuration.proxy_fingerprint.clone();
         let proxy_changed = self.selection_workspace.is_some()
             && self.selection_proxy_fingerprint != proxy_fingerprint;
+        let discarded_qwen_catalogs = self.clear_stale_qwen_catalog_selections(&qwen_configuration);
         let ollama_scope = self.ollama_catalog_scope();
         let mut discarded_ollama_catalog = false;
         self.complete_catalogs.retain(|catalog| {
@@ -2043,7 +2109,7 @@ impl Cli {
             } else {
                 !degraded
                     && !workspace_changed
-                    && catalog.matches_proxy(proxy_fingerprint.as_deref())
+                    && catalog.matches_qwen_configuration(&qwen_configuration)
             }
         });
         if workspace_changed {
@@ -2153,7 +2219,11 @@ impl Cli {
             SelectionDiscovery::Idle if discarded_ollama_catalog => SelectionDiscovery::Ollama,
             retry => retry,
         };
-        if !degraded && (discovery != SelectionDiscovery::Idle || saved_relay_provider.is_some()) {
+        if !degraded
+            && (discovery != SelectionDiscovery::Idle
+                || saved_relay_provider.is_some()
+                || !discarded_qwen_catalogs.is_empty())
+        {
             let generation = rpc::next_model_generation(self);
             let args = self.clone();
             let patterns = patterns.clone();
@@ -2185,17 +2255,19 @@ impl Cli {
                                 .is_some_and(|id| id.eq_ignore_ascii_case(provider.id()));
                         let retired_default = retired_relay_provider.as_ref() == Some(&provider);
                         let saved_relay = saved_relay_provider.as_ref() == Some(&provider);
-                        let refresh = match discovery {
-                            SelectionDiscovery::Idle => false,
-                            SelectionDiscovery::Workspace => true,
-                            SelectionDiscovery::Ollama => provider == Provider::Ollama,
-                            SelectionDiscovery::Proxy => {
-                                provider == Provider::Ollama
-                                    || (model_selection::is_qwen_token_plan(&provider)
-                                        && args.retirement_requires_relay_catalog(&provider)
-                                        && args.advertised_models(&provider).is_none())
-                            }
-                        };
+                        let refresh_qwen = model_selection::is_qwen_token_plan(&provider)
+                            && (discovery == SelectionDiscovery::Proxy
+                                || discarded_qwen_catalogs.contains(provider.id()))
+                            && args.retirement_requires_relay_catalog(&provider)
+                            && args.advertised_models(&provider).is_none();
+                        let refresh = refresh_qwen
+                            || match discovery {
+                                SelectionDiscovery::Idle => false,
+                                SelectionDiscovery::Workspace => true,
+                                SelectionDiscovery::Ollama | SelectionDiscovery::Proxy => {
+                                    provider == Provider::Ollama
+                                }
+                            };
                         let workspace_probe =
                             refresh && (in_scope || needs_default || retired_default);
                         if (workspace_probe || saved_relay)
@@ -2275,7 +2347,7 @@ impl Cli {
                                     endpoint: self.endpoint_for(&provider).to_owned(),
                                     provider: provider.clone(),
                                     ollama_scope: Some(scope),
-                                    qwen_proxy_fingerprint: None,
+                                    qwen_configuration: None,
                                     models: None,
                                     generation,
                                 });
@@ -3391,7 +3463,7 @@ async fn execute(
         && matches!(args.mode, None | Some(OutputMode::Text))
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
-    let openrouter_refreshed =
+    let mut openrouter_startup_checked =
         openrouter_catalog::refresh_startup_catalog(&mut args, interactive_terminal).await;
     let degraded = args.model_profiles.warning().is_some();
     let can_select_automatically = starts_model_session
@@ -3662,11 +3734,14 @@ async fn execute(
                 || (args.settings.string("defaultProvider").is_none()
                     && args.settings.string("defaultModel").is_none()))
         {
-            model_selection::automatic_startup_model(
-                &args,
+            let (choice, checked) = model_selection::automatic_startup_model(
+                &mut args,
                 preferred_fallback.as_deref().or(custom_fallback.as_deref()),
+                interactive_terminal && !openrouter_startup_checked,
             )
-            .await
+            .await;
+            openrouter_startup_checked |= checked;
+            choice
         } else {
             selected
         };
@@ -3923,7 +3998,7 @@ async fn execute(
         return interactive::run(
             args,
             follow_up_prompts,
-            openrouter_refreshed,
+            openrouter_startup_checked,
             ready,
             resume_token,
         )

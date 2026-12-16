@@ -173,9 +173,10 @@ pub(super) fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<
 /// Choose from known catalog entries without resolving credential commands
 /// or refreshing OAuth on startup. Native Ollama remains the local fallback.
 pub(super) async fn automatic_startup_model(
-    args: &Cli,
+    args: &mut Cli,
     current_provider_models: Option<&[String]>,
-) -> Option<ScopedChoice> {
+    interactive_terminal: bool,
+) -> (Option<ScopedChoice>, bool) {
     use super::{model_auth::Credential, providers::Client};
 
     let profiles = &args.model_profiles;
@@ -255,13 +256,181 @@ pub(super) async fn automatic_startup_model(
         }
     }
     candidates.sort_by_key(|(priority, _)| *priority);
-    candidates
-        .into_iter()
-        .map(|(_, choice)| choice)
-        .find(|choice| {
-            args.connect_provider(&choice.provider, Some(&choice.model))
-                .is_ok()
-        })
+    select_automatic_startup_model(
+        args,
+        candidates.into_iter().map(|(_, choice)| choice),
+        interactive_terminal,
+        super::openrouter_catalog::publish_startup_catalog,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod automatic_startup_tests {
+    use clap::Parser;
+    use serde_json::json;
+
+    use super::*;
+    use crate::model_profiles::Profiles;
+
+    const PREFERRED: &str = "moonshotai/kimi-k2.7-code";
+    const ALLOWED: &str = "openai/gpt-6.2-sol";
+
+    fn fixture() -> (Cli, ScopedChoice, ScopedChoice) {
+        let mut args = Cli::parse_from(["pi"]);
+        args.model_profiles = Profiles::parse(&json!({"providers": {
+            "openrouter": {"baseUrl": "https://router.invalid/v1", "apiKey": "fixture"}
+        }}))
+        .unwrap();
+        let provider = args.model_profiles.provider("openrouter").unwrap();
+        let choice = |model: &str| ScopedChoice {
+            provider: provider.clone(),
+            model: model.into(),
+            thinking: None,
+        };
+        (args, choice(PREFERRED), choice(ALLOWED))
+    }
+
+    #[tokio::test]
+    async fn implicit_openrouter_startup_uses_the_account_list_before_selecting_a_model() {
+        let (mut args, preferred, allowed) = fixture();
+        assert_eq!(args.provider, Provider::Ollama);
+        let (selected, checked) = select_automatic_startup_model(
+            &mut args,
+            [preferred, allowed].into_iter(),
+            true,
+            async |candidate| {
+                assert_eq!(candidate.provider.id(), "openrouter");
+                assert_eq!(candidate.model, PREFERRED);
+                assert_eq!(
+                    candidate.endpoint,
+                    "https://router.invalid/v1/chat/completions"
+                );
+                candidate.model_profiles = candidate
+                    .model_profiles
+                    .with_openrouter_catalog(Some(&json!({(ALLOWED): {}})))
+                    .unwrap();
+                true
+            },
+        )
+        .await;
+
+        assert!(checked);
+        assert_eq!(selected.unwrap().model, ALLOWED);
+    }
+
+    async fn unexpected_refresh(_: &mut Cli) -> bool {
+        panic!("unexpected catalog refresh")
+    }
+
+    #[tokio::test]
+    async fn implicit_startup_refresh_respects_preference_and_connection_policy() {
+        let (args, preferred, _) = fixture();
+        let earlier = ScopedChoice {
+            provider: Provider::Ollama,
+            model: "fixture-model".into(),
+            thinking: None,
+        };
+        let mut with_earlier = args.clone();
+        let (selected, checked) = select_automatic_startup_model(
+            &mut with_earlier,
+            [earlier, preferred.clone()].into_iter(),
+            true,
+            unexpected_refresh,
+        )
+        .await;
+        assert!(!checked);
+        assert_eq!(selected.unwrap().provider, Provider::Ollama);
+
+        for (interactive, offline, explicit) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut args = args.clone();
+            args.offline = offline;
+            args.model_explicit = explicit;
+            let (selected, checked) = select_automatic_startup_model(
+                &mut args,
+                std::iter::once(preferred.clone()),
+                interactive,
+                unexpected_refresh,
+            )
+            .await;
+            assert!(!checked);
+            assert_eq!(selected.unwrap().model, PREFERRED);
+        }
+
+        let mut continuing = args.clone();
+        continuing.continue_session = true;
+        let (_, checked) = select_automatic_startup_model(
+            &mut continuing,
+            std::iter::once(preferred.clone()),
+            true,
+            unexpected_refresh,
+        )
+        .await;
+        assert!(!checked);
+
+        let mut with_snapshot = args.clone();
+        with_snapshot.model_profiles = with_snapshot
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({(PREFERRED): {}})))
+            .unwrap();
+        let (_, checked) = select_automatic_startup_model(
+            &mut with_snapshot,
+            std::iter::once(preferred.clone()),
+            true,
+            unexpected_refresh,
+        )
+        .await;
+        assert!(!checked);
+
+        let mut with_command = args;
+        with_command.model_profiles = Profiles::parse(&json!({"providers": {
+            "openrouter": {"baseUrl": "https://router.invalid/v1", "apiKey": "!fixture-command"}
+        }}))
+        .unwrap();
+        let (selected, checked) = select_automatic_startup_model(
+            &mut with_command,
+            std::iter::once(preferred),
+            true,
+            unexpected_refresh,
+        )
+        .await;
+        assert!(!checked);
+        assert_eq!(selected.unwrap().model, PREFERRED);
+    }
+}
+
+async fn select_automatic_startup_model(
+    args: &mut Cli,
+    mut candidates: impl Iterator<Item = ScopedChoice>,
+    interactive_terminal: bool,
+    refresh: impl std::ops::AsyncFnOnce(&mut Cli) -> bool,
+) -> (Option<ScopedChoice>, bool) {
+    let connectable = |args: &Cli, candidate: &ScopedChoice| {
+        args.connect_provider(&candidate.provider, Some(&candidate.model))
+            .is_ok()
+    };
+    let Some(first) = candidates.find(|choice| connectable(args, choice)) else {
+        return (None, false);
+    };
+    let checked = super::openrouter_catalog::refresh_automatic_startup_catalog(
+        args,
+        &first,
+        interactive_terminal,
+        refresh,
+    )
+    .await;
+    // Personalization can remove bundled candidates. Keep the original
+    // provider preference order when picking a replacement.
+    let selected = if first.in_openrouter_catalog(args) {
+        Some(first)
+    } else {
+        candidates.find(|choice| choice.in_openrouter_catalog(args) && connectable(args, choice))
+    };
+    (selected, checked)
 }
 
 pub struct Catalog {
@@ -2117,7 +2286,7 @@ mod tests {
                 provider: args.provider.clone(),
                 endpoint: args.endpoint.clone(),
                 ollama_scope: None,
-                qwen_proxy_fingerprint: None,
+                qwen_configuration: None,
                 models: Some(advertised.clone()),
                 generation: 0,
             });
@@ -2194,7 +2363,7 @@ mod tests {
                     provider: args.provider.clone(),
                     endpoint: endpoint.into(),
                     ollama_scope: None,
-                    qwen_proxy_fingerprint: None,
+                    qwen_configuration: None,
                     models: Some(if listed {
                         vec![retired.into()]
                     } else {

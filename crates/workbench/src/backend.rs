@@ -5214,7 +5214,7 @@ mod relay_live_model_tests {
             provider: args.provider.clone(),
             endpoint: args.endpoint.clone(),
             ollama_scope: None,
-            qwen_proxy_fingerprint: None,
+            qwen_configuration: Some(args.qwen_catalog_configuration()),
             models: Some(vec![advertised.into()]),
             generation: 0,
         });

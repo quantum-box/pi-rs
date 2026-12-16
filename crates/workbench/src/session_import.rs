@@ -4114,7 +4114,7 @@ mod tests {
         args.remember_advertised_models(super::super::CompleteCatalog {
             endpoint: args.endpoint_for(&provider).to_owned(),
             ollama_scope: Some(args.ollama_catalog_scope().unwrap()),
-            qwen_proxy_fingerprint: None,
+            qwen_configuration: None,
             provider,
             models: Some(Vec::new()),
             generation: 0,

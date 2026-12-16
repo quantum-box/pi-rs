@@ -2745,6 +2745,7 @@ fn command_cancellable(
             } else {
                 crate::ModelChangeMode::Idle
             };
+            let profile_revision = args.model_profiles.revision().to_owned();
             args.change_model_in_mode(
                 provider,
                 model.to_owned(),
@@ -2752,6 +2753,11 @@ fn command_cancellable(
                 pi_rs::ModelSelectSource::Set,
                 mode,
             )?;
+            let value = if profile_revision == args.model_profiles.revision() {
+                value
+            } else {
+                model_value(args, &args.provider, &args.model)
+            };
             Ok(Some(value))
         }
         "edit_context" => {
@@ -6199,6 +6205,180 @@ mod tests {
     }
 
     #[test]
+    fn qwen_new_session_refreshes_the_same_relay_after_reloading_its_api_key() {
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_QWEN_RELAY_CONFIG_RELOAD";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "rpc::tests::qwen_new_session_refreshes_the_same_relay_after_reloading_its_api_key",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .current_dir(agent_dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const SAVED: &str = "qwen4-max-preview";
+        const OLD_ID: &str = "QWEN4-MAX-PREVIEW";
+        const NEW_ID: &str = "Qwen4-Max-Preview";
+        const OLD_KEY: &str = "invalid-fixture-key-before";
+        const NEW_KEY: &str = "invalid-fixture-key-after";
+        let home = super::super::config::agent_dir().canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let write_models = |key| {
+            std::fs::write(
+                home.join("models.json"),
+                json!({"providers":{(PROVIDER):{"baseUrl":base, "apiKey":key}}}).to_string(),
+            )
+            .unwrap();
+        };
+        let settings_path = home.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            json!({
+                "defaultProvider":PROVIDER,
+                "defaultModel":SAVED,
+                "enabledModels":[format!("{PROVIDER}/{SAVED}")],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_models(OLD_KEY);
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--no-trust", "--no-extensions"]);
+        args.workspace = home.clone();
+        args.session = home.join("launch.jsonl");
+        args.session_dir = Some(home.join("sessions"));
+        args.settings =
+            super::super::config::Settings::load_from_paths(&home, false, &settings_path).unwrap();
+        args.model_profiles =
+            super::super::model_profiles::Profiles::load_for_cli(&args.model_keys).unwrap();
+        let provider = args.model_profiles.provider(PROVIDER).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).into();
+        args.model = SAVED.into();
+        args.remember_initial_selection();
+
+        let mut catalog = super::super::model_selection::Catalog::static_models(
+            &args,
+            provider.clone(),
+            vec![OLD_ID.into()],
+        );
+        catalog.advertised_models = Some(vec![OLD_ID.into()]);
+        let cached = args
+            .complete_catalog(&catalog, next_model_generation(&args))
+            .unwrap();
+        args.remember_advertised_models(cached.clone());
+        args.refresh_workspace_selection().unwrap();
+        assert_eq!(args.model, OLD_ID);
+        assert_eq!(args.recorded_model(), SAVED);
+
+        write_models(NEW_KEY);
+        args.reload_model_profiles().unwrap();
+        assert_eq!(
+            args.endpoint_for(&provider),
+            format!("{base}/chat/completions")
+        );
+        assert!(args.advertised_models(&provider).is_none());
+        assert_eq!(args.model, SAVED);
+        assert!(args.model_scope.iter().all(|choice| choice.model != OLD_ID));
+
+        // An old lookup finishing after reload must not publish its catalog.
+        let late = CompleteCatalog {
+            generation: next_model_generation(&args),
+            ..cached
+        };
+        args.remember_advertised_models(late.clone());
+        assert!(args.advertised_models(&provider).is_none());
+
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "missing refreshed catalog request"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /v1/models "));
+            let mut new_key_used = false;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    new_key_used = value.trim().strip_prefix("Bearer ") == Some(NEW_KEY);
+                }
+            }
+            assert!(
+                new_key_used,
+                "catalog lookup must use the reloaded credential"
+            );
+            let body = json!({"data":[{"id":NEW_ID}]}).to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        });
+
+        let response = command(&json!({"type":"new_session"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["cancelled"], false);
+        assert_eq!(args.model, NEW_ID);
+        assert_eq!(args.recorded_model(), SAVED);
+        assert!(args.model_scope.iter().any(|choice| choice.model == NEW_ID));
+        assert_eq!(args.advertised_models(&provider).unwrap(), [NEW_ID]);
+        server.join().unwrap();
+        args.remember_advertised_models(CompleteCatalog {
+            generation: next_model_generation(&args),
+            ..late
+        });
+        assert_eq!(args.advertised_models(&provider).unwrap(), [NEW_ID]);
+    }
+
+    #[test]
     fn workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route() {
         use std::io::BufReader;
         use std::net::TcpListener;
@@ -6960,6 +7140,59 @@ mod tests {
                 .unwrap()["thinkingLevel"],
             "high"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_switch_model_rechecks_the_openrouter_account_catalog() {
+        use crate::model_selection::Catalog;
+
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "apiKey":"fixture-a",
+                "models":[{"id":ALTERNATE, "headers":{"Authorization":"Bearer fixture-b"}}]
+            }}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = INITIAL.into();
+        args.model_is_literal = true;
+
+        let models = args.model_profiles.model_ids(&args.provider);
+        assert!(!models.iter().any(|id| id == MASKED));
+        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
+        args.resolve_model_scope(vec![format!("openrouter/{MASKED}")], &catalogs);
+        assert!(args.model_scope.is_empty());
+
+        let response = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(response["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        // Query the same OpenRouter listing used by get_available_models, with
+        // discovery disabled so the fixture needs no server or other credentials.
+        let catalog = crate::model_selection::listing_catalog(&args, args.provider.clone(), false)
+            .await
+            .unwrap();
+        assert!(catalog.models.iter().any(|id| id == MASKED));
+        let (cycle_scope, _) = available_models(&args, false).unwrap();
+        assert_eq!(cycle_scope.len(), 1);
+        let next = crate::model_selection::next_model(&args, &cycle_scope, false).unwrap();
+        assert_eq!(next.model, MASKED);
     }
 
     #[test]
