@@ -1086,14 +1086,21 @@ mod tests {
     #[tokio::test]
     async fn measured_context_budget_projects_reused_mcp_reader_call_ids() {
         use pi_rs::{
-            ContextChange, ContextRequest, DetailedModelEvent, DetailedModelStream,
-            EffectiveToolDeclaration, Extension, ExtensionResult, ExtensionState, Limits, Outcome,
-            PreparedToolDispatch, SessionBuilder, StrictToolPolicy, Tool, ToolCall, ToolConstraint,
-            ToolContext, ToolDeclaration, ToolDecisionSnapshot, ToolDispatchContext, ToolSpec, Usage,
+            CompactionTokens, ContextChange, ContextRequest, DetailedModelEvent,
+            DetailedModelStream, EffectiveToolDeclaration, Event, Extension, ExtensionResult,
+            ExtensionState, Limits, Outcome, PreparedToolDispatch, SessionBuilder,
+            StrictToolPolicy, Tool, ToolCall, ToolConstraint, ToolContext, ToolDecisionSnapshot,
+            ToolDeclaration, ToolDispatchContext, ToolSpec, Usage,
         };
-        use std::sync::Arc;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
 
         const READER: &str = "mcp__docs__read_resource";
+        const WINDOW: u32 = 8_192;
+        const OUTPUT: u32 = 2_048;
+        const SUMMARY: &str = "Summarized first resource";
 
         struct Reader {
             constrained: bool,
@@ -1105,6 +1112,37 @@ mod tests {
                 .messages
                 .iter()
                 .filter(|message| matches!(message, Message::Tool { .. }))
+        }
+
+        fn has_summary(request: &ModelRequest) -> bool {
+            request.messages.iter().any(|message| {
+                matches!(message, Message::User { content }
+                    if content.starts_with("Prior conversation summary (context only):")
+                        && content.contains(SUMMARY))
+            })
+        }
+
+        fn assert_projected_results(request: &ModelRequest) {
+            let compacted = has_summary(request);
+            for (index, result) in tool_results(request).enumerate() {
+                let Message::Tool {
+                    call_id,
+                    content,
+                    is_structured: Some(true),
+                    ..
+                } = result
+                else {
+                    panic!("expected a structured image result");
+                };
+                assert_eq!(call_id, "read");
+                let (_, images) = pi_rs::extract_tool_images(content.clone());
+                let lengths: Vec<_> = images.iter().map(|image| image.data.len()).collect();
+                if !compacted && index == 0 {
+                    assert_eq!(lengths, [4, 4]);
+                } else {
+                    assert_eq!(lengths, [65_536]);
+                }
+            }
         }
 
         impl Extension for Reader {
@@ -1163,13 +1201,18 @@ mod tests {
 
             async fn invoke(&self, arguments: Value, _: ToolContext) -> Outcome {
                 let uri = arguments["uri"].as_str().unwrap();
-                let blob = match uri {
-                    "mock://small" => "YQ==".into(),
-                    "mock://large" => "AAAA".repeat(16 * 1024),
+                let contents = match uri {
+                    "mock://small" => json!([
+                        {"uri":uri,"mimeType":"image/png","blob":"YQ=="},
+                        {"uri":"mock://small/second","mimeType":"image/png","blob":"Yg=="}
+                    ]),
+                    "mock://large" => {
+                        json!([{"uri":uri,"mimeType":"image/png","blob":"AAAA".repeat(16 * 1024)}])
+                    }
                     _ => panic!("unexpected fixture URI {uri}"),
                 };
                 Outcome::Structured {
-                    data: json!({"contents":[{"uri":uri,"mimeType":"image/png","blob":blob}]}),
+                    data: json!({"contents":contents}),
                     attachments: vec![],
                 }
             }
@@ -1178,14 +1221,14 @@ mod tests {
         fn response(request: &ModelRequest, second_input_tokens: u64) -> Vec<ModelEvent> {
             let results = tool_results(request).count();
             let mut events = Vec::new();
-            let calls = match results {
-                0 | 1 => vec![ToolCall {
+            let calls = match (has_summary(request), results) {
+                (false, 0 | 1) => vec![ToolCall {
                     id: "read".into(),
                     name: READER.into(),
                     arguments: json!({"uri": ["mock://small", "mock://large"][results]})
                         .to_string(),
                 }],
-                2 => {
+                (false, 2) | (true, 1) => {
                     events.push(ModelEvent::Text("done".into()));
                     vec![]
                 }
@@ -1194,7 +1237,11 @@ mod tests {
             events.push(ModelEvent::Complete {
                 calls,
                 usage: Some(Usage {
-                    input_tokens: if results == 1 { second_input_tokens } else { 100 },
+                    input_tokens: if results == 1 {
+                        second_input_tokens
+                    } else {
+                        100
+                    },
                     output_tokens: 20,
                 }),
             });
@@ -1239,10 +1286,18 @@ mod tests {
             }
 
             async fn dispatch(self: Box<Self>) -> Result<DetailedModelStream> {
-                let events = response(self.dispatch_request(), self.second_input_tokens);
-                Ok(Box::pin(futures_util::stream::iter(events.into_iter().map(
-                    |event| Ok(DetailedModelEvent::from(EnrichedModelEvent::Legacy(event))),
-                ))))
+                let request = self.dispatch_request();
+                assert_eq!(
+                    request.max_output_tokens,
+                    self.reservation_request().max_output_tokens
+                );
+                assert_projected_results(request);
+                let events = response(request, self.second_input_tokens);
+                Ok(Box::pin(futures_util::stream::iter(
+                    events.into_iter().map(|event| {
+                        Ok(DetailedModelEvent::from(EnrichedModelEvent::Legacy(event)))
+                    }),
+                )))
             }
         }
 
@@ -1250,12 +1305,17 @@ mod tests {
             workbench: WorkbenchModel,
             constrained: bool,
             second_input_tokens: u64,
+            preparations: Arc<AtomicUsize>,
         }
 
         #[async_trait::async_trait]
         impl Model for MeasuredModel {
             fn context_identity(&self) -> Option<String> {
-                Some("fixture".into())
+                self.workbench.context_identity()
+            }
+
+            fn fit_output_to_context(&self, model: &str) -> bool {
+                self.workbench.fit_output_to_context(model)
             }
 
             fn estimate_request_tokens(&self, request: &ModelRequest) -> u64 {
@@ -1277,7 +1337,8 @@ mod tests {
                 request: &ModelRequest,
                 indices: &[usize],
             ) -> u64 {
-                self.workbench.estimate_selected_message_tokens(request, indices)
+                self.workbench
+                    .estimate_selected_message_tokens(request, indices)
             }
 
             async fn prepare_tool_dispatch<'a>(
@@ -1290,18 +1351,39 @@ mod tests {
                     .workbench
                     .prepare_tool_dispatch(request, declarations, context)
                     .await?
-                    .expect("prepared Google dispatch");
-                for result in tool_results(inner.reservation_request()) {
-                    let Message::Tool { content, .. } = result else {
-                        unreachable!();
-                    };
-                    let output: Value = serde_json::from_str(content).unwrap();
-                    assert_eq!(output["data"]["content"][0]["type"], "image");
-                }
+                    .expect("prepared dispatch");
+                self.preparations.fetch_add(1, Ordering::Relaxed);
+                assert_projected_results(inner.reservation_request());
                 Ok(Some(Box::new(FixtureDispatch {
                     inner,
                     second_input_tokens: self.second_input_tokens,
                 })))
+            }
+
+            async fn stream_detailed_for_summary(
+                &self,
+                _: Uuid,
+                _: Uuid,
+                request: ModelRequest,
+            ) -> Result<DetailedModelStream> {
+                let projected = self.workbench.filtered(request);
+                assert!(projected.tools.is_empty());
+                assert_eq!(tool_results(&projected).count(), 1);
+                assert_projected_results(&projected);
+                Ok(Box::pin(futures_util::stream::iter(
+                    [
+                        ModelEvent::Text(SUMMARY.into()),
+                        ModelEvent::Complete {
+                            calls: vec![],
+                            usage: Some(Usage {
+                                input_tokens: 2_500,
+                                output_tokens: 8,
+                            }),
+                        },
+                    ]
+                    .into_iter()
+                    .map(|event| Ok(DetailedModelEvent::from(EnrichedModelEvent::Legacy(event)))),
+                )))
             }
 
             async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
@@ -1317,26 +1399,49 @@ mod tests {
             }
         }
 
-        // Once the second call has reported usage, only its image result is
-        // additional. Counting both images or the raw blob would reject 4,800.
-        // Dropping either the measured usage or the trailing image would admit 5,000.
-        for (constrained, transform_after_results, second_input_tokens, fits) in [
-            (false, None, 1_300, true),
-            (true, None, 4_800, true),
-            (true, None, 5_000, false),
-            (true, Some(2), 5_000, true),
-            (true, Some(1), 5_000, true),
+        // Choosing the first result's two images instead of the trailing image
+        // would reject 4,800. Dropping the measured usage or the trailing image
+        // would admit 5,000 on the provider with a fixed output allowance.
+        for (
+            constrained,
+            transform_after_results,
+            second_input_tokens,
+            fit_output,
+            compact,
+            fits,
+            expected_preparations,
+        ) in [
+            (false, None, 1_300, false, false, true, 0),
+            (true, None, 4_800, false, false, true, 3),
+            (true, None, 5_000, false, false, false, 3),
+            (true, Some(2), 5_000, false, false, true, 3),
+            (true, Some(1), 5_000, false, false, true, 3),
+            (true, None, 5_000, true, false, true, 4),
+            (true, Some(1), 5_000, true, false, true, 3),
+            (true, None, 7_200, true, true, true, 4),
         ] {
+            let client = if fit_output {
+                Client::Ollama(
+                    pi_rs::ollama::Ollama::new_without_environment("https://fixture.invalid", None)
+                        .unwrap()
+                        .with_provider("llama.cpp")
+                        .with_strict_tool_support(true)
+                        .with_bound_context_window("fixture", WINDOW),
+                )
+            } else {
+                Client::Google(
+                    pi_rs::google::Google::new("https://fixture.invalid", "key")
+                        .unwrap()
+                        .with_strict_tool_support(Some(true)),
+                )
+            };
+            let preparations = Arc::new(AtomicUsize::new(0));
             let model = MeasuredModel {
                 workbench: WorkbenchModel {
                     mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
-                    client: Client::Google(
-                        pi_rs::google::Google::new("https://fixture.invalid", "key")
-                            .unwrap()
-                            .with_strict_tool_support(Some(true)),
-                    ),
+                    client,
                     block_images: false,
                     supports_images: Some(true),
                     session_affinity: &[],
@@ -1344,6 +1449,7 @@ mod tests {
                 },
                 constrained,
                 second_input_tokens,
+                preparations: preparations.clone(),
             };
             let mut session = SessionBuilder::new(Arc::new(model), "fixture")
                 .extension(Arc::new(Reader {
@@ -1352,18 +1458,27 @@ mod tests {
                 }))
                 .unwrap()
                 .limits(Limits {
-                    context_window: Some(8_192),
-                    output_tokens_per_request: 2_048,
+                    context_window: Some(WINDOW),
+                    output_tokens_per_request: OUTPUT,
                     ..Limits::default()
                 })
                 .in_memory()
                 .unwrap();
             session
                 .controls()
-                .set_auto_compaction_enabled(false)
+                .set_auto_compaction_enabled(compact)
                 .unwrap();
+            if compact {
+                session
+                    .controls()
+                    .set_compaction_tokens(CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: Some(10_000),
+                    })
+                    .unwrap();
+            }
 
-            let result = session.prompt("Read both images").await;
+            let result = session.prompt("Read both resources").await;
             if fits {
                 assert_eq!(result.unwrap(), "done");
             } else {
@@ -1372,6 +1487,36 @@ mod tests {
                         if message.contains("automatic compaction is disabled")),
                     "expected the measured usage plus the trailing image to exceed the window: {result:?}"
                 );
+            }
+            assert_eq!(preparations.load(Ordering::Relaxed), expected_preparations);
+            let journal = session.journal().unwrap();
+            assert_eq!(
+                journal
+                    .records()
+                    .iter()
+                    .filter(|record| {
+                        matches!(&record.event, Event::Compacted { summary, .. } if summary == SUMMARY)
+                    })
+                    .count(),
+                usize::from(compact)
+            );
+            if fits {
+                let allowance = journal
+                    .records()
+                    .iter()
+                    .rev()
+                    .find_map(|record| match &record.event {
+                        Event::ModelRequested {
+                            max_output_tokens, ..
+                        } => Some(*max_output_tokens),
+                        _ => None,
+                    })
+                    .unwrap();
+                if fit_output && !compact && transform_after_results.is_none() {
+                    assert!((1..OUTPUT).contains(&allowance));
+                } else {
+                    assert_eq!(allowance, OUTPUT);
+                }
             }
         }
     }

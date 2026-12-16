@@ -8137,7 +8137,10 @@ Generated router models use discovered image support when no model profile
 supplies a capability.
 Chat uses the discovered context and output limits as defaults, with explicit
 context and output settings taking precedence. The output allowance fits the
-space remaining after the prompt. When a worker switches models, it loads limits
+space remaining after the prompt. For prepared tool requests, this uses the
+effective reservation and matching measured usage when available. If the
+allowance shrinks, the runtime prepares the dispatch once more with that limit.
+When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes and asynchronous model lists keep new metadata in memory.
