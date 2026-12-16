@@ -1790,6 +1790,23 @@ fn marked_mcp_projection_origin(value: &Value) -> Option<&Value> {
     }
 }
 
+fn resource_links(data: &Value) -> impl Iterator<Item = &Value> {
+    data.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "resource_link")
+}
+
+fn embedded_mcp_projection_field(fields: &serde_json::Map<String, Value>) -> Option<&'static str> {
+    MCP_PROJECTION_FIELDS.into_iter().find(|&field| {
+        fields
+            .get(field)
+            .and_then(marked_mcp_projection_origin)
+            .is_some()
+    })
+}
+
 impl Outcome {
     /// Find the field explicitly marked by the native MCP adapter.
     #[doc(hidden)]
@@ -1797,13 +1814,8 @@ impl Outcome {
         let Self::StructuredWithDetails { data, details, .. } = self else {
             return None;
         };
-        MCP_PROJECTION_FIELDS
-            .into_iter()
-            .find(|&field| {
-                data.get(field)
-                    .and_then(marked_mcp_projection_origin)
-                    .is_some()
-            })
+        data.as_object()
+            .and_then(embedded_mcp_projection_field)
             .or_else(|| {
                 let field = details.get(MCP_PROJECTION_MARKER)?.as_str()?;
                 MCP_PROJECTION_FIELDS
@@ -1826,6 +1838,72 @@ impl Outcome {
             && marked_mcp_projection_origin(origin).is_none()
         {
             *origin = serde_json::json!({(MCP_PROJECTION_ORIGIN): origin.take()});
+        }
+    }
+
+    pub(crate) fn reconcile_mcp_projection_after_hook(&self, updated: &mut Self) {
+        let Self::StructuredWithDetails { data: original, .. } = self else {
+            return;
+        };
+        let Some(field) = self.mcp_projection_field() else {
+            return;
+        };
+        let Some(origin) = original.get(field) else {
+            return;
+        };
+        let (data, details) = match updated {
+            Self::StructuredWithDetails { data, details, .. } => (data, Some(details)),
+            Self::Structured { data, .. } => (data, None),
+            _ => return,
+        };
+        let same_origin = data.get(field).is_some_and(|value| {
+            Self::mcp_projection_origin(value) == Self::mcp_projection_origin(origin)
+        });
+        let same_links =
+            field != "piRsLinkSource" || resource_links(original).eq(resource_links(data));
+        if same_origin && same_links {
+            if details.is_none_or(|details| {
+                details.get(MCP_PROJECTION_MARKER).and_then(Value::as_str) != Some(field)
+            }) {
+                self.retain_mcp_projection_on_details_change(data);
+            }
+            if let Self::Structured { data, attachments } = updated {
+                *updated = Self::StructuredWithDetails {
+                    data: data.take(),
+                    attachments: std::mem::take(attachments),
+                    details: Value::Null,
+                };
+            }
+            return;
+        }
+
+        // The model also reads the origin from data in older journal entries.
+        // Drop a stale origin there and clear any inherited details marker.
+        if let Some(fields) = data.as_object_mut()
+            && (same_origin
+                || fields
+                    .get(field)
+                    .and_then(marked_mcp_projection_origin)
+                    .is_some())
+        {
+            fields.shift_remove(field);
+        }
+        if let Some(details) = details.and_then(|details| details.as_object_mut())
+            && details.get(MCP_PROJECTION_MARKER).and_then(Value::as_str) == Some(field)
+        {
+            details.shift_remove(MCP_PROJECTION_MARKER);
+        }
+    }
+
+    pub(crate) fn drop_embedded_mcp_projection(&mut self) -> bool {
+        if let Self::StructuredWithDetails { data, .. } = self
+            && let Some(fields) = data.as_object_mut()
+            && let Some(field) = embedded_mcp_projection_field(fields)
+        {
+            fields.shift_remove(field);
+            true
+        } else {
+            false
         }
     }
 

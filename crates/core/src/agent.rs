@@ -12775,13 +12775,13 @@ fn recover(session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
     ensure_settled(session.operations())
 }
 
-fn bound_structured_tool_outcome(outcome: Outcome, max_bytes: usize) -> Result<Outcome> {
-    let size = if matches!(&outcome, Outcome::StructuredWithDetails { .. }) {
-        serde_json::to_vec(&outcome)?.len()
-    } else {
-        outcome.tool_content().len()
-    };
+fn bound_structured_tool_outcome(mut outcome: Outcome, max_bytes: usize) -> Result<Outcome> {
+    let size = encoded_tool_output_bytes(&outcome)?;
     if size <= max_bytes {
+        return Ok(outcome);
+    }
+    // The journal can omit the adapter's origin if the complete result otherwise fits.
+    if outcome.drop_embedded_mcp_projection() && encoded_tool_output_bytes(&outcome)? <= max_bytes {
         return Ok(outcome);
     }
     if outcome.is_error() {
@@ -19044,6 +19044,102 @@ mod tree_tests {
                     assert!(matches!(limited, Outcome::Truncated { .. }));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn oversized_mcp_tool_outcomes_drop_only_embedded_origin_when_the_result_fits() {
+        use serde_json::json;
+
+        let details = json!(["review", {"status": null}]);
+        let attachments = vec![crate::AttachmentRef {
+            id: "fixture".into(),
+            media_type: "image/png".into(),
+        }];
+        for (field, origin, data) in [
+            (
+                "piRsLinkSource",
+                json!(["fixture", "lookup"]),
+                json!({
+                    "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+                    "structuredContent":{"piRsLinkSource":"application data"}
+                }),
+            ),
+            (
+                "piRsResourceReader",
+                json!("mcp__fixture__read_resource_12345678"),
+                json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+            ),
+        ] {
+            let mut recorded = data.clone();
+            recorded[field] = origin;
+            let legacy = Outcome::StructuredWithDetails {
+                data: recorded.clone(),
+                attachments: attachments.clone(),
+                details: details.clone(),
+            };
+            let patched = crate::ToolResultPatchV2 {
+                details: Some(details.clone()),
+                ..Default::default()
+            }
+            .apply(&Outcome::StructuredWithDetails {
+                data: recorded,
+                attachments: attachments.clone(),
+                details: json!({"piRsMcpProjection":field}),
+            })
+            .unwrap();
+            let legacy_size = serde_json::to_vec(&legacy).unwrap().len();
+            let patched_size = serde_json::to_vec(&patched).unwrap().len();
+            assert!(patched_size > legacy_size);
+            assert_eq!(
+                bound_tool_outcome(patched.clone(), patched_size).unwrap(),
+                patched
+            );
+
+            let expected = Outcome::StructuredWithDetails {
+                data,
+                attachments: attachments.clone(),
+                details: details.clone(),
+            };
+            let saved = bound_tool_outcome(patched.clone(), legacy_size).unwrap();
+            assert_eq!(saved, expected);
+            let saved_size = serde_json::to_vec(&saved).unwrap().len();
+            assert!(saved_size <= legacy_size);
+            assert_eq!(
+                bound_tool_outcome(patched, saved_size - 1).unwrap(),
+                Outcome::Truncated {
+                    original_bytes: patched_size,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_extension_results_keep_their_existing_size_limit_behavior() {
+        use serde_json::json;
+
+        let data = json!({
+            "piRsResourceReader":"mcp__application__lookup",
+            "piRsLinkSource":{"piRsMcpProjectionOrigin":["application","lookup"],"tag":"keep"},
+            "content":[{"type":"text","text":"application data"}]
+        });
+        for details in [
+            json!({"label":"extension"}),
+            json!({"piRsMcpProjection":"piRsResourceReader"}),
+        ] {
+            let outcome = Outcome::StructuredWithDetails {
+                data: data.clone(),
+                attachments: vec![],
+                details,
+            };
+            let size = serde_json::to_vec(&outcome).unwrap().len();
+            assert_eq!(bound_tool_outcome(outcome.clone(), size).unwrap(), outcome);
+            assert_eq!(
+                bound_tool_outcome(outcome, size - 1).unwrap(),
+                Outcome::Truncated {
+                    original_bytes: size,
+                }
+            );
         }
     }
 
