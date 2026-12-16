@@ -2357,8 +2357,9 @@ fn command_cancellable(
         "set_model" => {
             let provider_value = request.get("provider");
             let model_field = request.get("modelId");
+            let current_provider = args.provider.clone();
             let (Some(provider_id), Some(model)) = (
-                provider_value.map_or(Some(args.provider.id()), Value::as_str),
+                provider_value.map_or(Some(current_provider.id()), Value::as_str),
                 model_field.and_then(Value::as_str),
             ) else {
                 let display = |value: Option<&Value>| match value {

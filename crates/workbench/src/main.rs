@@ -2010,7 +2010,8 @@ impl Cli {
             });
         let configured_default = self.settings.string("defaultModel").map(str::to_owned);
         let configured = configured_default.as_deref();
-        let configured_provider = self.settings.string("defaultProvider");
+        let provider_default = self.settings.string("defaultProvider").map(str::to_owned);
+        let configured_provider = provider_default.as_deref();
         let qualified = configured
             .filter(|_| configured_provider.is_none())
             .and_then(|model| model_selection::qualified_model(model, &self.model_profiles));
@@ -3420,10 +3421,19 @@ async fn execute(
         .find(|catalog| catalog.provider == args.provider)
         .map_or(&[][..], |catalog| catalog.models.as_slice());
     if let Some((reference, level)) = relay_model_reference {
-        if let Some(id) = model_selection::exact(&reference, available, args.provider.id()) {
+        let exact = |value: &str| model_selection::exact(value, available, args.provider.id());
+        let matched = exact(&reference).map(|id| (id, None)).or_else(|| {
+            let (base, thinking) = model_selection::thinking_suffix(&reference)?;
+            exact(base).map(|id| (id, Some(thinking)))
+        });
+        let level = if let Some((id, thinking)) = matched {
             args.model.clone_from(id);
             args.model_is_literal = true;
-        } else if !args.thinking_explicit && level.is_some() {
+            thinking.map(str::to_owned)
+        } else {
+            level
+        };
+        if !args.thinking_explicit && level.is_some() {
             args.thinking = level;
             args.thinking_explicit = true;
         }

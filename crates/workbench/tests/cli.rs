@@ -12195,6 +12195,13 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::Base,
             ":xhigh",
         ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::Base,
+            ":xhigh",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12240,11 +12247,12 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         }});
         std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
 
+        let advertised_base = base.to_ascii_uppercase();
         let advertised = match catalog {
             Catalog::Full | Catalog::Configured => json!([{"id":full_id}]),
-            Catalog::Both => json!([{"id":full_id}, {"id":tag}]),
+            Catalog::Both => json!([{"id":full_id}, {"id":tag}, {"id":advertised_base}]),
             Catalog::ConfiguredAndShort => json!([{"id":tag}]),
-            Catalog::Base => json!([{"id":base}]),
+            Catalog::Base => json!([{"id":advertised_base}]),
         };
         let server = std::thread::spawn(move || {
             let mut listed = false;
@@ -12276,6 +12284,15 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
+                if !advertised
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|model| model["id"] == request["model"])
+                {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return Some((listed, request));
+                }
                 let events = concat!(
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -12316,7 +12333,7 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         let (expected_id, expected_effort) = match catalog {
             Catalog::Full | Catalog::Configured => (full_id.as_str(), "low"),
             Catalog::Both | Catalog::ConfiguredAndShort => (tag.as_str(), "low"),
-            Catalog::Base => (base, "xhigh"),
+            Catalog::Base => (advertised_base.as_str(), "xhigh"),
         };
         assert_eq!(request["model"], expected_id, "{command:?}: {request}");
         assert_eq!(request["enable_thinking"], true, "{command:?}: {request}");
