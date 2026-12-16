@@ -192,7 +192,10 @@ impl Runtime {
                     Ok(path) => path,
                     Err(error) => {
                         failed = true;
-                        eprintln!("Extension {}: {error}", item.extension_id);
+                        report_resource_warning(
+                            args,
+                            &format!("Extension {}: {error}", item.extension_id),
+                        );
                         return None;
                     }
                 };
@@ -200,10 +203,13 @@ impl Runtime {
                     Some(path)
                 } else {
                     failed = true;
-                    eprintln!(
-                        "Extension {}: resource {} was not found",
-                        item.extension_id,
-                        path.display()
+                    report_resource_warning(
+                        args,
+                        &format!(
+                            "Extension {}: resource {} was not found",
+                            item.extension_id,
+                            path.display()
+                        ),
                     );
                     None
                 }
@@ -250,7 +256,7 @@ impl Runtime {
         let resources = resources::Resources::load_with_discovered(args, &discovered)?;
         for warning in &resources.warnings {
             if !self.resources.warnings.contains(warning) {
-                eprintln!("{warning}");
+                report_resource_warning(args, warning);
             }
         }
         let servers = self.catalog.servers();
@@ -859,14 +865,18 @@ impl Runtime {
         apply
     }
 
-    pub(super) async fn wait_for_mcp_first_prompt(&self, args: &Cli) {
-        self.catalog
-            .wait_for_first_model(effective_limits(args).model_timeout)
-            .await;
+    pub(super) async fn wait_for_mcp_first_prompt(&mut self, args: &Cli) -> Result<()> {
+        let deadline = self
+            .catalog
+            .first_model_wait_deadline(effective_limits(args).model_timeout);
+        if tokio::time::Instant::now() < deadline {
+            self.refresh_mcp(false).await?;
+        }
+        Ok(())
     }
 
-    pub async fn refresh_mcp(&mut self, _args: &Cli) -> Result<()> {
-        if let Some(update) = self.catalog.reconcile(&self.registry, true).await? {
+    pub(super) async fn refresh_mcp(&mut self, retry_missing: bool) -> Result<()> {
+        if let Some(update) = self.catalog.reconcile(&self.registry, retry_missing).await? {
             self.registry = update.registry;
             if let Some(prompt) = update.system_prompt {
                 self.system_prompt = prompt;
@@ -1351,16 +1361,11 @@ fn resolve_discovered_path(
     path: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
-    let Some(text) = path.to_str() else {
-        return Ok(if path.is_absolute() {
-            path.to_owned()
-        } else {
-            cwd.join(path)
-        });
-    };
-    let text = text.trim();
-    if text.starts_with("file://") {
-        let url = reqwest::Url::parse(text)
+    let text = path.to_str().map(pi_rs::trim_ecmascript_whitespace);
+    // Extension resource URLs are restricted to the local machine on Windows too.
+    #[cfg(windows)]
+    if let Some(url) = text.filter(|text| text.starts_with("file://")) {
+        let url = reqwest::Url::parse(url)
             .map_err(|error| pi_rs::Error::Config(format!("invalid resource URL: {error}")))?;
         if url
             .host_str()
@@ -1368,25 +1373,8 @@ fn resolve_discovered_path(
         {
             return Err(pi_rs::Error::Config("invalid local resource URL".into()));
         }
-        return url
-            .to_file_path()
-            .map_err(|_| pi_rs::Error::Config("invalid local resource URL".into()));
     }
-    if (text == "~" || text.starts_with("~/") || (cfg!(windows) && text.starts_with("~\\")))
-        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        let mut result = std::path::PathBuf::from(home);
-        if text.len() > 1 {
-            result.push(&text[2..]);
-        }
-        return Ok(result);
-    }
-    let path = std::path::Path::new(text);
-    Ok(if path.is_absolute() {
-        path.to_owned()
-    } else {
-        cwd.join(path)
-    })
+    super::resource_paths::resolve_literal_path(cwd, text.map_or(path, std::path::Path::new))
 }
 
 pub(super) struct LiveMcpCatalog {
@@ -1577,10 +1565,14 @@ impl McpStartups {
             .collect()
     }
 
-    fn first_model_readiness(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+    fn first_model_readiness(
+        &self,
+        added: &std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
+    ) -> impl std::future::Future<Output = ()> + Send + use<> {
         let ready = self
             .pending
             .values()
+            .chain(added.values())
             .filter_map(mcp_config::BackgroundDiscovery::direct_readiness)
             .collect::<Vec<_>>();
         async move {
@@ -1831,16 +1823,12 @@ impl LiveMcpCatalog {
         self.spawn_close_task(name, attempt.close());
     }
 
-    async fn wait_for_first_model(&self, budget: Duration) {
-        let (deadline, ready) = {
-            let mut startups = self.startups.lock().expect("MCP startups");
-            // Worker preflight and model refresh share the first prompt's deadline.
-            let deadline = *startups.first_model_deadline.get_or_insert_with(|| {
-                tokio::time::Instant::now() + budget.min(mcp_config::STARTUP_WAIT_LIMIT)
-            });
-            (deadline, startups.first_model_readiness())
-        };
-        let _ = tokio::time::timeout_at(deadline, ready).await;
+    fn first_model_wait_deadline(&self, budget: Duration) -> tokio::time::Instant {
+        let mut startups = self.startups.lock().expect("MCP startups");
+        // Worker preflight and model refresh share the first prompt's deadline.
+        *startups.first_model_deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now() + budget.min(mcp_config::STARTUP_WAIT_LIMIT)
+        })
     }
 
     async fn wait_for_startups(&self, current: &Registry, budget: Duration) {
@@ -2320,7 +2308,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     }
 
     async fn wait_for_model(&self, budget: Duration) {
-        self.wait_for_first_model(budget).await;
+        self.first_model_wait_deadline(budget);
     }
 
     fn refreshes_before_call(&self, current: &Registry, name: &str) -> bool {
@@ -2597,17 +2585,15 @@ impl LiveMcpCatalog {
                 // A cancelled refresh can drop these attempts during the first-model wait.
                 startups: added.background,
             };
-            let deadline = {
+            // Reconcile registrations before waiting so superseded attempts
+            // cannot consume the time available for their replacements.
+            let readiness = {
                 let startups = self.startups.lock().expect("MCP startups");
-                startups.first_model_deadline
+                startups
+                    .first_model_deadline
+                    .map(|deadline| (deadline, startups.first_model_readiness(&pending.startups)))
             };
-            if let Some(deadline) = deadline {
-                let ready = futures_util::future::join_all(
-                    pending
-                        .startups
-                        .values()
-                        .filter_map(mcp_config::BackgroundDiscovery::direct_readiness),
-                );
+            if let Some((deadline, ready)) = readiness {
                 let _ = tokio::time::timeout_at(deadline, ready).await;
             }
             {
@@ -3288,6 +3274,16 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
     }
 }
 
+fn report_resource_warning(args: &Cli, warning: &str) {
+    if args.stdin_control && args.mode == Some(super::OutputMode::Rpc) {
+        // Worker stderr is forwarded as an RPC error. Send diagnostics on the
+        // ordered event stream so the RPC host writes them to its own stderr.
+        output(json!({"type":"warning","message":warning}));
+    } else {
+        eprintln!("{warning}");
+    }
+}
+
 async fn configure_after(
     args: &Cli,
     interactive_mcp: bool,
@@ -3299,7 +3295,7 @@ async fn configure_after(
         .await?;
     let local_resources = resources::Resources::load(args)?;
     for warning in &local_resources.warnings {
-        eprintln!("{warning}");
+        report_resource_warning(args, warning);
     }
     let configured_extensions = load_configured_extensions(args, &local_resources).await?;
     let mcp_enabled = mcp_config::mcp_enabled(args)?;
@@ -4756,15 +4752,34 @@ mod resource_origin_tests {
             resolve_discovered_path(std::path::Path::new(url.as_str()), cwd).unwrap(),
             target
         );
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if let Some(home) = super::super::packages::filter_home_dir() {
+            let home = pi_rs_workbench::package_filter::normalize_filter_home(&home, "example");
+            let expected =
+                pi_rs_workbench::package_filter::normalize_filter_path(&cwd.join(home));
             assert_eq!(
                 resolve_discovered_path(std::path::Path::new("~/example"), cwd).unwrap(),
-                std::path::PathBuf::from(home).join("example")
+                expected
             );
         }
         assert!(
             resolve_discovered_path(std::path::Path::new("file://invalid-host/x"), cwd).is_err()
         );
+    }
+
+    #[test]
+    fn discovered_paths_trim_only_ecmascript_whitespace() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::write(cwd.join("review.md"), "plain").unwrap();
+        let named = cwd.join("\u{0085}review.md");
+        std::fs::write(&named, "with NEL").unwrap();
+
+        for spelling in ["\u{0085}review.md", " \u{feff}\u{0085}review.md "] {
+            let path = std::path::Path::new(spelling);
+            let resolved = resolve_discovered_path(path, cwd).unwrap();
+            assert_eq!(resolved, named);
+            assert_eq!(std::fs::read_to_string(resolved).unwrap(), "with NEL");
+        }
     }
 
     #[test]

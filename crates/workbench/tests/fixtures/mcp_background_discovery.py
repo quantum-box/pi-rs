@@ -73,6 +73,7 @@ def stdio(root, mode):
         ],
         "nested-registration-owner": [name.removeprefix("_") for name in NESTED_ALIAS_MEMBERS],
         "nested-registration-child-owner": NESTED_ALIAS_CHILD_MEMBERS,
+        "nested-registration-ancestor": ["v2__items__ping__status"],
     }.get(mode, ["hello"])
     gate = {
         "ready": None,
@@ -87,6 +88,7 @@ def stdio(root, mode):
         "nested-registration-alias": "tools/list",
         "nested-registration-owner": None,
         "nested-registration-child-owner": None,
+        "nested-registration-ancestor": None,
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
         "reconnect-success": "tools/list",
@@ -908,7 +910,7 @@ def check_codemode_nested_registration_alias(cli):
             extra_servers=[
                 (other, "nested-registration-owner"),
                 (child, "nested-registration-child-owner"),
-                ("docs", "ready"),
+                ("docs", "nested-registration-ancestor"),
             ],
         )
         config_path = root / "mcp.json"
@@ -932,6 +934,12 @@ await checkProbes(scope, legacyParent, lookup);
         check = f"""
 const published = {json.dumps(published)};
 const original = {json.dumps(original)};
+// The ready docs server has v2__items__ping__status. Its path must not
+// hide pending ping in the selected owner, even before the first discovery.
+const greet = async (call) => {{
+    if ((await call({{}})).content[0].text !== "late MCP greeting") throw Error("wrong result");
+}};
+await greet(scope.ping);
 const declaration = await api({json.dumps(owner + "._lookup.item.status")});
 if (!declaration.includes("tools." + published + "(") ||
     declaration.includes("tools." + original + "(")) throw Error(declaration);
@@ -940,9 +948,6 @@ const longMember = {json.dumps(NESTED_ALIAS_MEMBERS[-1])};
 const longPublished = {json.dumps(shortened_mcp_name(server, NESTED_ALIAS_MEMBERS[-1]))};
 if (!catalog.includes(longPublished) || longPublished.includes("__call__"))
     throw Error("missing truncated alias " + longPublished);
-const greet = async (call) => {{
-    if ((await call({{}})).content[0].text !== "late MCP greeting") throw Error("wrong result");
-}};
 for (const call of [
     scope[{json.dumps(member)}], legacyParent.item.status,
     scope["_lookup__item"].status, tools[published], tools[original],
@@ -957,8 +962,7 @@ await greet(longPath);
 await greet(scope[longMember]);
 
 // A child server's exact namespace spells this server's lookup tool.
-// Access to ping and lookup must still work, including through a saved view.
-await greet(scope.ping);
+// Access to lookup must still work, including through a saved view.
 for (const method of ["call", "bind", "apply"]) {{
     if (lookup[method] !== Function.prototype[method] || scope.lookup[method] !== Function.prototype[method])
         throw Error("lost the lookup tool's " + method);
@@ -1007,9 +1011,9 @@ if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error(
                 assert json.loads(script)["data"]["isError"] is False, (script, process.stderr)
                 assert "nested alias kept its owner" in script, script
             expected_calls = [
-                *([member] * 4),
+                "ping", *([member] * 4),
                 *(name for name in NESTED_ALIAS_MEMBERS[1:] for _ in range(2)),
-                "ping", "lookup", "lookup", "lookup", "lookup__status",
+                "lookup", "lookup", "lookup", "lookup__status",
                 *(f"lookup__{key}" for key in NESTED_ALIAS_CHILD_MEMBERS),
             ]
             assert (root / "called").read_text().splitlines() == expected_calls * 2

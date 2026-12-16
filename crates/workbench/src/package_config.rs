@@ -996,6 +996,7 @@ mod tests {
         let mut filter = ResourceFilter {
             patterns: None,
             autoload: true,
+            is_theme: false,
             cargo_directory: Some(directory.clone()),
         };
         let selector = resource_pattern(&item, &item.path, &filter).unwrap();

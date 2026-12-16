@@ -65,6 +65,7 @@ pub struct Google {
     provider: Arc<str>,
     replay_scope: Arc<str>,
     headers: HeaderMap,
+    user_agent: Option<HeaderValue>,
     catalog: Arc<RwLock<BTreeMap<String, CatalogEntry>>>,
     probe_context: bool,
     thinking: Option<String>,
@@ -121,6 +122,7 @@ impl Google {
             provider: Arc::from("google"),
             replay_scope: Arc::from("google"),
             headers: HeaderMap::new(),
+            user_agent: pi_rs_core::ClientIdentity::default().native_user_agent()?,
             catalog: Arc::default(),
             probe_context: true,
             thinking: None,
@@ -229,6 +231,17 @@ impl Google {
         request.headers(headers)
     }
 
+    fn model_post(&self, url: Url) -> reqwest::RequestBuilder {
+        let mut request = self.client.post(url);
+        if !self.ai_ultra
+            && !self.headers.contains_key(reqwest::header::USER_AGENT)
+            && let Some(user_agent) = &self.user_agent
+        {
+            request = request.header(reqwest::header::USER_AGENT, user_agent.clone());
+        }
+        self.authenticate(request)
+    }
+
     fn api(&self) -> ModelApi {
         if self.interactions {
             ModelApi::GoogleInteractions
@@ -300,6 +313,14 @@ impl Google {
         pi_rs_core::provider_header_session_id()?;
         let secrets = [self.api_key.to_str().unwrap_or_default().to_owned()];
         pi_rs_core::prepare_provider_headers(headers, &secrets).await
+    }
+
+    /// Set the fallback User-Agent for model requests with no explicit User-Agent.
+    pub fn with_client_identity(mut self, identity: &pi_rs_core::ClientIdentity) -> Result<Self> {
+        if !self.ai_ultra {
+            self.user_agent = identity.native_user_agent()?;
+        }
+        Ok(self)
     }
 
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
@@ -1525,7 +1546,7 @@ impl Google {
             Progress::WaitingForModel,
         );
         let requested_model = request.model;
-        let request = self.authenticate(self.client.post(url)).json(&body);
+        let request = self.model_post(url).json(&body);
         let response = self
             .provider_retry
             .send_status_only(
@@ -1772,6 +1793,11 @@ mod tests {
         attempted_headers.insert(USER_AGENT, HeaderValue::from_static("different-app/1"));
         let client = Google::new_ai_ultra("test-ultra-token", "approved-fixture/1.0")
             .unwrap()
+            .with_client_identity(&pi_rs_core::ClientIdentity {
+                user_agent: Some(pi_rs_core::UserAgentMode::Custom("sdk-fixture/2".into())),
+                ..Default::default()
+            })
+            .unwrap()
             .with_default_headers(&attempted_headers)
             .with_headers(attempted_headers)
             .with_provider("other-provider", "other-scope");
@@ -1782,7 +1808,7 @@ mod tests {
         assert!(client.clone().with_http_options(None, &[proxy]).is_err());
 
         let post = client
-            .authenticate(client.client.post(client.interactions_url()))
+            .model_post(client.interactions_url())
             .build()
             .unwrap();
         assert_eq!(

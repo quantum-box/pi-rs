@@ -48,7 +48,13 @@ impl GoogleAdapter {
             .filter(|k| !k.is_empty())
             .ok_or_else(|| Error::Config("invalid Google API key".into()))?;
         key.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        let identity = pi_rs_durable::model::durable_client_identity();
+        if let Some(user_agent) = identity.native_user_agent()? {
+            headers.insert(reqwest::header::USER_AGENT, user_agent);
+        }
         let client = Client::builder()
+            .default_headers(headers)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))

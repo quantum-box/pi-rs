@@ -1,5 +1,85 @@
 //! Pi-compatible Bedrock request-header filtering.
-use std::collections::BTreeMap;
+use aws_runtime::user_agent::AwsUserAgent;
+use aws_smithy_runtime_api::{
+    box_error::BoxError,
+    client::{
+        interceptors::{Intercept, context::BeforeTransmitInterceptorContextMut},
+        orchestrator::HttpRequest,
+        runtime_components::RuntimeComponents,
+    },
+};
+use aws_smithy_types::config_bag::ConfigBag;
+use pi_rs_core::{ClientIdentity, Error, Result, UserAgentMode};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
+
+pub(crate) const DEFAULT_USER_AGENT_SUFFIX: &str =
+    concat!("pi-rs/", env!("CARGO_PKG_VERSION"), " pi-rs-sdk");
+
+pub(crate) fn user_agent_suffix(identity: &ClientIdentity) -> Result<Option<String>> {
+    let mut suffix = match &identity.user_agent {
+        Some(UserAgentMode::Custom(value)) => value.clone(),
+        Some(UserAgentMode::Short) => "pi-rs".to_owned(),
+        Some(UserAgentMode::Detailed) | None => {
+            let version = identity
+                .version
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            format!("pi-rs/{version}")
+        }
+    };
+    if !matches!(&identity.user_agent, Some(UserAgentMode::Custom(_))) {
+        let client = identity.client.as_deref().unwrap_or("pi-rs-sdk");
+        if !client.is_empty() {
+            suffix.push(' ');
+            suffix.push_str(client);
+        }
+    }
+    if suffix.is_empty() {
+        return Ok(None);
+    }
+    if !http::HeaderValue::from_str(&suffix).is_ok_and(|value| value.to_str().is_ok()) {
+        return Err(Error::Config("invalid model User-Agent".into()));
+    }
+    Ok(Some(suffix))
+}
+
+pub(crate) struct RequestHeaders {
+    pub(crate) custom: BTreeMap<String, Vec<String>>,
+    pub(crate) user_agent_suffix: Option<Cow<'static, str>>,
+}
+
+impl fmt::Debug for RequestHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestHeaders").finish_non_exhaustive()
+    }
+}
+
+impl Intercept for RequestHeaders {
+    fn name(&self) -> &'static str {
+        "PiRsBedrockRequestHeaders"
+    }
+
+    fn modify_before_signing(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        config: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let request = context.request_mut();
+        apply(request, &self.custom);
+        if let Some(suffix) = &self.user_agent_suffix
+            && let Some(sdk_user_agent) = config.load::<AwsUserAgent>()
+        {
+            // Client interceptors can replace the header before this operation interceptor runs.
+            let sdk = sdk_user_agent.ua_header();
+            let headers = request.headers_mut();
+            if headers.get_all("user-agent").eq([sdk.as_str()]) {
+                headers.insert(http::header::USER_AGENT, format!("{sdk} {suffix}"));
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn filtered(
     headers: http::HeaderMap,
@@ -22,10 +102,7 @@ pub(crate) fn filtered(
 }
 
 /// Replace only the SDK header map, retaining request extensions of either HTTP version.
-pub(crate) fn apply(
-    request: &mut aws_smithy_runtime_api::client::orchestrator::HttpRequest,
-    headers: &BTreeMap<String, Vec<String>>,
-) {
+fn apply(request: &mut HttpRequest, headers: &BTreeMap<String, Vec<String>>) {
     if headers.is_empty() {
         return;
     }
@@ -109,6 +186,20 @@ impl tracing::Subscriber for SigningTraceGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_user_agent_suffix_returns_a_redacted_config_error() {
+        let identity = ClientIdentity {
+            user_agent: Some(UserAgentMode::Custom(
+                "private\r\nx-amz-user-agent: injected".into(),
+            )),
+            ..Default::default()
+        };
+        assert!(matches!(
+            user_agent_suffix(&identity),
+            Err(Error::Config(message)) if message == "invalid model User-Agent"
+        ));
+    }
+
     #[test]
     fn repeated_custom_values_replace_all_existing_values() {
         let mut original = http::Request::new(aws_smithy_types::body::SdkBody::empty());

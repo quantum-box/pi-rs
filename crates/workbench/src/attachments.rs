@@ -391,6 +391,26 @@ mod tests {
     }
 
     #[test]
+    fn file_url_attachments_resolve_alternate_filenames() {
+        let directory = tempfile::tempdir().unwrap();
+        let requested = directory.path().join("note\u{a0}#1.md");
+        let file = directory.path().join("note #1.md");
+        std::fs::write(&file, "fallback attachment").unwrap();
+        let url = reqwest::Url::from_file_path(&requested).unwrap();
+
+        let (text, images) = expand(&[format!("@{url}")], directory.path(), true, None).unwrap();
+
+        assert_eq!(
+            text,
+            format!(
+                "<file name=\"{}\">\nfallback attachment\n</file>\n",
+                file.display()
+            )
+        );
+        assert!(images.is_empty());
+    }
+
+    #[test]
     fn explicit_text_and_image_files_share_the_normal_attachment_reader() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("note.md"), "attachment marker\n").unwrap();

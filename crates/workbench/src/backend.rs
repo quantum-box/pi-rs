@@ -3266,10 +3266,10 @@ async fn prepare_worker_mcp(
 ) -> Result<()> {
     let prepare = async {
         if first_prompt {
-            runtime.wait_for_mcp_first_prompt(args).await;
+            runtime.wait_for_mcp_first_prompt(args).await?;
         }
         runtime.authorize_pending_mcp(args, ui, cancel).await?;
-        runtime.refresh_mcp(args).await
+        runtime.refresh_mcp(true).await
     };
     tokio::select! {
         biased;
