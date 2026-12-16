@@ -738,20 +738,19 @@ fn model_definitions<'a>(
         if let Some(previous) = models.iter_mut().find(|entry| {
             entry.model["type"] == definition["type"] && entry.model["id"] == definition["id"]
         }) {
-            // A metadata-only replacement can retain the bundled route even
-            // when a sibling operation declares a separate Pi endpoint.
+            // A metadata-only declaration keeps an isolated bundled route.
             let keep_bundled = previous.separate_bundled_route
-                && profile["api"].is_null()
-                && profile["baseUrl"].is_null()
                 && model["api"].is_null()
                 && model["baseUrl"].is_null();
-            if !previous.separate_bundled_route || keep_bundled {
-                if model["api"].is_null() {
-                    model["api"] = previous.model["api"].clone();
-                }
-                if model["baseUrl"].is_null() && profile["baseUrl"].is_null() {
-                    model["baseUrl"] = previous.model["baseUrl"].clone();
-                }
+            // An explicit model API wins. Otherwise inherit the API of the
+            // entry of the same type and ID before using provider defaults.
+            if model["api"].is_null() {
+                model["api"] = previous.model["api"].clone();
+            }
+            let inherit_base =
+                keep_bundled || (!previous.separate_bundled_route && profile["baseUrl"].is_null());
+            if model["baseUrl"].is_null() && inherit_base {
+                model["baseUrl"] = previous.model["baseUrl"].clone();
             }
             previous.model = model;
             previous.declared = true;
@@ -6650,41 +6649,112 @@ mod tests {
 
     #[test]
     fn bundled_replacements_preserve_credentials_on_the_single_configured_route() {
-        let id = "black-forest-labs/flux-3-image";
-        let earlier_image = json!({"type":"image","id":id,"name":"Earlier image"});
-        let image_replacement = json!({"type":"image","id":id,"name":"Replacement image"});
-        let classifier_route = json!({
-            "type":"classifier","id":id,"api":"pi-decision","baseUrl":"https://relay.example/v1"
-        });
-        let classifier_replacement =
-            json!({"type":"classifier","id":id,"name":"Replacement classifier"});
-
-        for models in [
-            vec![
-                &image_replacement,
-                &classifier_route,
-                &classifier_replacement,
-            ],
-            vec![
-                &classifier_route,
-                &classifier_replacement,
-                &image_replacement,
-            ],
-            vec![
-                &earlier_image,
-                &classifier_route,
-                &image_replacement,
-                &classifier_replacement,
-            ],
+        let relay_base = "https://relay.example/v1";
+        for (id, bundled_api, default_api, other_default, explicit_api) in [
+            (
+                "black-forest-labs/flux-3-image",
+                Api::OpenRouterImageGeneration,
+                Api::PiDecision,
+                Api::PiImage,
+                Api::PiClassifier,
+            ),
+            (
+                "~liquid/d1-latest",
+                Api::SystemOne,
+                Api::PiImage,
+                Api::PiDecision,
+                Api::OpenRouterImages,
+            ),
         ] {
-            let config = json!({"openrouter":{
-                "apiKey":"fixture-key",
-                "headers":{"X-Provider":"fixture-header"},
-                "models":models
-            }});
-            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
-            let entry = |kind| {
-                catalogue
+            let bundled_kind = bundled_api.kind();
+            let relay_kind = default_api.kind();
+            for (provider_api, provider_base, relay_api) in [
+                (None, None, default_api),
+                (Some(default_api), None, default_api),
+                (Some(other_default), None, default_api),
+                (Some(default_api), Some(relay_base), explicit_api),
+            ] {
+                let config = json!({"openrouter":{
+                    "api":provider_api,
+                    "baseUrl":provider_base,
+                    "apiKey":"fixture-key",
+                    "headers":{"X-Provider":"fixture-header"},
+                    "models":[
+                        {"type":bundled_kind,"id":id,"name":"Earlier bundled label"},
+                        {"type":relay_kind,"id":id,"api":relay_api,"baseUrl":relay_base},
+                        {"type":bundled_kind,"id":id,"name":"Bundled label"},
+                        {"type":relay_kind,"id":id,"name":"Relay label"}
+                    ]
+                }});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let entry = |kind| {
+                    catalogue
+                        .0
+                        .iter()
+                        .find(|entry| {
+                            entry.provider == "openrouter"
+                                && entry.model.id == id
+                                && entry.api.kind() == kind
+                        })
+                        .unwrap()
+                };
+
+                let bundled = entry(bundled_kind);
+                assert_eq!(bundled.descriptor()["name"], "Bundled label");
+                assert_eq!(bundled.descriptor()["api"], json!(bundled_api));
+                assert_eq!(
+                    bundled.endpoint.as_str(),
+                    format!("https://openrouter.ai/api/v1/{}", bundled_api.route())
+                );
+                assert!(bundled.api_key.is_none());
+                assert!(
+                    !bundled
+                        .configured_headers(&bundled.endpoint)
+                        .contains_key("x-provider")
+                );
+
+                let relay = entry(relay_kind);
+                assert_eq!(relay.descriptor()["name"], "Relay label");
+                assert_eq!(relay.descriptor()["api"], json!(relay_api));
+                assert_eq!(
+                    relay.endpoint.as_str(),
+                    format!("{relay_base}/{}", relay_api.route())
+                );
+                assert_eq!(relay.api_key.as_deref(), Some("fixture-key"));
+                assert_eq!(
+                    relay.configured_headers(&relay.endpoint)["x-provider"],
+                    "fixture-header"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_bundled_operation_keeps_its_api_unless_the_model_specifies_one() {
+        for (id, bundled_api, provider_api) in [
+            (
+                "black-forest-labs/flux-3-image",
+                Api::OpenRouterImageGeneration,
+                Api::PiImage,
+            ),
+            ("~liquid/d1-latest", Api::SystemOne, Api::PiDecision),
+        ] {
+            let configured_base = "https://model.example/v2";
+            for (model_api, model_base, expected_base) in [
+                (None, None, "https://openrouter.ai/api/v1"),
+                (None, Some(configured_base), configured_base),
+                (Some(provider_api), Some(configured_base), configured_base),
+            ] {
+                let kind = bundled_api.kind();
+                let config = json!({"openrouter":{
+                    "api":provider_api,
+                    "baseUrl":"https://provider.example/v1",
+                    "apiKey":"fixture-key",
+                    "headers":{"X-Provider":"fixture-header"},
+                    "models":[{"type":kind,"id":id,"api":model_api,"baseUrl":model_base}]
+                }});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let entry = catalogue
                     .0
                     .iter()
                     .find(|entry| {
@@ -6692,32 +6762,20 @@ mod tests {
                             && entry.model.id == id
                             && entry.api.kind() == kind
                     })
-                    .unwrap()
-            };
-            let image = entry(Kind::Image);
-            assert_eq!(image.descriptor()["name"], "Replacement image");
-            assert_eq!(
-                image.endpoint.as_str(),
-                "https://openrouter.ai/api/v1/images"
-            );
-            assert!(image.api_key.is_none());
-            assert!(
-                !image
-                    .configured_headers(&image.endpoint)
-                    .contains_key("x-provider")
-            );
-
-            let classifier = entry(Kind::Classifier);
-            assert_eq!(classifier.descriptor()["name"], "Replacement classifier");
-            assert_eq!(
-                classifier.endpoint.as_str(),
-                "https://relay.example/v1/decision"
-            );
-            assert_eq!(classifier.api_key.as_deref(), Some("fixture-key"));
-            assert_eq!(
-                classifier.configured_headers(&classifier.endpoint)["x-provider"],
-                "fixture-header"
-            );
+                    .unwrap();
+                let expected_api = model_api.unwrap_or(bundled_api);
+                assert_eq!(entry.descriptor()["api"], json!(expected_api));
+                assert_eq!(
+                    entry.endpoint.as_str(),
+                    format!("{expected_base}/{}", expected_api.route())
+                );
+                assert!(entry.api_key.is_none());
+                assert!(
+                    !entry
+                        .configured_headers(&entry.endpoint)
+                        .contains_key("x-provider")
+                );
+            }
         }
     }
 
