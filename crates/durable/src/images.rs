@@ -119,8 +119,13 @@ pub fn builtin_model_image_profile(adapter_id: &str, model: &str) -> Option<Mode
     } else {
         model
     };
-    let catalog: Value =
-        serde_json::from_str(include_str!("../assets/model-image-profiles.json")).ok()?;
+    // Fitted task admission loads the catalog before settlement takes the writer lock.
+    static CATALOG: std::sync::OnceLock<Option<Value>> = std::sync::OnceLock::new();
+    let catalog = CATALOG
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../assets/model-image-profiles.json")).ok()
+        })
+        .as_ref()?;
     let descriptor = catalog
         .get(provider)?
         .as_array()?

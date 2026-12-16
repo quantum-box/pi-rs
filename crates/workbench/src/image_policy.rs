@@ -19,6 +19,7 @@ const NON_VISION_TOOL_IMAGE: &str = "(tool image omitted: model does not support
 
 #[derive(Clone)]
 pub(super) struct WorkbenchModel {
+    pub mcp_catalog: Option<std::sync::Arc<super::runtime::LiveMcpCatalog>>,
     pub strict_policy: Option<std::sync::Arc<FinalStrictPolicy>>,
     pub prompt_models: Option<std::sync::Arc<PromptModels>>,
     pub client: Client,
@@ -272,10 +273,17 @@ impl Model for WorkbenchModel {
             inner.effective_tools(),
         )
         .map_err(|error| pi_rs::Error::Config(error.to_string()))?;
+        // Workbench rewrites tool results and images in place. Only reuse the
+        // original indices if the provider kept the projected message list.
+        let preserves_message_positions = inner.reservation_request().messages == filtered.messages;
         Ok(Some(Box::new(PreparedWorkbenchToolDispatch {
             inner,
-            owner: self.clone(),
+            owner: Self {
+                client,
+                ..self.clone()
+            },
             snapshot,
+            preserves_message_positions,
         })))
     }
 
@@ -352,6 +360,7 @@ impl Model for WorkbenchModel {
         Ok(Some(std::sync::Arc::new(PreparedWorkbenchModel {
             bound_model: self.strict_policy.as_ref().map(|_| request.model.clone()),
             inner: WorkbenchModel {
+                mcp_catalog: self.mcp_catalog.clone(),
                 prompt_models: self.prompt_models.clone(),
                 strict_policy: self.strict_policy.as_ref().map(|policy| {
                     let mut policy = (**policy).clone();
@@ -406,6 +415,15 @@ impl Model for WorkbenchModel {
             &filtered,
             filtered.messages.last().expect("single message estimate"),
         )
+    }
+
+    fn estimate_selected_message_tokens(&self, request: &ModelRequest, indices: &[usize]) -> u64 {
+        if indices.is_empty() {
+            return 0;
+        }
+        let filtered = self.filtered(request.clone());
+        self.client
+            .estimate_selected_message_tokens(&filtered, indices)
     }
 
     async fn context_window(&self, model: &str) -> Option<u32> {
@@ -558,6 +576,7 @@ struct PreparedWorkbenchToolDispatch {
     inner: Box<dyn pi_rs::PreparedToolDispatch>,
     owner: WorkbenchModel,
     snapshot: pi_rs::ToolDecisionSnapshot,
+    preserves_message_positions: bool,
 }
 
 #[async_trait::async_trait]
@@ -576,6 +595,17 @@ impl pi_rs::PreparedToolDispatch for PreparedWorkbenchToolDispatch {
 
     fn reservation_request(&self) -> &ModelRequest {
         self.inner.reservation_request()
+    }
+
+    fn reservation_preserves_message_positions(&self) -> bool {
+        self.preserves_message_positions
+    }
+
+    fn estimate_reservation_tokens(&self, _: &dyn Model, indices: Option<&[usize]>) -> u64 {
+        // The reservation already contains projected messages. Use the provider
+        // estimator without running Workbench's MCP and image policies again.
+        self.inner
+            .estimate_reservation_tokens(&self.owner.client, indices)
     }
 
     async fn dispatch(self: Box<Self>) -> Result<pi_rs::DetailedModelStream> {
@@ -690,6 +720,15 @@ impl Model for PreparedWorkbenchModel {
         }
         self.inner.estimate_message_tokens(request, message)
     }
+
+    fn estimate_selected_message_tokens(&self, request: &ModelRequest, indices: &[usize]) -> u64 {
+        if self.check_model(&request.model).is_err() {
+            return u64::MAX;
+        }
+        self.inner
+            .estimate_selected_message_tokens(request, indices)
+    }
+
     async fn context_window(&self, model: &str) -> Option<u32> {
         if self.check_model(model).is_err() {
             return None;
@@ -891,7 +930,11 @@ impl WorkbenchModel {
     }
 
     fn filtered(&self, mut request: ModelRequest) -> ModelRequest {
-        super::mcp_model_content::project_tool_results(&mut request);
+        if let Some(catalog) = &self.mcp_catalog {
+            catalog.project_model_results(&mut request);
+        } else {
+            super::mcp_model_content::project_tool_results(&mut request, [], &Default::default());
+        }
         if self.block_images {
             remove_images(&mut request.messages, BLOCKED_IMAGE, BLOCKED_IMAGE);
         } else if self.supports_images == Some(false) {
@@ -975,6 +1018,7 @@ mod tests {
     async fn enriched_usage_estimation_preserves_reasoning_events() {
         use futures_util::StreamExt;
         let model = super::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client: super::Client::Google(
@@ -1038,6 +1082,444 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn measured_context_budget_projects_reused_mcp_reader_call_ids() {
+        use pi_rs::{
+            CompactionTokens, ContextChange, ContextRequest, DetailedModelEvent,
+            DetailedModelStream, EffectiveToolDeclaration, Event, Extension, ExtensionResult,
+            ExtensionState, Limits, Outcome, PreparedToolDispatch, SessionBuilder,
+            StrictToolPolicy, Tool, ToolCall, ToolConstraint, ToolContext, ToolDecisionSnapshot,
+            ToolDeclaration, ToolDispatchContext, ToolSpec, Usage,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        const READER: &str = "mcp__docs__read_resource";
+        const WINDOW: u32 = 8_192;
+        const OUTPUT: u32 = 2_048;
+        const SUMMARY: &str = "Summarized first resource";
+
+        struct Reader {
+            constrained: bool,
+            transform_after_results: Option<usize>,
+        }
+
+        fn tool_results(request: &ModelRequest) -> impl Iterator<Item = &Message> {
+            request
+                .messages
+                .iter()
+                .filter(|message| matches!(message, Message::Tool { .. }))
+        }
+
+        fn has_summary(request: &ModelRequest) -> bool {
+            request.messages.iter().any(|message| {
+                matches!(message, Message::User { content }
+                    if content.starts_with("Prior conversation summary (context only):")
+                        && content.contains(SUMMARY))
+            })
+        }
+
+        fn assert_projected_results(request: &ModelRequest) {
+            let compacted = has_summary(request);
+            for (index, result) in tool_results(request).enumerate() {
+                let Message::Tool {
+                    call_id,
+                    content,
+                    is_structured: Some(true),
+                    ..
+                } = result
+                else {
+                    panic!("expected a structured image result");
+                };
+                assert_eq!(call_id, "read");
+                let (_, images) = pi_rs::extract_tool_images(content.clone());
+                let lengths: Vec<_> = images.iter().map(|image| image.data.len()).collect();
+                if !compacted && index == 0 {
+                    assert_eq!(lengths, [4, 4]);
+                } else {
+                    assert_eq!(lengths, [65_536]);
+                }
+            }
+        }
+
+        impl Extension for Reader {
+            fn id(&self) -> &str {
+                "reader-fixture"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn Tool>> {
+                vec![Arc::new(Self {
+                    constrained: self.constrained,
+                    transform_after_results: None,
+                })]
+            }
+
+            fn context(
+                &self,
+                request: &mut ContextRequest<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<ContextChange> {
+                if self.transform_after_results != Some(tool_results(request).count()) {
+                    return Ok(ContextChange::Unchanged);
+                }
+                request.insert_user(
+                    request.messages.len(),
+                    Message::User {
+                        content: "Injected context".into(),
+                    },
+                )?;
+                Ok(ContextChange::Changed)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for Reader {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: READER.into(),
+                    description: "Read a fixture image".into(),
+                    parameters: json!({
+                        "type":"object",
+                        "properties":{"uri":{"type":"string"}},
+                        "required":["uri"]
+                    }),
+                }
+            }
+
+            fn constrained_sampling(&self) -> Option<ToolConstraint> {
+                self.constrained.then_some(ToolConstraint::JsonSchema {
+                    strict: StrictToolPolicy::Require,
+                })
+            }
+
+            fn is_mcp_resource_reader(&self) -> bool {
+                true
+            }
+
+            async fn invoke(&self, arguments: Value, _: ToolContext) -> Outcome {
+                let uri = arguments["uri"].as_str().unwrap();
+                let contents = match uri {
+                    "mock://small" => json!([
+                        {"uri":uri,"mimeType":"image/png","blob":"YQ=="},
+                        {"uri":"mock://small/second","mimeType":"image/png","blob":"Yg=="}
+                    ]),
+                    "mock://large" => {
+                        json!([{"uri":uri,"mimeType":"image/png","blob":"AAAA".repeat(16 * 1024)}])
+                    }
+                    _ => panic!("unexpected fixture URI {uri}"),
+                };
+                Outcome::Structured {
+                    data: json!({"contents":contents}),
+                    attachments: vec![],
+                }
+            }
+        }
+
+        fn response(request: &ModelRequest, second_input_tokens: u64) -> Vec<ModelEvent> {
+            let results = tool_results(request).count();
+            let mut events = Vec::new();
+            let calls = match (has_summary(request), results) {
+                (false, 0 | 1) => vec![ToolCall {
+                    id: "read".into(),
+                    name: READER.into(),
+                    arguments: json!({"uri": (["mock://small", "mock://large"][results])})
+                        .to_string(),
+                }],
+                (false, 2) | (true, 1) => {
+                    events.push(ModelEvent::Text("done".into()));
+                    vec![]
+                }
+                _ => panic!("unexpected number of tool results"),
+            };
+            events.push(ModelEvent::Complete {
+                calls,
+                usage: Some(Usage {
+                    input_tokens: if results == 1 {
+                        second_input_tokens
+                    } else {
+                        100
+                    },
+                    output_tokens: 20,
+                }),
+            });
+            events
+        }
+
+        // Keep Workbench's real preparation, reservation and estimators. Replace
+        // only provider dispatch with in-memory model events.
+        struct FixtureDispatch<'a> {
+            inner: Box<dyn PreparedToolDispatch + 'a>,
+            second_input_tokens: u64,
+        }
+
+        #[async_trait::async_trait]
+        impl PreparedToolDispatch for FixtureDispatch<'_> {
+            fn effective_tools(&self) -> &[EffectiveToolDeclaration] {
+                self.inner.effective_tools()
+            }
+
+            fn decision_snapshot(&self) -> &ToolDecisionSnapshot {
+                self.inner.decision_snapshot()
+            }
+
+            fn dispatch_request(&self) -> &ModelRequest {
+                self.inner.dispatch_request()
+            }
+
+            fn reservation_request(&self) -> &ModelRequest {
+                self.inner.reservation_request()
+            }
+
+            fn reservation_preserves_message_positions(&self) -> bool {
+                self.inner.reservation_preserves_message_positions()
+            }
+
+            fn estimate_reservation_tokens(
+                &self,
+                model: &dyn Model,
+                indices: Option<&[usize]>,
+            ) -> u64 {
+                self.inner.estimate_reservation_tokens(model, indices)
+            }
+
+            async fn dispatch(self: Box<Self>) -> Result<DetailedModelStream> {
+                let request = self.dispatch_request();
+                assert_eq!(
+                    request.max_output_tokens,
+                    self.reservation_request().max_output_tokens
+                );
+                assert_projected_results(request);
+                let events = response(request, self.second_input_tokens);
+                Ok(Box::pin(futures_util::stream::iter(
+                    events.into_iter().map(|event| {
+                        Ok(DetailedModelEvent::from(EnrichedModelEvent::Legacy(event)))
+                    }),
+                )))
+            }
+        }
+
+        struct MeasuredModel {
+            workbench: WorkbenchModel,
+            constrained: bool,
+            second_input_tokens: u64,
+            preparations: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for MeasuredModel {
+            fn context_identity(&self) -> Option<String> {
+                self.workbench.context_identity()
+            }
+
+            fn fit_output_to_context(&self, model: &str) -> bool {
+                self.workbench.fit_output_to_context(model)
+            }
+
+            fn estimate_request_tokens(&self, request: &ModelRequest) -> u64 {
+                if !self.constrained {
+                    assert!(
+                        tool_results(request).count() < 2,
+                        "the second reader result should use the measured context budget"
+                    );
+                }
+                self.workbench.estimate_request_tokens(request)
+            }
+
+            fn estimate_message_tokens(&self, request: &ModelRequest, message: &Message) -> u64 {
+                self.workbench.estimate_message_tokens(request, message)
+            }
+
+            fn estimate_selected_message_tokens(
+                &self,
+                request: &ModelRequest,
+                indices: &[usize],
+            ) -> u64 {
+                self.workbench
+                    .estimate_selected_message_tokens(request, indices)
+            }
+
+            async fn prepare_tool_dispatch<'a>(
+                &'a self,
+                request: &ModelRequest,
+                declarations: &[ToolDeclaration],
+                context: &ToolDispatchContext,
+            ) -> Result<Option<Box<dyn PreparedToolDispatch + 'a>>> {
+                let inner = self
+                    .workbench
+                    .prepare_tool_dispatch(request, declarations, context)
+                    .await?
+                    .expect("prepared dispatch");
+                self.preparations.fetch_add(1, Ordering::Relaxed);
+                assert_projected_results(inner.reservation_request());
+                Ok(Some(Box::new(FixtureDispatch {
+                    inner,
+                    second_input_tokens: self.second_input_tokens,
+                })))
+            }
+
+            async fn stream_detailed_for_summary(
+                &self,
+                _: Uuid,
+                _: Uuid,
+                request: ModelRequest,
+            ) -> Result<DetailedModelStream> {
+                let projected = self.workbench.filtered(request);
+                assert!(projected.tools.is_empty());
+                assert_eq!(tool_results(&projected).count(), 1);
+                assert_projected_results(&projected);
+                Ok(Box::pin(futures_util::stream::iter(
+                    [
+                        ModelEvent::Text(SUMMARY.into()),
+                        ModelEvent::Complete {
+                            calls: vec![],
+                            usage: Some(Usage {
+                                input_tokens: 2_500,
+                                output_tokens: 8,
+                            }),
+                        },
+                    ]
+                    .into_iter()
+                    .map(|event| Ok(DetailedModelEvent::from(EnrichedModelEvent::Legacy(event)))),
+                )))
+            }
+
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                assert!(
+                    !self.constrained,
+                    "constrained tools require prepared dispatch"
+                );
+                Ok(Box::pin(futures_util::stream::iter(
+                    response(&request, self.second_input_tokens)
+                        .into_iter()
+                        .map(Ok),
+                )))
+            }
+        }
+
+        // Choosing the first result's two images instead of the trailing image
+        // would reject 4,800. Dropping the measured usage or the trailing image
+        // would admit 5,000 on the provider with a fixed output allowance.
+        for (
+            constrained,
+            transform_after_results,
+            second_input_tokens,
+            fit_output,
+            compact,
+            fits,
+            expected_preparations,
+        ) in [
+            (false, None, 1_300, false, false, true, 0),
+            (true, None, 4_800, false, false, true, 3),
+            (true, None, 5_000, false, false, false, 3),
+            (true, Some(2), 5_000, false, false, true, 3),
+            (true, Some(1), 5_000, false, false, true, 3),
+            (true, None, 5_000, true, false, true, 4),
+            (true, Some(1), 5_000, true, false, true, 3),
+            (true, None, 7_200, true, true, true, 4),
+        ] {
+            let client = if fit_output {
+                Client::Ollama(
+                    pi_rs::ollama::Ollama::new_without_environment("https://fixture.invalid", None)
+                        .unwrap()
+                        .with_provider("llama.cpp")
+                        .with_strict_tool_support(true)
+                        .with_bound_context_window("fixture", WINDOW),
+                )
+            } else {
+                Client::Google(
+                    pi_rs::google::Google::new("https://fixture.invalid", "key")
+                        .unwrap()
+                        .with_strict_tool_support(Some(true)),
+                )
+            };
+            let preparations = Arc::new(AtomicUsize::new(0));
+            let model = MeasuredModel {
+                workbench: WorkbenchModel {
+                    mcp_catalog: None,
+                    prompt_models: None,
+                    strict_policy: None,
+                    client,
+                    block_images: false,
+                    supports_images: Some(true),
+                    session_affinity: &[],
+                    price: None,
+                },
+                constrained,
+                second_input_tokens,
+                preparations: preparations.clone(),
+            };
+            let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+                .extension(Arc::new(Reader {
+                    constrained,
+                    transform_after_results,
+                }))
+                .unwrap()
+                .limits(Limits {
+                    context_window: Some(WINDOW),
+                    output_tokens_per_request: OUTPUT,
+                    ..Limits::default()
+                })
+                .in_memory()
+                .unwrap();
+            session
+                .controls()
+                .set_auto_compaction_enabled(compact)
+                .unwrap();
+            if compact {
+                session
+                    .controls()
+                    .set_compaction_tokens(CompactionTokens {
+                        reserve_tokens: Some(0),
+                        keep_recent_tokens: Some(10_000),
+                    })
+                    .unwrap();
+            }
+
+            let result = session.prompt("Read both resources").await;
+            if fits {
+                assert_eq!(result.unwrap(), "done");
+            } else {
+                assert!(
+                    matches!(result, Err(pi_rs::Error::Model(ref message))
+                        if message.contains("automatic compaction is disabled")),
+                    "expected the measured usage plus the trailing image to exceed the window: {result:?}"
+                );
+            }
+            assert_eq!(preparations.load(Ordering::Relaxed), expected_preparations);
+            let journal = session.journal().unwrap();
+            assert_eq!(
+                journal
+                    .records()
+                    .iter()
+                    .filter(|record| {
+                        matches!(&record.event, Event::Compacted { summary, .. } if summary == SUMMARY)
+                    })
+                    .count(),
+                usize::from(compact)
+            );
+            if fits {
+                let allowance = journal
+                    .records()
+                    .iter()
+                    .rev()
+                    .find_map(|record| match &record.event {
+                        Event::ModelRequested {
+                            max_output_tokens, ..
+                        } => Some(*max_output_tokens),
+                        _ => None,
+                    })
+                    .unwrap();
+                if fit_output && !compact && transform_after_results.is_none() {
+                    assert!((1..OUTPUT).contains(&allowance));
+                } else {
+                    assert_eq!(allowance, OUTPUT);
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn responses_session_cache_key_uses_external_identity_and_skips_summaries() {
@@ -1112,6 +1594,7 @@ mod tests {
                     body
                 });
                 let model = WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client: Client::OpenAi(
@@ -1205,6 +1688,7 @@ mod tests {
                 headers.insert("session-id", "explicit".parse().unwrap());
             }
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: Client::OpenAi(
@@ -1335,6 +1819,7 @@ mod tests {
                 bytes
             });
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: Client::Ollama(
@@ -1395,6 +1880,7 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: Client::Ollama(
@@ -1541,6 +2027,7 @@ mod tests {
                 )
             };
             let model = WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -1605,6 +2092,7 @@ mod tests {
     #[test]
     fn effective_context_identity_includes_image_policy_and_adapter() {
         let make = |endpoint: &str, block_images, supports_images| WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client: Client::Google(pi_rs::google::Google::new(endpoint, "fixture-key").unwrap()),
@@ -1948,6 +2436,7 @@ mod final_stream_policy_tests {
                         .with_model_options(&args, false)
                         .unwrap();
                         let model = WorkbenchModel {
+                            mcp_catalog: None,
                             prompt_models: None,
                             strict_policy: Some(Arc::new(FinalStrictPolicy {
                                 profiles: args.model_profiles.clone(),
@@ -2137,6 +2626,7 @@ mod measured_anchor_policy_tests {
             bound_support: None,
         });
         let model = WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: Some(policy),
             client,
@@ -2266,6 +2756,7 @@ mod route_binding_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let model = WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: Some(Arc::new(FinalStrictPolicy {
                         profiles: args.model_profiles.clone(),

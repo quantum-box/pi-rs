@@ -1835,6 +1835,20 @@ description takes precedence over initialization instructions. Like Pi, the
 summary skips blank lines and headings ending in a colon when a descriptive
 line follows, and keeps the first heading if there is no descriptive line.
 
+MCP tool names that exceed 64 characters after sanitization use Pi's
+eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
+the allowed ASCII characters with one underscore. For short names that
+normalize to the same spelling, pi-rs retains its original tool-only hash to
+keep existing scripts working. Across servers discovered during startup, literal
+short names take priority over generated aliases. If two servers produce the
+same literal name, the first in startup registration order keeps it. After
+startup, previously assigned owners keep their names across refreshes and
+reconnects, including when a newly connected server offers a conflicting short
+name. Conflicting tools use the server and tool hash, retrying with a counter
+if necessary.
+The registered script namespace keeps the full normalized server name.
+[Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
+
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
 (default 300 seconds). Before publishing credentials, login locks the
 configuration files against concurrent pi-rs writers and rechecks the
@@ -2822,8 +2836,28 @@ The CLI, TUI and RPC use the native default read/shell/edit/write selection.
 `--tools`, `--exclude-tools`, `--no-tools`, `--no-builtin-tools`, and
 `defaultTools` control advertised and executable tools. Allowlist patterns,
 exact `+name`/`-name` changes, MCP namespace selection and exclusions are
-supported. Existing legacy `read_text`/`count_lines` integrations remain
-available, and `count_lines` retains its explicit command-policy flag.
+supported. `--tools` and `--exclude-tools` match both the published MCP name and the
+unshortened name for tools over 64 characters, including server-wide patterns
+such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
+specified. For shorter names that collide across servers or extensions, only
+the published spelling selects the tool. If two overlength names coincide,
+select by published name. Exact and wildcard exclusions also match the shared
+unshortened name when tools on one server collide after normalization and need
+shortening. Published names and each owner's individual and shared exclusion
+keys survive catalog changes during the session. This includes names published
+before UTF-16 normalization and their earlier collision suffixes.
+`tool_search` ranks shortened names using their normalized unshortened names as
+additional search terms, including the shared spelling of colliding tools. Exact
+MCP name queries use Pi's UTF-16 normalization and return the registered name
+for the next model call. Codemode uses the same normalization for registered
+MCP tools in new runs. Durable Codemode saves the registered namespaces and
+search names at admission and reuses them on replay. Checkpointable
+registrations forward the original name supplied by the underlying tool.
+When a tool or external host provides only the published name, Codemode
+searches by that name and the other catalog text. Startup snapshots from
+earlier versions retain their original search behavior.
+Existing legacy `read_text`/`count_lines` integrations remain available, and
+`count_lines` retains its explicit command-policy flag.
 
 MCP resource discovery now includes parameterized URI templates. Servers can
 also expose prompt discovery and prompt expansion through namespaced tools.
@@ -3011,8 +3045,54 @@ declarations. Titled roots and titles with invalid identifier characters render
 inline. Request-time help and discovery signatures use the exact callable
 key, with bracket notation for names that cannot be written as a dot property.
 Signatures show the call syntax with TypeScript types for arguments and results.
+
+Codemode scripts can use the unique case- and punctuation-insensitive
+spelling of a tool or model helper. For example, `tools.WebSearch` calls
+`web-search` and `models.Classify` refers to `models.classify`. The host
+still receives the registered tool name. The same lookup works in nested
+namespaces such as `tools.MCP.Docs.ListUsers` for `mcp__docs__list_users`.
+Each namespace segment prefers the exact spelling even when a script mixes
+`.` and `__` in one access. If both `docs_v2` and
+`docsv2` exist, `tools.mcp.DocsV2` reports the ambiguity before any tool runs.
+For example, `tools.mcp.docs_v2__Lookup()` uses the same server as
+`tools.mcp.docs_v2.Lookup()`. An exact flat key from `ALL_TOOLS` calls
+the tool registered under that key. Server selection includes registered
+servers whose tools all have shortened names. If the selected server has no
+published member at that path, use the exact key shown by its namespace
+declarations.
+Namespaces are frozen views and do not add entries to `ALL_TOOLS` or to
+membership checks. A missing or ambiguous member reports suggestions before
+dispatch. pi-rs retains exact registered keys and rejects an ambiguous
+underscore alias even when Pi would use the first registration. Three or
+more adjacent underscores can hide the boundary between server and tool.
+Use the exact flat key from `ALL_TOOLS` for such names. For example,
+`tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
+does not guess whether `wiki_` or `wiki` owns it. Native MCP registrations
+also carry the server name, so a server named `docs__v2` is never exposed
+as a child of `docs`. Use the exact flat key for names that cross such a
+server boundary, including matches that differ in case or punctuation.
+The exact flat key is also required for a server with a leading or trailing
+underscore. A unique flat alias such as `Web__Search` still resolves to
+`web-search` alongside `web__status`, but
+requires an exact name if `web__search` also exists. An exact namespace also
+takes precedence over a loosely matching tool here. For example,
+`tools.mcp.changes.update.preview()` stays under `update` even when
+`up_date` is callable in the same group.
+[Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
+
+Durable Code Mode retains the VM fingerprint for existing scripts. Startup
+records the discovery behavior for new runs. These runs use their saved
+namespace declarations on resume, including server names that contain `__`.
+Older snapshots without that setting retain their original namespace
+normalization and discovery answers even when the VM fingerprint is identical.
+Discovery on resume uses the saved tool catalog.
+
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP.
+with an explicit `mcp__` prefix stay within MCP. A selector such as
+`api("mcp.docs_v2.Lookup")` searches for the member within the selected server.
+`api()`, `describeNamespace()` and namespace-filtered `searchTools()` group
+MCP tools by their registered server namespace, including when the server name
+contains `__` or the registered tool name is shortened.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
 and local references. Object and array keywords constrain their own JSON kinds
@@ -3126,8 +3206,51 @@ The client's tool result omits the server's top-level `_meta`. Direct calls
 send text, embedded text resources, and resource links in the model-facing view.
 When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
-image policy. The model still receives distinct structured content alongside
-text blocks. When a local shell tool is available, embedded non-image binary
+image policy. Saved resource reads and tools with embedded image resources
+retain their images after a server is removed or a public name changes owner.
+The runtime records the published reader name in journal metadata for a
+structured result from the registered MCP resource reader, including short
+names and collision aliases. The result and hook details retain their ordinary
+byte limit. The MCP adapter discards server-supplied values in the reserved
+reader field. Extension results keep their application fields, including
+objects that resemble older reader origins. Public SDK messages and model
+requests keep the existing message format.
+
+Workbench uses recorded reader provenance in live requests, resumed sessions,
+and cache warming replays. Context hooks can reserialize equivalent arguments,
+including reordering JSON object keys, without losing the origin of an unchanged
+result. Call IDs, tool names, arguments, and results identify the matching
+occurrence. Identical pairs with conflicting origins retain their original
+payload. When the runtime reuses measured context usage, it projects trailing
+tool results in conversation order before estimating their tokens. Prepared tool
+dispatch matches the original conversation by position and counts the projected
+messages in the reservation request when preparation preserves their order.
+Context edits that invalidate measured usage trigger a fresh estimate of the
+effective request.
+
+Earlier journals with reader metadata still project their saved reads. A result
+that predates the structured flag can use its legacy reader name and matching
+response shape to restore its contents. For native structured results with no
+recorded reader provenance, Workbench retains the original resource payload,
+including any nested origin wrapper or bare reader field. For stores without
+record metadata, the origin is available until the session is reopened. A
+current tool's name may have belonged to an extension when the historical result
+was produced.
+
+For results containing resource links the native client reserves
+`piRsLinkSource` on the result envelope for the original server and member.
+It replaces any value supplied by the server and leaves `content` and
+`structuredContent` unchanged. The journal retains the link source for model
+projection. Codemode omits a link source identified by the adapter's recorded
+`piRsMcpProjection` marker or by the origin wrapper on the field itself.
+Omitting a link origin can remove a suggested reader. Codemode keeps fields
+without a valid marker, including application fields in namespaces beginning with
+`mcp__`. The model sees a read command only when the recorded pair matches
+the assignment of the public tool name and its reader is visible.
+Assignments survive removal during the current session. Older journals
+and reused names keep the link without suggesting a different reader.
+The model still receives distinct structured content
+alongside text blocks. When a local shell tool is available, embedded non-image binary
 resources can be saved to private temporary files. Text beyond 20 KiB shows
 its beginning and end with a link to the full text when an available local
 tool can read it. Output remains inline when a file cannot be used. Repeated
@@ -8014,7 +8137,10 @@ Generated router models use discovered image support when no model profile
 supplies a capability.
 Chat uses the discovered context and output limits as defaults, with explicit
 context and output settings taking precedence. The output allowance fits the
-space remaining after the prompt. When a worker switches models, it loads limits
+space remaining after the prompt. For prepared tool requests, this uses the
+effective reservation and matching measured usage when available. If the
+allowance shrinks, the runtime prepares the dispatch once more with that limit.
+When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes and asynchronous model lists keep new metadata in memory.
@@ -9111,6 +9237,14 @@ New RPC and TUI prompt images are prepared before the worker accepts
 them, using the active model. Loopback checks covered a raw RPC prompt,
 a follow-up queued during streaming, the journaled resized bytes, and
 rejection of invalid image data before any model request.
+
+A checkpointable tool can commit fitted image input and a new child in the
+same task step by awaiting `submit_fitted_user_blocks` before `start_child`.
+Staging a new child first yields `ReadAfterWrite` before image processing. If
+the tool propagates the error, the step discards the staged child. A tool can
+reattach to an existing keyed child after waking from a park, read its result,
+and then stage fitted input. The child's read checks still apply at commit.
+This ordering follows [Pi's admission-before-table-write rule](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/durable/src/harness/submissions.ts#L76-L87).
 
 ### Chat Completions prompt cache keys
 
