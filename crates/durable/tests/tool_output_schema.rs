@@ -62,7 +62,7 @@ fn spec(name: &str) -> ToolSpec {
         parameters: json!({"type":"object"}),
     }
 }
-const IMAGE_SHAPED_TEXT: &str = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"attachments":[]}"#;
+const IMAGE_SHAPED_TEXT: &str = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="}]},"attachments":[]}"#;
 
 fn image_shaped_data() -> Value {
     serde_json::from_str::<Value>(IMAGE_SHAPED_TEXT).unwrap()["data"].clone()
@@ -110,7 +110,7 @@ impl Tool for Reply {
                 details: json!({"large":"x".repeat(70_000)}),
             },
             8 => Outcome::StructuredWithDetails {
-                data: serde_json::from_str::<Value>(IMAGE_SHAPED_TEXT).unwrap()["data"].clone(),
+                data: image_shaped_data(),
                 attachments: vec![],
                 details: json!({"large":"x".repeat(70_000)}),
             },
@@ -225,7 +225,58 @@ async fn oversized_structured_metadata_reports_limit_without_false_schema_failur
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     s.shutdown().await.unwrap();
 }
-struct ResultMetadataAdapter(Arc<OneModel>);
+struct ResultMetadataAdapter {
+    model: Arc<OneModel>,
+    requests: Mutex<Vec<ProviderResultRequest>>,
+}
+
+impl ResultMetadataAdapter {
+    fn new(model: Arc<OneModel>) -> Self {
+        Self {
+            model,
+            requests: Mutex::new(vec![]),
+        }
+    }
+
+    fn assert_tool_requests(&self, structured: bool, expected: &[Value], count: usize) {
+        use pi_rs_durable::tool_projection::{Block, blocks};
+
+        let requests = self.requests.lock().unwrap();
+        let mut seen = 0;
+        for request in requests.iter() {
+            let Some((index, Message::Tool { is_structured, .. })) = request
+                .request
+                .request
+                .request
+                .messages
+                .iter()
+                .enumerate()
+                .find(|(_, message)| {
+                    matches!(message, Message::Tool { call_id, .. } if call_id == "call")
+                })
+            else {
+                continue;
+            };
+            assert_eq!(*is_structured, Some(structured));
+            assert_eq!(request.tool_errors.get(&index), Some(&false));
+            assert_eq!(request.request.tool_blocks[&index].blocks, expected);
+            let projected: Vec<_> = blocks(&request.request, index, true)
+                .unwrap()
+                .into_iter()
+                .map(|block| match block {
+                    Block::Text(text) => json!({"type":"text","text":text}),
+                    Block::Image { image, detail } => {
+                        assert!(detail.is_none());
+                        json!({"type":"image","mimeType":image.mime_type,"data":image.data})
+                    }
+                })
+                .collect();
+            assert_eq!(projected, expected);
+            seen += 1;
+        }
+        assert_eq!(seen, count);
+    }
+}
 
 #[async_trait::async_trait]
 impl ProviderAdapter for ResultMetadataAdapter {
@@ -255,6 +306,7 @@ impl ProviderAdapter for ResultMetadataAdapter {
         request: &ProviderResultRequest,
     ) -> pi_rs_core::Result<Value> {
         request.validate_bindings()?;
+        self.requests.lock().unwrap().push(request.clone());
         Ok(json!({}))
     }
 
@@ -273,7 +325,7 @@ impl ProviderAdapter for ResultMetadataAdapter {
         request: &ModelRequest,
         _: Value,
     ) -> pi_rs_core::Result<ModelStream> {
-        self.0.stream(request.clone()).await
+        self.model.stream(request.clone()).await
     }
 }
 
@@ -284,7 +336,7 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
         let path = dir.path().join("db");
         let model = model("job");
         let calls = Arc::new(AtomicUsize::new(0));
-        let adapter = Arc::new(ResultMetadataAdapter(model.clone()));
+        let adapter = Arc::new(ResultMetadataAdapter::new(model.clone()));
         let mut h = Harness::open_paused(&path, opts(model.clone(), mode, calls.clone())).unwrap();
         h.install_provider_adapter(adapter.clone()).unwrap();
         let id = h.create_conversation(config()).unwrap();
@@ -295,10 +347,11 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
         drop(h);
 
         let mut h = Harness::open_paused(&path, opts(model, mode, calls.clone())).unwrap();
-        h.install_provider_adapter(adapter).unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
         let view = h.view(id, std::num::NonZeroUsize::new(8).unwrap()).unwrap();
         let result = &view.state.tool_results[0];
         assert!(result.metadata_truncated && result.details.is_none());
+        assert!(result.structured_output.is_none() && result.attachments.is_empty());
         let (index, message) = view
             .entries
             .iter()
@@ -308,20 +361,27 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
         assert_eq!(json!(message)["is_structured"], structured);
         let binding = &view.entry_blocks[&index];
         assert_eq!(Some(binding.message_id), result.content_block_id);
-        let text = binding.blocks[0]["text"].as_str().unwrap();
-        if !structured {
-            assert!(text.starts_with(IMAGE_SHAPED_TEXT), "{text}");
-        }
-        assert!(
-            text.contains("[warn] tool result metadata exceeded 65536 bytes"),
-            "{text}"
-        );
+        let warning = "<harness>\n[warn] tool result metadata exceeded 65536 bytes\n</harness>";
+        let expected = if structured {
+            vec![
+                image_shaped_data()["content"][0].clone(),
+                json!({"type":"text","text":warning}),
+            ]
+        } else {
+            vec![json!({"type":"text","text":format!("{IMAGE_SHAPED_TEXT}\n{warning}")})]
+        };
+        assert_eq!(binding.blocks, expected);
         assert!(
             result
                 .diagnostics
                 .iter()
                 .any(|diagnostic| { diagnostic.code.as_deref() == Some("metadata_truncated") })
         );
+        adapter.assert_tool_requests(structured, &expected, 1);
+        h.submit_and_run(id, None, "follow up".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        adapter.assert_tool_requests(structured, &expected, 2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
@@ -464,6 +524,15 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
             true,
             true,
         ),
+        // A separate note also survives an image projection introduced by a replacement.
+        (
+            2,
+            Some(data.clone()),
+            Some(data.clone()),
+            &[FollowUp::AppendBlock],
+            true,
+            true,
+        ),
         // An inline note preserves the projection from the first hook in both storage forms.
         (
             2,
@@ -550,7 +619,7 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
         let path = dir.path().join("db");
         let model = model("job");
         let calls = Arc::new(AtomicUsize::new(0));
-        let adapter = block_backed.then(|| Arc::new(ResultMetadataAdapter(model.clone())));
+        let adapter = block_backed.then(|| Arc::new(ResultMetadataAdapter::new(model.clone())));
         let mut h = Harness::open_paused(&path, opts(model.clone(), mode, calls.clone())).unwrap();
         if let Some(adapter) = &adapter {
             h.install_provider_adapter(adapter.clone()).unwrap();
@@ -562,12 +631,12 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
         for &follow_up in follow_ups {
             hooks.push(Arc::new(follow_up));
         }
-        h.install_extension(Extension {
+        let extension = Extension {
             name: "replace-result".into(),
             hooks,
             ..Default::default()
-        })
-        .unwrap();
+        };
+        h.install_extension(extension.clone()).unwrap();
         let id = h.create_conversation(config()).unwrap();
         h.select_extensions(id, vec!["replace-result".into()])
             .unwrap();
@@ -579,10 +648,11 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
             .unwrap();
         drop(h);
 
-        let mut h = Harness::open_paused(&path, opts(model, mode, calls.clone())).unwrap();
-        if let Some(adapter) = adapter {
-            h.install_provider_adapter(adapter).unwrap();
+        let mut h = Harness::open_paused(&path, opts(model.clone(), mode, calls.clone())).unwrap();
+        if let Some(adapter) = &adapter {
+            h.install_provider_adapter(adapter.clone()).unwrap();
         }
+        h.install_extension(extension).unwrap();
         let view = h.view(id, std::num::NonZeroUsize::new(8).unwrap()).unwrap();
         let (index, message) = view
             .entries
@@ -598,24 +668,57 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
                 expected_text.push_str(note);
             }
         }
-        if block_backed {
-            let binding = &view.entry_blocks[&index];
-            assert_eq!(Some(binding.message_id), result.content_block_id);
-            let mut expected = vec![json!({"type":"text","text":expected_text})];
-            if matches!(follow_ups, [FollowUp::AppendBlock]) {
-                expected.push(json!({"type":"text","text":"note"}));
-            }
-            assert_eq!(binding.blocks, expected);
-        } else {
-            assert!(result.content_block_id.is_none());
-            assert!(!view.entry_blocks.contains_key(&index));
-            assert_eq!(json!(message)["content"], expected_text);
-        }
+        let expected_type = Some(structured);
         assert_eq!(
             json!(message)["is_structured"],
             structured,
             "mode {mode}, follow-ups {follow_ups:?}, block-backed {block_backed}",
         );
+        h.submit_and_run(id, None, "follow up".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        if let Some(adapter) = adapter {
+            let binding = &view.entry_blocks[&index];
+            assert_eq!(Some(binding.message_id), result.content_block_id);
+            let mut expected = if structured {
+                let mut blocks = vec![image_shaped_data()["content"][0].clone()];
+                if expected_text != output {
+                    let suffix = &expected_text[output.len()..];
+                    let note = suffix
+                        .strip_prefix("\r\n")
+                        .or_else(|| suffix.strip_prefix('\n'))
+                        .unwrap();
+                    blocks.push(json!({"type":"text","text":note}));
+                }
+                blocks
+            } else {
+                vec![json!({"type":"text","text":expected_text})]
+            };
+            if matches!(follow_ups, [FollowUp::AppendBlock]) {
+                expected.push(json!({"type":"text","text":"note"}));
+            }
+            assert_eq!(binding.blocks, expected);
+            adapter.assert_tool_requests(structured, &expected, 2);
+        } else {
+            assert!(result.content_block_id.is_none());
+            assert!(!view.entry_blocks.contains_key(&index));
+            assert_eq!(json!(message)["content"], expected_text);
+            let requests = model.requests.lock().unwrap();
+            let outputs: Vec<_> = requests
+                .iter()
+                .flat_map(|request| &request.messages)
+                .filter_map(|message| match message {
+                    Message::Tool {
+                        call_id,
+                        content,
+                        is_structured,
+                        ..
+                    } if call_id == "call" => Some((content.as_str(), *is_structured)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(outputs, vec![(expected_text.as_str(), expected_type); 2]);
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
@@ -798,7 +901,7 @@ async fn annotating_legacy_pending_text_does_not_turn_it_into_an_image() {
         let model = model("job");
         let calls = Arc::new(AtomicUsize::new(0));
         let options = || opts(model.clone(), 9, calls.clone());
-        let adapter = Arc::new(ResultMetadataAdapter(model.clone()));
+        let adapter = Arc::new(ResultMetadataAdapter::new(model.clone()));
         let cancel = CancellationToken::new();
         let extension = |hook: Arc<dyn Hook>| Extension {
             name: "note".into(),

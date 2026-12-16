@@ -865,8 +865,8 @@ impl OrderedToolResult {
         provenance: OutputProvenance,
         blocks_changed: bool,
         metadata_replaced: bool,
-        fits_mask: impl FnOnce(&ToolBlockResult, LeadingToolOutput, bool) -> bool,
-    ) {
+        fits_mask: impl FnOnce(&ToolBlockResult, LeadingToolOutput, bool) -> Result<bool, String>,
+    ) -> Result<(), String> {
         let previous = &self.result;
         let mut leading = self.leading;
         leading.apply_replacement(
@@ -877,11 +877,15 @@ impl OrderedToolResult {
         let blocks_changed = self.blocks_changed || blocks_changed;
         let replaced = output_replaced(&previous.output, &next.output, provenance);
         if self.output_replaced || replaced {
-            let valid = fits_mask(&next, leading, blocks_changed);
+            let Some(valid) =
+                self.validated_candidate(|| fits_mask(&next, leading, blocks_changed))?
+            else {
+                return Ok(());
+            };
             // Let hooks repair an intermediate result until there is a
             // publishable mask. From then on, keep it across an invalid edit.
             if self.valid_mask && !valid {
-                return;
+                return Ok(());
             }
             self.valid_mask = valid;
         }
@@ -899,6 +903,7 @@ impl OrderedToolResult {
         self.metadata_replaced |= metadata_replaced;
         self.output_replaced |= replaced;
         self.result = next;
+        Ok(())
     }
 
     pub(crate) fn validate_runtime_block_content_limits(&self) -> Result<(), String> {
@@ -2312,15 +2317,26 @@ impl Resolved {
             }
         };
         let fits_mask = |candidate: &ToolBlockResult, leading, blocks_changed| {
-            fits_mask.is_some_and(|fits| {
-                (!runtime
-                    || OrderedToolResult::check_runtime_block_content_limits(
-                        candidate,
-                        blocks_changed,
-                    )
-                    .is_ok())
-                    && fits(candidate, leading)
-            })
+            let Some(fits) = fits_mask else {
+                return Ok(false);
+            };
+            if leading == LeadingToolOutput::ReplacedWithMetadata
+                && let Some(data) = candidate.extra.get("structuredOutput")
+            {
+                crate::tool_projection::validate_structured_replacement_images(
+                    &candidate.output,
+                    data,
+                    candidate.attachment_values(),
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            Ok((!runtime
+                || OrderedToolResult::check_runtime_block_content_limits(
+                    candidate,
+                    blocks_changed,
+                )
+                .is_ok())
+                && fits(candidate, leading))
         };
         let mut chain = OrderedToolResult::retained(result, derived);
         for extension in &self.extensions {
@@ -2364,14 +2380,15 @@ impl Resolved {
                         })
                     })
                     .await;
-                    match replacement {
+                    let accepted = match replacement {
                         Ok(Some((candidate, provenance))) => {
-                            chain.accept(candidate, provenance, false, true, fits_mask);
+                            chain.accept(candidate, provenance, false, true, fits_mask)
                         }
-                        Ok(None) => (),
-                        Err(error) => {
-                            chain.report(runtime, &extension.name, "after_tool_result", error)?
-                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = accepted {
+                        chain.report(runtime, &extension.name, "after_tool_result", error)?;
                     }
                 }
 
@@ -2460,7 +2477,7 @@ impl Resolved {
                     })
                 })
                 .await;
-                match replacement {
+                let accepted = match replacement {
                     Ok(Some((candidate, provenance, metadata_changed))) => {
                         let blocks_changed = candidate != chain.result;
                         chain.accept(
@@ -2469,12 +2486,13 @@ impl Resolved {
                             blocks_changed,
                             metadata_changed,
                             fits_mask,
-                        );
+                        )
                     }
-                    Ok(None) => (),
-                    Err(error) => {
-                        chain.report(runtime, &extension.name, "after_tool_blocks", error)?
-                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = accepted {
+                    chain.report(runtime, &extension.name, "after_tool_blocks", error)?;
                 }
             }
         }
