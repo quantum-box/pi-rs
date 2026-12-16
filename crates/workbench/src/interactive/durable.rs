@@ -454,7 +454,8 @@ struct Conversation {
     tree_leaf_check: Option<(Uuid, Uuid, u64)>,
     keybindings_warning: Option<String>,
     awaiting_history: bool,
-    pending_events: Vec<Value>,
+    pending_events: Vec<PendingHistoryEvent>,
+    startup_compaction_identified: bool,
     startup_compaction_ends: HashSet<Uuid>,
     history_pending_inputs: HashSet<Uuid>,
     history_pending_answers: HashSet<Uuid>,
@@ -469,6 +470,11 @@ struct Conversation {
     summary_pending: bool,
     tree_before_summary: Option<Picker>,
     tree_action: TreeAction,
+}
+
+enum PendingHistoryEvent {
+    Rpc(Value),
+    CompactionNotice(String),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -528,7 +534,11 @@ impl Conversation {
         self.compaction_request.is_some() || self.compaction_operation.is_some()
     }
 
-    fn set_compaction_status(&self, view: &mut View) {
+    fn set_compaction_status(&mut self, view: &mut View) {
+        if self.awaiting_history && self.compaction_operation.is_some() {
+            self.startup_compaction_identified = true;
+            self.startup_compaction_ends.clear();
+        }
         view.summarizing = self.compaction_busy();
         if self.compaction_busy() {
             view.phase = Some("Compacting");
@@ -579,46 +589,31 @@ impl Conversation {
         if view.durable_queue.observe(&event) {
             return;
         }
-        let buffer_for_history = self.awaiting_history
-            && match event["type"].as_str() {
+        if self.awaiting_history {
+            match event["type"].as_str() {
                 Some(
                     "message_start"
-                        | "message_update"
-                        | "message_end"
-                        | "tool_execution_start"
-                        | "tool_execution_update"
-                        | "tool_execution_end"
-                        | "durable_compaction_end",
-                ) => true,
-                Some(
-                    "agent_start"
-                    | "agent_end"
-                    | "durable_model_retry"
-                    | "durable_foreground_subagents",
-                ) => self.compaction_operation.is_some_and(|operation| {
-                    // Replay the deferred turn after the matching end releases
-                    // the compaction status.
-                    self.pending_events.iter().any(|pending| {
-                        pending["type"] == "durable_compaction_end"
-                            && entry_id(&pending["operationId"]) == Some(operation)
-                    })
-                }),
-                _ => false,
-            };
-        if buffer_for_history {
-            // Before the initial snapshot, the companion may finish the
-            // operation it reopened before get_state can identify it.
-            if event["type"] == "durable_compaction_end"
-                && self.compaction_operation.is_none()
-                && self.compaction_request.is_none()
-                && let Some(id) = event["operationId"]
-                    .as_str()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-            {
-                self.startup_compaction_ends.insert(id);
+                    | "message_update"
+                    | "message_end"
+                    | "tool_execution_start"
+                    | "tool_execution_update"
+                    | "tool_execution_end",
+                ) => {
+                    self.pending_events.push(PendingHistoryEvent::Rpc(event));
+                    return;
+                }
+                // The initial state may already reflect a reopened operation's settlement.
+                Some("durable_compaction_end")
+                    if !self.startup_compaction_identified
+                        && !self.compaction_busy()
+                        && let Some(id) = entry_id(&event["operationId"]) =>
+                {
+                    self.startup_compaction_ends.insert(id);
+                    self.pending_events.push(PendingHistoryEvent::Rpc(event));
+                    return;
+                }
+                _ => {}
             }
-            self.pending_events.push(event);
-            return;
         }
         if event["type"] == "message_start"
             && event["message"]["role"] == "user"
@@ -1033,20 +1028,21 @@ impl Conversation {
                         view.durable_retry = None;
                         self.set_compaction_status(view);
                     }
-                    if let Some(error) = event["error"].as_str() {
-                        view.append(&format!("Compaction failed: {error}"));
-                    } else {
-                        match event["status"].as_str() {
-                            Some("Applied") => view.append("Compaction completed."),
-                            Some("Aborted") => view.append("Compaction cancelled."),
-                            Some(status) => view.append(&format!("Compaction ended: {status}")),
-                            None => view.append("Compaction ended without a result."),
-                        }
-                    }
+                    let notice = match (event["error"].as_str(), event["status"].as_str()) {
+                        (Some(error), _) => format!("Compaction failed: {error}"),
+                        (None, Some("Applied")) => "Compaction completed.".into(),
+                        (None, Some("Aborted")) => "Compaction cancelled.".into(),
+                        (None, Some(status)) => format!("Compaction ended: {status}"),
+                        (None, None) => "Compaction ended without a result.".into(),
+                    };
+                    self.compaction_notice(view, &notice);
                     if let Some(id) = id
                         && !self.settle_deferred_drafts(view, id, &event["deferredInputs"])
                     {
-                        view.append("Waiting to confirm the outcome of deferred inputs.");
+                        self.compaction_notice(
+                            view,
+                            "Waiting to confirm the outcome of deferred inputs.",
+                        );
                         self.deferred_status_queries
                             .entry(id)
                             .or_insert(DeferredStatusQuery {
@@ -1120,6 +1116,17 @@ impl Conversation {
         }
     }
 
+    fn compaction_notice(&mut self, view: &mut View, notice: &str) {
+        // Apply the operation and draft changes immediately. History loading
+        // only delays the notice so it appears after the saved transcript.
+        if self.awaiting_history {
+            self.pending_events
+                .push(PendingHistoryEvent::CompactionNotice(notice.into()));
+        } else {
+            view.append(notice);
+        }
+    }
+
     fn finish_history(
         &mut self,
         view: &mut View,
@@ -1130,6 +1137,13 @@ impl Conversation {
         self.awaiting_history = false;
         self.show_withdrawal_recovery_notice(view);
         for event in std::mem::take(&mut self.pending_events) {
+            let event = match event {
+                PendingHistoryEvent::Rpc(event) => event,
+                PendingHistoryEvent::CompactionNotice(notice) => {
+                    view.append(&notice);
+                    continue;
+                }
+            };
             if event["type"] == "message_start"
                 && event["message"]["role"] == "user"
                 && let (Some(sequence), Some(watermark)) =
@@ -2105,7 +2119,7 @@ impl Conversation {
             }
         }
         if !recovered.is_empty() {
-            view.append("Restored deferred input to the draft.");
+            self.compaction_notice(view, "Restored deferred input to the draft.");
         }
         self.restore_deferred_drafts(view, recovered);
         true
@@ -6624,19 +6638,42 @@ for line in sys.stdin:
         c.event(&mut view, &mut args, json!({"type":"response","command":"durable_compact_with_retry","id":request["id"],"success":false,"error":"busy"}));
         assert!(!c.busy());
         assert_eq!(view.editor.text, "/compact rules\n\nlater draft");
-        let mut early = Conversation {
-            awaiting_history: true,
-            ..Default::default()
-        };
-        let id = Uuid::new_v4();
-        early.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":id,"status":"Applied","error":null}));
-        early.event(&mut view, &mut args, json!({"type":"response","command":"get_state","success":true,"data":{"durableCompaction":{"version":1,"operationId":null}}}));
-        early.event(&mut view, &mut args, json!({"type":"response","command":"get_messages","success":true,"data":{"messages":[]}}));
-        assert!(
-            view.lines
-                .iter()
-                .any(|line| matches!(line, Entry::Notice(text) if text == "Compaction completed."))
-        );
+    }
+
+    #[test]
+    fn startup_compaction_end_keeps_the_retry_from_an_already_settled_snapshot() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let state = json!({
+            "type":"response","command":"get_state","success":true,"data":{
+                "isStreaming":true,"durableCompaction":{"version":1,"operationId":null},
+                "durableModelRetry":{"at":42,"attempt":1,"maxAttempts":3}
+            }
+        });
+        let end = json!({
+            "type":"durable_compaction_end","operationId":Uuid::new_v4(),"status":"Applied"
+        });
+        for frames in [[end.clone(), state.clone()], [state, end]] {
+            let mut view = View::default();
+            let mut conversation = Conversation {
+                awaiting_history: true,
+                ..Default::default()
+            };
+            for frame in frames {
+                conversation.event(&mut view, &mut args, frame);
+            }
+            assert!(view.lines.is_empty());
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({
+                    "type":"response","command":"get_messages","success":true,"data":{"messages":[]}
+                }),
+            );
+            assert!(conversation.busy());
+            assert_eq!(view.durable_retry.map(|retry| retry.deadline_ms), Some(42));
+            assert!(matches!(view.lines.as_slice(), [Entry::Notice(text)]
+                if text == "Compaction completed."));
+        }
     }
 
     #[test]
@@ -6668,7 +6705,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn startup_replays_deferred_turn_retry_updates_and_settlement_after_compaction() {
+    fn startup_tracks_deferred_turn_retry_and_settlement_before_history() {
         let clear = json!({"type":"durable_model_retry","window":null});
         let aborted = json!({"type":"agent_end","success":false});
         for (tail, expected_attempt, active) in [
@@ -6684,7 +6721,9 @@ for line in sys.stdin:
                 ..Default::default()
             };
             let operation = Uuid::new_v4();
+            let previous = Uuid::new_v4();
             for event in [
+                json!({"type":"durable_compaction_end","operationId":previous,"status":"Aborted"}),
                 json!({
                     "type":"response", "command":"get_state", "success":true,
                     "data":{
@@ -6709,6 +6748,15 @@ for line in sys.stdin:
             {
                 conversation.event(&mut view, &mut args, event);
             }
+            let expected_retry = expected_attempt.map(|attempt| RetryWindow {
+                deadline_ms: 3,
+                attempts: Some((attempt, 3)),
+            });
+            assert!(conversation.compaction_operation.is_none());
+            assert_eq!(conversation.busy(), active);
+            assert_eq!(view.durable_retry, expected_retry);
+            assert!(view.lines.is_empty());
+
             conversation.event(
                 &mut view,
                 &mut args,
@@ -6716,26 +6764,127 @@ for line in sys.stdin:
                     "type":"response","command":"get_messages","success":true,"data":{"messages":[]}
                 }),
             );
-            assert!(conversation.compaction_operation.is_none());
             assert_eq!(conversation.busy(), active);
-            assert_eq!(
-                view.durable_retry,
-                expected_attempt.map(|attempt| RetryWindow {
-                    deadline_ms: 3,
-                    attempts: Some((attempt, 3)),
-                })
-            );
-            if expected_attempt.is_some() {
-                let mut requests = Vec::new();
-                conversation
-                    .interrupt(&mut view, |request| {
-                        requests.push(request);
-                        Ok(())
-                    })
-                    .unwrap();
-                assert_eq!(requests, [json!({"type":"abort","restoreQueue":true})]);
-            }
+            assert_eq!(view.durable_retry, expected_retry);
+            assert!(matches!(view.lines.as_slice(), [Entry::Notice(text)]
+                if text == "Compaction completed."));
         }
+    }
+
+    #[test]
+    fn startup_interrupt_restores_a_parked_follow_up_once() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            awaiting_history: true,
+            deferred_compaction_opt_in: true,
+            ..Default::default()
+        };
+        let session = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let running = Uuid::new_v4();
+        let prompt =
+            json!({"role":"user","content":[{"type":"text","text":"started deferred input"}]});
+        conversation.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_state","success":true,"data":{
+                "sessionId":session,"isStreaming":false,"durableAbortRestore":1,
+                "durableAbortRestorePreservesActivated":1,"durableClearQueuePreservesActivated":1,
+                "durableCompaction":{"version":1,"operationId":operation,"cancelWaiting":true},
+                "durableDeferredCompactionInputs":{"version":1,"operationId":operation,
+                    "terminalStatus":true,"statusQuery":true,"withdrawalRecovery":1,"parkedRecovery":1}
+            }
+        }));
+
+        view.editor.replace("parked follow-up".into());
+        let mut deferred = Value::Null;
+        conversation
+            .submit(&mut view, true, |bytes| {
+                deferred = serde_json::from_slice(bytes)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(deferred["type"], "durable_defer_compaction_input");
+        let follow_up = &deferred["submissionId"];
+        view.editor.replace("unsent draft".into());
+        for event in [
+            json!({
+                "type":"response","command":"durable_defer_compaction_input","id":follow_up,
+                "success":true,"data":{"disposition":"deferred","submissionId":follow_up}
+            }),
+            json!({
+                "type":"durable_compaction_end","operationId":operation,"status":"Applied",
+                "deferredInputs":{"operationId":operation,"disposition":"activated",
+                    "submissionIds":[running, follow_up]}
+            }),
+            json!({"type":"agent_start"}),
+            json!({
+                "type":"message_start","durableSubmissionId":running,
+                "durableUserEventSequence":1,"message":prompt
+            }),
+            json!({"type":"durable_model_retry","window":{"at":3,"attempt":2,"maxAttempts":3}}),
+        ] {
+            conversation.event(&mut view, &mut args, event);
+        }
+        assert!(conversation.awaiting_history);
+        assert!(conversation.busy());
+        assert!(conversation.deferred_drafts.is_empty());
+        assert_eq!(view.editor.text, "unsent draft");
+        assert_eq!(
+            view.durable_retry.and_then(|retry| retry.attempts),
+            Some((2, 3))
+        );
+
+        let mut requests = Vec::new();
+        conversation
+            .interrupt(&mut view, |request| {
+                requests.push(request);
+                Ok(())
+            })
+            .unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one generation abort, got {requests:?}");
+        };
+        let withdrawal = entry_id(&request["id"]).unwrap();
+        assert_eq!(
+            *request,
+            json!({"type":"abort","restoreQueue":true,
+            "recoverParkedDeferred":1,"id":withdrawal})
+        );
+
+        for event in [
+            json!({"type":"durable_model_retry","window":null}),
+            json!({"type":"agent_end","success":false}),
+            json!({
+                "type":"response","command":"abort","id":withdrawal,"success":true,
+                "data":{"parkedWithdrawal":{
+                    "sessionId":session,"operationId":operation,"withdrawalId":withdrawal
+                },"inputs":[{"inputMode":"followUp","content":[
+                    {"type":"text","text":"parked follow-up"}
+                ]}]}
+            }),
+        ] {
+            conversation.event(&mut view, &mut args, event);
+        }
+        assert_eq!(view.editor.text, "parked follow-up\n\nunsent draft");
+        assert!(!conversation.busy());
+        assert_eq!(view.durable_retry, None);
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_messages","success":true,
+                "data":{"messages":[prompt],"durableUserEventWatermark":1}
+            }),
+        );
+        assert_eq!(view.editor.text, "parked follow-up\n\nunsent draft");
+        assert!(conversation.deferred_drafts.is_empty());
+        assert!(!conversation.busy());
+        assert_eq!(view.durable_retry, None);
+        assert!(
+            matches!(view.lines.as_slice(), [Entry::Notice(_), Entry::User(_), Entry::Notice(text)]
+            if text == "Compaction completed.")
+        );
     }
 
     #[test]
