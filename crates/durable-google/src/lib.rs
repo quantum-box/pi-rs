@@ -4,11 +4,12 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use pi_rs_core::{
     Error, Message, ModelApi, ModelEvent, ModelMetadata, ModelRequest, ModelStream, ProviderReplay,
-    ResolvedModelIdentity, Result, ToolCall, Usage, extract_tool_images,
+    ResolvedModelIdentity, Result, ToolCall, Usage,
 };
 use pi_rs_durable::model::{
     DurableRequest, DurableToolRequest, ProviderAdapter, ProviderAttempt, ProviderResultRequest,
 };
+use pi_rs_durable::tool_projection::{self, Block};
 use reqwest::{Client, Response, Url, header::HeaderValue};
 use serde_json::{Value, json};
 use std::{
@@ -155,6 +156,10 @@ fn gemini_major(id: &str) -> Option<u32> {
     let version = normalized.strip_prefix("gemini-")?;
     let version = version.strip_prefix("live-").unwrap_or(version);
     version.split(['.', '-']).next()?.parse().ok()
+}
+
+fn ordered_tool_image_type(mime_type: &str) -> bool {
+    matches!(mime_type, "image/png" | "image/jpeg" | "image/webp")
 }
 
 /// Whether the model expects call IDs in both function calls and their responses.
@@ -465,7 +470,10 @@ fn wire_request_with_blocks(
                 push_content(&mut contents, "model", parts, false);
             }
             Message::Tool {
-                call_id, content, ..
+                call_id,
+                content,
+                is_structured,
+                ..
             } => {
                 let Some((name, id)) = calls.get(call_id.as_str()) else {
                     return Err(Error::Model(
@@ -476,115 +484,78 @@ fn wire_request_with_blocks(
                 if binding.is_some() && request.messages.iter().filter(|m| matches!(m, Message::Tool { call_id: other, .. } if other == call_id)).count() != 1 {
                     return Err(Error::Config("ambiguous tool result call ID".into()));
                 }
-                let (texts, images) = if let Some(binding) = binding {
-                    let mut texts = Vec::new();
-                    let mut images = Vec::new();
-                    let mut ordered = Vec::new();
-                    let mut image_parts = Vec::new();
-                    for (position, block) in binding.blocks.iter().enumerate() {
-                        let obj = block
-                            .as_object()
-                            .ok_or_else(|| Error::Config("invalid tool block".into()))?;
-                        match block["type"].as_str() {
-                            Some("text") if obj.len() == 2 => {
-                                let text = block["text"]
-                                    .as_str()
-                                    .ok_or_else(|| Error::Config("invalid tool text".into()))?;
-                                texts.push(text.to_string());
+                let ordered_binding = binding.filter(|_| ordered_tool_blocks);
+                let projected = if let Some(tools) = tools {
+                    tool_projection::blocks_with_bound_image_support(tools, index, false, |mime| {
+                        ordered_binding.is_none() || (gemini_v3 && ordered_tool_image_type(mime))
+                    })?
+                } else {
+                    tool_projection::inline_blocks(content, *is_structured)
+                };
+                let mut texts = Vec::new();
+                let mut images = Vec::new();
+                let mut ordered = Vec::new();
+                let mut image_parts = Vec::new();
+                for (position, block) in projected.into_iter().enumerate() {
+                    match block {
+                        Block::Text(text) => {
+                            if ordered_binding.is_some() {
                                 ordered.push(json!(text));
                             }
-                            Some("image")
-                                if obj.len() == 3
-                                    && obj.keys().all(|k| {
-                                        ["type", "data", "mimeType"].contains(&k.as_str())
-                                    }) =>
-                            {
-                                let image = pi_rs_core::ImageContent {
-                                    data: block["data"]
-                                        .as_str()
-                                        .ok_or_else(|| Error::Config("invalid image".into()))?
-                                        .into(),
-                                    mime_type: block["mimeType"]
-                                        .as_str()
-                                        .ok_or_else(|| Error::Config("invalid image".into()))?
-                                        .into(),
-                                };
-                                image.validate()?;
-                                if !image_input {
-                                    continue;
+                            texts.push(text);
+                        }
+                        Block::Image { image, .. } => {
+                            if let Some(binding) = ordered_binding {
+                                if !gemini_v3 {
+                                    return Err(Error::Config("ordered Google tool images require a recognized Gemini 3 or later model".into()));
                                 }
-                                if ordered_tool_blocks {
-                                    if !gemini_v3 {
-                                        return Err(Error::Config("ordered Google tool images require a recognized Gemini 3 or later model".into()));
-                                    }
-                                    if !matches!(
-                                        image.mime_type.as_str(),
-                                        "image/png" | "image/jpeg" | "image/webp"
-                                    ) {
-                                        return Err(Error::Config(
-                                            "unsupported Google function response image type"
-                                                .into(),
-                                        ));
-                                    }
-                                    let reference = format!("pi-{}-{position}", binding.message_id);
-                                    ordered.push(json!({"$ref":reference}));
-                                    image_parts.push(json!({"inlineData":{"mimeType":image.mime_type,"data":image.data,"displayName":reference}}));
+                                if !ordered_tool_image_type(&image.mime_type) {
+                                    return Err(Error::Config(
+                                        "unsupported Google function response image type".into(),
+                                    ));
                                 }
-                                images.push(image);
+                                let reference = format!("pi-{}-{position}", binding.message_id);
+                                ordered.push(json!({"$ref":reference}));
+                                image_parts.push(json!({"inlineData":{"mimeType":image.mime_type,"data":image.data,"displayName":reference}}));
                             }
-                            _ => {
-                                return Err(Error::Config(
-                                    "unsupported tool block metadata".into(),
-                                ));
-                            }
+                            images.push(image);
                         }
                     }
-                    if ordered_tool_blocks && ordered.is_empty() && !binding.blocks.is_empty() {
-                        // The model cannot see images; preserve an empty text result.
-                        ordered.push(json!(""));
-                    }
-                    if ordered_tool_blocks && binding.blocks.is_empty() {
+                }
+                if ordered_binding.is_some() {
+                    if ordered.is_empty() {
                         return Err(Error::Config("empty Google tool blocks".into()));
                     }
-                    if ordered_tool_blocks {
-                        let output = if ordered.len() == 1 && ordered[0].is_string() {
-                            ordered.remove(0)
+                    let output = if ordered.len() == 1 && ordered[0].is_string() {
+                        ordered.remove(0)
+                    } else {
+                        json!(ordered)
+                    };
+                    let mut result = serde_json::Map::new();
+                    result.insert(
+                        if tool_errors.and_then(|m| m.get(&index)) == Some(&true) {
+                            "error"
                         } else {
-                            json!(ordered)
-                        };
-                        let mut result = serde_json::Map::new();
-                        result.insert(
-                            if tool_errors.and_then(|m| m.get(&index)) == Some(&true) {
-                                "error"
-                            } else {
-                                "output"
-                            }
-                            .into(),
-                            output,
-                        );
-                        let mut response = json!({"name":name,"response":result});
-                        if let Some(id) = id {
-                            response["id"] = json!(id);
+                            "output"
                         }
-                        if !image_parts.is_empty() {
-                            response["parts"] = json!(image_parts);
-                        }
-                        push_content(
-                            &mut contents,
-                            "user",
-                            vec![json!({"functionResponse":response})],
-                            true,
-                        );
-                        continue;
+                        .into(),
+                        output,
+                    );
+                    let mut response = json!({"name":name,"response":result});
+                    if let Some(id) = id {
+                        response["id"] = json!(id);
                     }
-                    (texts, images)
-                } else {
-                    let (text, mut images) = extract_tool_images(content.clone());
-                    if !image_input {
-                        images.clear();
+                    if !image_parts.is_empty() {
+                        response["parts"] = json!(image_parts);
                     }
-                    (vec![text], images)
-                };
+                    push_content(
+                        &mut contents,
+                        "user",
+                        vec![json!({"functionResponse":response})],
+                        true,
+                    );
+                    continue;
+                }
                 // Match upstream's text filtering/joining and image-only fallback.
                 let text = texts.join("\n");
                 let output = if upstream_has_text(&text) {
@@ -712,6 +683,12 @@ impl ProviderAdapter for GoogleAdapter {
             }),
             None => catalog,
         }
+    }
+    fn supports_inferred_tool_image(&self, model: &str, mime_type: &str) -> bool {
+        !self.ordered_tool_blocks
+            || !self.accepts_tool_images(model)
+            || (gemini_major(model_id(model)).is_some_and(|version| version >= 3)
+                && ordered_tool_image_type(mime_type))
     }
     fn supports_tool_result_metadata(&self) -> bool {
         true
@@ -1101,5 +1078,70 @@ impl ProviderAdapter for GoogleAdapter {
             yield ModelEvent::Metadata(metadata);
             yield ModelEvent::Complete { calls, usage };
         }))
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn saved_inline_output_stays_text_when_its_image_is_invalid_or_quoted() {
+        let mut envelope = json!({
+            "data":{"content":[{"type":"image","mimeType":"image/png","data":"!"}]},
+            "attachments":[{"id":"asset","media_type":"image/png"}]
+        });
+        for (flag, data) in [(None, "!"), (Some(true), "!"), (Some(false), "AA==")] {
+            envelope["data"]["content"][0]["data"] = json!(data);
+            for suffix in ["", "\r\n[warn] saved tool result"] {
+                let text = format!("{envelope}{suffix}");
+                let request = ModelRequest {
+                    model: "gemini-3-pro".into(),
+                    messages: vec![
+                        Message::Assistant {
+                            content: String::new(),
+                            calls: vec![ToolCall {
+                                id: "read-1".into(),
+                                name: "read".into(),
+                                arguments: "{}".into(),
+                            }],
+                            replay: None,
+                        },
+                        Message::Tool {
+                            call_id: "read-1".into(),
+                            content: text.clone(),
+                            is_error: false,
+                            is_structured: flag,
+                        },
+                    ],
+                    tools: vec![],
+                    max_output_tokens: 100,
+                };
+                let wrapped = tool_projection::wrap_plain(&request);
+                for (durable, tools) in [
+                    (None, None),
+                    (Some(&wrapped.request.request), Some(&wrapped.request)),
+                ] {
+                    for image_input in [false, true] {
+                        let body = wire_request_with_blocks(
+                            &request,
+                            None,
+                            "google",
+                            durable,
+                            tools,
+                            (false, None, image_input),
+                        )
+                        .unwrap();
+                        let contents = body["contents"].as_array().unwrap();
+                        assert_eq!(contents.len(), 2);
+                        let parts = contents[1]["parts"].as_array().unwrap();
+                        assert_eq!(parts.len(), 1);
+                        let response = &parts[0]["functionResponse"];
+                        assert_eq!(response["response"]["output"], text);
+                        assert!(response.get("parts").is_none());
+                    }
+                }
+            }
+        }
     }
 }

@@ -2257,23 +2257,40 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("secret.txt"), "SECRET_NOT_ALLOWED").unwrap();
+    let plain_json = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
+    std::fs::write(workspace.join("plain.json"), plain_json).unwrap();
+    std::fs::write(
+        workspace.join("sample.png"),
+        include_bytes!("../../workbench/tests/fixtures/gemini-decision-images/sample.png"),
+    )
+    .unwrap();
+    std::fs::write(workspace.join("block.txt"), "saved block output").unwrap();
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image_data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let image_url = format!("data:image/png;base64,{image_data}");
+    let prompt_image = json!({"type":"image", "mimeType":"image/png", "data":image_data});
+    let start_output = workspace.join("start-output");
     let gate = workspace.join("release");
     let db = dir.path().join("child-tools.sqlite");
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     let provider = thread::spawn(move || {
-        for index in 0..5 {
+        for index in 0..10 {
             let (mut socket, request) = read_fixture_request(&listener, Duration::from_secs(30));
-            let names = request["tools"]
+            assert_eq!(request["model"], "fixture", "{request}");
+            let mut names = request["tools"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|tool| tool["name"].as_str())
                 .collect::<Vec<_>>();
-            if (1..=3).contains(&index) {
-                assert_eq!(names, ["bash"], "{request}");
+            if (1..=5).contains(&index) || index >= 7 {
+                names.sort_unstable();
+                assert_eq!(names, ["bash", "read"], "{request}");
             } else {
                 assert!(names.contains(&"subagent"), "{request}");
             }
@@ -2282,23 +2299,108 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                     json!({"type":"function_call","id":"fc_parent","call_id":"call_parent","name":"subagent","arguments":"{\"task\":\"run child\"}"})
                 }
                 1 => {
-                    json!({"type":"function_call","id":"fc_forbidden","call_id":"call_forbidden","name":"read","arguments":"{\"path\":\"secret.txt\"}"})
+                    json!({"type":"function_call","id":"fc_forbidden","call_id":"call_forbidden","name":"write","arguments":"{\"path\":\"forbidden.txt\",\"content\":\"unavailable\"}"})
                 }
                 2 => {
                     let input = request["input"].to_string();
-                    assert!(input.contains("unavailable"), "{request}");
-                    assert!(!input.contains("SECRET_NOT_ALLOWED"), "{request}");
-                    json!({"type":"function_call","id":"fc_child","call_id":"call_child","name":"bash","arguments":"{\"command\":\"printf CHILD_RUNNING; n=0; while [ ! -f release ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done; test -f release && printf CHILD_FINISHED\"}"})
+                    assert!(input.contains("tool unavailable"), "{request}");
+                    let command = concat!(
+                        "wait_for_file() { n=0; while [ ! -f \"$1\" ] && [ $n -lt 600 ]; ",
+                        "do n=$((n+1)); sleep 0.05; done; test -f \"$1\"; }; ",
+                        "wait_for_file start-output && printf CHILD_RUNNING && ",
+                        "wait_for_file release && printf CHILD_FINISHED"
+                    );
+                    json!({"type":"function_call","id":"fc_child","call_id":"call_child","name":"bash",
+                        "arguments":json!({"command":command}).to_string()})
                 }
                 3 => {
+                    json!({"type":"function_call","id":"fc_plain","call_id":"call_plain","name":"read","arguments":"{\"path\":\"plain.json\"}"})
+                }
+                4 => {
+                    json!({"type":"function_call","id":"fc_image","call_id":"call_image","name":"read","arguments":"{\"path\":\"sample.png\"}"})
+                }
+                5 => {
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"child answer"}]})
                 }
-                _ => {
+                6 => {
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"parent answer"}]})
+                }
+                7 => {
+                    let input = request["input"].as_array().unwrap();
+                    let tool_output = |call_id: &str| {
+                        let result = input
+                            .iter()
+                            .find(|item| {
+                                item["type"] == "function_call_output" && item["call_id"] == call_id
+                            })
+                            .unwrap_or_else(|| panic!("missing output for {call_id}: {request}"));
+                        &result["output"]
+                    };
+                    assert_eq!(tool_output("call_plain"), plain_json, "{request}");
+                    let image_output = tool_output("call_image");
+                    let blocks = image_output
+                        .as_array()
+                        .unwrap_or_else(|| panic!("expected image blocks: {image_output}"));
+                    assert!(
+                        blocks.iter().any(|block| {
+                            block["type"] == "input_image"
+                                && block["image_url"]
+                                    .as_str()
+                                    .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                                    .is_some_and(|data| !data.is_empty() && data != "AA==")
+                        }),
+                        "{request}"
+                    );
+                    let expected = json!([
+                        {"type":"input_text","text":"read block.txt"},
+                        {"type":"input_image","image_url":image_url}
+                    ]);
+                    assert!(
+                        input
+                            .iter()
+                            .any(|item| { item["role"] == "user" && item["content"] == expected }),
+                        "{request}"
+                    );
+                    json!({"type":"function_call","id":"fc_reopened_read","call_id":"call_reopened_read","name":"read","arguments":"{\"path\":\"block.txt\"}"})
+                }
+                8 => {
+                    assert!(
+                        request["input"].as_array().unwrap().iter().any(|item| {
+                            item["type"] == "function_call_output"
+                                && item["call_id"] == "call_reopened_read"
+                                && item["output"] == "saved block output"
+                        }),
+                        "{request}"
+                    );
+                    json!({"type":"function_call","id":"fc_reopened_png","call_id":"call_reopened_png","name":"read","arguments":"{\"path\":\"sample.png\"}"})
+                }
+                _ => {
+                    let output = request["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| {
+                            item["type"] == "function_call_output"
+                                && item["call_id"] == "call_reopened_png"
+                        })
+                        .unwrap_or_else(|| panic!("missing reopened image read: {request}"));
+                    assert!(
+                        output["output"]
+                            .as_array()
+                            .is_some_and(|blocks| blocks.iter().any(|block| {
+                                block["type"] == "input_image"
+                                    && block["image_url"]
+                                        .as_str()
+                                        .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                                        .is_some_and(|data| !data.is_empty() && data != "AA==")
+                            })),
+                        "a PNG read on the resumed child must reach the model as image input: {output}"
+                    );
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"reopened child answer"}]})
                 }
             };
             let mut events = Vec::new();
-            if index < 3 {
+            if output["type"] == "function_call" {
                 let mut added = output.clone();
                 added["arguments"] = json!("");
                 events.push(
@@ -2306,11 +2408,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 );
                 events.push(json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":output["id"],"delta":output["arguments"]}));
             } else {
-                let text = if index == 3 {
-                    "child answer"
-                } else {
-                    "parent answer"
-                };
+                let text = &output["content"][0]["text"];
                 events.push(
                     json!({"type":"response.output_text.delta","output_index":0,"delta":text}),
                 );
@@ -2323,26 +2421,30 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
-    let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
-        .env("OPENAI_API_KEY", "fixture-key")
-        .arg("--db")
-        .arg(&db)
-        .args([
-            "--endpoint",
-            &endpoint,
-            "--model",
-            "fixture",
-            "--rpc",
-            "--foreground-child-tool",
-            "bash",
-            "--coding-tools",
-        ])
-        .arg(&workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let start_rpc = |session_args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .env("OPENAI_API_KEY", "fixture-key")
+            .arg("--db")
+            .arg(&db)
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--rpc",
+                "--foreground-child-tool",
+                "bash",
+                "--foreground-child-tool",
+                "read",
+                "--coding-tools",
+            ])
+            .arg(&workspace)
+            .args(session_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut rpc = start_rpc(&["--model", "fixture"]);
     let mut stdin = rpc.stdin.take().unwrap();
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let (send, receive) = mpsc::channel();
@@ -2377,6 +2479,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         }
     };
     let deadline = Instant::now() + Duration::from_secs(25);
+    let mut output_allowed = false;
     let mut count = 0;
     loop {
         assert!(
@@ -2398,12 +2501,19 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             }
         };
         assert_eq!(frame["success"], true, "{frame}");
-        if frame["data"]["toolProgress"]["state"] == "running"
-            && frame["data"]["toolProgress"]["partial"]["content"]
-                .to_string()
-                .contains("CHILD_RUNNING")
-        {
-            break;
+        if frame["data"]["toolProgress"]["state"] == "running" {
+            assert_eq!(frame["data"]["isRunning"], true, "{frame}");
+            assert_eq!(frame["data"]["activeTool"], "bash", "{frame}");
+            let partial = &frame["data"]["toolProgress"]["partial"]["content"];
+            if !output_allowed {
+                // Wait for bash's initial empty progress update before it can print.
+                if *partial == json!([]) {
+                    std::fs::write(&start_output, b"go").unwrap();
+                    output_allowed = true;
+                }
+            } else if partial.to_string().contains("CHILD_RUNNING") {
+                break;
+            }
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -2439,6 +2549,35 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             .contains("child answer"),
         "{frame}"
     );
+    let messages = frame["data"]["messages"].as_array().unwrap();
+    let plain = messages
+        .iter()
+        .find(|message| message["role"] == "tool" && message["content"] == plain_json)
+        .expect("child read JSON as literal file text");
+    assert_eq!(plain["is_structured"], false);
+    let image = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text != plain_json && text.contains("image/png"))
+        })
+        .expect("child read PNG as image data");
+    assert_eq!(image["is_structured"], true);
+    let outcome: Value = serde_json::from_str(image["content"].as_str().unwrap()).unwrap();
+    assert!(
+        outcome["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| {
+                block["type"] == "image"
+                    && block["mimeType"] == "image/png"
+                    && block["data"].as_str().is_some_and(|data| !data.is_empty())
+            })
+    );
+    assert!(!workspace.join("forbidden.txt").exists());
     drop(stdin);
     let output = rpc.wait_with_output().unwrap();
     assert!(
@@ -2447,7 +2586,6 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         String::from_utf8_lossy(&output.stderr)
     );
     reader.join().unwrap();
-    provider.join().unwrap();
     let mismatch = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
         .env("OPENAI_API_KEY", "fixture-key")
         .arg("--db")
@@ -2466,28 +2604,127 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         .unwrap();
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different provider route"));
-    let resumed = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
-        .env("OPENAI_API_KEY", "fixture-key")
-        .arg("--db")
-        .arg(&db)
-        .args([
-            "--endpoint",
-            &endpoint,
-            "--conversation",
-            &root,
-            "--rpc",
-            "--foreground-child-tool",
-            "bash",
-            "--coding-tools",
-        ])
-        .arg(&workspace)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        resumed.status.success(),
+    let read_saved = |session_args: &[&str]| {
+        let mut rpc = start_rpc(session_args);
+        {
+            let mut stdin = rpc.stdin.take().unwrap();
+            for request in [
+                json!({"type":"get_state","id":"session"}),
+                json!({"type":"list_foreground_subagents","id":"list","sessionId":root}),
+                json!({"type":"get_foreground_subagent","id":"read",
+                    "sessionId":root,"conversationId":child}),
+            ] {
+                writeln!(stdin, "{request}").unwrap();
+            }
+        }
+        let [state, list, result]: [Value; 3] =
+            frames(rpc.wait_with_output().unwrap()).try_into().unwrap();
+        assert_eq!(state["id"], "session");
+        assert_eq!(list["id"], "list");
+        assert_eq!(result["id"], "read");
+        (state, list, result)
+    };
+
+    let (_, saved, reopened) = read_saved(&["--conversation", &root]);
+    assert_eq!(saved["success"], true, "{saved}");
+    assert_eq!(saved["data"]["sessionId"], root);
+    assert_eq!(saved["data"]["conversationIds"], json!([child]));
+    assert_eq!(reopened["success"], true, "{reopened}");
+    assert_eq!(reopened["data"]["conversationId"], child);
+    assert_eq!(reopened["data"]["isRunning"], false);
+    assert_eq!(reopened["data"]["messages"], frame["data"]["messages"]);
+
+    let (other, listing, denied) = read_saved(&["--model", "fixture"]);
+    let other_id = other["data"]["sessionId"].as_str().unwrap();
+    assert_ne!(other_id, root);
+    assert_eq!(listing["success"], true, "{listing}");
+    assert_eq!(listing["data"]["sessionId"], other_id);
+    assert_eq!(listing["data"]["conversationIds"], json!([]));
+    assert_eq!(denied["success"], false, "{denied}");
+    assert!(denied.get("data").is_none());
+
+    // Opening the child directly selects the adapter which stores tool output
+    // in a separate transcript block binding.
+    let mut direct_child = start_rpc(&["--conversation", child.as_str().unwrap()]);
+    writeln!(
+        direct_child.stdin.take().unwrap(),
         "{}",
-        String::from_utf8_lossy(&resumed.stderr)
+        json!({"type":"prompt","id":"reopened-prompt","message":"read block.txt","images":[prompt_image]})
+    )
+    .unwrap();
+    let output = direct_child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "direct child exited with {}\nstderr: {stderr}\nstdout: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let direct_frames = frames(output);
+    assert!(
+        direct_frames.iter().any(|frame| {
+            frame["type"] == "response"
+                && frame["id"] == "reopened-prompt"
+                && frame["success"] == true
+        }),
+        "direct child rejected prompt\nstderr: {stderr}\nframes: {direct_frames:#?}"
+    );
+    assert!(
+        direct_frames
+            .iter()
+            .any(|frame| { frame["type"] == "agent_end" && frame["success"] == true }),
+        "direct child did not finish successfully\nstderr: {stderr}\nframes: {direct_frames:#?}"
+    );
+    provider.join().unwrap();
+
+    let (_, _, reopened) = read_saved(&["--conversation", &root]);
+    assert_eq!(reopened["success"], true, "{reopened}");
+    let messages = reopened["data"]["messages"].as_array().unwrap();
+    assert!(messages.len() <= 32);
+    assert!(messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["calls"].as_array().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    call["name"] == "read"
+                        && call["arguments"]
+                            .as_str()
+                            .is_some_and(|args| args.contains("block.txt"))
+                })
+            })
+    }));
+    let expected_input_blocks = json!([{"type":"text","text":"read block.txt"}, prompt_image]);
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "user" && message["contentBlocks"] == expected_input_blocks
+        }),
+        "{messages:?}"
+    );
+    let saved_blocks: Vec<_> = messages
+        .iter()
+        .filter(|message| {
+            message["contentBlocks"]
+                == json!([
+                    {"type":"text","text":"saved block output"}
+                ])
+        })
+        .collect();
+    assert_eq!(saved_blocks.len(), 1, "{messages:?}");
+    assert_eq!(saved_blocks[0]["role"], "tool");
+    assert_eq!(saved_blocks[0]["content"], "");
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "tool"
+                && message["contentBlocks"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        block["type"] == "image"
+                            && block["mimeType"] == "image/png"
+                            && block["data"]
+                                .as_str()
+                                .is_some_and(|data| !data.is_empty() && data != "AA==")
+                    })
+                })
+        }),
+        "resumed PNG must persist in the child view: {messages:?}"
     );
 }
 

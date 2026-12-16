@@ -1,7 +1,7 @@
 //! Provider-facing projection helpers for durable tool results.
 use crate::model::DurableToolRequest;
 use pi_rs_core::{Error, ImageContent, Message, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Host-supplied model input descriptors; unknown models retain image support.
@@ -84,6 +84,72 @@ pub enum Block {
         detail: Option<String>,
     },
 }
+fn leading_plain_text(blocks: &[Value]) -> Option<&str> {
+    let first = blocks.first()?;
+    if first.as_object()?.len() != 2 || first["type"] != "text" {
+        return None;
+    }
+    first["text"].as_str()
+}
+
+pub(crate) fn validate_structured_replacement_images(
+    output: &[Value],
+    data: &Value,
+    attachments: &[Value],
+) -> Result<()> {
+    if data["content"].is_array() {
+        let projection = json!({"data": data, "attachments": attachments}).to_string();
+        if crate::runtime::leading_tool_projection_matches(output, &projection) {
+            validate_inline_tool_images(data)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_inline_tool_images(data: &Value) -> Result<()> {
+    if let Some(blocks) = data["content"].as_array() {
+        // A reference has no inline data. Its metadata stays in the envelope.
+        for block in blocks {
+            if block["type"] == "image" && block.get("data").is_some() {
+                decode_image(block)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// At publication the leading text still has its original provenance. Native
+// blocks can follow the envelope when a hook appended them. Preserve rich
+// envelope text in storage when readers can project it on demand.
+pub(crate) fn expand_bound_tool_images(
+    blocks: &mut Vec<Value>,
+    is_structured: Option<bool>,
+    supports_image: impl Fn(&str) -> bool,
+) {
+    if is_structured == Some(true)
+        && let Some(text) = leading_plain_text(blocks)
+        && let Some(projected) = pi_rs_core::project_tool_output_images(text, is_structured)
+        && (!projected.retained_envelope || blocks.iter().any(|block| block["type"] == "image"))
+        && projected
+            .blocks
+            .iter()
+            .filter(|block| block["type"] == "image")
+            .all(|block| block["mimeType"].as_str().is_some_and(&supports_image))
+    {
+        blocks.splice(..1, projected.blocks);
+    }
+}
+
+/// Project an inline tool result using the same rules as saved bindings.
+pub fn inline_blocks(content: &str, is_structured: Option<bool>) -> Vec<Block> {
+    if let Some(projected) = pi_rs_core::project_tool_output_images(content, is_structured)
+        && let Ok(blocks) = decode_blocks(&projected.blocks, false)
+    {
+        return blocks;
+    }
+    vec![Block::Text(content.into())]
+}
+
 /// Read exact blocks or the legacy string representation. Unknown metadata is
 /// rejected; no provider request is allowed to discard it silently.
 pub fn blocks(
@@ -91,7 +157,22 @@ pub fn blocks(
     index: usize,
     allow_detail: bool,
 ) -> Result<Vec<Block>> {
-    let Message::Tool { content, .. } = request
+    blocks_with_bound_image_support(request, index, allow_detail, |_| true)
+}
+
+/// Keep a saved text binding literal when its inferred images cannot be sent.
+/// Native image blocks are still decoded and left to the adapter to validate.
+pub fn blocks_with_bound_image_support(
+    request: &DurableToolRequest,
+    index: usize,
+    allow_detail: bool,
+    supports_image: impl Fn(&str) -> bool,
+) -> Result<Vec<Block>> {
+    let Message::Tool {
+        content,
+        is_structured,
+        ..
+    } = request
         .request
         .request
         .messages
@@ -101,60 +182,77 @@ pub fn blocks(
         return Err(Error::Config("invalid tool result".into()));
     };
     if let Some(binding) = request.tool_blocks.get(&index) {
-        let mut result = Vec::new();
-        for value in &binding.blocks {
-            let obj = value
-                .as_object()
-                .ok_or_else(|| Error::Config("invalid tool block".into()))?;
-            match value["type"].as_str() {
-                Some("text") if obj.len() == 2 => result.push(Block::Text(
-                    value["text"]
-                        .as_str()
-                        .ok_or_else(|| Error::Config("invalid tool text".into()))?
-                        .to_owned(),
-                )),
-                Some("image")
-                    if obj.keys().all(|k| {
-                        ["type", "data", "mimeType"].contains(&k.as_str())
-                            || (allow_detail && k == "detail")
-                    }) =>
-                {
-                    let image = ImageContent {
-                        data: value["data"]
-                            .as_str()
-                            .ok_or_else(|| Error::Config("invalid image".into()))?
-                            .into(),
-                        mime_type: value["mimeType"]
-                            .as_str()
-                            .ok_or_else(|| Error::Config("invalid image".into()))?
-                            .into(),
-                    };
-                    image.validate()?;
-                    let detail = match obj.get("detail") {
-                        None => None,
-                        Some(d) if matches!(d.as_str(), Some("low" | "high" | "auto")) => {
-                            Some(d.as_str().unwrap().into())
-                        }
-                        _ => return Err(Error::Config("invalid image detail".into())),
-                    };
-                    result.push(Block::Image { image, detail });
-                }
-                _ => return Err(Error::Config("unsupported tool block metadata".into())),
+        if *is_structured == Some(true)
+            && let Some(projected) =
+                pi_rs_core::project_bound_tool_output_images(&binding.blocks, *is_structured)
+        {
+            let expanded = decode_blocks(
+                projected.blocks.iter().chain(&binding.blocks[1..]),
+                allow_detail,
+            )?;
+            if expanded.iter().all(|block| match block {
+                Block::Text(_) => true,
+                Block::Image { image, .. } => supports_image(&image.mime_type),
+            }) {
+                return Ok(expanded);
             }
         }
-        Ok(result)
-    } else {
-        let (text, images) = pi_rs_core::extract_tool_images(content.clone());
-        let mut result = vec![Block::Text(text)];
-        for image in images {
-            image.validate()?;
-            result.push(Block::Image {
-                image,
-                detail: None,
-            });
-        }
-        Ok(result)
+        return decode_blocks(&binding.blocks, allow_detail);
     }
+    Ok(inline_blocks(content, *is_structured))
+}
+
+fn decode_image(value: &Value) -> Result<ImageContent> {
+    let image = ImageContent {
+        data: value["data"]
+            .as_str()
+            .ok_or_else(|| Error::Config("invalid image".into()))?
+            .into(),
+        mime_type: value["mimeType"]
+            .as_str()
+            .ok_or_else(|| Error::Config("invalid image".into()))?
+            .into(),
+    };
+    image.validate()?;
+    Ok(image)
+}
+
+fn decode_blocks<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+    allow_detail: bool,
+) -> Result<Vec<Block>> {
+    let mut result = Vec::new();
+    for value in values {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| Error::Config("invalid tool block".into()))?;
+        match value["type"].as_str() {
+            Some("text") if obj.len() == 2 => result.push(Block::Text(
+                value["text"]
+                    .as_str()
+                    .ok_or_else(|| Error::Config("invalid tool text".into()))?
+                    .to_owned(),
+            )),
+            Some("image")
+                if obj.keys().all(|k| {
+                    ["type", "data", "mimeType"].contains(&k.as_str())
+                        || (allow_detail && k == "detail")
+                }) =>
+            {
+                let image = decode_image(value)?;
+                let detail = match obj.get("detail") {
+                    None => None,
+                    Some(d) if matches!(d.as_str(), Some("low" | "high" | "auto")) => {
+                        Some(d.as_str().unwrap().into())
+                    }
+                    _ => return Err(Error::Config("invalid image detail".into())),
+                };
+                result.push(Block::Image { image, detail });
+            }
+            _ => return Err(Error::Config("unsupported tool block metadata".into())),
+        }
+    }
+    Ok(result)
 }
 /// Match upstream's replacement of each contiguous run of images.
 pub fn omit_images(blocks: Vec<Block>, placeholder: &str) -> Vec<Block> {
