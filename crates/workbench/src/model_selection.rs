@@ -1658,6 +1658,23 @@ pub fn split_with_profiles(
     })
 }
 
+pub(super) fn fuzzy_profile_model(
+    value: &str,
+    ids: &[String],
+    provider: &Provider,
+    profiles: &super::model_profiles::Profiles,
+) -> Option<String> {
+    provider_fuzzy_match(
+        value,
+        ids,
+        &aliases(profiles, provider, ids),
+        provider.id(),
+        |id| profiles.model_rank(provider, id),
+        |_| true,
+    )
+    .cloned()
+}
+
 fn aliases(
     profiles: &super::model_profiles::Profiles,
     provider: &Provider,

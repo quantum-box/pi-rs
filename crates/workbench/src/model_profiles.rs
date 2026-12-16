@@ -2525,6 +2525,13 @@ impl Profiles {
             .flat_map(|profile| profile.models.iter().map(|model| model.id.as_str()))
     }
 
+    pub(super) fn model_override_ids(&self, provider: &Provider) -> impl Iterator<Item = &str> {
+        self.entries
+            .get(provider.id())
+            .into_iter()
+            .flat_map(|profile| profile.overrides.keys().map(String::as_str))
+    }
+
     pub(super) fn has_model_override(&self, provider: &Provider, id: &str) -> bool {
         self.entries
             .get(provider.id())

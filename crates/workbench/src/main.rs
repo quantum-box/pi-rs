@@ -1599,118 +1599,166 @@ impl Cli {
             && self.models_share_catalog_route(provider, Some(advertised), None)
     }
 
+    // Refine a bundled ID only when the provider-wide list confirms one
+    // spelling on its own URL and authorization.
+    fn qwen_relay_spelling<'a>(
+        &self,
+        provider: &Provider,
+        model: &str,
+        advertised: &'a [String],
+    ) -> Option<&'a str> {
+        if self
+            .model_profiles
+            .configured_model_ids(provider)
+            .any(|id| id == model)
+            || self.model_profiles.has_model_override(provider, model)
+            || advertised.iter().any(|id| id == model)
+        {
+            return None;
+        }
+        let mut matches = advertised.iter().filter(|id| {
+            self.qwen_catalog_matches(provider, model, id)
+                && self.model_profiles.model_adapter(provider, model)
+                    == self.model_profiles.model_adapter(provider, id)
+        });
+        let first = matches.next()?;
+        matches.all(|id| id == first).then_some(first.as_str())
+    }
+
     fn explicit_qwen_relay_choice(
         &self,
         reference: &str,
         advertised: &[String],
-    ) -> Result<model_selection::Choice> {
+    ) -> Result<(
+        model_selection::Choice,
+        Option<model_profiles::RelayModelOverride>,
+    )> {
         use model_selection::{Choice, literal_choice, thinking_suffix, unqualified};
 
         let provider = &self.provider;
-        let configured = || self.model_profiles.configured_model_ids(provider);
+        let configured = || {
+            self.model_profiles
+                .configured_model_ids(provider)
+                .chain(self.model_profiles.model_override_ids(provider))
+        };
         let known = self.model_profiles.model_ids(provider);
-        let advertised_on_route = || {
-            advertised
-                .iter()
-                .map(String::as_str)
-                .filter(|id| self.models_share_catalog_route(provider, Some(id), None))
+        let advertised_on_route: Vec<_> = advertised
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.models_share_catalog_route(provider, Some(id), None))
+            .collect();
+        let mut searchable = known.clone();
+        for &id in &advertised_on_route {
+            if !searchable.iter().any(|model| model == id) {
+                searchable.push(id.to_owned());
+            }
+        }
+        let ambiguous = |ids: String| {
+            Error::Config(format!(
+                "Model {reference:?} is ambiguous for {}: {ids}. Specify the exact model ID.",
+                provider.id(),
+            ))
         };
-        let unique = |mut matches: Vec<&str>| -> Result<Option<String>> {
-            matches.sort_unstable();
-            matches.dedup();
-            if matches.len() > 1 {
-                return Err(Error::Config(format!(
-                    "Model {reference:?} is ambiguous for {}: {}. Specify the exact model ID.",
-                    provider.id(),
-                    matches.join(", ")
-                )));
+        let unique = |mut ids: Vec<&str>| -> Result<Option<String>> {
+            ids.sort_unstable();
+            ids.dedup();
+            match ids.as_slice() {
+                [] => Ok(None),
+                [id] => Ok(Some((*id).to_owned())),
+                _ => Err(ambiguous(ids.join(", "))),
             }
-            Ok(matches.first().map(|id| (*id).to_owned()))
         };
-        let resolve = |value: &str| -> Result<Option<String>> {
-            let named = unqualified(value, provider.id());
-            for id in [named, value] {
-                let endpoint = self.model_endpoint_for(provider, Some(id));
-                let defined = self
-                    .model_profiles
-                    .has_model_definition_for_endpoint(provider, id, endpoint);
-                if configured().any(|candidate| candidate == id)
-                    || advertised_on_route().any(|candidate| candidate == id)
-                    || (self.model_profiles.has_model_override(provider, id)
-                        && (defined || advertised.iter().any(|candidate| candidate == id)))
-                {
-                    return Ok(Some(id.to_owned()));
-                }
-                if known.iter().any(|candidate| candidate == id)
-                    || model_selection::retired_builtin_model_id(provider, id) == Some(id)
-                {
-                    // A single spelling from the same route can refine a bundled ID.
-                    // A case variant configured on a different route cannot.
-                    let mut aliases = advertised_on_route().filter(|candidate| {
-                        candidate.eq_ignore_ascii_case(id)
-                            && self.models_share_catalog_route(provider, Some(id), Some(candidate))
-                    });
-                    let spelling = aliases
-                        .next()
-                        .filter(|first| aliases.all(|candidate| candidate == *first))
-                        .unwrap_or(id);
-                    return Ok(Some(spelling.to_owned()));
-                }
+        let conflicting_route = |left: &str, right: &str| {
+            let endpoint = self.model_endpoint_for(provider, Some(left));
+            let overrides_authorization = |model| {
+                self.model_profiles
+                    .header_settings(provider, endpoint, Some(model))
+                    .overrides_catalog_authorization()
+            };
+            self.model_endpoint_for(provider, Some(right)) != endpoint
+                || self.model_profiles.model_adapter(provider, left)
+                    != self.model_profiles.model_adapter(provider, right)
+                || ((overrides_authorization(left) || overrides_authorization(right))
+                    && !self.models_share_catalog_route(provider, Some(left), Some(right)))
+        };
+        let exact = |id: &str| {
+            configured().any(|candidate| candidate == id)
+                || searchable.iter().any(|candidate| candidate == id)
+                || model_selection::retired_builtin_model_id(provider, id) == Some(id)
+        };
+        let folded = |id: &str| -> Result<Option<String>> {
+            let matches = |candidate: &&str| candidate.eq_ignore_ascii_case(id);
+            let configured = unique(configured().filter(matches).collect())?;
+            let listed = unique(
+                advertised_on_route
+                    .iter()
+                    .copied()
+                    .filter(matches)
+                    .collect(),
+            )?;
+            let catalog = known.iter().map(String::as_str).filter(matches).chain(
+                // A catalog match can refine retired spelling. Without that
+                // evidence, an explicitly supplied retired ID stays literal.
+                model_selection::retired_builtin_model_id(provider, id)
+                    .filter(|_| listed.is_some() || configured.is_some()),
+            );
+            let preferred = match configured {
+                Some(model) => Some(model),
+                None => unique(catalog.clone().collect())?.or_else(|| listed.clone()),
+            };
+            if let Some(model) = preferred.as_deref()
+                && let Some(other) = catalog
+                    .chain(listed.as_deref())
+                    .find(|other| conflicting_route(model, other))
+            {
+                let mut ids = [model, other];
+                ids.sort_unstable();
+                return Err(ambiguous(ids.join(", ")));
             }
-
-            for id in [named, value] {
-                let folded = |candidate: &&str| candidate.eq_ignore_ascii_case(id);
-                let configured = unique(configured().filter(folded).collect())?;
-                let advertised = unique(advertised_on_route().filter(folded).collect())?;
-                let catalog = known.iter().map(String::as_str).filter(folded);
-                if let Some(configured) = configured {
-                    let endpoint = self.model_endpoint_for(provider, Some(&configured));
-                    let overrides_authorization = |id| {
-                        self.model_profiles
-                            .header_settings(provider, endpoint, Some(id))
-                            .overrides_catalog_authorization()
-                    };
-                    let conflicting = catalog.chain(advertised.as_deref()).find(|candidate| {
-                        self.model_endpoint_for(provider, Some(candidate)) != endpoint
-                            || ((overrides_authorization(&configured)
-                                || overrides_authorization(candidate))
-                                && !self.models_share_catalog_route(
-                                    provider,
-                                    Some(&configured),
-                                    Some(candidate),
-                                ))
-                    });
-                    if let Some(conflicting) = conflicting {
-                        return unique(vec![configured.as_str(), conflicting]);
-                    }
-                    return Ok(Some(configured));
-                }
-                if advertised.is_some() {
-                    return Ok(advertised);
-                }
-                if let Some(model) = unique(catalog.collect())? {
-                    return Ok(Some(model));
-                }
-            }
-            Ok(None)
+            Ok(preferred)
         };
 
         let reference = reference.trim();
-        if let Some(model) = resolve(reference)? {
-            return Ok(Choice {
-                model,
-                thinking: None,
-            });
+        let mut text = reference;
+        let mut thinking = None;
+        loop {
+            let named = unqualified(text, provider.id());
+            let ids = [named, text];
+            let mut model = ids.into_iter().find(|id| exact(id)).map(str::to_owned);
+            if model.is_none() {
+                for id in ids {
+                    model = folded(id)?;
+                    if model.is_some() {
+                        break;
+                    }
+                }
+            }
+            if model.is_none()
+                && let Some(matched) = model_selection::fuzzy_profile_model(
+                    text,
+                    &searchable,
+                    provider,
+                    &self.model_profiles,
+                )
+            {
+                model = folded(&matched)?;
+            }
+            if let Some(model) = model {
+                let relay_override = self
+                    .qwen_relay_spelling(provider, &model, advertised)
+                    .and_then(|spelling| self.relay_model_override(provider, &model, spelling));
+                let model = relay_override
+                    .as_ref()
+                    .map_or(model, |alias| alias.advertised.clone());
+                return Ok((Choice { model, thinking }, relay_override));
+            }
+            let Some((base, level)) = thinking_suffix(text) else {
+                break;
+            };
+            thinking.get_or_insert_with(|| level.to_owned());
+            text = base;
         }
-        if let Some((base, thinking)) = thinking_suffix(reference)
-            && let Some(model) = resolve(base)?
-        {
-            return Ok(Choice {
-                model,
-                thinking: Some(thinking.to_owned()),
-            });
-        }
-        literal_choice(unqualified(reference, provider.id()), true)
+        literal_choice(unqualified(reference, provider.id()), true).map(|choice| (choice, None))
     }
 
     fn advertised_retired_qwen_model(&self, provider: &Provider, model: &str) -> Option<&str> {
@@ -1722,6 +1770,24 @@ impl Cli {
             .filter(|id| self.qwen_catalog_matches(provider, model, id))
             .min_by_key(|id| id.as_str() != model)
             .map(String::as_str)
+    }
+
+    fn historical_qwen_relay_alias(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<model_profiles::RelayModelOverride> {
+        let id = if self.is_retired_qwen_relay_model(provider, model) {
+            self.advertised_retired_qwen_model(provider, model)?
+        } else {
+            if !model_selection::is_qwen_token_plan(provider)
+                || !self.model_profiles.has_model_definition(provider, model)
+            {
+                return None;
+            }
+            self.qwen_relay_spelling(provider, model, self.advertised_models(provider)?)?
+        };
+        self.relay_model_override(provider, model, id)
     }
 
     fn relay_model_override(
@@ -1853,12 +1919,17 @@ impl Cli {
             }
             self.model_profiles.relay_model_override = None;
         }
-        if let Some(initial) = &mut self.initial_selection
-            && let Some(alias) = initial.relay_model_override.as_ref()
-            && stale.contains(&alias.provider)
+        for selection in self
+            .initial_selection
+            .iter_mut()
+            .chain(&mut self.cli_selection)
         {
-            initial.model.clone_from(&alias.saved);
-            initial.relay_model_override = None;
+            if let Some(alias) = selection.relay_model_override.as_ref()
+                && stale.contains(&alias.provider)
+            {
+                selection.model.clone_from(&alias.saved);
+                selection.relay_model_override = None;
+            }
         }
         stale
     }
@@ -2102,19 +2173,21 @@ impl Cli {
                     &provider,
                     &model,
                 );
-                if retired && self.retirement_requires_relay_catalog(&provider) {
-                    if self.retired_model_is_missing(&provider, &model) {
-                        return true;
-                    }
-                    if !self.model_explicit && self.is_retired_qwen_relay_model(&provider, &model) {
-                        restored_qwen_relay = true;
-                        if let Some(id) = self.advertised_retired_qwen_model(&provider, &model)
-                            && let Some(alias) = self.relay_model_override(&provider, &model, id)
-                        {
-                            model.clone_from(&alias.advertised);
-                            relay_model_override = Some(alias);
-                        }
-                    }
+                let retired_on_relay = retired && self.retirement_requires_relay_catalog(&provider);
+                if retired_on_relay && self.retired_model_is_missing(&provider, &model) {
+                    return true;
+                }
+                if !self.model_explicit
+                    && let Some(alias) = self.historical_qwen_relay_alias(&provider, &model)
+                {
+                    model.clone_from(&alias.advertised);
+                    relay_model_override = Some(alias);
+                    restored_qwen_relay = true;
+                    return false;
+                }
+                if retired_on_relay {
+                    restored_qwen_relay =
+                        !self.model_explicit && self.is_retired_qwen_relay_model(&provider, &model);
                     return false;
                 }
                 let endpoint = self.endpoint_for(&provider);
@@ -2144,7 +2217,10 @@ impl Cli {
             self.restore_initial_selection(thinking);
             return false;
         }
-        if self.model_profiles.relay_model_override.is_some() || relay_model_override.is_some() {
+        if !self.model_explicit
+            && (self.model_profiles.relay_model_override.is_some()
+                || relay_model_override.is_some())
+        {
             self.model_profiles.relay_model_override = relay_model_override;
             self.thinking_profile = None;
         }
@@ -2153,10 +2229,10 @@ impl Cli {
 
     fn saved_qwen_relay_provider(
         &self,
-        saved_model: Option<(&str, &str)>,
+        saved_model: Option<(&str, &str, bool)>,
         connection_provider: &Provider,
     ) -> Option<Provider> {
-        let (id, model) = saved_model?;
+        let (id, model, used_relay_alias) = saved_model?;
         if self.model_profiles.warning().is_some() || self.model_explicit {
             return None;
         }
@@ -2166,7 +2242,8 @@ impl Cli {
         ((!self.connection_explicit || &provider == connection_provider)
             && self.retirement_requires_relay_catalog(&provider)
             && model_selection::is_qwen_token_plan(&provider)
-            && model_selection::retired_builtin_model_id(&provider, model).is_some()
+            && (used_relay_alias
+                || model_selection::retired_builtin_model_id(&provider, model).is_some())
             && !self
                 .model_profiles
                 .configured_model_ids(&provider)
@@ -2184,7 +2261,7 @@ impl Cli {
         model_selection::configured_retired_model_id(&self.model_profiles, provider, saved)
             .is_some_and(|configured| configured != saved)
             && self
-                .saved_qwen_relay_provider(Some((provider.id(), saved)), provider)
+                .saved_qwen_relay_provider(Some((provider.id(), saved, false)), provider)
                 .is_some()
     }
 
@@ -2251,6 +2328,29 @@ impl Cli {
             }) => Some((provider.as_str(), model.as_str())),
             _ => None,
         };
+        let saved_model = saved_model.map(|(provider, model)| {
+            // A previous request can warrant discovery for a current bundled
+            // ID. Ordinary exact selections need no extra catalog request.
+            let used_relay_alias = session
+                .branch()
+                .iter()
+                .rev()
+                .find_map(|record| match &record.event {
+                    pi_rs::Event::SourceEntry { format, entry }
+                        if format == "pi-rs:request-identity" =>
+                    {
+                        Some(
+                            entry["provider"] == provider
+                                && entry["model"].as_str().is_some_and(|id| {
+                                    id != model && id.eq_ignore_ascii_case(model)
+                                }),
+                        )
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false);
+            (provider, model, used_relay_alias)
+        });
         let timeout = Duration::from_secs(15);
         if refresh_workspace {
             self.refresh_workspace_selection_with_timeout(timeout, saved_model)?;
@@ -2370,7 +2470,7 @@ impl Cli {
     fn refresh_workspace_selection_with_timeout(
         &mut self,
         timeout: Duration,
-        saved_model: Option<(&str, &str)>,
+        saved_model: Option<(&str, &str, bool)>,
     ) -> Result<()> {
         let patterns: Vec<String> = self
             .models
@@ -3493,7 +3593,9 @@ async fn run_cli(
         let selected = if let Some(reference) = &relay_model_reference {
             // Resolve the same literal ID before discovery and before inference.
             // Discovery can still disambiguate an advertised exact spelling.
-            args.explicit_qwen_relay_choice(reference, &[]).ok()
+            args.explicit_qwen_relay_choice(reference, &[])
+                .ok()
+                .map(|(choice, _)| choice)
         } else {
             match resolved {
                 Some(model) => Some(model_selection::Choice {
@@ -3948,9 +4050,10 @@ async fn execute(
         let advertised = catalog
             .and_then(|catalog| catalog.advertised_models.as_deref())
             .unwrap_or_default();
-        let selected = args.explicit_qwen_relay_choice(&reference, advertised)?;
+        let (selected, relay_override) = args.explicit_qwen_relay_choice(&reference, advertised)?;
         args.model = selected.model;
         args.model_is_literal = true;
+        args.model_profiles.relay_model_override = relay_override;
         if !args.thinking_explicit && selected.thinking.is_some() {
             args.thinking = selected.thinking;
             args.thinking_explicit = true;

@@ -14057,6 +14057,13 @@ fn qwen_relay_explicit_model_spelling_controls_request_headers() {
         ("  QWEN4-MAX:high  ", &["QWEN4-MAX"], "QWEN4-MAX", None),
         ("qwen4-max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
         ("Qwen4-Max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
+        ("Qwen4 Max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
+        (
+            "Qwen4 Ma:high",
+            &["QWEN4-MAX"],
+            "qwen4-max",
+            Some("selected"),
+        ),
         ("relay-unlisted", &["QWEN4-MAX"], "relay-unlisted", None),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -14065,7 +14072,7 @@ fn qwen_relay_explicit_model_spelling_controls_request_headers() {
         let models = json!({"providers":{
             (provider):{
                 "baseUrl":base_url,
-                "models":[{"id":"qwen4-max","headers":{"X-Project":"selected"}}]
+                "models":[{"id":"qwen4-max","name":"Qwen4 Max","headers":{"X-Project":"selected"}}]
             },
             "ollama":{"baseUrl":"http://127.0.0.1:1/v1"},
         }});
@@ -14310,6 +14317,158 @@ fn explicit_qwen_model_rejects_an_ambiguous_route_without_using_the_key() {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
     }
+}
+
+#[test]
+fn qwen_relay_folded_id_requires_an_exact_spelling_across_model_override_accounts() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const BUNDLED: &str = "qwen3.6-flash";
+    const ADVERTISED: &str = "QWEN3.6-FLASH";
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{
+            (PROVIDER): {
+                "baseUrl":base,
+                "apiKey":"fixture-account-a",
+                "modelOverrides":{
+                    (BUNDLED):{"headers":{"Authorization":"Bearer fixture-account-b"}}
+                }
+            },
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let listed =
+        qwen_relay_catalog_fixture(listener.try_clone().unwrap(), vec![Some(vec![ADVERTISED])]);
+    let output = relay_fixture_cli(root.path(), false)
+        .args([
+            "--provider",
+            PROVIDER,
+            "--models",
+            BUNDLED,
+            "--model",
+            "Qwen3.6-Flash",
+            "--model-timeout-secs",
+            "2",
+            "--no-extensions",
+            "--no-tools",
+            "--print",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    listed.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("QWEN3.6-FLASH, qwen3.6-flash") && stderr.contains("is ambiguous"),
+        "{stderr}"
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    for (id, expected_token) in [
+        (BUNDLED, "Bearer fixture-account-b"),
+        (ADVERTISED, "Bearer fixture-account-a"),
+    ] {
+        let (_, authorization, body) = qwen_relay_print_request(
+            root.path(),
+            &["--provider", PROVIDER, "--models", BUNDLED, "--model", id],
+            listener.try_clone().unwrap(),
+            &[ADVERTISED],
+        );
+        assert_eq!(body["model"], id);
+        assert_eq!(authorization.as_deref(), Some(expected_token));
+    }
+}
+
+#[test]
+fn qwen_relay_advertised_spelling_keeps_bundled_limits_in_print_rpc_and_resume() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const BUNDLED: &str = "qwen3.6-flash";
+    const ADVERTISED: &str = "QWEN3.6-FLASH";
+    const NEW_SPELLING: &str = "Qwen3.6-Flash";
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers":{
+            (PROVIDER):{"baseUrl":base,"apiKey":"fixture"},
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":PROVIDER,"defaultModel":"qwen3.7-plus"}).to_string(),
+    )
+    .unwrap();
+
+    let explicit = [
+        "--provider",
+        PROVIDER,
+        "--models",
+        BUNDLED,
+        "--model",
+        BUNDLED,
+        "--max-output-tokens",
+        "100000",
+        "--thinking",
+        "high",
+    ];
+    let listed =
+        qwen_relay_catalog_fixture(listener.try_clone().unwrap(), vec![Some(vec![ADVERTISED])]);
+    for state in saved_session_states(saved_model_rpc(&workspace, &explicit, &[])) {
+        assert_eq!(state["model"]["id"], ADVERTISED, "{state}");
+        assert_eq!(state["model"]["maxTokens"], 65_536, "{state}");
+    }
+    listed.join().unwrap();
+
+    let history = workspace.join("alias.jsonl");
+    let mut print = isolated_cli_command(&workspace);
+    print
+        .args(["--offline", "--no-trust", "--no-mcp", "--session"])
+        .arg(&history);
+    let (_, _, body) = qwen_relay_print_request_with_command(
+        print,
+        &explicit,
+        listener.try_clone().unwrap(),
+        &[ADVERTISED],
+    );
+    assert_eq!(body["model"], ADVERTISED, "{body}");
+    assert_eq!(body["max_tokens"], 65_536, "{body}");
+    assert!(body["thinking_budget"].is_number(), "{body}");
+    assert_eq!(
+        Session::snapshot(&history).unwrap().model_selection(),
+        Some((BUNDLED.into(), Some("high".into())))
+    );
+
+    let mut resume = isolated_cli_command(&workspace);
+    resume
+        .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
+        .arg(&history);
+    let (_, _, body) = qwen_relay_print_request_with_command(
+        resume,
+        &["--max-output-tokens", "100000"],
+        listener,
+        &[NEW_SPELLING],
+    );
+    assert_eq!(body["model"], NEW_SPELLING, "{body}");
+    assert_eq!(body["max_tokens"], 65_536, "{body}");
+    assert!(body["thinking_budget"].is_number(), "{body}");
 }
 
 #[test]

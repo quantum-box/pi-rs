@@ -7933,6 +7933,7 @@ mod tests {
         const MASKED: &str = "openai/gpt-6.2-sol-pro";
         const ALTERNATE: &str = "fixture/alternate";
         const DIRECT: &str = "gpt-6.2-sol";
+        const NEXT: &str = "fixture-next";
 
         let directory = tempfile::tempdir().unwrap();
         let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
@@ -7949,6 +7950,7 @@ mod tests {
                 },
                 "openai": {
                     "apiKey": "fixture-c",
+                    "models": [{"id": NEXT}],
                     "modelOverrides": {(DIRECT): {"rank": -1}}
                 }
             }
@@ -7986,17 +7988,18 @@ mod tests {
             vec![
                 format!("openrouter/{ALTERNATE}"),
                 "gpt-6.2-so:medium".into(),
+                format!("openai/{NEXT}"),
             ],
             &catalogs,
         );
-        assert_eq!(args.model_scope.len(), 2);
+        assert_eq!(args.model_scope.len(), 3);
         assert_eq!(args.model_scope[0].model, ALTERNATE);
         assert_eq!(args.model_scope[1].provider.id(), "openrouter");
         assert_eq!(args.model_scope[1].model, MASKED);
+        assert_eq!(args.model_scope[2].model, NEXT);
 
-        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
-            .unwrap()
-            .unwrap();
+        let request = json!({"type":"cycle_model"});
+        let cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
         assert_eq!(cycled["model"]["provider"], "openai");
         assert_eq!(cycled["model"]["id"], DIRECT);
         assert_eq!(cycled["thinkingLevel"], "medium");
@@ -8006,6 +8009,36 @@ mod tests {
             Session::snapshot(&args.session).unwrap().model_selection(),
             Some((DIRECT.into(), Some("openai".into())))
         );
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(|choice| choice.pattern())
+                .collect::<Vec<_>>(),
+            [
+                format!("openrouter/{ALTERNATE}"),
+                format!("openai/{DIRECT}:medium"),
+                format!("openai/{NEXT}"),
+            ]
+        );
+
+        for (provider, model) in [
+            ("openai", NEXT),
+            ("openrouter", ALTERNATE),
+            ("openai", DIRECT),
+            ("openai", NEXT),
+        ] {
+            let cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+            assert_eq!(cycled["model"]["provider"], provider);
+            assert_eq!(cycled["model"]["id"], model);
+            assert_eq!(cycled["isScoped"], true);
+            assert_eq!(
+                args.model_profiles.has_openrouter_catalog(),
+                provider == "openai"
+            );
+            if model == DIRECT {
+                assert_eq!(cycled["thinkingLevel"], "medium");
+            }
+        }
     }
 
     #[test]

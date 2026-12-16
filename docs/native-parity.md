@@ -635,11 +635,16 @@ An exact advertised spelling uses its own settings even when a differently
 cased configured model uses the same URL. An exact bundled ID keeps its URL
 and request settings when discovery fails or a differently cased definition
 uses another route. A single advertised alias can provide the relay spelling
-for an exact bundled ID on the same route. A case-insensitive configured
-match has precedence over the advertised spelling when both use the same
-route. When there is no exact match, conflicting routes or multiple configured
-or advertised spellings require an exact model ID. If the complete reference has no match,
-a valid thinking suffix is parsed and the same lookup runs on the base ID.
+for a bundled ID on the same route. The selection keeps the bundled limits
+and capabilities, and the session records the original ID so a resume can
+resolve the current relay spelling. A case-insensitive configured match has
+precedence over the advertised spelling when both use the same route.
+For a reference without an exact match, conflicting endpoints or authorization,
+including authorization from `modelOverrides`, require an exact model ID.
+Multiple configured or advertised spellings also require an exact ID. The
+CLI supports partial IDs and display names after checking literal IDs. If the
+complete reference has no match, a valid thinking suffix is parsed and the
+same lookup runs on the base ID.
 These rules also apply with an explicit `--provider`. The explicit
 `--endpoint` flag takes precedence over model URLs. A CLI key is bound to
 the resolved endpoint before discovery and is held back while the route is
@@ -9110,8 +9115,9 @@ the original account can restore its matching snapshot from memory or disk.
 When that snapshot excludes a scoped cycle candidate, the workbench resolves
 its original scope pattern with the destination OpenRouter catalog and the
 other providers' current catalogs before advancing. An unqualified pattern can
-select a model from another provider. The replacement follows the configured
-cycle order and the pattern's thinking level.
+select a model from another provider. The refreshed scope includes that
+replacement in pattern order with its thinking level, so subsequent RPC and
+terminal cycles continue from it.
 
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. An HTTP 404 from

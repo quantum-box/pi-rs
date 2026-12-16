@@ -2099,7 +2099,9 @@ impl View {
             return Err(std::sync::mpsc::TryRecvError::Empty);
         }
         let mut result = discovery.receiver.try_recv()?;
-        if discovery.rebase_openrouter && let Ok(models) = &mut result {
+        if discovery.rebase_openrouter
+            && let Ok(models) = &mut result
+        {
             replace_openrouter_models(&mut models.models, &openrouter_model_ids(args));
             models.provider_count = Some(model_provider_count(&models.models));
         }
@@ -3382,7 +3384,10 @@ impl View {
             }
         }
         self.regular.committed = self.regular.committed.saturating_sub(removed);
-        self.regular.live_cache_warm = self.regular.live_cache_warm.and_then(|index| index.checked_sub(removed));
+        self.regular.live_cache_warm = self
+            .regular
+            .live_cache_warm
+            .and_then(|index| index.checked_sub(removed));
     }
 
     fn show_custom_entry(&mut self, id: u64, entry: &pi_rs::CustomEntry) {
@@ -4230,8 +4235,10 @@ impl View {
                 let tail_is_mutable = (self.lines.len() > self.regular.committed
                     && tail != self.regular.live_cache_warm)
                     || !args.settings.notices().shows(NoticeKind::CacheWarming);
-                if let Some(Entry::CacheWarm { cost: previous_cost, note: previous_note }) =
-                    self.lines.last_mut()
+                if let Some(Entry::CacheWarm {
+                    cost: previous_cost,
+                    note: previous_note,
+                }) = self.lines.last_mut()
                     && previous_note.as_deref() == note
                     && previous_cost.is_some() == cost.is_some()
                     && tail_is_mutable
@@ -4240,7 +4247,10 @@ impl View {
                         *previous = pi_rs::add_reported_cost(*previous, cost);
                     }
                 } else {
-                    self.append_entry(Entry::CacheWarm { cost, note: note.map(str::to_owned) });
+                    self.append_entry(Entry::CacheWarm {
+                        cost,
+                        note: note.map(str::to_owned),
+                    });
                 }
             }
             Some(Notice::Miss(text)) => self.lines.push(Entry::TranscriptNotice {
@@ -4711,7 +4721,9 @@ impl View {
             self.complete_queue_restore(value, args.tui_mode);
             return;
         }
-        let parent_totals = value.get("review_child_session").map(|_| (self.tokens, self.usage_cost));
+        let parent_totals = value
+            .get("review_child_session")
+            .map(|_| (self.tokens, self.usage_cost));
         self.receive(&value);
         if let Some((tokens, cost)) = parent_totals {
             self.tokens = tokens;
@@ -5102,7 +5114,9 @@ impl View {
     fn show_user_record(&mut self, record: &pi_rs::Record, restored: bool) {
         let (content, images) = match &record.event {
             pi_rs::Event::User { content, .. } => (content, None),
-            pi_rs::Event::UserWithImages { content, images, .. } => (content, Some(images)),
+            pi_rs::Event::UserWithImages {
+                content, images, ..
+            } => (content, Some(images)),
             _ => return,
         };
         self.lines
@@ -6109,13 +6123,7 @@ render_call_id: None,
             .min(lines.len().saturating_sub(height))
     }
 
-    fn draw(
-        &mut self,
-        args: &Cli,
-        theme: &Theme,
-        busy: bool,
-        keys: &Keys,
-    ) -> Result<DrawOutcome> {
+    fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<DrawOutcome> {
         let _strike_budget = crate::ui::strike::frame_budget();
         self.expand_key = keys.first_binding("app.tools.expand");
         if args.tui_mode == Some(TuiMode::Regular) {
@@ -6188,9 +6196,9 @@ render_call_id: None,
         // Errors and omission notices also need visible rows before acknowledgement.
         let awaiting_edit_preview = self.lines.iter().rev().any(|entry| {
             matches!(entry, Entry::Tool { finished: false, parts, .. }
-                if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
-                    awaiting_frame: Some(_), ..
-                })))
+            if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
+                awaiting_frame: Some(_), ..
+            })))
         });
         let previewing = awaiting_edit_preview && !modal && !searching;
         // Auto scrollbars normally overlay the last cell. A live edit
@@ -6483,10 +6491,7 @@ render_call_id: None,
             line.draw(&mut out, width, color_mode)?;
         }
         for (row, line) in below.iter().enumerate() {
-            queue!(
-                out,
-                MoveTo(0, (prompt_start + prompt_height + row) as u16)
-            )?;
+            queue!(out, MoveTo(0, (prompt_start + prompt_height + row) as u16))?;
             line.draw(&mut out, width, color_mode)?;
         }
         if bottom_border > 0 {
@@ -6936,12 +6941,13 @@ render_call_id: None,
         // A status can be replaced and a cache warming receipt can accumulate cost.
         let trailing_warm = args.settings.notices().shows(NoticeKind::CacheWarming)
             && matches!(self.lines.last(), Some(Entry::CacheWarm { .. }));
-        let warm_fits = trailing_warm && self.lines.last().is_some_and(|entry| {
-            let body_rows = height.saturating_sub(editor_region + below.len());
-            let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
-            render_entry(entry).len() <= body_rows.saturating_sub(above.len())
-                && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
-        });
+        let warm_fits = trailing_warm
+            && self.lines.last().is_some_and(|entry| {
+                let body_rows = height.saturating_sub(editor_region + below.len());
+                let above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
+                render_entry(entry).len() <= body_rows.saturating_sub(above.len())
+                    && self.regular.live_cache_warm != self.lines.len().checked_sub(1)
+            });
         let mutable_tail = warm_fits || matches!(self.lines.last(), Some(Entry::Status(_)));
         let commit_end = if committing {
             (self.lines.len() - usize::from(mutable_tail)).max(self.regular.committed)
@@ -14032,9 +14038,7 @@ fn select(
                     .set_user_member("images", member, value.clone())?;
             } else if let Some(member) = key.strip_prefix("markdown.") {
                 if member == "showLinkUrls" && project_sets_show_link_urls(args) {
-                    return Err(Error::Config(
-                        "Show link URLs is set by the project".into(),
-                    ));
+                    return Err(Error::Config("Show link URLs is set by the project".into()));
                 }
                 args.settings
                     .set_user_member("markdown", member, value.clone())?;
@@ -14989,8 +14993,8 @@ fn builtin_candidates(
         };
         // Pi preserves the typed directory after a trailing slash. For a
         // partial filename it joins the parent and name lexically.
-        let display_parent =
-            (relative_parents && !list_directory && !parent.starts_with("~")).then(|| {
+        let display_parent = (relative_parents && !list_directory && !parent.starts_with("~"))
+            .then(|| {
                 let normalized = normalize_filter_path(parent);
                 if parent.starts_with(".") {
                     Path::new(".").join(normalized)
@@ -15094,12 +15098,13 @@ fn builtin_candidates(
             let mut ranked: Vec<_> = candidates
                 .into_iter()
                 .filter_map(|item| {
-                    autocomplete::command_completion_rank(&query, &item.0)
-                        .map(|rank| (rank, item))
+                    autocomplete::command_completion_rank(&query, &item.0).map(|rank| (rank, item))
                 })
                 .collect();
             ranked.sort_by(|(left, _), (right, _)| {
-                left.0.cmp(&right.0).then_with(|| left.1.total_cmp(&right.1))
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.total_cmp(&right.1))
             });
             candidates = ranked.into_iter().map(|(_, item)| item).collect();
         }
@@ -16253,11 +16258,16 @@ mod tests {
                 .any(|entry| matches!(entry, Entry::CacheWarm { .. }))
         );
 
-        let negative = session.append_usage(serde_json::from_value(json!({
-            "kind":"subagent","provider":"fixture","model":"child",
-            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
-                     "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
-        })).unwrap()).unwrap();
+        let negative = session
+            .append_usage(
+                serde_json::from_value(json!({
+                    "kind":"subagent","provider":"fixture","model":"child",
+                    "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                             "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         view.receive_worker(json!({"type":"record","record":negative}), &mut args);
         assert_eq!(view.usage_cost, 3.0);
         assert_eq!(session.statistics().cost, None);
@@ -16292,7 +16302,10 @@ mod tests {
                     Ok(ModelEvent::Text("answer".into())),
                     Ok(ModelEvent::Complete {
                         calls: vec![],
-                        usage: Some(Usage {input_tokens:4, output_tokens:6}),
+                        usage: Some(Usage {
+                            input_tokens: 4,
+                            output_tokens: 6,
+                        }),
                     }),
                 ])))
             }
@@ -16320,14 +16333,26 @@ mod tests {
                 limits: pi_rs::Limits::default(),
             };
             let (_sender, mut inputs) = tokio::sync::mpsc::channel(1);
-            agent.run_with_events(
-                &mut session, Some(format!("branch {branch}")), &mut inputs,
-                &pi_rs::CancellationToken::new(), &mut |event| {
-                    if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(record)) = event {
-                        view.receive_worker(json!({"type":"record","record":record}), &mut args);
-                    }
-                },
-            ).await.unwrap();
+            agent
+                .run_with_events(
+                    &mut session,
+                    Some(format!("branch {branch}")),
+                    &mut inputs,
+                    &pi_rs::CancellationToken::new(),
+                    &mut |event| {
+                        if let pi_rs::AgentEvent::Notification(pi_rs::Notification::Committed(
+                            record,
+                        )) = event
+                        {
+                            view.receive_worker(
+                                json!({"type":"record","record":record}),
+                                &mut args,
+                            );
+                        }
+                    },
+                )
+                .await
+                .unwrap();
             let record = session.append_usage(serde_json::from_value(json!({
                 "kind":"delegate","provider":provider,"model":model,"note":"accounting only",
                 "usage":{"input":branch * 10,"output":branch * 20,"cacheRead":branch * 30,
@@ -16342,25 +16367,41 @@ mod tests {
 
         let assert_session_totals = |view: &mut View, args: &mut Cli| {
             let rows = view.footer_lines(args, &Theme::system(), 100, 2, false);
-            let footer: String = rows.into_iter().flat_map(|line| line.spans).map(|span| span.text).collect();
+            let footer: String = rows
+                .into_iter()
+                .flat_map(|line| line.spans)
+                .map(|span| span.text)
+                .collect();
             assert!(footer.contains("320 tokens · $3.500"), "{footer}");
             let before = view.lines.len();
             slash("/session", args, view, None).unwrap();
-            let Entry::Notice(summary) = &view.lines[before] else { panic!("missing session totals"); };
+            let Entry::Notice(summary) = &view.lines[before] else {
+                panic!("missing session totals");
+            };
             let summary: Value = serde_json::from_str(summary).unwrap();
             assert_eq!(summary["input_tokens"], 248);
             assert_eq!(summary["output_tokens"], 72);
             assert_eq!(summary["cost"], 3.5);
-            let Entry::Notice(breakdown) = &view.lines[before + 2] else { panic!("missing model totals"); };
-            assert_eq!(serde_json::from_str::<Value>(breakdown).unwrap(), json!([
-                {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
-                {"key":"external/child","tokens":100,"cost":1.0},
-                {"key":"fixture/chat","tokens":10,"cost":0.25},
-            ]));
+            let Entry::Notice(breakdown) = &view.lines[before + 2] else {
+                panic!("missing model totals");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(breakdown).unwrap(),
+                json!([
+                    {"key":"llama.cpp/routed","tokens":210,"cost":2.25},
+                    {"key":"external/child","tokens":100,"cost":1.0},
+                    {"key":"fixture/chat","tokens":10,"cost":0.25},
+                ])
+            );
         };
         assert_session_totals(&mut view, &mut args);
         let html = pi_rs_workbench::session_html::render(&session);
-        assert!(html.contains("Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"), "{html}");
+        assert!(
+            html.contains(
+                "Input: 24 · Output: 46 · Cache read: 60 · Cache write: 80 · Cost: $2.250"
+            ),
+            "{html}"
+        );
         assert!(html.contains("branch 2") && !html.contains("branch 1"));
         assert!(!html.contains("accounting only"));
 
@@ -16368,7 +16409,12 @@ mod tests {
         view.restore_session(&args, &session).unwrap();
         assert_session_totals(&mut view, &mut args);
         let html = pi_rs_workbench::session_html::render(&session);
-        assert!(html.contains("Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"), "{html}");
+        assert!(
+            html.contains(
+                "Input: 14 · Output: 26 · Cache read: 30 · Cache write: 40 · Cost: $1.250"
+            ),
+            "{html}"
+        );
         assert!(html.contains("branch 1") && !html.contains("branch 2"));
         drop(session);
 
@@ -16422,19 +16468,34 @@ mod tests {
         use pi_rs::{Invocation, ModelMetadata, Outcome, Record, ToolCall, Usage, UsageReport};
 
         let mut args = Cli::parse_from(["pi", "--offline"]);
-        let mut records = Session::with_store(pi_rs::MemoryStore::default()).unwrap().records().to_vec();
+        let mut records = Session::with_store(pi_rs::MemoryStore::default())
+            .unwrap()
+            .records()
+            .to_vec();
         let mut view = View::default();
         let parent = uuid::Uuid::new_v4();
         let child = uuid::Uuid::new_v4();
         let invocation = |operation_id, name: &str| Invocation {
             operation_id,
-            call: ToolCall { id: operation_id.to_string(), name: name.into(), arguments: "{}".into() },
+            call: ToolCall {
+                id: operation_id.to_string(),
+                name: name.into(),
+                arguments: "{}".into(),
+            },
         };
         for event in [
             pi_rs::Event::ModelFinished {
                 request_id: uuid::Uuid::new_v4(),
-                metadata: ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
-                usage: UsageReport::Measured { usage: Usage { input_tokens:2, output_tokens:3 } },
+                metadata: ModelMetadata {
+                    cost_usd: json!(0.25).as_number().cloned(),
+                    ..Default::default()
+                },
+                usage: UsageReport::Measured {
+                    usage: Usage {
+                        input_tokens: 2,
+                        output_tokens: 3,
+                    },
+                },
                 failure: None,
                 partial: String::new(),
                 reply: None,
@@ -16445,12 +16506,18 @@ mod tests {
                 usage: None,
                 request_id: None,
             },
-            pi_rs::Event::ToolStarted { operation_id: parent, tool_execution: None },
+            pi_rs::Event::ToolStarted {
+                operation_id: parent,
+                tool_execution: None,
+            },
             pi_rs::Event::ToolPlanned {
                 invocation: invocation(child, super::super::operation_models::TOOL),
                 parent_operation: parent,
             },
-            pi_rs::Event::ToolStarted { operation_id: child, tool_execution: None },
+            pi_rs::Event::ToolStarted {
+                operation_id: child,
+                tool_execution: None,
+            },
             pi_rs::Event::ToolFinished {
                 operation_id: child,
                 outcome: Outcome::Structured {
@@ -16471,25 +16538,38 @@ mod tests {
                 retain_from: None,
                 tokens_before: Some(100),
                 states: Default::default(),
-                usage: Some(Usage { input_tokens: 10, output_tokens: 2 }),
+                usage: Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                }),
                 usage_metadata: None,
             },
         ] {
             let last = records.last().unwrap();
             let record = Record {
-                id: last.id + 1, parent: Some(last.id), version: last.version,
-                timestamp: None, run_id: None, event,
+                id: last.id + 1,
+                parent: Some(last.id),
+                version: last.version,
+                timestamp: None,
+                run_id: None,
+                event,
             };
             view.receive_worker(json!({"type":"record","record":record}), &mut args);
             if matches!(record.event, pi_rs::Event::ModelFinished { .. }) {
-                view.receive_worker(json!({"type":"record","record":record, "review_child_session":"child"}), &mut args);
+                view.receive_worker(
+                    json!({"type":"record","record":record, "review_child_session":"child"}),
+                    &mut args,
+                );
             }
             records.push(record);
         }
         assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
         let directory = tempfile::tempdir().unwrap();
         args.session = directory.path().join("native.jsonl");
-        Session::from_records(records).unwrap().export_jsonl(&args.session).unwrap();
+        Session::from_records(records)
+            .unwrap()
+            .export_jsonl(&args.session)
+            .unwrap();
         view.restore(&args).unwrap();
         assert_eq!((view.tokens, view.usage_cost), (26, 0.375));
 
@@ -16516,8 +16596,18 @@ mod tests {
                    "model":"chat","note":"shared","usage":{"input":5,"output":1,"cacheRead":0,
                    "cacheWrite":0,"totalTokens":6,"cost":{"total":0.125}}}),
         ];
-        std::fs::write(&path, entries.iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-        super::super::session_import::read(&path).unwrap().export_jsonl(&args.session).unwrap();
+        std::fs::write(
+            &path,
+            entries
+                .iter()
+                .map(|entry| format!("{entry}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        super::super::session_import::read(&path)
+            .unwrap()
+            .export_jsonl(&args.session)
+            .unwrap();
         let mut session = Session::open(&args.session).unwrap();
         let mut view = View::default();
         let imported = session.records().iter().find(|record| {
@@ -16528,11 +16618,22 @@ mod tests {
         view.regular.committed = view.lines.len();
         view.regular.redraw = false;
 
-        let built_in = session.record_cache_warm_with_note(
-            session.session_id(), session.head(),
-            ModelMetadata { cost_usd: json!(0.25).as_number().cloned(), ..Default::default() },
-            Usage { input_tokens: 5, output_tokens: 1 }, Some("shared".into()),
-        ).unwrap().unwrap();
+        let built_in = session
+            .record_cache_warm_with_note(
+                session.session_id(),
+                session.head(),
+                ModelMetadata {
+                    cost_usd: json!(0.25).as_number().cloned(),
+                    ..Default::default()
+                },
+                Usage {
+                    input_tokens: 5,
+                    output_tokens: 1,
+                },
+                Some("shared".into()),
+            )
+            .unwrap()
+            .unwrap();
         view.receive_worker(json!({"type":"record","record":built_in}), &mut args);
         assert!(!view.regular.redraw);
 
@@ -16546,11 +16647,21 @@ mod tests {
         }
 
         let assert_notices = |view: &View| {
-            let warm: Vec<_> = view.lines.iter().filter_map(|entry| match entry {
-                Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
-                _ => None,
-            }).collect();
-            assert_eq!(warm, [(Some(0.875), Some("shared")), (Some(0.25), Some("distinct"))]);
+            let warm: Vec<_> = view
+                .lines
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::CacheWarm { cost, note } => Some((*cost, note.as_deref())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                warm,
+                [
+                    (Some(0.875), Some("shared")),
+                    (Some(0.25), Some("distinct"))
+                ]
+            );
         };
         assert_notices(&view);
         drop(session);
@@ -20129,7 +20240,11 @@ exit {exit}
         std::fs::create_dir_all(home.join("draft reports")).unwrap();
         std::fs::create_dir_all(workspace.join("~/draft reports")).unwrap();
         std::fs::write(home.join("draft reports/annual note.txt"), "home").unwrap();
-        std::fs::write(workspace.join("~/draft reports/annual decoy.txt"), "workspace").unwrap();
+        std::fs::write(
+            workspace.join("~/draft reports/annual decoy.txt"),
+            "workspace",
+        )
+        .unwrap();
         let mut args = Cli::parse_from(["pi"]);
         args.workspace = workspace;
         let mut view = View::default();
@@ -20604,7 +20719,17 @@ exit {exit}
             ("/mo\u{a0}del", &["/model", "/scoped-models"]),
             ("/mo\tdel", &["/model", "/scoped-models"]),
             ("/REV", &["/review", "/skill:review", "/approval-review"]),
-            ("/skill", &["/skill-notes", "/SKILL:mo", "/skill:review", "/skill:zebra", "/skill:bb-aab", "/skill:bbba-b"]),
+            (
+                "/skill",
+                &[
+                    "/skill-notes",
+                    "/SKILL:mo",
+                    "/skill:review",
+                    "/skill:zebra",
+                    "/skill:bb-aab",
+                    "/skill:bbba-b",
+                ],
+            ),
             ("/ab", &["/skill:bbba-b", "/skill:bb-aab"]),
             ("/skill:ze", &["/skill:zebra"]),
             ("/zxq", &[]),
@@ -20615,18 +20740,25 @@ exit {exit}
                 .map(|(_, items)| items)
                 .unwrap_or_default();
             assert_eq!(
-                items.iter().map(|item| item.value.as_str()).collect::<Vec<_>>(),
+                items
+                    .iter()
+                    .map(|item| item.value.as_str())
+                    .collect::<Vec<_>>(),
                 expected,
                 "{prefix}",
             );
         }
-        let mut view = View { resources, ..View::default() };
+        let mut view = View {
+            resources,
+            ..View::default()
+        };
         view.editor.replace("/ThK".into());
         complete_input(&args, &mut view);
         assert_eq!(view.editor.text, "/thinking");
         for prefix in ["/mo", "/\u{feff}model", "\u{feff}/mo"] {
             view.editor.replace(prefix.into());
-            let (range, items) = builtin_candidates(&args, &view.editor, &view.resources, true).unwrap();
+            let (range, items) =
+                builtin_candidates(&args, &view.editor, &view.resources, true).unwrap();
             assert!(prefix[range].starts_with('/'));
             assert_eq!(items[0].value, "/model", "{prefix:?}");
         }
@@ -20643,17 +20775,24 @@ exit {exit}
         std::fs::write(&first, "First template").unwrap();
         std::fs::write(&second, "Second template").unwrap();
         let args = Cli::parse_from([
-            "pi", "--no-prompt-templates", "--prompt-template", first.to_str().unwrap(),
-            "--prompt-template", second.to_str().unwrap(),
+            "pi",
+            "--no-prompt-templates",
+            "--prompt-template",
+            first.to_str().unwrap(),
+            "--prompt-template",
+            second.to_str().unwrap(),
         ]);
         let resources = crate::resources::Resources::load(&args).unwrap();
         let mut editor = Editor::default();
         editor.replace("/pt".into());
         let (_, items) = builtin_candidates(&args, &editor, &resources, true).unwrap();
-        let templates: Vec<_> = items.iter().filter_map(|item| match item.value.as_str() {
-            value @ ("/zapt" | "/aapt") => Some(value),
-            _ => None,
-        }).collect();
+        let templates: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item.value.as_str() {
+                value @ ("/zapt" | "/aapt") => Some(value),
+                _ => None,
+            })
+            .collect();
         assert_eq!(templates, ["/zapt", "/aapt"]);
     }
 
@@ -20949,9 +21088,9 @@ exit {exit}
                 .unwrap();
             let output = String::from_utf8(output).unwrap();
             assert!(
-                moves.captures_iter(&output).all(|position| {
-                    (1..=4).contains(&position[1].parse::<u16>().unwrap())
-                }),
+                moves
+                    .captures_iter(&output)
+                    .all(|position| { (1..=4).contains(&position[1].parse::<u16>().unwrap()) }),
                 "{output:?}"
             );
             crate::ui::render::strip_shell_ansi(&output)
@@ -21027,9 +21166,11 @@ exit {exit}
         let keys = Keys::default();
         let operation = uuid::Uuid::new_v4();
         let mut view = View::default();
-        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
-            {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
-        ]}}}));
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
         view.receive(&json!({
             "type":"internal_edit_preview","operationId":operation,
             "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
@@ -21059,7 +21200,11 @@ exit {exit}
                     },
                 )
                 .unwrap();
-            (frame, String::from_utf8(output).unwrap(), size_queries.get())
+            (
+                frame,
+                String::from_utf8(output).unwrap(),
+                size_queries.get(),
+            )
         };
 
         let (stale, output, _) = draw(&mut view, Some((80, 1)));
@@ -21092,9 +21237,11 @@ exit {exit}
 
         let operation = uuid::Uuid::new_v4();
         let mut view = View::default();
-        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
-            {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
-        ]}}}));
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
         let theme = Theme::system();
         for (width, heading) in [(10, "sample.txt"), (1, "…")] {
             view.receive(&json!({
@@ -21138,9 +21285,11 @@ exit {exit}
         ] {
             let operation = uuid::Uuid::new_v4();
             let mut view = View::default();
-            view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
-                {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
-            ]}}}));
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
             view.receive(&json!({
                 "type":"internal_edit_preview","operationId":operation,
                 "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
@@ -21590,13 +21739,7 @@ exit {exit}
             };
             assert_eq!(numbered_diff.as_deref(), final_diff);
             assert_eq!(output, "committed");
-            let lines = view.lines[0].render(
-                &Theme::system(),
-                80,
-                false,
-                true,
-                Default::default(),
-            );
+            let lines = view.lines[0].render(&Theme::system(), 80, false, true, Default::default());
             let visible: String = lines
                 .iter()
                 .flat_map(|line| &line.spans)
@@ -22570,7 +22713,9 @@ exit {exit}
             available_models: vec!["openrouter/openai/gpt-5.6-sol".into()],
             model_list: Some(ModelDiscovery {
                 receiver,
-                intent: ModelListIntent::Select { query: query.into() },
+                intent: ModelListIntent::Select {
+                    query: query.into(),
+                },
                 rebase_openrouter: false,
             }),
             openrouter_refresh: Some(OpenRouterRefresh {
@@ -22580,7 +22725,12 @@ exit {exit}
             }),
             ..Default::default()
         };
-        view.open_cached_model_picker(&args, &ModelListIntent::Select { query: query.into() });
+        view.open_cached_model_picker(
+            &args,
+            &ModelListIntent::Select {
+                query: query.into(),
+            },
+        );
         assert!(view.picker.is_none());
         assert_eq!(
             exact_model_query(&args, "openrouter/fixture/custom", &view.available_models).unwrap(),
@@ -22735,7 +22885,9 @@ exit {exit}
             available_models: vec![format!("openrouter/{account_model}")],
             ..Default::default()
         };
-        let intent = ModelListIntent::Select { query: String::new() };
+        let intent = ModelListIntent::Select {
+            query: String::new(),
+        };
         view.open_cached_model_picker(&args, &intent);
         view.picker.as_mut().unwrap().paste("fixture/relay");
         let (_filtered, receiver) = std::sync::mpsc::channel();
@@ -22909,7 +23061,10 @@ exit {exit}
 
         picker.input(tab, &keys);
         assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == scoped));
-        assert_eq!(args.model_scope[0].pattern(), "openrouter/fixture/chat-a:low");
+        assert_eq!(
+            args.model_scope[0].pattern(),
+            "openrouter/fixture/chat-a:low"
+        );
     }
 
     #[test]
@@ -23230,6 +23385,92 @@ exit {exit}
         assert_eq!(args.model_scope[0].model, wanted);
         assert_eq!(args.model_scope[0].thinking.as_deref(), Some("low"));
         assert_eq!(args.model_scope_patterns, [pattern]);
+    }
+
+    #[test]
+    fn terminal_cycle_keeps_new_provider_choices_after_openrouter_scope_refresh() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"models": [{"id": "fixture/alternate"}]}}
+        }))
+        .unwrap();
+        let old_rows = [
+            "openrouter/fixture/alternate",
+            "openrouter/fixture/bridge-old",
+            "openai/fixture-next",
+            "anthropic/fixture-next",
+            "anthropic/fixture-missing",
+            "anthropic/fixture-anchor",
+        ]
+        .map(str::to_owned);
+        let catalogs = catalogs_from_references(&args, &old_rows);
+        args.resolve_model_scope(
+            [
+                "openrouter/fixture/alternate",
+                "bridge:medium",
+                "fixture-next",
+                "anthropic/fixture-missing:low",
+                "anthropic/fixture-anchor",
+                "openrouter/openai/gpt-5.6-sol:high",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            &catalogs,
+        );
+        assert_eq!(
+            args.model_scope[1].qualified(),
+            "openrouter/fixture/bridge-old"
+        );
+
+        args.provider = args.model_profiles.provider("openai").unwrap();
+        args.model = "fixture/bridge-new".into();
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-5.6-sol": {}})))
+            .unwrap();
+        let mut view = View {
+            available_models: [
+                "openrouter/fixture/alternate",
+                "openrouter/fixture/bridge-old",
+                "anthropic/fixture-next",
+                "anthropic/fixture-anchor",
+                "openai/fixture/bridge-new",
+                "openai/fixture-next",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..View::default()
+        };
+
+        for _ in 0..2 {
+            view.adopt_openrouter_catalog(&mut args);
+            assert_eq!(
+                args.model_scope
+                    .iter()
+                    .map(ScopedChoice::pattern)
+                    .collect::<Vec<_>>(),
+                [
+                    "openrouter/fixture/alternate",
+                    "openai/fixture/bridge-new:medium",
+                    "openai/fixture-next",
+                    "anthropic/fixture-next",
+                    "anthropic/fixture-missing:low",
+                    "anthropic/fixture-anchor",
+                    "openrouter/openai/gpt-5.6-sol:high",
+                ]
+            );
+            for (reverse, expected) in [
+                (false, "openai/fixture-next"),
+                (true, "openrouter/fixture/alternate"),
+            ] {
+                let next = next_cycle_model(&args, &args, &view.available_models, reverse).unwrap();
+                assert_eq!(next.qualified(), expected);
+            }
+        }
     }
 
     #[test]

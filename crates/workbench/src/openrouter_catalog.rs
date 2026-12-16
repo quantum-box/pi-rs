@@ -626,27 +626,26 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
 }
 
 pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &[super::model_selection::Catalog]) {
-    use super::model_selection::{ScopedChoice, scoped_choices};
+    use super::model_selection::scoped_choices;
 
     let (resolved, _) = scoped_choices(
         args.model_scope_patterns.iter().map(String::as_str),
         catalogs,
     );
-    let is_openrouter = |choice: &ScopedChoice| choice.provider.id() == "openrouter";
     let mut retained = args
         .model_scope
         .iter()
-        .filter(|choice| !is_openrouter(choice));
+        .filter(|choice| choice.provider.id() != "openrouter");
     let mut scope = Vec::new();
-    // Insert refreshed OpenRouter entries around retained choices in pattern order.
+    // A refreshed pattern can introduce a choice from any provider. Keep
+    // unrelated choices in their existing order even if discovery omitted them.
     for choice in resolved {
-        if is_openrouter(&choice) {
-            scope.push(choice);
-        } else if let Some(index) = retained
-            .clone()
-            .position(|prior| prior.provider == choice.provider && prior.model == choice.model)
-        {
+        let same_model =
+            |prior: &ScopedChoice| prior.provider == choice.provider && prior.model == choice.model;
+        if let Some(index) = retained.clone().position(same_model) {
             scope.extend(retained.by_ref().take(index + 1).cloned());
+        } else if !scope.iter().any(same_model) {
+            scope.push(choice);
         }
     }
     scope.extend(retained.cloned());
