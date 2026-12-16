@@ -1331,6 +1331,12 @@ impl McpExtension {
         for index in order {
             let tool = &self.tools[index];
             let owner = tool.owner();
+            if let Some(shared) = &tool.shared_exclusion_name {
+                names
+                    .shared_exclusions
+                    .insert(owner.clone(), shared.clone());
+            }
+            let shared_exclusion_name = names.shared_exclusions.get(&owner).cloned();
             let name = if let Some(name) = names
                 .assigned
                 .get(&owner)
@@ -1349,9 +1355,11 @@ impl McpExtension {
                 names.assign(owner, name.clone());
                 name
             };
-            if name != tool.spec.name {
+            if name != tool.spec.name || shared_exclusion_name != tool.shared_exclusion_name {
                 let updated = Arc::make_mut(&mut updated);
-                Arc::make_mut(&mut updated.tools[index]).spec.name = name;
+                let tool = Arc::make_mut(&mut updated.tools[index]);
+                tool.spec.name = name;
+                tool.shared_exclusion_name = shared_exclusion_name;
             }
         }
         if !Arc::ptr_eq(self, &updated) {
@@ -1419,13 +1427,13 @@ impl McpExtension {
         })
     }
 
-    /// Unshortened search names keyed by published name.
+    /// Normalized unshortened search names keyed by published name.
     #[doc(hidden)]
     pub fn tool_search_original_names(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.tools
-            .iter()
-            .filter(|tool| tool.logical_name != tool.spec.name)
-            .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
+        self.tools.iter().filter_map(|tool| {
+            tool.unshortened_search_name()
+                .map(|name| (tool.spec.name.as_str(), name))
+        })
     }
 
     /// Whether the server advertised the resources capability at discovery.
@@ -1959,6 +1967,14 @@ fn scope_tokens(required: &str) -> Option<Vec<String>> {
 }
 
 impl McpTool {
+    fn unshortened_search_name(&self) -> Option<&str> {
+        let name = self
+            .shared_exclusion_name
+            .as_deref()
+            .unwrap_or(&self.logical_name);
+        (name != self.spec.name).then_some(name)
+    }
+
     fn owner(&self) -> McpToolOwner {
         (
             self.connection.name.clone(),
@@ -2601,7 +2617,7 @@ impl Tool for McpTool {
     }
 
     fn script_tool_original_name(&self) -> Option<String> {
-        (self.logical_name != self.spec.name).then(|| self.logical_name.clone())
+        self.unshortened_search_name().map(str::to_owned)
     }
 
     fn is_model_declarable(&self) -> bool {
@@ -2755,6 +2771,8 @@ pub struct McpToolNames {
     assigned: BTreeMap<McpToolOwner, String>,
     // Keep the owner even if a later registration assigns it a different name.
     reserved: BTreeMap<String, McpToolOwner>,
+    // A published alias can outlive the collision that created its exclusion key.
+    shared_exclusions: BTreeMap<McpToolOwner, String>,
 }
 
 impl McpToolNames {

@@ -93,10 +93,10 @@ async fn reply_to_mcp(
                 }));
             }
             if path == "/shared-long-exclusion" {
-                tools.extend(
-                    ["get-widget", "get_widget"]
-                        .map(|name| json!({"name":name,"inputSchema":{"type":"object"}})),
-                );
+                tools.push(json!({"name":"get-widget","inputSchema":{"type":"object"}}));
+                if !changes.hide_old.load(Ordering::SeqCst) {
+                    tools.push(json!({"name":"get_widget","inputSchema":{"type":"object"}}));
+                }
             }
             if path == "/exclusion-names" {
                 tools.extend(["A😀B", "A__B", "read😀resource"].map(|name| {
@@ -837,29 +837,56 @@ async fn tool_search_loads_the_published_name_when_only_the_original_name_matche
 
 #[tokio::test]
 async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
+    use pi_rs::RegistryRefresher as _;
+
+    async fn search_widgets(
+        args: &Cli,
+        registry: &Registry,
+        servers: &[Arc<McpExtension>],
+        limit: usize,
+    ) -> serde_json::Value {
+        let (_, documents, _) = tool_discovery(args, registry, servers).unwrap();
+        let search = mcp_tool_search(documents, registry, servers);
+        let result = search.tools()[0]
+            .invoke(
+                json!({"query":"get_widget","limit":limit}),
+                pi_rs::ToolContext {
+                    operation_id: uuid::Uuid::new_v4(),
+                    cancellation: CancellationToken::new(),
+                },
+            )
+            .await;
+        let pi_rs::Outcome::Structured { data, .. } = result else {
+            panic!("expected a tool_search result");
+        };
+        data
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/shared-long-exclusion",
-        listener.local_addr().unwrap()
-    );
-    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let changes = Arc::new(FixtureChanges::default());
+    let peer = serve_mcp_fixture(listener, Default::default(), changes.clone());
     let workspace = tempfile::tempdir().unwrap();
-    let config = serde_json::from_value(json!({
-        "url":url,"oauth":false,"exposure":"deferred"
-    }))
-    .unwrap();
-    let server_name = "s".repeat(54);
+    let server_name = "s".repeat(47);
     let shared = format!("mcp__{server_name}__get_widget");
     let wildcard = format!("mcp__{}*__get_widget", "s".repeat(10));
+    assert_eq!(shared.len(), 64);
     let mut servers = Vec::new();
-    for name in [server_name.as_str(), "other"] {
+    for (name, endpoint) in [
+        (server_name.as_str(), "shared-long-exclusion"),
+        ("other", "search-names"),
+    ] {
+        let config = serde_json::from_value(json!({
+            "url":format!("{url}/{endpoint}"),"oauth":false,"exposure":"deferred"
+        }))
+        .unwrap();
         servers.push(Arc::new(
             McpExtension::connect(name, &config, workspace.path())
                 .await
                 .unwrap(),
         ));
     }
-    let (registry, _) =
+    let (registry, names) =
         compose_startup_extensions(vec![], &Default::default(), true, &mut servers, &mut [])
             .unwrap();
     let members = |server: &McpExtension| {
@@ -872,9 +899,29 @@ async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
     let shortened = members(&servers[0]);
     let unrelated = members(&servers[1]);
     assert_eq!(shortened.len(), 2);
-    assert_eq!(unrelated.len(), 2);
-    assert!(shortened.iter().all(|name| name.len() == 64));
+    assert_eq!(unrelated, ["mcp__other__get_widget"]);
+    assert!(
+        shortened
+            .iter()
+            .all(|name| name.len() == 64 && name != &shared)
+    );
     assert_ne!(shortened[0], shortened[1]);
+
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    let results = search_widgets(&args, &registry, &servers, 2).await;
+    let loaded = results["loaded"].as_array().unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(shortened.iter().all(|name| loaded.contains(&json!(name))));
+    assert_eq!(
+        results["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| &tool["name"])
+            .collect::<Vec<_>>(),
+        loaded.iter().collect::<Vec<_>>(),
+    );
 
     for (flag, pattern, expected) in [
         ("--exclude-tools", shared.as_str(), [false, false]),
@@ -913,9 +960,60 @@ async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
         }
     }
 
-    for server in servers {
-        server.close().await;
+    let retained = servers[0]
+        .model_content_tools()
+        .find(|(_, member, _)| *member == "get-widget")
+        .unwrap()
+        .0
+        .to_owned();
+    let mut excluded = args.clone();
+    excluded.exclude_tools = Some(shared.clone());
+    let catalog = LiveMcpCatalog {
+        args: excluded,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            installed_ids: servers
+                .iter()
+                .map(|server| server.id().to_owned())
+                .collect(),
+            declarations: Default::default(),
+            servers,
+            names,
+        }),
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let mut registry = registry;
+    catalog
+        .select_mcp_tools(&mut registry, &catalog.servers())
+        .unwrap();
+    assert!(shortened.iter().all(|name| !registry.has_tool(name)));
+
+    changes.hide_old.store(true, Ordering::SeqCst);
+    let refreshed = catalog
+        .refresh_for_dispatch(&registry)
+        .await
+        .unwrap()
+        .unwrap();
+    let servers = catalog.servers();
+    assert_eq!(members(&servers[0]), [retained.as_str()]);
+    assert!(!refreshed.registry.has_tool(&retained));
+    assert!(refreshed.registry.has_tool(&unrelated[0]));
+    let (_, documents, _) = tool_discovery(&catalog.args, &refreshed.registry, &servers).unwrap();
+    assert!(documents.iter().all(|doc| doc.tool.name != retained));
+
+    // Search the same refreshed catalog with the exclusion cleared.
+    let mut registry = Registry::default();
+    for server in &servers {
+        registry.register(server.clone()).unwrap();
     }
+    assert!(registry.has_tool(&retained));
+    let results = search_widgets(&args, &registry, &servers, 1).await;
+    assert_eq!(results["loaded"], json!([retained]));
+    assert_eq!(results["tools"][0]["name"], retained);
+    catalog.close().await;
     peer.abort();
 }
 

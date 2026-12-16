@@ -2835,11 +2835,14 @@ specified. For shorter names that collide across servers or extensions, only
 the published spelling selects the tool. If two overlength names coincide,
 select by published name. Exact and wildcard exclusions also match the shared
 unshortened name when tools on one server collide after normalization and need
-shortening. An exclusion of a shared key excludes every matching tool.
+shortening. An exclusion of a shared key excludes every matching tool and
+continues to apply when a surviving tool keeps its published alias after the
+collision disappears.
 `--exclude-tools` also matches names published before UTF-16 normalization,
 including the earlier collision suffix when applicable.
-`tool_search` ranks shortened names using their unshortened names as additional
-search terms and returns the registered name for the next model call.
+`tool_search` ranks shortened names using their normalized unshortened names as
+additional search terms, including the shared spelling of colliding tools. It
+returns the registered name for the next model call.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
@@ -3205,7 +3208,9 @@ a legacy resource-read name and matching response shape restore its contents.
 For results containing resource links the native client reserves
 `piRsLinkSource` on the result envelope for the original server and member.
 It replaces any value supplied by the server and leaves `content` and
-`structuredContent` unchanged. The model sees a read command
+`structuredContent` unchanged. The journal retains the resource-reader and
+link-source fields for model projection. Codemode omits them from the MCP
+response, including when replaying a saved result. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting

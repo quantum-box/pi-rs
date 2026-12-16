@@ -1868,16 +1868,24 @@ fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_imag
     }
 }
 
-fn nested_tool_value(name: &str, outcome: Outcome) -> Value {
-    // MCP call errors can carry recovery data. Transport errors and native
-    // tool errors still reject their promises through the standard path.
+fn nested_tool_value(name: &str, mut outcome: Outcome) -> Value {
     if name.starts_with("mcp__")
         && let Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } =
-            &outcome
-        && data["content"].is_array()
-        && data["isError"] == true
+            &mut outcome
+        && let Some(fields) = data.as_object_mut()
     {
-        return json!({"ok":true,"value":data});
+        // Model projection uses this metadata on the stored result. Scripts
+        // receive the MCP response itself, including on journal replay.
+        if fields.get("contents").is_some_and(Value::is_array) {
+            fields.shift_remove("piRsResourceReader");
+        }
+        if fields.get("content").is_some_and(Value::is_array) {
+            fields.shift_remove("piRsLinkSource");
+            // MCP call errors can carry recovery data.
+            if fields.get("isError").and_then(Value::as_bool) == Some(true) {
+                return json!({"ok":true,"value":data});
+            }
+        }
     }
     tool_value(outcome)
 }
@@ -3850,6 +3858,80 @@ mod tests {
         assert!(report.contains("not ready"), "{report}");
         assert!(report.contains("connection closed"), "{report}");
         assert!(!report.contains("unexpected transport success"), "{report}");
+    }
+
+    #[test]
+    fn codemode_hides_mcp_projection_metadata_in_live_and_saved_results() {
+        let link = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "structuredContent":{"piRsLinkSource":"application data"},
+        });
+        let read = json!({
+            "contents":[{"uri":"mock://notes","text":"Notes"}],
+        });
+        let cases = [
+            (
+                "mcp__fixture__lookup",
+                link.clone(),
+                "piRsLinkSource",
+                json!(["fixture", "lookup"]),
+            ),
+            (
+                "mcp__fixture__lookup",
+                json!({
+                    "content":link["content"],
+                    "structuredContent":{"retryable":true},
+                    "isError":true,
+                }),
+                "piRsLinkSource",
+                json!(["fixture", "lookup"]),
+            ),
+            (
+                "mcp__fixture__abcd1234",
+                read,
+                "piRsResourceReader",
+                json!("mcp__fixture__abcd1234"),
+            ),
+        ];
+        for (name, expected, field, origin) in cases {
+            let mut recorded = expected.clone();
+            recorded[field] = origin;
+            let live = Outcome::Structured {
+                data: recorded.clone(),
+                attachments: vec![],
+            };
+            let saved: Outcome =
+                serde_json::from_value(serde_json::to_value(&live).unwrap()).unwrap();
+            let legacy = Outcome::Structured {
+                data: expected.clone(),
+                attachments: vec![],
+            };
+            let structured_with_details = Outcome::StructuredWithDetails {
+                data: recorded,
+                attachments: vec![],
+                details: json!({"fixture":true}),
+            };
+            for outcome in [live, saved, legacy, structured_with_details] {
+                assert_eq!(
+                    nested_tool_value(name, outcome),
+                    json!({"ok":true,"value":expected}),
+                    "{name}",
+                );
+            }
+        }
+
+        let mut custom = link;
+        custom["piRsLinkSource"] = json!("extension field");
+        assert_eq!(
+            nested_tool_value(
+                "fixture",
+                Outcome::Structured {
+                    data: custom.clone(),
+                    attachments: vec![],
+                },
+            ),
+            json!({"ok":true,"value":custom}),
+        );
     }
 
     #[tokio::test]
