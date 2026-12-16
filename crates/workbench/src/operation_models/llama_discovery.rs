@@ -385,6 +385,7 @@ impl Classifier {
             base,
             endpoint,
             api_key: None,
+            bundled_headers: Default::default(),
             cloudflare_default: false,
             llama_root: Some(root.clone()),
         })

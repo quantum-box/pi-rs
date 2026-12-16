@@ -2149,12 +2149,26 @@ impl View {
     fn refresh_catalog_picker(&mut self, args: &mut Cli, updated_provider: Option<&str>) {
         let models = self.cached_model_picker_rows(args);
         if !args.model_scope_patterns.is_empty() {
-            let catalogs = super::model_selection::catalogs_from_references(args, &models);
-            args.model_scope = super::model_selection::scoped_choices(
-                args.model_scope_patterns.iter().map(String::as_str),
-                &catalogs,
-            )
-            .0;
+            let mut catalogs = super::model_selection::catalogs_from_references(args, &models);
+            // An unconfirmed Qwen default belongs to its scope even when it has no picker row.
+            for choice in &args.model_scope {
+                if args.is_retired_qwen_relay_model(&choice.provider, &choice.model) {
+                    args.include_unconfirmed_qwen_default_in_scope(
+                        &choice.provider,
+                        &choice.model,
+                        &mut catalogs,
+                    );
+                }
+            }
+            if updated_provider == Some("openrouter") {
+                openrouter_catalog::refresh_model_scope(args, &catalogs);
+            } else {
+                args.model_scope = super::model_selection::scoped_choices(
+                    args.model_scope_patterns.iter().map(String::as_str),
+                    &catalogs,
+                )
+                .0;
+            }
         }
         let Some(picker) = &self.picker else {
             return;
@@ -4480,7 +4494,9 @@ impl View {
         selected
             .model_scope_patterns
             .clone_from(&args.model_scope_patterns);
+        let relay_model_override = selected.model_profiles.relay_model_override.take();
         selected.model_profiles.clone_from(&args.model_profiles);
+        selected.model_profiles.relay_model_override = relay_model_override;
         selected
             .openrouter_session_catalog
             .clone_from(&args.openrouter_session_catalog);
@@ -4570,9 +4586,12 @@ impl View {
                     .splice(0..0, previous.selection_events);
             }
             let saved = match choice.persist {
-                Some(SelectionDefault::Model) => {
-                    save_default_model(args, &choice.selected.provider, &choice.selected.model)
-                }
+                Some(SelectionDefault::Model) => save_default_model(
+                    args,
+                    &choice.selected.provider,
+                    &choice.selected.model,
+                    choice.selected.recorded_model(),
+                ),
                 Some(SelectionDefault::Thinking(level)) => {
                     args.settings.set_user("defaultThinkingLevel", json!(level))
                 }
@@ -4600,6 +4619,7 @@ impl View {
         args.endpoint = selected.endpoint;
         args.thinking = selected.thinking;
         args.thinking_profile = selected.thinking_profile;
+        args.model_profiles.relay_model_override = selected.model_profiles.relay_model_override;
         if openrouter_catalog::reconcile_route(args, previous) {
             self.adopt_openrouter_catalog(args);
         }
@@ -7907,7 +7927,7 @@ fn slash(
             if let Some(directory) = next.session.parent() {
                 std::fs::create_dir_all(directory)?;
             }
-            initialize_session(&mut next)?;
+            initialize_session(&mut next, true)?;
             view.restore(&next)?;
             view.clear_extension_chrome();
             next.session_transition = Some(pi_rs::SessionStartReason::New);
@@ -10542,7 +10562,7 @@ async fn run_terminal(
                                                 .as_ref()
                                                 .filter(|pending| {
                                                     pending.session == args.session
-                                                        && pending.model == args.model
+                                                        && pending.model == args.recorded_model()
                                                         && pending.provider.as_deref()
                                                             == args.recorded_provider()
                                                 })
@@ -10559,7 +10579,7 @@ async fn run_terminal(
                                                 provider: args
                                                     .recorded_provider()
                                                     .map(str::to_owned),
-                                                model: args.model.clone(),
+                                                model: args.recorded_model().to_owned(),
                                                 level: effective,
                                                 previous_level,
                                             });
@@ -11891,11 +11911,19 @@ fn select_model(
 }
 
 fn save_current_default_model(args: &mut Cli) -> Result<()> {
-    save_default_model(args, &args.provider.clone(), &args.model.clone())
+    let provider = args.provider.clone();
+    let model = args.model.clone();
+    let default_model = args.recorded_model().to_owned();
+    save_default_model(args, &provider, &model, &default_model)
 }
 
-fn save_default_model(args: &mut Cli, provider: &super::Provider, model: &str) -> Result<()> {
-    let qualified = format!("{}/{model}", provider.id());
+fn save_default_model(
+    args: &mut Cli,
+    provider: &super::Provider,
+    model: &str,
+    default_model: &str,
+) -> Result<()> {
+    let qualified = format!("{}/{default_model}", provider.id());
     let add_to_scope = args.has_model_scope()
         && !args
             .model_scope
@@ -11903,7 +11931,7 @@ fn save_default_model(args: &mut Cli, provider: &super::Provider, model: &str) -
             .any(|choice| &choice.provider == provider && choice.model == model);
     let mut values = vec![
         ("defaultProvider".into(), json!(provider.id())),
-        ("defaultModel".into(), json!(model)),
+        ("defaultModel".into(), json!(default_model)),
     ];
     if add_to_scope {
         let mut enabled = args.settings.strings("enabledModels");
@@ -13555,7 +13583,11 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
             selection: Selection::Setting("expandTools".into(), json!(!view.expand_tools)),
         },
         Item {
-            label: format!("Save default model · {}/{}", args.provider.id(), args.model),
+            label: format!(
+                "Save default model · {}/{}",
+                args.provider.id(),
+                args.recorded_model()
+            ),
             selection: Selection::SaveDefaultModel,
         },
         Item {
@@ -13855,7 +13887,7 @@ fn select(
         Selection::EditSetting(key) => {
             let default = match key.as_str() {
                 "theme" => json!(args.theme_setting().unwrap_or("system")),
-                "defaultModel" => json!(args.model),
+                "defaultModel" => json!(args.recorded_model()),
                 "defaultThinkingLevel" => json!(args.thinking.as_deref().unwrap_or("off")),
                 "tuiMode" => json!(if args.tui_mode == Some(TuiMode::Regular) {
                     "regular"
@@ -14180,7 +14212,7 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
         if let Some(directory) = next.session.parent() {
             std::fs::create_dir_all(directory)?;
         }
-        initialize_session(&mut next)?;
+        initialize_session(&mut next, true)?;
     }
     view.restore(&next)?;
     view.clear_extension_chrome();
@@ -14210,7 +14242,7 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
         args.restore_session_model(&session)?;
         args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
             .await;
-        initialize_open_session(&mut args, &mut session)?;
+        initialize_open_session(&mut args, &mut session, false)?;
         return Ok(args);
     }
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -14224,7 +14256,7 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
         .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
     args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
         .await;
-    initialize_session(&mut args)?;
+    initialize_session(&mut args, false)?;
     Ok(args)
 }
 
@@ -14259,15 +14291,19 @@ pub(super) fn restore_workspace_cancellable(
 #[cfg(test)]
 fn prepare_initial_session(args: &mut Cli) -> Result<()> {
     restore_workspace(args)?;
-    initialize_session(args)
+    initialize_session(args, false)
 }
 
-fn initialize_session(args: &mut Cli) -> Result<()> {
+fn initialize_session(args: &mut Cli, restore_selection: bool) -> Result<()> {
     let mut session = args.open_session()?;
-    initialize_open_session(args, &mut session)
+    initialize_open_session(args, &mut session, restore_selection)
 }
 
-fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> {
+fn initialize_open_session(
+    args: &mut Cli,
+    session: &mut Session,
+    restore_selection: bool,
+) -> Result<()> {
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "a managed session must be opened by its host".into(),
@@ -14279,7 +14315,9 @@ fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> 
     if let Some(name) = &args.name {
         session.set_name(name)?;
     }
-    args.restore_session_model(session)?;
+    if restore_selection {
+        args.restore_session_model(session)?;
+    }
     super::thinking::adjust(args);
     args.record_automatic_model_selection(session)?;
     Ok(())
@@ -14299,8 +14337,7 @@ pub(super) fn restore_workspace_from_session(args: &mut Cli, session: Session) -
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
     args.settings = args.settings.reload_latest(&args.workspace, args.trusted)?;
-    args.refresh_workspace_selection()?;
-    args.restore_session_model(&session)?;
+    args.restore_workspace_session_model(&session)?;
     drop(session);
     super::thinking::adjust(args);
     Ok(())
@@ -15578,6 +15615,111 @@ mod tests {
             } else {
                 assert!(!settings.exists());
             }
+        }
+    }
+
+    #[test]
+    fn save_default_model_preserves_qwen_relay_settings_after_reload() {
+        use super::*;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_TEST_SAVE_QWEN_RELAY_DEFAULT";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["PATH", "SystemRoot", "HOME", "USERPROFILE", "TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "interactive::tests::save_default_model_preserves_qwen_relay_settings_after_reload",
+                ])
+                .env("PI_RS_HOME", home.path())
+                .env(CHILD, "1")
+                .current_dir(home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const SAVED: &str = "qwen4-max-preview";
+        const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+        let home = super::super::config::agent_dir();
+        let settings_path = home.join("settings.json");
+        let models_path = home.join("models.json");
+        let load_selection = |advertised: &str| {
+            let mut args = Cli::parse_from(["pi", "--offline", "--max-output-tokens", "20000"]);
+            args.workspace = home.clone();
+            args.settings = super::super::config::Settings::load(&home, false).unwrap();
+            args.model_profiles =
+                super::super::model_profiles::Profiles::load(&args.model_keys).unwrap();
+            args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.remember_advertised_models(super::super::CompleteCatalog {
+                provider: args.provider.clone(),
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(vec![advertised.into()]),
+                generation: 0,
+            });
+            args.refresh_workspace_selection().unwrap();
+            args.apply_model_thinking_defaults();
+            args
+        };
+        for (advertised_override, reloaded_id, max_tokens, thinking) in [
+            (false, "Qwen4-Max-Preview", 8192, "xhigh"),
+            (true, ADVERTISED, 4096, "low"),
+        ] {
+            let mut levels = json!({(format!("{PROVIDER}/{SAVED}")):"xhigh"});
+            let mut overrides = json!({(SAVED):{"maxTokens":8192}});
+            if advertised_override {
+                levels[format!("{PROVIDER}/{ADVERTISED}")] = json!("low");
+                overrides[ADVERTISED] = json!({"maxTokens":4096});
+            }
+            let settings = json!({
+                "defaultProvider":PROVIDER,
+                "defaultModel":SAVED,
+                "defaultThinkingLevel":"off",
+                "modelThinkingLevels":levels,
+                "enabledModels":[format!("{PROVIDER}/{SAVED}")],
+            });
+            let models = json!({"providers":{(PROVIDER):{
+                "baseUrl":"http://127.0.0.1:1/v1",
+                "modelOverrides":overrides,
+            }}});
+            std::fs::write(&settings_path, settings.to_string()).unwrap();
+            std::fs::write(&models_path, models.to_string()).unwrap();
+
+            let mut selected = load_selection(ADVERTISED);
+            assert_eq!(selected.model, ADVERTISED);
+            assert_eq!(selected.recorded_model(), SAVED);
+            save_current_default_model(&mut selected).unwrap();
+            drop(selected);
+            let persisted: Value =
+                serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(persisted, settings);
+            assert_eq!(
+                std::fs::read_to_string(&models_path).unwrap(),
+                models.to_string()
+            );
+
+            let reloaded = load_selection(reloaded_id);
+            assert_eq!(reloaded.model, reloaded_id);
+            assert_eq!(reloaded.recorded_model(), SAVED);
+            assert_eq!(reloaded.effective_max_output_tokens(), max_tokens);
+            assert_eq!(reloaded.thinking.as_deref(), Some(thinking));
         }
     }
 
@@ -19455,7 +19597,7 @@ exit {exit}
             .into();
         args.model = "alpha".into();
         args.remember_initial_selection();
-        args.selection_discovery_pending = true;
+        args.selection_discovery_retry = super::super::SelectionDiscovery::Workspace;
         let mut view = super::View {
             async_transitions: true,
             ..Default::default()

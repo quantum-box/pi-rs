@@ -23,6 +23,7 @@ use super::{
 #[derive(Clone, Default)]
 pub(super) struct Profiles {
     entries: BTreeMap<String, Profile>,
+    pub(super) relay_model_override: Option<RelayModelOverride>,
     warning: Option<String>,
     revision: String,
     cloudflare_saved_account: Option<String>,
@@ -35,6 +36,14 @@ pub(super) struct Profiles {
     azure_deployments: BTreeMap<String, String>,
     operations: super::operation_models::Catalogue,
     openrouter_catalog: Option<Arc<OpenRouterCatalog>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct RelayModelOverride {
+    pub(super) provider: String,
+    pub(super) endpoint: String,
+    pub(super) advertised: String,
+    pub(super) saved: String,
 }
 
 #[derive(Clone)]
@@ -774,6 +783,13 @@ static BUILTIN_MODELS: LazyLock<BTreeMap<String, Vec<ConfiguredModel>>> = LazyLo
             .collect(),
     );
     models
+});
+
+// Request metadata for retired Qwen IDs on custom relays. Keep these out
+// of the built-in catalog so they cannot affect listings or retirements.
+static QWEN_RELAY_MODELS: LazyLock<Vec<ConfiguredModel>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../assets/qwen-token-plan-relay-models.json"))
+        .expect("retired Qwen Token Plan relay models")
 });
 
 fn configure_azure(
@@ -1602,6 +1618,7 @@ impl Profiles {
         let revision = format!("{:x}", revision.finalize());
         Ok(Self {
             entries,
+            relay_model_override: None,
             warning: None,
             revision,
             cloudflare_saved_account: None,
@@ -1830,7 +1847,14 @@ impl Profiles {
             BTreeMap::new()
         };
         if matches_model_route(profile)
-            && let Some(metadata) = model.and_then(|id| self.model(provider, id))
+            && let Some(metadata) = model.and_then(|id| {
+                self.model_with_definition(
+                    provider,
+                    id,
+                    self.definition(provider, id),
+                    Some(endpoint),
+                )
+            })
         {
             configured.extend(metadata.headers);
         }
@@ -2497,6 +2521,12 @@ impl Profiles {
             .flat_map(|profile| profile.models.iter().map(|model| model.id.as_str()))
     }
 
+    pub(super) fn has_model_override(&self, provider: &Provider, id: &str) -> bool {
+        self.entries
+            .get(provider.id())
+            .is_some_and(|profile| profile.overrides.contains_key(id))
+    }
+
     pub(super) fn openrouter_snapshot(&self) -> Option<&Value> {
         self.openrouter_catalog.as_ref().map(|catalog| &catalog.snapshot)
     }
@@ -2583,12 +2613,78 @@ impl Profiles {
     }
 
     pub fn model(&self, provider: &Provider, id: &str) -> Option<ModelMetadata> {
+        self.model_with_definition(provider, id, self.definition(provider, id), None)
+    }
+
+    pub(super) fn model_for_endpoint(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> Option<ModelMetadata> {
+        self.model_with_definition(
+            provider,
+            id,
+            self.definition_for_endpoint(provider, id, endpoint),
+            Some(endpoint),
+        )
+    }
+
+    pub(super) fn has_model_definition_for_endpoint(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> bool {
+        self.definition_for_endpoint(provider, id, endpoint).is_some()
+    }
+
+    fn definition_for_endpoint(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> Option<&ConfiguredModel> {
+        self.definition(provider, id).or_else(|| {
+            if !super::model_selection::is_qwen_token_plan(provider)
+                || provider.adapter() != Adapter::ChatCompletions
+                || endpoint.is_empty()
+                || builtin_chat::find(provider.id())?.is_official_endpoint(endpoint)
+            {
+                return None;
+            }
+            let canonical = super::model_selection::retired_builtin_model_id(provider, id)?;
+            QWEN_RELAY_MODELS.iter().find(|model| model.id == canonical)
+        })
+    }
+
+    pub(super) fn relay_override_source(
+        &self,
+        provider: &Provider,
+        id: &str,
+        endpoint: &str,
+    ) -> Option<&str> {
+        let alias = self.relay_model_override.as_ref()?;
+        (alias.provider == provider.id()
+            && alias.endpoint == endpoint
+            && alias.advertised == id
+            && super::model_selection::is_unconfigured_retired_builtin_model(self, provider, id))
+        .then_some(alias.saved.as_str())
+    }
+
+    fn model_with_definition(
+        &self,
+        provider: &Provider,
+        id: &str,
+        definition: Option<&ConfiguredModel>,
+        endpoint: Option<&str>,
+    ) -> Option<ModelMetadata> {
         let profile = self.entries.get(provider.id());
         let adapter = self.model_adapter(provider, id);
         let interactions_levels = (adapter == Adapter::GoogleInteractions)
             .then(|| pi_rs::google::interactions_thinking_levels(id))
             .flatten();
-        let mut model = self.definition(provider, id).map(|model| {
+        let mut model = definition.map(|model| {
             let mut metadata = model.metadata.clone();
             if interactions_levels.is_some() {
                 metadata.reasoning.get_or_insert(true);
@@ -2602,7 +2698,13 @@ impl Profiles {
         {
             model.compat = model.compat.clone().overlay(profile.compat.clone());
         }
-        let mut model = match profile.and_then(|profile| profile.overrides.get(id)) {
+        let overrides = profile.and_then(|profile| {
+            profile.overrides.get(id).or_else(|| {
+                let saved = self.relay_override_source(provider, id, endpoint?)?;
+                profile.overrides.get(saved)
+            })
+        });
+        let mut model = match overrides {
             Some(overrides) => model.unwrap_or_default().overlay(overrides),
             None => model?,
         };
@@ -2767,7 +2869,7 @@ pub(super) fn expand_value_with_env(
     .flatten()
 }
 
-fn validate_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+pub(super) fn validate_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for (key, value) in headers {
         let key = HeaderName::from_bytes(key.as_bytes())
@@ -2977,6 +3079,7 @@ mod tests {
             provider,
             endpoint: args.endpoint.clone(),
             model: "fixture".into(),
+            relay_model_override: None,
         });
         let fallback = Profiles {
             warning: Some("fixture invalid file".into()),
@@ -4694,21 +4797,50 @@ mod tests {
     }
 
     #[test]
+    fn astra_63_uses_the_direct_responses_capabilities_and_price_tier() {
+        let profiles = Profiles::default();
+        let id = "gpt-6.3-astra";
+        for (provider, minimal) in [("openai", None), ("openai-codex", Some("low"))] {
+            let provider = Provider::named(provider).unwrap();
+            let model = profiles.model(&provider, id).unwrap();
+            assert_eq!(model.name.as_deref(), Some("GPT-6.3 Astra"));
+            assert_eq!(model.context_window, Some(272_000));
+            assert_eq!(model.max_tokens, Some(128_000));
+            assert_eq!(model.supports_images(), Some(true));
+            assert_eq!(model.mapped_effort("off"), Some(None));
+            assert_eq!(model.mapped_effort("minimal"), Some(minimal));
+            assert_eq!(model.mapped_effort("max"), Some(Some("max")));
+            let (_, tools) = profiles.responses_tool_transcript_policy(&provider, id, None);
+            assert_eq!(tools.get(id), Some(&(true, true)));
+            let (_, system) = profiles.responses_mid_conversation_system_policy(&provider, id, None);
+            assert_eq!(system.get(id), Some(&true));
+            let cost = model.cost.as_ref().unwrap().value();
+            assert_eq!(cost["input"], 8.0);
+            assert_eq!(cost["output"], 40.0);
+            assert_eq!(cost["tiers"][0]["inputTokensAbove"], 272_000);
+            assert_eq!(cost["tiers"][0]["input"], 16.0);
+            assert_eq!(cost["tiers"][0]["output"], 60.0);
+        }
+    }
+
+    #[test]
     fn responses_effort_capabilities_follow_the_api_and_route() {
         let profiles = Profiles::default();
         let openai = Provider::named("openai").unwrap();
         let native = profiles.responses_effort_models(&openai, "gpt-6-luna", None);
-        assert_eq!(native.len(), 7);
+        assert_eq!(native.len(), 8);
+        assert!(native.contains("gpt-6.3-astra"));
         assert!(native.contains("gpt-6-luna"));
         assert!(native.contains("gpt-6.2-sol"));
         assert!(!native.contains("gpt-5.4"));
         let codex = Provider::named("openai-codex").unwrap();
         let native = profiles.responses_effort_models(&codex, "gpt-6-luna", None);
-        assert_eq!(native.len(), 7);
+        assert_eq!(native.len(), 8);
+        assert!(native.contains("gpt-6.3-astra"));
         assert!(native.contains("gpt-6.2-astra"));
         assert!(!native.contains("gpt-5.6-sol"));
-        assert_eq!(profiles.model_ids(&codex).len(), 10);
-        assert_eq!(profiles.model_ids(&openai).len(), 47);
+        assert_eq!(profiles.model_ids(&codex).len(), 11);
+        assert_eq!(profiles.model_ids(&openai).len(), 48);
 
         let profiles = Profiles::parse(&json!({"providers":{"fixture":{
             "api":"openai-responses","baseUrl":"http://localhost:1/v1",
@@ -4812,13 +4944,13 @@ mod tests {
                 "qwen-token-plan",
                 "token-plan.maas.qwencloudapi.com",
                 "QWEN_TOKEN_PLAN_TEAM_API_KEY",
-                20,
+                19,
             ),
             (
                 "qwen-token-plan-cn",
                 "token-plan.maas.qianwenaiapi.com",
                 "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
-                20,
+                19,
             ),
             (
                 "qwen-token-plan-individual",
@@ -4846,13 +4978,110 @@ mod tests {
             assert_eq!(model.supports_images(), Some(true));
             assert_eq!(
                 model.levels(Adapter::ChatCompletions).unwrap(),
-                ["low", "medium", "xhigh"]
+                ["off", "low", "medium", "xhigh"]
             );
-            assert!(profiles.model(&provider, "qwen4-max-preview").is_some());
+            let flash = profiles.model(&provider, "qwen3.8-flash").unwrap();
+            assert_eq!(flash.levels(Adapter::ChatCompletions), model.levels(Adapter::ChatCompletions));
+            let glm = profiles.model(&provider, "glm-5.2").unwrap();
+            assert_eq!(glm.mapped_effort("off"), Some(None));
+            let latest = profiles.model(&provider, "qwen4-max").unwrap();
+            assert_eq!(latest.max_tokens, Some(262_144));
+            assert_eq!(latest.levels(Adapter::ChatCompletions).unwrap(), ["off", "low", "high", "xhigh"]);
+            assert!(profiles.model(&provider, "qwen4-max-preview").is_none());
+            let team = !name.contains("individual");
+            let glm = profiles.model(&provider, "glm-5.1");
+            assert_eq!(glm.is_some(), team, "{name}/glm-5.1");
+            if let Some(glm) = glm {
+                assert_eq!(glm.mapped_effort("high"), Some(Some("high")));
+                assert_eq!(glm.mapped_effort("max"), Some(Some("max")));
+            }
+            let relay = "http://127.0.0.1:1234/v1/chat/completions";
+            let retired_glm = profiles.model_for_endpoint(&provider, "glm-5", relay);
+            assert_eq!(retired_glm.is_some(), team, "{name}/glm-5");
+            if let Some(glm) = retired_glm {
+                assert_eq!(glm.mapped_effort("high"), Some(Some("high")));
+                assert_eq!(glm.mapped_effort("max"), Some(Some("max")));
+                assert!(
+                    profiles
+                        .model_for_endpoint(&provider, "glm-5", provider.default_endpoint())
+                        .is_none()
+                );
+            }
+            for id in ["glm-5.4", "kimi-k3.1-pro", "qwen3.6-plus"] {
+                assert_eq!(profiles.model(&provider, id).is_some(), team, "{name}/{id}");
+            }
+            for id in ["glm-5", "kimi-k2.5", "MiniMax-M2.5"] {
+                assert!(profiles.model(&provider, id).is_none(), "{name}/{id}");
+            }
             assert!(profiles.model(&provider, "qwen3.8-max-preview").is_none());
             assert!(profiles.model(&provider, "deepseek-v3.2").is_none());
             assert!(profiles.model(&provider, "deepseek-v4-flash").is_none());
         }
+    }
+
+    #[test]
+    fn retired_qwen_request_profiles_are_relay_only_and_respect_overrides() {
+        let relay = "http://127.0.0.1:1234/v1/chat/completions";
+        let profiles = Profiles::default();
+        let team = profiles.provider("qwen-token-plan").unwrap();
+        let individual = profiles.provider("qwen-token-plan-individual").unwrap();
+        let model_id = "MiniMax-M2.5";
+        for endpoint in [
+            team.default_endpoint(),
+            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ] {
+            assert!(profiles.model_for_endpoint(&team, model_id, endpoint).is_none());
+        }
+        assert!(profiles.model_for_endpoint(&individual, model_id, relay).is_none());
+        assert!(!profiles.model_ids(&team).iter().any(|id| id == model_id));
+        assert!(!profiles.has_model_definition(&team, model_id));
+        let model = profiles.model_for_endpoint(&team, model_id, relay).unwrap();
+        assert_eq!(model.reasoning, Some(true));
+        assert_eq!(model.max_tokens, Some(32_768));
+
+        let mut overridden = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
+            "baseUrl":relay,
+            "modelOverrides":{"MiniMax-M2.5":{"reasoning":false,"maxTokens":8192}}
+        }}})).unwrap();
+        let model = overridden.model_for_endpoint(&team, model_id, relay).unwrap();
+        assert_eq!(model.reasoning, Some(false));
+        assert_eq!(model.max_tokens, Some(8192));
+        assert_eq!(model.context_window, Some(196_608));
+
+        let advertised = "minimax-m2.5";
+        overridden.relay_model_override = Some(RelayModelOverride {
+            provider: team.id().to_owned(),
+            endpoint: relay.to_owned(),
+            advertised: advertised.to_owned(),
+            saved: model_id.to_owned(),
+        });
+        assert_eq!(
+            overridden.relay_override_source(&team, advertised, relay),
+            Some(model_id)
+        );
+        assert_eq!(
+            overridden.relay_override_source(
+                &team,
+                advertised,
+                "http://127.0.0.1:5678/v1/chat/completions",
+            ),
+            None
+        );
+        let other_team = overridden.provider("qwen-token-plan-cn").unwrap();
+        assert_eq!(
+            overridden.relay_override_source(&other_team, advertised, relay),
+            None
+        );
+
+        let configured = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
+            "baseUrl":relay,
+            "models":[{"id":"MiniMax-M2.5","baseUrl":"http://127.0.0.1:5678/v1","contextWindow":65536}]
+        }}})).unwrap();
+        let endpoint = configured.model_endpoint(&team, model_id).unwrap();
+        assert_eq!(endpoint, "http://127.0.0.1:5678/v1/chat/completions");
+        let model = configured.model_for_endpoint(&team, model_id, endpoint).unwrap();
+        assert_eq!(model.context_window, Some(65_536));
+        assert_eq!(model.reasoning, Some(false));
     }
 
     #[test]
@@ -5054,7 +5283,10 @@ mod tests {
         })
         .unwrap();
         let azure = profiles.provider("azure").unwrap();
-        assert_eq!(profiles.model_ids(&azure).len(), 48);
+        assert_eq!(profiles.model_ids(&azure).len(), 49);
+        let astra = profiles.model(&azure, "gpt-6.3-astra").unwrap();
+        assert_eq!(astra.context_window, Some(272_000));
+        assert_eq!(astra.max_tokens, Some(128_000));
         assert_eq!(profiles.model_ids(&azure)[0], "chat-latest");
         assert_eq!(profiles.azure_api_version(), "preview");
         let model = profiles.model(&azure, "gpt-6.2-sol").unwrap();

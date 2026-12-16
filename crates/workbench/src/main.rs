@@ -114,7 +114,9 @@ struct Cli {
     #[arg(skip)]
     selection_workspace: Option<PathBuf>,
     #[arg(skip)]
-    selection_discovery_pending: bool,
+    selection_proxy_fingerprint: Option<String>,
+    #[arg(skip)]
+    selection_discovery_retry: SelectionDiscovery,
     #[arg(skip)]
     discovered_models: Vec<(String, String)>,
     #[arg(skip)]
@@ -122,7 +124,7 @@ struct Cli {
     #[arg(skip)]
     rpc_model_images: RpcModelImages,
     #[arg(skip)]
-    complete_catalogs: Vec<(String, String, Vec<String>)>,
+    complete_catalogs: Vec<CompleteCatalog>,
     #[arg(skip)]
     verified_local_catalog: Option<VerifiedLocalCatalog>,
     #[arg(skip)]
@@ -390,11 +392,46 @@ struct Cli {
     prompt: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SelectionDiscovery {
+    #[default]
+    Idle,
+    Workspace,
+    Ollama,
+    Proxy,
+}
+
 #[derive(Clone)]
 struct InitialSelection {
     provider: Provider,
     endpoint: String,
     model: String,
+    relay_model_override: Option<model_profiles::RelayModelOverride>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QwenCatalogConfiguration {
+    profiles_revision: String,
+    auth_revision: String,
+    proxy_fingerprint: Option<String>,
+}
+
+#[derive(Clone)]
+struct CompleteCatalog {
+    provider: Provider,
+    endpoint: String,
+    ollama_scope: Option<rpc::ModelCacheScope>,
+    qwen_configuration: Option<QwenCatalogConfiguration>,
+    // None records a rejected discovery without treating it as an empty success.
+    models: Option<Vec<String>>,
+    generation: u64,
+}
+
+impl CompleteCatalog {
+    fn matches_qwen_configuration(&self, configuration: &QwenCatalogConfiguration) -> bool {
+        !model_selection::is_qwen_token_plan(&self.provider)
+            || self.qwen_configuration.as_ref() == Some(configuration)
+    }
 }
 
 #[derive(Clone)]
@@ -593,17 +630,29 @@ impl Cli {
         }
     }
 
+    fn model_metadata(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<model_profiles::ModelMetadata> {
+        self.model_profiles.model_for_endpoint(
+            provider,
+            model,
+            self.model_endpoint_for(provider, Some(model)),
+        )
+    }
+
+    fn selected_model_metadata(&self) -> Option<model_profiles::ModelMetadata> {
+        self.model_metadata(&self.provider, &self.model)
+    }
+
     fn effective_context_window(&self) -> Option<u32> {
-        self.context_window.or_else(|| {
-            self.model_profiles
-                .model(&self.provider, &self.model)?
-                .context_window
-        })
+        self.context_window
+            .or_else(|| self.selected_model_metadata()?.context_window)
     }
 
     fn effective_max_output_tokens(&self) -> u32 {
-        self.model_profiles
-            .model(&self.provider, &self.model)
+        self.selected_model_metadata()
             .and_then(|model| model.max_tokens)
             .or_else(|| self.llama_chat_model().map(|model| model.context_window))
             .map_or(self.max_output_tokens, |max| {
@@ -613,8 +662,7 @@ impl Cli {
 
     fn provider_thinking(&self) -> Option<&str> {
         if self
-            .model_profiles
-            .model(&self.provider, &self.model)
+            .selected_model_metadata()
             .is_some_and(|model| model.reasoning == Some(false))
         {
             None
@@ -635,7 +683,7 @@ impl Cli {
         if !self.settings.resize_model_images() {
             return None;
         }
-        self.model_profiles.model(provider, model)?.image_resize()
+        self.model_metadata(provider, model)?.image_resize()
     }
 
     fn allow_model_probes(&self) -> bool {
@@ -1113,9 +1161,11 @@ impl Cli {
             || self.model_profiles.cloudflare_saved_account()
                 != self.model_keys.cloudflare_chat_account()
         {
-            self.apply_model_profiles(model_profiles::Profiles::load(&self.model_keys)?)?;
+            self.apply_model_profiles(model_profiles::Profiles::load(&self.model_keys)?)
+        } else {
+            self.clear_stale_qwen_catalog_selections(&self.qwen_catalog_configuration());
+            Ok(())
         }
-        Ok(())
     }
 
     fn reload_model_profiles(&mut self) -> Result<()> {
@@ -1123,7 +1173,8 @@ impl Cli {
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
-        let profiles = openrouter_catalog::reuse(self, profiles);
+        let mut profiles = openrouter_catalog::reuse(self, profiles);
+        profiles.relay_model_override = self.model_profiles.relay_model_override.clone();
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
                 "model provider {} is no longer configured",
@@ -1195,6 +1246,7 @@ impl Cli {
         self.provider = provider;
         self.model_profiles = profiles;
         self.thinking_profile = None;
+        self.clear_stale_qwen_catalog_selections(&self.qwen_catalog_configuration());
         Ok(())
     }
 
@@ -1232,7 +1284,15 @@ impl Cli {
     ) -> Result<Self> {
         let previous_model = rpc::model_value(self, &self.provider, &self.model);
         let previous_level = self.thinking.as_deref().unwrap_or("off").to_owned();
+        let explicit_selection = matches!(
+            source,
+            pi_rs::ModelSelectSource::Set | pi_rs::ModelSelectSource::Cycle
+        );
         let mut selected = self.clone();
+        if explicit_selection {
+            // The saved spelling supplies settings only when recovering the default.
+            selected.model_profiles.relay_model_override = None;
+        }
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
         selected.model_is_literal = true;
@@ -1252,10 +1312,7 @@ impl Cli {
         if thinking.is_some() {
             selected.thinking = thinking;
         } else {
-            if matches!(
-                source,
-                pi_rs::ModelSelectSource::Set | pi_rs::ModelSelectSource::Cycle
-            ) {
+            if explicit_selection {
                 selected.thinking = selected
                     .settings
                     .string("defaultThinkingLevel")
@@ -1295,6 +1352,20 @@ impl Cli {
         }
     }
 
+    fn saved_relay_model(&self) -> Option<&str> {
+        self.model_profiles.relay_override_source(
+            &self.provider,
+            &self.model,
+            self.model_endpoint_for(&self.provider, Some(&self.model)),
+        )
+    }
+
+    fn configured_model_thinking(&self) -> Option<String> {
+        self.settings
+            .thinking_for_model(self.provider.id(), &self.model, self.saved_relay_model())
+            .map(str::to_owned)
+    }
+
     fn resolve_model_scope(
         &mut self,
         patterns: Vec<String>,
@@ -1319,11 +1390,7 @@ impl Cli {
             .iter()
             .find(|choice| choice.provider == self.provider && choice.model == self.model)
             .and_then(|choice| choice.thinking.clone())
-            .or_else(|| {
-                self.settings
-                    .thinking_for_model(self.provider.id(), &self.model)
-                    .map(str::to_owned)
-            })
+            .or_else(|| self.configured_model_thinking())
             .or_else(|| self.thinking.clone())
             .or_else(|| thinking::ant_ling_default(self));
     }
@@ -1331,10 +1398,14 @@ impl Cli {
         (self.provider != Provider::Ollama).then(|| self.provider.id())
     }
 
+    fn recorded_model(&self) -> &str {
+        self.saved_relay_model().unwrap_or(&self.model)
+    }
+
     fn record_model_selection(&self, session: &mut Session) -> Result<()> {
         session.select_provider_model(
             self.recorded_provider(),
-            &self.model,
+            self.recorded_model(),
             self.thinking.as_deref(),
         )
     }
@@ -1345,11 +1416,25 @@ impl Cli {
         if !has_context {
             return self.record_model_selection(session);
         }
+        // Keep the historical ID when a routed reply would otherwise replace it.
+        if let Some(saved) = self.saved_relay_model()
+            && matches!(
+                session_import::branch_selection(session, |_, _| None),
+                session_import::BranchSelection::Selected { provider, model, .. }
+                    if provider == self.provider.id() && model == saved
+            )
+        {
+            return self.record_model_selection(session);
+        }
         if !self.model_explicit
             && self.thinking_explicit
             && let Some(thinking) = self.thinking.as_deref()
         {
-            return session.select_thinking_level(self.recorded_provider(), &self.model, thinking);
+            return session.select_thinking_level(
+                self.recorded_provider(),
+                self.recorded_model(),
+                thinking,
+            );
         }
         if !self.model_explicit
             && !self.thinking_explicit
@@ -1409,24 +1494,28 @@ impl Cli {
                 .find(|choice| choice.provider == self.provider && choice.model == self.model)
                 .and_then(|choice| choice.thinking.clone())
                 .or_else(|| (self.model == model).then_some(thinking).flatten())
-                .or_else(|| {
-                    self.settings
-                        .thinking_for_model(self.provider.id(), &self.model)
-                        .map(str::to_owned)
-                })
+                .or_else(|| self.configured_model_thinking())
                 .or_else(|| Some(self.implicit_branch_thinking()));
         }
         true
     }
 
+    fn activate_initial_selection(&mut self) {
+        let Some(selection) = self.cli_selection.as_ref().or(self.initial_selection.as_ref()) else {
+            return;
+        };
+        self.provider.clone_from(&selection.provider);
+        self.endpoint.clone_from(&selection.endpoint);
+        self.model.clone_from(&selection.model);
+        self.model_profiles
+            .relay_model_override
+            .clone_from(&selection.relay_model_override);
+        self.thinking_profile = None;
+    }
+
     fn restore_initial_selection(&mut self, thinking: Option<String>) {
-        if let Some(initial) = &self.initial_selection
-            && !self.model_explicit
-        {
-            self.provider = initial.provider.clone();
-            self.endpoint = initial.endpoint.clone();
-            self.model = initial.model.clone();
-            self.thinking_profile = None;
+        if !self.model_explicit {
+            self.activate_initial_selection();
         }
         if !self.thinking_explicit {
             self.thinking = Some(
@@ -1445,11 +1534,7 @@ impl Cli {
             .iter()
             .find(|choice| choice.provider == self.provider && choice.model == self.model)
             .and_then(|choice| choice.thinking.clone())
-            .or_else(|| {
-                self.settings
-                    .thinking_for_model(self.provider.id(), &self.model)
-                    .map(str::to_owned)
-            })
+            .or_else(|| self.configured_model_thinking())
             .unwrap_or_else(|| self.implicit_branch_thinking())
     }
 
@@ -1457,17 +1542,187 @@ impl Cli {
         thinking::ant_ling_default(self).unwrap_or_else(|| "medium".into())
     }
 
-    fn custom_together_endpoint(&self, provider: &Provider) -> bool {
-        provider.id() == "together" && self.endpoint_for(provider) != provider.default_endpoint()
+    fn retirement_requires_relay_catalog(&self, provider: &Provider) -> bool {
+        (provider.id() == "together" || model_selection::is_qwen_token_plan(provider))
+            && builtin_chat::find(provider.id())
+                .is_some_and(|builtin| !builtin.is_default_endpoint(self.endpoint_for(provider)))
+    }
+
+    fn is_retired_qwen_relay_model(&self, provider: &Provider, model: &str) -> bool {
+        model_selection::is_qwen_token_plan(provider)
+            && model_selection::is_unconfigured_retired_builtin_model(
+                &self.model_profiles,
+                provider,
+                model,
+            )
+            && self.model_profiles.has_model_definition_for_endpoint(
+                provider,
+                model,
+                self.model_endpoint_for(provider, Some(model)),
+            )
+    }
+
+    fn advertised_retired_qwen_model(&self, provider: &Provider, model: &str) -> Option<&str> {
+        if !self.is_retired_qwen_relay_model(provider, model) {
+            return None;
+        }
+        self.advertised_models(provider)?
+            .iter()
+            .filter(|id| id.eq_ignore_ascii_case(model))
+            .min_by_key(|id| id.as_str() != model)
+            .map(String::as_str)
+    }
+
+    fn relay_model_override(
+        &self,
+        provider: &Provider,
+        saved: &str,
+        advertised: &str,
+    ) -> Option<model_profiles::RelayModelOverride> {
+        let endpoint = self.model_endpoint_for(provider, Some(saved));
+        (saved != advertised && self.model_endpoint_for(provider, Some(advertised)) == endpoint)
+            .then(|| model_profiles::RelayModelOverride {
+                provider: provider.id().to_owned(),
+                endpoint: endpoint.to_owned(),
+                advertised: advertised.to_owned(),
+                saved: saved.to_owned(),
+            })
+    }
+
+    fn include_unconfirmed_qwen_default_in_scope(
+        &self,
+        provider: &Provider,
+        model: &str,
+        catalogs: &mut [model_selection::Catalog],
+    ) {
+        if model_selection::is_qwen_token_plan(provider)
+            && self.retirement_requires_relay_catalog(provider)
+            && self.advertised_models(provider).is_none()
+            && let Some(catalog) = catalogs
+                .iter_mut()
+                .find(|catalog| &catalog.provider == provider)
+            && !catalog.models.iter().any(|id| id.eq_ignore_ascii_case(model))
+        {
+            // The bundled models can resolve a scope when relay discovery fails.
+            // Include the saved ID in that resolution without treating it as discovered.
+            catalog.models.push(model.to_owned());
+        }
+    }
+
+    fn ollama_catalog_scope(&self) -> Option<rpc::ModelCacheScope> {
+        if self.model_profiles.warning().is_some() {
+            return None;
+        }
+        rpc::model_cache_scope(self, &Provider::Ollama, None)
     }
 
     fn advertised_models(&self, provider: &Provider) -> Option<&[String]> {
-        let endpoint = self.endpoint_for(provider);
-        self.complete_catalogs
+        self.stored_catalog(provider)?.models.as_deref()
+    }
+
+    fn qwen_catalog_configuration(&self) -> QwenCatalogConfiguration {
+        QwenCatalogConfiguration {
+            profiles_revision: self.model_profiles.base_revision().to_owned(),
+            auth_revision: self.model_keys.revision().to_owned(),
+            proxy_fingerprint: http_proxy::fingerprint(&self.settings),
+        }
+    }
+
+    fn clear_stale_qwen_catalog_selections(
+        &mut self,
+        configuration: &QwenCatalogConfiguration,
+    ) -> std::collections::BTreeSet<String> {
+        // Keep stale entries until the next scope refresh can schedule discovery.
+        // Catalog reads and publication already require the current configuration.
+        let stale: std::collections::BTreeSet<_> = self
+            .complete_catalogs
             .iter()
-            .find_map(|(id, address, models)| {
-                (id == provider.id() && address == endpoint).then_some(models.as_slice())
-            })
+            .filter(|catalog| !catalog.matches_qwen_configuration(configuration))
+            .map(|catalog| catalog.provider.id().to_owned())
+            .collect();
+        if stale.is_empty() {
+            return stale;
+        }
+
+        self.discovered_models.retain(|(id, _)| !stale.contains(id));
+        self.model_scope.retain(|choice| {
+            !stale.contains(choice.provider.id())
+                || self
+                    .model_profiles
+                    .has_model_definition(&choice.provider, &choice.model)
+        });
+        if let Some(alias) = self.model_profiles.relay_model_override.as_ref()
+            && stale.contains(&alias.provider)
+        {
+            if self.provider.id() == alias.provider && self.model == alias.advertised {
+                self.model.clone_from(&alias.saved);
+                self.thinking_profile = None;
+            }
+            self.model_profiles.relay_model_override = None;
+        }
+        if let Some(initial) = &mut self.initial_selection
+            && let Some(alias) = initial.relay_model_override.as_ref()
+            && stale.contains(&alias.provider)
+        {
+            initial.model.clone_from(&alias.saved);
+            initial.relay_model_override = None;
+        }
+        stale
+    }
+
+    fn stored_catalog(&self, provider: &Provider) -> Option<&CompleteCatalog> {
+        let endpoint = self.endpoint_for(provider);
+        let ollama_scope = if *provider == Provider::Ollama {
+            Some(self.ollama_catalog_scope()?)
+        } else {
+            None
+        };
+        let qwen_configuration = self.qwen_catalog_configuration();
+        self.complete_catalogs.iter().find(|catalog| {
+            &catalog.provider == provider
+                && catalog.endpoint == endpoint
+                && catalog.ollama_scope == ollama_scope
+                && catalog.matches_qwen_configuration(&qwen_configuration)
+        })
+    }
+
+    fn complete_catalog(
+        &self,
+        catalog: &model_selection::Catalog,
+        generation: u64,
+    ) -> Option<CompleteCatalog> {
+        Some(CompleteCatalog {
+            provider: catalog.provider.clone(),
+            endpoint: self.endpoint_for(&catalog.provider).to_owned(),
+            ollama_scope: if catalog.provider == Provider::Ollama {
+                Some(self.ollama_catalog_scope()?)
+            } else {
+                None
+            },
+            qwen_configuration: model_selection::is_qwen_token_plan(&catalog.provider)
+                .then(|| self.qwen_catalog_configuration()),
+            models: Some(catalog.advertised_models.clone()?),
+            generation,
+        })
+    }
+
+    fn remember_advertised_models(&mut self, catalog: CompleteCatalog) {
+        if catalog.endpoint != self.endpoint_for(&catalog.provider)
+            || (catalog.provider == Provider::Ollama
+                && catalog.ollama_scope != self.ollama_catalog_scope())
+            || !catalog.matches_qwen_configuration(&self.qwen_catalog_configuration())
+        {
+            return;
+        }
+        if let Some(previous) = self.complete_catalogs.iter_mut().find(|previous| {
+            previous.provider == catalog.provider && previous.endpoint == catalog.endpoint
+        }) {
+            if previous.generation <= catalog.generation {
+                *previous = catalog;
+            }
+        } else {
+            self.complete_catalogs.push(catalog);
+        }
     }
 
     fn retired_model_is_missing(&self, provider: &Provider, model: &str) -> bool {
@@ -1478,7 +1733,7 @@ impl Cli {
         ) {
             return false;
         }
-        if self.custom_together_endpoint(provider) {
+        if self.retirement_requires_relay_catalog(provider) {
             return self
                 .advertised_models(provider)
                 .is_some_and(|models| !models.iter().any(|id| id.eq_ignore_ascii_case(model)));
@@ -1489,12 +1744,12 @@ impl Cli {
             .any(|(id, discovered)| id == provider.id() && model.eq_ignore_ascii_case(discovered))
     }
 
-    fn custom_together_fallback_models(
+    fn relay_fallback_models(
         &self,
         provider: &Provider,
         include_bundled: bool,
     ) -> Option<Vec<String>> {
-        if !self.custom_together_endpoint(provider) {
+        if !self.retirement_requires_relay_catalog(provider) {
             return None;
         }
         let advertised = self.advertised_models(provider)?;
@@ -1534,12 +1789,43 @@ impl Cli {
         Some(models)
     }
 
+    fn relay_retirement_fallbacks(
+        &self,
+        provider: &Provider,
+        catalogs: &mut Vec<model_selection::Catalog>,
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        let preferred = self.relay_fallback_models(provider, false);
+        if self.cli_selection.is_none()
+            && model_selection::is_qwen_token_plan(provider)
+            && let Some(models) = &preferred
+        {
+            // Resolve the scope against the same relay that confirmed retirement.
+            // Bundled models remain available for the unscoped fallback.
+            let confirmed =
+                model_selection::Catalog::static_models(self, provider.clone(), models.clone());
+            if let Some(catalog) = catalogs
+                .iter_mut()
+                .find(|catalog| &catalog.provider == provider)
+            {
+                *catalog = confirmed;
+            } else {
+                catalogs.push(confirmed);
+            }
+        }
+        (
+            self.relay_fallback_models(provider, true),
+            preferred.filter(|models| !models.is_empty()),
+        )
+    }
+
     fn restore_branch_selection(
         &mut self,
         mut model: String,
         thinking: Option<String>,
         provider: Option<&str>,
-    ) {
+    ) -> bool {
+        let mut relay_model_override = None;
+        let mut restored_qwen_relay = false;
         let unavailable = self
             .model_profiles
             .provider(provider.unwrap_or("ollama"))
@@ -1559,8 +1845,21 @@ impl Cli {
                     &provider,
                     &model,
                 );
-                if retired && self.custom_together_endpoint(&provider) {
-                    return self.retired_model_is_missing(&provider, &model);
+                if retired && self.retirement_requires_relay_catalog(&provider) {
+                    if self.retired_model_is_missing(&provider, &model) {
+                        return true;
+                    }
+                    if !self.model_explicit && self.is_retired_qwen_relay_model(&provider, &model) {
+                        restored_qwen_relay = true;
+                        if let Some(id) = self.advertised_retired_qwen_model(&provider, &model)
+                            && let Some(alias) = self.relay_model_override(&provider, &model, id)
+                            && alias.endpoint == self.endpoint_for(&provider)
+                        {
+                            model.clone_from(&alias.advertised);
+                            relay_model_override = Some(alias);
+                        }
+                    }
+                    return false;
                 }
                 let endpoint = self.endpoint_for(&provider);
                 let known = self
@@ -1587,53 +1886,122 @@ impl Cli {
             });
         if unavailable || !self.restore_model_selection(model, thinking.clone(), provider, true) {
             self.restore_initial_selection(thinking);
+            return false;
         }
+        if self.model_profiles.relay_model_override.is_some() || relay_model_override.is_some() {
+            self.model_profiles.relay_model_override = relay_model_override;
+            self.thinking_profile = None;
+        }
+        restored_qwen_relay
+    }
+
+    fn saved_qwen_relay_provider(
+        &self,
+        saved_model: Option<(&str, &str)>,
+        connection_provider: &Provider,
+    ) -> Option<Provider> {
+        let (id, model) = saved_model?;
+        if self.model_profiles.warning().is_some() || self.model_explicit {
+            return None;
+        }
+        let provider = self.model_profiles.provider(id)?;
+        let endpoint = self.endpoint_for(&provider);
+        ((!self.connection_explicit || &provider == connection_provider)
+            && self.retirement_requires_relay_catalog(&provider)
+            && self.is_retired_qwen_relay_model(&provider, model)
+            && self.model_endpoint_for(&provider, Some(model)) == endpoint
+            && self.allow_endpoint_probes(endpoint)
+            && self.advertised_models(&provider).is_none())
+        .then_some(provider)
     }
 
     fn restore_session_model(&mut self, session: &Session) -> Result<()> {
+        self.restore_session_model_with_refresh(session, false)
+    }
+
+    fn restore_workspace_session_model(&mut self, session: &Session) -> Result<()> {
+        self.restore_session_model_with_refresh(session, true)
+    }
+
+    fn restore_session_model_with_refresh(
+        &mut self,
+        session: &Session,
+        refresh_workspace: bool,
+    ) -> Result<()> {
         let previous = openrouter_catalog::account(self, &self.model_profiles);
-        self.restore_session_model_inner(session)?;
+        self.restore_session_model_inner(session, refresh_workspace)?;
         openrouter_catalog::reconcile_route(self, previous);
         Ok(())
     }
 
-    fn restore_session_model_inner(&mut self, session: &Session) -> Result<()> {
+    fn restore_session_model_inner(
+        &mut self,
+        session: &Session,
+        refresh_workspace: bool,
+    ) -> Result<()> {
+        use session_import::BranchSelection;
+
         // Pi treats a journal with no projected messages as a new session,
         // even if it already contains model or thinking bookkeeping.
-        if !rpc_entries::Entries::new(session).has_session_context()? {
-            if !self.model_explicit
-                && let Some(initial) = &self.initial_selection
+        // Extension-registered Pi virtual models are absent from this catalog.
+        let selection = rpc_entries::Entries::new(session)
+            .has_session_context()?
+            .then(|| session_import::branch_selection(session, |_, _| None));
+        let native_model = matches!(&selection, Some(BranchSelection::Native))
+            .then(|| session.model_selection())
+            .flatten();
+        let saved_model = match &selection {
+            Some(BranchSelection::Native) => native_model
+                .as_ref()
+                .map(|(model, _)| (session.model_provider().unwrap_or("ollama"), model.as_str())),
+            Some(BranchSelection::Selected {
+                provider, model, ..
+            }) => Some((provider.as_str(), model.as_str())),
+            _ => None,
+        };
+        let timeout = Duration::from_secs(15);
+        if refresh_workspace {
+            self.refresh_workspace_selection_with_timeout(timeout, saved_model)?;
+        } else if let Some(provider) = self.saved_qwen_relay_provider(saved_model, &self.provider) {
+            let args = self.clone();
+            let generation = rpc::next_model_generation(self);
+            let catalog = model_selection::discover_models(move || async move {
+                tokio::time::timeout(
+                    timeout,
+                    model_selection::workspace_relay_catalog(&args, provider),
+                )
+                .await
+                .map_err(|_| Error::Config("model discovery timed out".into()))?
+            });
+            if let Ok(catalog) = catalog
+                && let Some(complete) = self.complete_catalog(&catalog, generation)
             {
-                self.provider = initial.provider.clone();
-                self.endpoint = initial.endpoint.clone();
-                self.model = initial.model.clone();
-                self.thinking_profile = None;
+                self.remember_advertised_models(complete);
+            }
+        }
+
+        let Some(selection) = selection else {
+            if !self.model_explicit {
+                self.activate_initial_selection();
             }
             if !self.thinking_explicit {
                 self.thinking = Some(if self.model_explicit {
-                    self.settings
-                        .thinking_for_model(self.provider.id(), &self.model)
-                        .map(str::to_owned)
+                    self.configured_model_thinking()
                         .unwrap_or_else(|| self.implicit_branch_thinking())
                 } else {
                     self.default_branch_thinking()
                 });
             }
             return Ok(());
-        }
-        // Extension-registered Pi virtual models are absent from this catalog.
-        // Pi treats absent catalog entries as nonvirtual.
-        let selection = session_import::branch_selection(session, |_, _| None);
+        };
         if self.model_profiles.warning().is_some()
             && !self.connection_explicit
             && !self.model_explicit
         {
             let provider = match &selection {
-                session_import::BranchSelection::Native => session.model_provider(),
-                session_import::BranchSelection::Selected { provider, .. } => {
-                    Some(provider.as_str())
-                }
-                session_import::BranchSelection::Unresolved { .. } => None,
+                BranchSelection::Native => session.model_provider(),
+                BranchSelection::Selected { provider, .. } => Some(provider.as_str()),
+                BranchSelection::Unresolved { .. } => None,
             };
             if let Some(provider) = provider
                 && self.model_profiles.provider(provider).is_none()
@@ -1644,33 +2012,35 @@ impl Cli {
             }
         }
         let branch_thinking = match &selection {
-            session_import::BranchSelection::Native => {
-                session.model_selection().and_then(|(_, thinking)| thinking)
-            }
-            session_import::BranchSelection::Selected { thinking, .. }
-            | session_import::BranchSelection::Unresolved { thinking } => thinking.clone(),
+            BranchSelection::Native => native_model
+                .as_ref()
+                .and_then(|(_, thinking)| thinking.clone()),
+            BranchSelection::Selected { thinking, .. }
+            | BranchSelection::Unresolved { thinking } => thinking.clone(),
         };
-        match selection {
-            session_import::BranchSelection::Native => {
-                if let Some((model, thinking)) = session.model_selection() {
-                    self.restore_branch_selection(model, thinking, session.model_provider());
-                } else if !self.thinking_explicit {
-                    self.thinking = Some(self.default_branch_thinking());
+        let restored_qwen_relay = match selection {
+            BranchSelection::Native => {
+                if let Some((model, thinking)) = native_model {
+                    self.restore_branch_selection(model, thinking, session.model_provider())
+                } else {
+                    false
                 }
             }
-            session_import::BranchSelection::Selected {
+            BranchSelection::Selected {
                 provider,
                 model,
                 thinking,
-            } => {
-                self.restore_branch_selection(model, thinking, Some(&provider));
-            }
-            session_import::BranchSelection::Unresolved { thinking } => {
+            } => self.restore_branch_selection(model, thinking, Some(&provider)),
+            BranchSelection::Unresolved { thinking } => {
                 self.restore_initial_selection(thinking);
+                false
             }
-        }
+        };
         if !self.thinking_explicit {
             self.thinking = Some(branch_thinking.unwrap_or_else(|| {
+                if restored_qwen_relay {
+                    return self.default_branch_thinking();
+                }
                 self.settings
                     .string("defaultThinkingLevel")
                     .map(str::to_owned)
@@ -1682,10 +2052,12 @@ impl Cli {
 
     fn remember_initial_selection(&mut self) {
         self.selection_workspace = Some(self.workspace.clone());
+        self.selection_proxy_fingerprint = http_proxy::fingerprint(&self.settings);
         self.initial_selection = Some(InitialSelection {
             provider: self.provider.clone(),
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
+            relay_model_override: self.model_profiles.relay_model_override.clone(),
         });
         self.cli_selection = self
             .model_explicit
@@ -1700,10 +2072,14 @@ impl Cli {
     /// Recreate the new-session defaults from the current workspace while
     /// retaining the original command-line overrides across session changes.
     fn refresh_workspace_selection(&mut self) -> Result<()> {
-        self.refresh_workspace_selection_with_timeout(Duration::from_secs(15))
+        self.refresh_workspace_selection_with_timeout(Duration::from_secs(15), None)
     }
 
-    fn refresh_workspace_selection_with_timeout(&mut self, timeout: Duration) -> Result<()> {
+    fn refresh_workspace_selection_with_timeout(
+        &mut self,
+        timeout: Duration,
+        saved_model: Option<(&str, &str)>,
+    ) -> Result<()> {
         let patterns: Vec<String> = self
             .models
             .as_deref()
@@ -1713,6 +2089,43 @@ impl Cli {
         let explicit_scope = degraded
             && self.models.is_some()
             && patterns.iter().any(|pattern| !pattern.trim().is_empty());
+        let workspace_changed = self.selection_workspace.as_ref().is_some_and(|cwd| {
+            cwd != &self.workspace
+                && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
+                    (Ok(previous), Ok(current)) if previous == current)
+        });
+        let qwen_configuration = self.qwen_catalog_configuration();
+        let proxy_fingerprint = qwen_configuration.proxy_fingerprint.clone();
+        let proxy_changed = self.selection_workspace.is_some()
+            && self.selection_proxy_fingerprint != proxy_fingerprint;
+        let discarded_qwen_catalogs = self.clear_stale_qwen_catalog_selections(&qwen_configuration);
+        let ollama_scope = self.ollama_catalog_scope();
+        let mut discarded_ollama_catalog = false;
+        self.complete_catalogs.retain(|catalog| {
+            if catalog.provider == Provider::Ollama {
+                let keep = ollama_scope.is_some() && catalog.ollama_scope == ollama_scope;
+                discarded_ollama_catalog |= !keep;
+                keep
+            } else {
+                !degraded
+                    && !workspace_changed
+                    && catalog.matches_qwen_configuration(&qwen_configuration)
+            }
+        });
+        if workspace_changed {
+            self.discovered_models.clear();
+            self.model_scope.clear();
+        } else if proxy_changed || discarded_ollama_catalog {
+            let stale_provider = |provider: &Provider| {
+                *provider == Provider::Ollama
+                    || (proxy_changed && model_selection::is_qwen_token_plan(provider))
+            };
+            self.discovered_models.retain(|(id, _)| {
+                Provider::named(id).is_none_or(|provider| !stale_provider(&provider))
+            });
+            self.model_scope
+                .retain(|choice| !stale_provider(&choice.provider));
+        }
         let mut catalogs = if degraded {
             Vec::new()
         } else {
@@ -1725,9 +2138,11 @@ impl Cli {
                 provider: self.provider.clone(),
                 endpoint: self.endpoint.clone(),
                 model: self.model.clone(),
+                relay_model_override: None,
             });
         let configured = self.settings.string("defaultModel");
-        let configured_provider = self.settings.string("defaultProvider");
+        let provider_default = self.settings.string("defaultProvider").map(str::to_owned);
+        let configured_provider = provider_default.as_deref();
         let qualified = configured
             .filter(|_| configured_provider.is_none())
             .and_then(|model| model_selection::qualified_model(model, &self.model_profiles));
@@ -1773,14 +2188,18 @@ impl Cli {
                 id
             }
         });
+        // Catalog discovery can update the session. Retain the configured
+        // spelling without borrowing the profiles or settings during that update.
         let configured_model = configured_model.map(|id| {
             model_selection::configured_retired_model_id(&self.model_profiles, &provider, id)
                 .unwrap_or(id)
+                .to_owned()
         });
+        let configured_model = configured_model.as_deref();
         // The saved ID can only be retired on a relay once its catalog has
         // been checked, even if no scoped models need discovery.
         let retired_relay_default = self.cli_selection.is_none()
-            && self.custom_together_endpoint(&provider)
+            && self.retirement_requires_relay_catalog(&provider)
             && configured_model.is_some_and(|model| {
                 model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
@@ -1788,15 +2207,24 @@ impl Cli {
                     model,
                 )
             });
-        let workspace_changed = self.selection_workspace.as_ref().is_some_and(|cwd| {
-            cwd != &self.workspace
-                && !matches!((cwd.canonicalize(), self.workspace.canonicalize()),
-                    (Ok(previous), Ok(current)) if previous == current)
-        });
-        if degraded || workspace_changed {
-            self.complete_catalogs.clear();
-        }
-        if !degraded && (self.selection_discovery_pending || workspace_changed) {
+        // History can require a relay catalog even when the current default and
+        // scope resolve locally. Reuse a complete catalog for the same route.
+        let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
+        let discovery = match self.selection_discovery_retry {
+            _ if workspace_changed => SelectionDiscovery::Workspace,
+            SelectionDiscovery::Idle | SelectionDiscovery::Ollama if proxy_changed => {
+                SelectionDiscovery::Proxy
+            }
+            // Fresh discovery can use a route that has no cacheable identity.
+            SelectionDiscovery::Idle if discarded_ollama_catalog => SelectionDiscovery::Ollama,
+            retry => retry,
+        };
+        if !degraded
+            && (discovery != SelectionDiscovery::Idle
+                || saved_relay_provider.is_some()
+                || !discarded_qwen_catalogs.is_empty())
+        {
+            let generation = rpc::next_model_generation(self);
             let args = self.clone();
             let patterns = patterns.clone();
             let retired_relay_provider = retired_relay_default.then(|| provider.clone());
@@ -1825,29 +2253,53 @@ impl Cli {
                                 .settings
                                 .string("defaultProvider")
                                 .is_some_and(|id| id.eq_ignore_ascii_case(provider.id()));
-                        if (in_scope
-                            || needs_default
-                            || retired_relay_provider.as_ref() == Some(&provider))
-                            && !selected.contains(&provider)
+                        let retired_default = retired_relay_provider.as_ref() == Some(&provider);
+                        let saved_relay = saved_relay_provider.as_ref() == Some(&provider);
+                        let refresh_qwen = model_selection::is_qwen_token_plan(&provider)
+                            && (discovery == SelectionDiscovery::Proxy
+                                || discarded_qwen_catalogs.contains(provider.id()))
+                            && args.retirement_requires_relay_catalog(&provider)
+                            && args.advertised_models(&provider).is_none();
+                        let refresh = refresh_qwen
+                            || match discovery {
+                                SelectionDiscovery::Idle => false,
+                                SelectionDiscovery::Workspace => true,
+                                SelectionDiscovery::Ollama | SelectionDiscovery::Proxy => {
+                                    provider == Provider::Ollama
+                                }
+                            };
+                        let workspace_probe =
+                            refresh && (in_scope || needs_default || retired_default);
+                        if (workspace_probe || saved_relay)
+                            && !selected.iter().any(|(selected, _, _)| selected == &provider)
                             && args.allow_endpoint_probes(args.endpoint_for(&provider))
                         {
-                            selected.push(provider);
+                            selected.push((provider, workspace_probe, retired_default || saved_relay));
                         }
                     }
                     Ok::<_, Error>(
-                        futures_util::future::join_all(selected.into_iter().map(|provider| {
+                        futures_util::future::join_all(selected.into_iter().map(|(
+                            provider,
+                            workspace_probe,
+                            refresh_relay,
+                        )| {
                             let args = &args;
-                            let refresh_relay = retired_relay_provider.as_ref() == Some(&provider);
                             async move {
-                                tokio::time::timeout(timeout, async {
+                                let result = tokio::time::timeout(timeout, async {
                                     if refresh_relay {
-                                        model_selection::workspace_relay_catalog(args, provider)
-                                            .await
+                                        model_selection::workspace_relay_catalog(
+                                            args,
+                                            provider.clone(),
+                                        )
+                                        .await
+                                    } else if provider == Provider::Ollama {
+                                        model_selection::workspace_ollama_catalog(args).await
                                     } else {
-                                        model_selection::catalog(args, provider, true).await
+                                        model_selection::catalog(args, provider.clone(), true).await
                                     }
                                 })
-                                .await
+                                .await;
+                                (provider, workspace_probe, result)
                             }
                         }))
                         .await,
@@ -1856,26 +2308,59 @@ impl Cli {
             })
             .join()
             .unwrap_or_else(|_| Err(Error::Config("model discovery worker stopped".into())));
-            self.selection_discovery_pending = discovered.as_ref().map_or(true, |results| {
-                results
-                    .iter()
-                    .any(|result| !matches!(result, Ok(Ok(catalog)) if catalog.advertised_models.is_some()))
-            });
+            if discovery != SelectionDiscovery::Idle {
+                let retry = discovered.as_ref().map_or(true, |results| {
+                    results.iter().any(|(_, workspace_probe, result)| {
+                        *workspace_probe
+                            && !matches!(result, Ok(Ok(catalog)) if catalog.advertised_models.is_some())
+                    })
+                });
+                self.selection_discovery_retry = if retry {
+                    discovery
+                } else {
+                    SelectionDiscovery::Idle
+                };
+            }
             if let Ok(results) = discovered {
-                for catalog in results
-                    .into_iter()
-                    .filter_map(|result| result.ok().and_then(Result::ok))
-                {
-                    if let Some(advertised) = &catalog.advertised_models {
-                        let endpoint = self.endpoint_for(&catalog.provider).to_owned();
-                        self.complete_catalogs.retain(|(id, address, _)| {
-                            id != catalog.provider.id() || address != &endpoint
-                        });
-                        self.complete_catalogs.push((
-                            catalog.provider.id().to_owned(),
-                            endpoint,
-                            advertised.clone(),
-                        ));
+                for (provider, _, result) in results {
+                    if provider == Provider::Ollama {
+                        catalogs.retain(|cached| cached.provider != provider);
+                    }
+                    let catalog = match result {
+                        Ok(Ok(catalog)) => catalog,
+                        failure if provider == Provider::Ollama => {
+                            let mut models = self.model_profiles.model_ids(&provider);
+                            if matches!(failure, Err(_) | Ok(Err(Error::RetryableModel(_)))) {
+                                if let Some(advertised) = self.advertised_models(&provider) {
+                                    for id in advertised {
+                                        if !models.contains(id)
+                                            && self.model_endpoint_for(&provider, Some(id))
+                                                == self.endpoint_for(&provider)
+                                        {
+                                            models.push(id.clone());
+                                        }
+                                    }
+                                }
+                            } else if let Some(scope) = self.ollama_catalog_scope() {
+                                // A late RPC success must not undo this rejection.
+                                self.remember_advertised_models(CompleteCatalog {
+                                    endpoint: self.endpoint_for(&provider).to_owned(),
+                                    provider: provider.clone(),
+                                    ollama_scope: Some(scope),
+                                    qwen_configuration: None,
+                                    models: None,
+                                    generation,
+                                });
+                            }
+                            if models.is_empty() {
+                                continue;
+                            }
+                            model_selection::Catalog::static_models(self, provider, models)
+                        }
+                        _ => continue,
+                    };
+                    if let Some(complete) = self.complete_catalog(&catalog, generation) {
+                        self.remember_advertised_models(complete);
                         catalogs.retain(|cached| cached.provider != catalog.provider);
                     } else if catalogs
                         .iter()
@@ -1944,6 +2429,7 @@ impl Cli {
             }
         }
         self.selection_workspace = Some(self.workspace.clone());
+        self.selection_proxy_fingerprint = proxy_fingerprint;
         if let Some(catalog) = catalogs
             .iter()
             .find_map(|catalog| catalog.llama_chat.clone())
@@ -1959,17 +2445,21 @@ impl Cli {
                     .map(|model| (catalog.provider.id().to_owned(), model.clone()))
             })
             .collect();
-
+        if !degraded
+            && retired_relay_default
+            && let Some(model) = configured_model
+        {
+            self.include_unconfirmed_qwen_default_in_scope(&provider, model, &mut catalogs);
+        }
         let missing_retired_default = !degraded
             && configured_model
                 .is_some_and(|model| self.retired_model_is_missing(&provider, model));
-        let custom_fallback = missing_retired_default
-            .then(|| self.custom_together_fallback_models(&provider, true))
-            .flatten();
-        let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
-            self.custom_together_fallback_models(&provider, false)
-                .filter(|models| !models.is_empty())
-        });
+        let (custom_fallback, preferred_fallback) = if missing_retired_default {
+            self.relay_retirement_fallbacks(&provider, &mut catalogs)
+        } else {
+            (None, None)
+        };
+
         let requested_provider = &provider;
         let eligible = |provider: &Provider, model: &str| {
             provider != requested_provider
@@ -2007,12 +2497,17 @@ impl Cli {
                     || self.explicit_endpoint_for(&provider).is_some())
                 && self.saved_model_route_available(&provider, model)
         });
+        let advertised_model = verified_model
+            .and_then(|saved| self.advertised_retired_qwen_model(&provider, saved));
+        let relay_model_override = verified_model
+            .zip(advertised_model)
+            .and_then(|(saved, advertised)| self.relay_model_override(&provider, saved, advertised));
         let unverified_default = degraded && configured_model.is_some() && verified_model.is_none();
         let model = if unverified_default {
             None
         } else {
             verified_model
-                .map(str::to_owned)
+                .map(|model| advertised_model.unwrap_or(model).to_owned())
                 .or_else(|| keep_fallback.then(|| fallback.model.clone()))
                 .or_else(|| {
                     let models = preferred_fallback
@@ -2041,7 +2536,10 @@ impl Cli {
             .model_scope
             .iter()
             .filter(|choice| eligible(&choice.provider, &choice.model));
-        let chosen = if explicit_scope {
+        let chosen = if explicit_scope
+            || (preferred_fallback.is_some()
+                && model_selection::is_qwen_token_plan(requested_provider))
+        {
             choices
                 .clone()
                 .find(|choice| !self.connection_explicit || choice.provider == provider)
@@ -2067,17 +2565,19 @@ impl Cli {
             .explicit_endpoint_for(&provider)
             .unwrap_or_else(|| self.model_profiles.endpoint(&provider))
             .to_owned();
-        let initial = InitialSelection {
+        let relay_model_override = relay_model_override.filter(|alias| {
+            self.cli_selection.is_none()
+                && alias.provider == provider.id()
+                && alias.endpoint == endpoint
+                && alias.advertised == model
+        });
+        self.initial_selection = Some(InitialSelection {
             provider,
             model,
             endpoint,
-        };
-        self.initial_selection = Some(initial.clone());
-        let effective = self.cli_selection.as_ref().unwrap_or(&initial);
-        self.provider = effective.provider.clone();
-        self.endpoint = effective.endpoint.clone();
-        self.model = effective.model.clone();
-        self.thinking_profile = None;
+            relay_model_override,
+        });
+        self.activate_initial_selection();
         if self.thinking_explicit {
             self.thinking = self.cli_thinking.clone();
         }
@@ -2695,6 +3195,18 @@ async fn run_cli(
                 }
             None => None,
         };
+        // Scope discovery can refine any explicit relay ID. Keep the chosen
+        // provider and apply a parsed thinking suffix only without an exact match.
+        let relay_model_reference = (args.model_explicit
+            && !managed_worker
+            && model_selection::is_qwen_token_plan(&args.provider)
+            && args.retirement_requires_relay_catalog(&args.provider))
+        .then(|| {
+            (
+                args.model.clone(),
+                selected.as_ref().and_then(|model| model.thinking.clone()),
+            )
+        });
         if let Some(model) = selected {
             if require_builtin
                 && !args.model_profiles.has_model_definition(&args.provider, &model.model)
@@ -2705,7 +3217,7 @@ async fn run_cli(
             }
             args.model = model.model;
             args.model_is_literal = true;
-            if !args.thinking_explicit && model.thinking.is_some() {
+            if !args.thinking_explicit && relay_model_reference.is_none() && model.thinking.is_some() {
                 args.thinking = model.thinking;
                 args.thinking_explicit = true;
             }
@@ -2795,7 +3307,13 @@ async fn run_cli(
         let mcp_login = args.list_models.is_none() && matches!(&args.command, Some(Command::Mcp { command }) if matches!(command.as_ref(), mcp_config::McpCommand::Login { .. }));
         let standalone_share = args.list_models.is_none() && matches!(&args.command, Some(Command::Share));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let mut execution = Box::pin(execute(args, &mut output_truncated, Some(ready_tx), resume_token));
+        let mut execution = Box::pin(execute(
+            args,
+            &mut output_truncated,
+            Some(ready_tx),
+            resume_token,
+            relay_model_reference,
+        ));
         if managed {
             tokio::select! {
                 biased;
@@ -2924,6 +3442,7 @@ async fn execute(
     output_truncated: &mut bool,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
+    relay_model_reference: Option<(String, Option<String>)>,
 ) -> Result<()> {
     let pi_style_invocation = args.command.is_none();
     if let Some(search) = &args.list_models {
@@ -2996,7 +3515,7 @@ async fn execute(
         && !args.model_explicit
         && args.model_is_literal
         && args.explicit_endpoint_for(&args.provider).is_some();
-    let catalogs = if degraded && has_patterns {
+    let mut catalogs = if degraded && has_patterns {
         let provider = args.provider.clone();
         let confirmed = (args.model_is_literal
             && !args.model.is_empty()
@@ -3028,7 +3547,7 @@ async fn execute(
             Err(error)
                 if retired_default
                     && can_select_automatically
-                    && !args.custom_together_endpoint(&args.provider) =>
+                    && !args.retirement_requires_relay_catalog(&args.provider) =>
             {
                 retired_catalog_error = Some(error);
                 Vec::new()
@@ -3038,10 +3557,6 @@ async fn execute(
     } else {
         Vec::new()
     };
-    let available = catalogs
-        .iter()
-        .find(|catalog| catalog.provider == args.provider)
-        .map_or(&[][..], |catalog| catalog.models.as_slice());
     args.llama_chat_catalog = catalogs
         .iter()
         .find_map(|catalog| catalog.llama_chat.clone());
@@ -3056,37 +3571,121 @@ async fn execute(
         .collect();
     args.complete_catalogs = catalogs
         .iter()
-        .filter_map(|catalog| {
-            Some((
-                catalog.provider.id().to_owned(),
-                args.endpoint_for(&catalog.provider).to_owned(),
-                catalog.advertised_models.clone()?,
-            ))
-        })
+        .filter_map(|catalog| args.complete_catalog(catalog, 0))
         .collect();
     let missing_retired_default =
         retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
-    let custom_fallback = missing_retired_default
-        .then(|| args.custom_together_fallback_models(&args.provider, true))
-        .flatten();
-    let preferred_fallback = custom_fallback.as_ref().and_then(|_| {
-        args.custom_together_fallback_models(&args.provider, false)
-            .filter(|models| !models.is_empty())
-    });
+    let (custom_fallback, preferred_fallback) = if missing_retired_default {
+        args.relay_retirement_fallbacks(&args.provider, &mut catalogs)
+    } else {
+        (None, None)
+    };
     if missing_retired_default {
         args.model.clear();
+    } else if retired_default {
+        if let Some(id) = args.advertised_retired_qwen_model(&args.provider, &saved_model) {
+            let id = id.to_owned();
+            args.model_profiles.relay_model_override =
+                args.relay_model_override(&args.provider, &saved_model, &id);
+            args.model = id;
+            args.model_is_literal = true;
+        } else if has_patterns {
+            args.include_unconfirmed_qwen_default_in_scope(
+                &args.provider,
+                &saved_model,
+                &mut catalogs,
+            );
+        }
+    }
+    let catalog = catalogs
+        .iter()
+        .find(|catalog| catalog.provider == args.provider);
+    let available = catalog.map_or(&[][..], |catalog| catalog.models.as_slice());
+    if let Some((reference, level)) = relay_model_reference {
+        let provider = args.provider.id();
+        let advertised = catalog
+            .and_then(|catalog| catalog.advertised_models.as_deref())
+            .unwrap_or_default();
+        let configured_ids = || args.model_profiles.configured_model_ids(&args.provider);
+        let exact_spelling = |spelling: &str| {
+            configured_ids()
+                .find(|id| *id == spelling)
+                .or_else(|| {
+                    available.iter().map(String::as_str).find(|id| {
+                        *id == spelling
+                            && args.model_profiles.has_model_override(&args.provider, id)
+                    })
+                })
+                .or_else(|| {
+                    advertised
+                        .iter()
+                        .map(String::as_str)
+                        .find(|id| *id == spelling)
+                })
+        };
+        let resolve = |value: &str| {
+            let value = value.trim();
+            let named = model_selection::unqualified(value, provider);
+            // Both spellings can have distinct settings on the same URL.
+            if let Some(id) = exact_spelling(named).or_else(|| exact_spelling(value)) {
+                return Some(id);
+            }
+
+            let Some(id) = model_selection::exact(value, advertised, provider) else {
+                return model_selection::exact(value, available, provider).map(String::as_str);
+            };
+            let configured = model_selection::exact(value, configured_ids(), provider)
+                .filter(|configured| {
+                    configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id)
+                });
+            Some(configured.unwrap_or(id))
+        };
+        let reference = reference.trim();
+        let matched = resolve(reference).map(|id| (id, None)).or_else(|| {
+            let (base, thinking) = model_selection::thinking_suffix(reference)?;
+            resolve(base).map(|id| (id, Some(thinking)))
+        });
+        let level = if let Some((id, thinking)) = matched {
+            args.model = id.to_owned();
+            args.model_is_literal = true;
+            thinking.map(str::to_owned)
+        } else {
+            level
+        };
+        if !args.thinking_explicit && level.is_some() {
+            args.thinking = level;
+            args.thinking_explicit = true;
+        }
     }
     // The hidden worker command receives an already-resolved, literal model ID.
     if !args.model.is_empty()
         && !args.model_is_literal
         && !matches!(args.command, Some(Command::Serve))
     {
-        let selected = model_selection::split_with_profiles(
-            &args.model,
-            available,
-            &args.provider,
-            &args.model_profiles,
-        )?;
+        let named = model_selection::unqualified(&args.model, args.provider.id());
+        let id = model_selection::thinking_suffix(named).map_or(named, |(id, _)| id);
+        let keep_relay_spelling = args.model_explicit
+            && args.is_retired_qwen_relay_model(&args.provider, id)
+            && (id == named
+                || model_selection::exact(
+                    &args.model,
+                    available
+                        .iter()
+                        .map(String::as_str)
+                        .chain(args.model_profiles.configured_model_ids(&args.provider)),
+                    args.provider.id(),
+                )
+                .is_none());
+        let selected = if keep_relay_spelling {
+            model_selection::literal_choice(named, true)?
+        } else {
+            model_selection::split_with_profiles(
+                &args.model,
+                available,
+                &args.provider,
+                &args.model_profiles,
+            )?
+        };
         args.model = selected.model;
         if !args.thinking_explicit && selected.thinking.is_some() {
             args.thinking = selected.thinking;
@@ -3187,11 +3786,12 @@ async fn execute(
     }
     if matches!(args.command, Some(Command::Serve)) {
         if let Ok(provenance) = std::env::var(process::SELECTION_PROVENANCE_ENV) {
-            let (model_explicit, thinking_explicit): (bool, bool) =
+            let (model_explicit, thinking_explicit, relay_model_override) =
                 serde_json::from_str(&provenance)
                     .map_err(|_| Error::Config("invalid worker selection provenance".into()))?;
             args.model_explicit = model_explicit;
             args.thinking_explicit = thinking_explicit;
+            args.model_profiles.relay_model_override = relay_model_override;
         }
         args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
             .await;

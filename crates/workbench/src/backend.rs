@@ -72,6 +72,8 @@ enum Request {
     },
     Configure {
         model: String,
+        #[serde(default)]
+        relay_model_override: Option<super::model_profiles::RelayModelOverride>,
         thinking: Option<String>,
         #[serde(default)]
         reported_thinking: bool,
@@ -384,6 +386,8 @@ struct LiveModelRequest {
     thinking: Option<String>,
     reported_reasoning: Option<bool>,
     reported_thinking: bool,
+    #[serde(default)]
+    preserve_relay_model: bool,
     // An omitted field keeps the worker's snapshot. Null restores the bundled catalog.
     #[serde(default, deserialize_with = "deserialize_openrouter_catalog")]
     openrouter_catalog: Option<Value>,
@@ -407,6 +411,7 @@ pub(super) fn terminal_live_model_request(id: Uuid, selected: &Cli) -> Value {
         "thinking": selected.thinking,
         "reported_thinking": super::thinking::reported(selected).is_some(),
         "reported_reasoning": super::thinking::adopted_reasoning(selected),
+        "preserve_relay_model": selected.saved_relay_model().is_some(),
         "openrouter_catalog": selected.model_profiles.openrouter_snapshot(),
     })
 }
@@ -1989,6 +1994,7 @@ async fn run_worker(
         }
         if let Request::Configure {
             model,
+            relay_model_override,
             thinking,
             reported_thinking,
             reported_reasoning,
@@ -2020,6 +2026,7 @@ async fn run_worker(
             }
             let model_changed = args.model != model;
             args.model = model;
+            args.model_profiles.relay_model_override = relay_model_override;
             if args.uses_llama_chat_router() {
                 let cache_policy = if model_changed && args.llama_chat_model().is_none() {
                     LlamaCachePolicy::ReadWrite
@@ -2289,6 +2296,11 @@ async fn run_worker(
             let mut tool_model_context = live_model
                 .as_ref()
                 .map(|_| runtime.live_tool_model_context(&args, session));
+            let explicit_model_args = args.saved_relay_model().map(|_| {
+                let mut explicit = args.clone();
+                explicit.model_profiles.relay_model_override = None;
+                explicit
+            });
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
                 match &event {
@@ -2320,20 +2332,55 @@ async fn run_worker(
                                 control.end_model_run(run_id, rpc_phase.as_deref());
                             }
                         }
-                        if let pi_rs::Event::ModelSelected {
-                            provider, model, ..
+                        let live = pi_rs::observed_live_model();
+                        let selection = match (&record.event, live.as_ref()) {
+                            (pi_rs::Event::ModelSelected { .. }, Some(live)) => Some(live),
+                            (pi_rs::Event::SourceEntry { format, .. }, Some(live))
+                                if format == "pi-rs:request-identity" =>
+                            {
+                                Some(live)
+                            }
+                            _ => None,
+                        };
+                        let tool_model = if let Some(selection) = selection {
+                            let profile_args = if selection.has_distinct_recorded_model {
+                                &args
+                            } else {
+                                explicit_model_args.as_ref().unwrap_or(&args)
+                            };
+                            Some((
+                                profile_args,
+                                selection.provider.as_str(),
+                                selection.model.as_str(),
+                                selection.thinking.as_deref(),
+                            ))
+                        } else if let pi_rs::Event::ModelSelected {
+                            provider,
+                            model,
+                            thinking,
                         } = &record.event
                         {
-                            let provider = provider
-                                .as_deref()
-                                .unwrap_or(super::providers::Provider::Ollama.id());
+                            Some((
+                                &args,
+                                provider
+                                    .as_deref()
+                                    .unwrap_or(super::providers::Provider::Ollama.id()),
+                                model.as_str(),
+                                thinking.as_deref(),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((profile_args, provider, model, thinking)) = tool_model {
                             active.lock().expect("worker control").input_image_profile =
-                                args.model_profiles.provider(provider).and_then(|provider| {
-                                    args.model_image_resize_for(&provider, model)
-                                });
-                        }
-                        if let Some(update) = tool_model_context.as_mut() {
-                            update(record);
+                                profile_args.model_profiles.provider(provider).and_then(
+                                    |provider| {
+                                        profile_args.model_image_resize_for(&provider, model)
+                                    },
+                                );
+                            if let Some(update) = tool_model_context.as_mut() {
+                                update(profile_args, provider, model, thinking);
+                            }
                         }
                     }
                     pi_rs::Notification::RunEnded {
@@ -2884,16 +2931,12 @@ async fn run_worker(
             Ok::<(), Error>(())
         });
         let image_control = active.clone();
-        let profiles = args.model_profiles.clone();
         let auto_resize = args.settings.resize_model_images();
         let operation = pi_rs::with_user_image_preparer(
             move |mut text, mut images, delivery| {
                 let profile = match delivery {
-                    pi_rs::UserImagePreparation::Initial(Some(selection)) => profiles
-                        .provider(&selection.request_provider)
-                        .and_then(|provider| profiles.model(&provider, &selection.model))
-                        .and_then(|model| model.image_resize()),
-                    pi_rs::UserImagePreparation::Initial(None) => {
+                    // A staged route has already been applied by the journal owner.
+                    pi_rs::UserImagePreparation::Initial(_) => {
                         image_control.lock().expect("worker control").input_image_profile
                     }
                     pi_rs::UserImagePreparation::Queued => {
@@ -4690,14 +4733,14 @@ fn settle_live_model(
         }
         return adopted.lock().expect("adopted RPC model").take();
     }
-    let (selection, adapter, reported_thinking) = live.latest?;
+    let (_, adapter, reported_thinking) = live.latest?;
     let persist = |session: &mut Session| {
         if session.host_binding().is_some() {
             return Err(Error::Session(
                 "managed session model changes require their host".into(),
             ));
         }
-        session.apply_live_model_selection(&selection, &mut |event| {
+        live.control.apply_staged(session, &mut |event| {
             observe_snapshot(event, args.trace, snapshot)
         })
     };
@@ -4737,6 +4780,7 @@ async fn select_live_model(
         thinking,
         reported_reasoning,
         reported_thinking,
+        preserve_relay_model,
         openrouter_catalog,
     } = request;
     let (mut args, mcp_catalog) = {
@@ -4750,6 +4794,11 @@ async fn select_live_model(
         {
             args.llama_chat_catalog
                 .clone_from(&accepted.llama_chat_catalog);
+        }
+        if live.rpc_adopted.is_none()
+            && !(preserve_relay_model && args.provider.id() == provider && args.model == model)
+        {
+            args.model_profiles.relay_model_override = None;
         }
         (args, live.mcp_catalog.clone())
     };
@@ -4820,27 +4869,29 @@ async fn select_live_model(
         let adopted = adopted.clone();
         let session_id = live.session_id;
         let hooks = hooks.cloned();
-        live.control.submit_thinking(selection, move |result| {
-            control_response(
-                "select_live_model",
-                Some(json!(request_id)),
-                result.and_then(|states| {
-                    *adopted.lock().expect("adopted RPC model") =
-                        Some((args, adapter, reported_thinking));
-                    if let Some(hooks) = hooks {
-                        drop(hooks.enqueue(
-                            LifecycleEvent::ThinkingLevelSelect {
-                                level,
-                                previous_level,
-                            },
-                            states,
-                            session_id,
-                        )?);
-                    }
-                    Ok(response)
-                }),
-            );
-        })?;
+        let recorded_model = args.recorded_model().to_owned();
+        live.control
+            .submit_thinking_for_model(selection, recorded_model, move |result| {
+                control_response(
+                    "select_live_model",
+                    Some(json!(request_id)),
+                    result.and_then(|states| {
+                        *adopted.lock().expect("adopted RPC model") =
+                            Some((args, adapter, reported_thinking));
+                        if let Some(hooks) = hooks {
+                            drop(hooks.enqueue(
+                                LifecycleEvent::ThinkingLevelSelect {
+                                    level,
+                                    previous_level,
+                                },
+                                states,
+                                session_id,
+                            )?);
+                        }
+                        Ok(response)
+                    }),
+                );
+            })?;
         return Ok(true);
     }
     let response = if args.uses_llama_chat_router() {
@@ -4851,7 +4902,8 @@ async fn select_live_model(
     } else {
         serde_json::Value::Null
     };
-    live.control.select(selection.clone());
+    live.control
+        .select_for_model(selection.clone(), args.saved_relay_model().map(str::to_owned));
     live.latest = Some((selection, adapter, reported_thinking));
     live.args = args;
     // Keep the acknowledgement ordered before the run's settlement event.
@@ -5130,6 +5182,131 @@ fn initialize_queue_modes_from_settings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod relay_live_model_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn qwen_live_thinking_preserves_history_and_request_settings_in_both_modes() {
+        let provider = "qwen-token-plan-individual";
+        let saved = "qwen4-max-preview";
+        let advertised = "QWEN4-MAX-PREVIEW";
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{(provider):{
+                "baseUrl":"http://127.0.0.1:1234/v1",
+                "apiKey":"fixture-key",
+                "modelOverrides":{(saved):{
+                    "maxTokens":8192,
+                    "inputLimits":{"images":{"resize":{"maxWidth":16}}}
+                }}
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider(provider).unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        args.model = "qwen4-max".into();
+        args.remember_initial_selection();
+        args.remember_advertised_models(super::super::CompleteCatalog {
+            provider: args.provider.clone(),
+            endpoint: args.endpoint.clone(),
+            ollama_scope: None,
+            qwen_configuration: Some(args.qwen_catalog_configuration()),
+            models: Some(vec![advertised.into()]),
+            generation: 0,
+        });
+        let assert_model = |selected: &Cli, level| {
+            assert_eq!(selected.provider.id(), provider);
+            assert_eq!(selected.endpoint, args.endpoint);
+            assert_eq!(selected.model, advertised);
+            assert_eq!(selected.recorded_model(), saved);
+            assert_eq!(selected.thinking.as_deref(), Some(level));
+            assert_eq!(
+                selected.selected_model_metadata().unwrap().max_tokens,
+                Some(8192)
+            );
+            assert_eq!(selected.model_image_resize().unwrap().max_width, Some(16));
+        };
+        for rpc in [false, true] {
+            let mut selected = args.clone();
+            let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+            session
+                .select_provider_model(Some(provider), saved, Some("xhigh"))
+                .unwrap();
+            session
+                .append_user_with_images("pending reply".into(), vec![], None)
+                .unwrap();
+            selected.restore_session_model(&session).unwrap();
+            selected
+                .record_automatic_model_selection(&mut session)
+                .unwrap();
+            assert_model(&selected, "xhigh");
+
+            let live = LiveModelRun::new(&selected, rpc, session.session_id(), None);
+            let run_id = live.id;
+            let control = live.control.clone();
+            let state = Mutex::new(ControlState {
+                live_model: Some(live),
+                ..Default::default()
+            });
+            assert!(
+                select_live_model(
+                    &state,
+                    run_id,
+                    LiveModelRequest {
+                        id: Uuid::new_v4(),
+                        provider: provider.into(),
+                        model: advertised.into(),
+                        thinking: Some("low".into()),
+                        reported_reasoning: Some(true),
+                        reported_thinking: true,
+                        preserve_relay_model: !rpc,
+                        openrouter_catalog: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+            );
+
+            let mut saw_thinking_change = false;
+            let mut observe = |event: pi_rs::Notification<'_>| {
+                if let pi_rs::Notification::Committed(record) = event
+                    && let pi_rs::Event::ModelSelected { model, .. } = &record.event
+                {
+                    let target = pi_rs::observed_live_model().unwrap();
+                    assert_eq!(model, saved);
+                    assert_eq!(target.model, advertised);
+                    assert_eq!(target.provider, provider);
+                    assert_eq!(target.thinking.as_deref(), Some("low"));
+                    assert!(target.has_distinct_recorded_model);
+                    saw_thinking_change = true;
+                }
+            };
+            if rpc {
+                control.commit_pending(&mut session, &mut observe);
+            } else {
+                control.apply_staged(&mut session, &mut observe).unwrap();
+            }
+            assert!(saw_thinking_change);
+            let live = state.into_inner().unwrap().live_model.unwrap();
+            let snapshot = Mutex::new(SessionSnapshot::from_session(&session, false));
+            let (adopted, _, _) =
+                settle_live_model(live, &selected, &snapshot, Some(&mut session)).unwrap();
+            assert_model(&adopted, "low");
+
+            // The run settled without recording any assistant output.
+            assert_eq!(
+                session.model_selection(),
+                Some((saved.into(), Some("low".into())))
+            );
+            selected.restore_session_model(&session).unwrap();
+            assert_model(&selected, "low");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -470,7 +470,11 @@ impl Worker {
         command.env_remove(SESSION_TRANSITION_ENV);
         command.env(
             SELECTION_PROVENANCE_ENV,
-            serde_json::to_string(&(args.model_explicit, args.thinking_explicit))?,
+            serde_json::to_string(&(
+                args.model_explicit,
+                args.thinking_explicit,
+                &args.model_profiles.relay_model_override,
+            ))?,
         );
         command.env(
             LIVE_CONTROLS_ENV,
@@ -1305,7 +1309,7 @@ impl Worker {
                 "cannot change sessions while a shell command is running".into(),
             ));
         }
-        self.send(json!({"type":"configure","model":args.model,"thinking":args.thinking,"reported_thinking":super::thinking::reported(args).is_some(),"reported_reasoning":super::thinking::adopted_reasoning(args),"session":args.session}))?;
+        self.send(json!({"type":"configure","model":args.model,"relay_model_override":args.model_profiles.relay_model_override,"thinking":args.thinking,"reported_thinking":super::thinking::reported(args).is_some(),"reported_reasoning":super::thinking::adopted_reasoning(args),"session":args.session}))?;
         self.compacting = request["type"] == "compact";
         if let Some(phase) = &self.rpc_phase {
             self.rpc_submitted_operation = phase.reserve();
@@ -1420,7 +1424,7 @@ fn configuration(args: &Cli) -> Value {
         "coding_tools":args.coding_tools,"requests":args.max_requests,"output_tokens":args.max_output_tokens,
         "output_budget":args.output_budget,"context_window":args.context_window,
         "model_timeout":args.model_timeout_secs,"http_idle_timeout":args.settings.http_idle_timeout_ms(),"tool_timeout":args.tool_timeout_secs,
-        "proxy_fingerprint":args.settings.string("httpProxy").map(|proxy| format!("{:x}", Sha256::digest(proxy.as_bytes())))
+        "proxy_fingerprint":super::http_proxy::fingerprint(&args.settings)
     })
 }
 

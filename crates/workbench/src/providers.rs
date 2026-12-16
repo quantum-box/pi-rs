@@ -1623,7 +1623,7 @@ impl Client {
                 } else {
                     client
                 };
-                let configured = args.model_profiles.model(&args.provider, &args.model);
+                let configured = args.selected_model_metadata();
                 let mistral = args
                     .model_profiles
                     .model_adapter(&args.provider, &args.model)
@@ -2618,7 +2618,7 @@ mod contention_tests {
                         profiles: args.model_profiles.clone(),
                         provider: args.provider.clone(),
                         selected_model: selected.into(),
-                        explicit_endpoint: false,
+                        explicit_endpoint: None,
                         bound_support: None,
                     })),
                     client,
@@ -7384,7 +7384,7 @@ mod final_model_strict_tests {
                                             profiles: args.model_profiles.clone(),
                                             provider: args.provider.clone(),
                                             selected_model: selected.into(),
-                                            explicit_endpoint: false,
+                                            explicit_endpoint: None,
                                             bound_support: None,
                                         },
                                     )),
@@ -7677,7 +7677,7 @@ mod final_model_hook_tests {
                 profiles: args.model_profiles.clone(),
                 provider: args.provider.clone(),
                 selected_model: "a".into(),
-                explicit_endpoint: false,
+                explicit_endpoint: None,
                 bound_support: None,
             })),
             client,
@@ -7858,7 +7858,7 @@ mod final_model_hook_tests {
                     profiles: args.model_profiles.clone(),
                     provider: args.provider.clone(),
                     selected_model: "yes".into(),
-                    explicit_endpoint: false,
+                    explicit_endpoint: None,
                     bound_support: None,
                 })),
                 client,

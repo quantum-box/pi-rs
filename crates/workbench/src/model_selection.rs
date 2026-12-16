@@ -117,8 +117,13 @@ pub(super) fn is_unconfigured_retired_builtin_model(
     id: &str,
 ) -> bool {
     retired_builtin_model_id(provider, id).is_some_and(|canonical| {
-        profiles.model(provider, id).is_none()
-            && (canonical == id || profiles.model(provider, canonical).is_none())
+        if is_qwen_token_plan(provider) {
+            // Metadata overrides do not declare a model in the Qwen catalog.
+            configured_retired_model_id(profiles, provider, id).is_none()
+        } else {
+            profiles.model(provider, id).is_none()
+                && (canonical == id || profiles.model(provider, canonical).is_none())
+        }
     })
 }
 
@@ -134,9 +139,23 @@ pub(super) fn configured_retired_model_id<'a>(
         .min_by_key(|configured| *configured != id)
 }
 
-fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
+pub(super) fn is_qwen_token_plan(provider: &Provider) -> bool {
+    matches!(
+        provider.id(),
+        "qwen-token-plan"
+            | "qwen-token-plan-cn"
+            | "qwen-token-plan-individual"
+            | "qwen-token-plan-individual-cn"
+    )
+}
+
+pub(super) fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
     let ids: &[_] = match provider.id() {
         "ant-ling" => &["Ling-2.6-flash", "Ling-2.6-1T", "Ring-2.6-1T"],
+        "qwen-token-plan" | "qwen-token-plan-cn" => {
+            &["qwen4-max-preview", "glm-5", "kimi-k2.5", "MiniMax-M2.5"]
+        }
+        "qwen-token-plan-individual" | "qwen-token-plan-individual-cn" => &["qwen4-max-preview"],
         "together" => &[
             "deepseek-ai/DeepSeek-V4-Pro-0813",
             "MiniMaxAI/MiniMax-M3",
@@ -494,7 +513,7 @@ impl Catalog {
     pub async fn details(
         &self,
         models: &[String],
-        profiles: &super::model_profiles::Profiles,
+        args: &Cli,
     ) -> std::collections::BTreeMap<String, pi_rs::ollama::ModelDetails> {
         let mut details = if self.probe_details
             && let Some(client) = &self.client
@@ -511,9 +530,9 @@ impl Catalog {
                 detail.images = Some(router.images);
                 detail.reasoning = Some(router.reasoning());
             }
-            if let Some(metadata) = profiles.model(&self.provider, model) {
+            if let Some(metadata) = args.model_metadata(&self.provider, model) {
                 metadata.apply(
-                    profiles.model_adapter(&self.provider, model),
+                    args.model_profiles.model_adapter(&self.provider, model),
                     details.entry(model.clone()).or_default(),
                 );
             }
@@ -557,6 +576,7 @@ pub(super) async fn anonymous_local_models(provider: &Provider, endpoint: &str) 
 enum CatalogLookup {
     Selection(LlamaCachePolicy),
     Listing(LlamaCachePolicy),
+    WorkspaceOllama,
 }
 
 pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
@@ -652,6 +672,10 @@ async fn connected_catalog_with_lookup(
     catalog_with_client(args, provider, probe, models, client, lookup).await
 }
 
+pub(super) async fn workspace_ollama_catalog(args: &Cli) -> Result<Catalog> {
+    connected_catalog_with_lookup(args, Provider::Ollama, true, CatalogLookup::WorkspaceOllama).await
+}
+
 pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
     let models = args.model_profiles.model_ids(&provider);
     let client = args.connect_workspace_relay_catalog(&provider)?;
@@ -682,6 +706,7 @@ async fn catalog_with_client(
     let (listing, llama_cache) = match lookup {
         CatalogLookup::Selection(cache) => (false, cache),
         CatalogLookup::Listing(cache) => (true, cache),
+        CatalogLookup::WorkspaceOllama => (false, LlamaCachePolicy::ReadWrite),
     };
     let endpoint = args.endpoint_for(&provider);
     let credential = args.model_credential_for(&provider, endpoint);
@@ -781,7 +806,9 @@ async fn catalog_with_client(
                 advertised_models = Some(discovered);
                 probe_details = args.model_profiles.warning().is_none();
             }
-            Err(error) if models.is_empty() => return Err(error),
+            Err(error) if models.is_empty() || matches!(lookup, CatalogLookup::WorkspaceOllama) => {
+                return Err(error);
+            }
             Err(_) => {}
         }
     }
@@ -953,6 +980,27 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 .then(|| Catalog::static_models(args, provider, models));
             }
             if include_workspace_models
+                && provider == Provider::Ollama
+                && let Some(catalog) = args.stored_catalog(&provider)
+            {
+                for model in catalog.models.iter().flatten() {
+                    if !models.contains(model)
+                        && args.model_endpoint_for(&provider, Some(model))
+                            == args.endpoint_for(&provider)
+                    {
+                        models.push(model.clone());
+                    }
+                }
+            } else if include_workspace_models
+                && is_qwen_token_plan(&provider)
+                && let Some(advertised) = args.advertised_models(&provider)
+            {
+                for model in advertised {
+                    if !models.contains(model) {
+                        models.push(model.clone());
+                    }
+                }
+            } else if include_workspace_models
                 && !(provider.id() == "openrouter" && args.model_profiles.has_openrouter_catalog())
             {
                 for model in args
@@ -964,6 +1012,16 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         args.model_scope
                             .iter()
                             .filter(|choice| choice.provider == provider)
+                            // An unconfirmed saved Qwen ID may be in the scope.
+                            // Confirmed IDs are already in discovered_models.
+                            .filter(|choice| {
+                                !(is_qwen_token_plan(&provider)
+                                    && is_unconfigured_retired_builtin_model(
+                                        &args.model_profiles,
+                                        &provider,
+                                        &choice.model,
+                                    ))
+                            })
                             .map(|choice| &choice.model),
                     )
                 {
@@ -1402,14 +1460,22 @@ fn resolve_cli_catalog_model(
                 models
                     .iter()
                     .find(|model| model.eq_ignore_ascii_case(id))
-                    .map(String::as_str)
-                    .or_else(|| retired_builtin_model_id(provider, id))
+                    .cloned()
+                    .or_else(|| {
+                        retired_builtin_model_id(provider, id).map(|canonical| {
+                            if args.is_retired_qwen_relay_model(provider, id) {
+                                id.to_owned()
+                            } else {
+                                canonical.to_owned()
+                            }
+                        })
+                    })
             };
             let known = explicit
                 .and_then(|(_, id)| exact_id(id))
                 .or_else(|| exact_id(reference));
             let qualified_fuzzy = known.is_none() && explicit.is_some();
-            let id = known.map(str::to_owned).or_else(|| {
+            let id = known.or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
                 provider_fuzzy_match(
@@ -1619,15 +1685,24 @@ pub(super) fn unqualified<'a>(value: &'a str, provider: &str) -> &'a str {
         .map_or(value, |(_, model)| model.trim())
 }
 
-fn exact<'a>(value: &str, available: &'a [String], provider: &str) -> Option<&'a String> {
-    available
-        .iter()
-        .find(|model| model.eq_ignore_ascii_case(unqualified(value, provider)))
-        .or_else(|| {
-            available
-                .iter()
-                .find(|model| model.eq_ignore_ascii_case(value.trim()))
-        })
+pub(super) fn exact<T: AsRef<str>>(
+    value: &str,
+    available: impl IntoIterator<Item = T>,
+    provider: &str,
+) -> Option<T> {
+    let value = value.trim();
+    let named = unqualified(value, provider);
+    let mut full_match = None;
+    for model in available {
+        let id = model.as_ref();
+        if id.eq_ignore_ascii_case(named) {
+            return Some(model);
+        }
+        if full_match.is_none() && id.eq_ignore_ascii_case(value) {
+            full_match = Some(model);
+        }
+    }
+    full_match
 }
 
 pub(super) fn thinking_suffix(value: &str) -> Option<(&str, &str)> {
@@ -2207,10 +2282,16 @@ mod tests {
                 "relay-configured".into(),
             ],
         ] {
-            args.complete_catalogs =
-                vec![("together".into(), args.endpoint.clone(), advertised.clone())];
+            args.remember_advertised_models(super::super::CompleteCatalog {
+                provider: args.provider.clone(),
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: None,
+                models: Some(advertised.clone()),
+                generation: 0,
+            });
             let models = args
-                .custom_together_fallback_models(&args.provider, true)
+                .relay_fallback_models(&args.provider, true)
                 .unwrap();
             assert!(
                 !models
@@ -2236,7 +2317,7 @@ mod tests {
                     .any(|id| id == "separate" || id == "Qwen/Qwen4-Max")
             );
             let preferred = args
-                .custom_together_fallback_models(&args.provider, false)
+                .relay_fallback_models(&args.provider, false)
                 .unwrap();
             assert!(
                 !preferred
@@ -2246,7 +2327,7 @@ mod tests {
         }
         args.complete_catalogs.clear();
         assert!(
-            args.custom_together_fallback_models(&args.provider, true)
+            args.relay_fallback_models(&args.provider, true)
                 .is_none()
         );
     }
@@ -2278,15 +2359,18 @@ mod tests {
             args.model = "moonshotai/Kimi-K3".into();
             args.remember_initial_selection();
             if let Some(endpoint) = catalog_endpoint {
-                args.complete_catalogs.push((
-                    "together".into(),
-                    endpoint.into(),
-                    if listed {
+                args.complete_catalogs.push(super::super::CompleteCatalog {
+                    provider: args.provider.clone(),
+                    endpoint: endpoint.into(),
+                    ollama_scope: None,
+                    qwen_configuration: None,
+                    models: Some(if listed {
                         vec![retired.into()]
                     } else {
                         Vec::new()
-                    },
-                ));
+                    }),
+                    generation: 0,
+                });
             }
             if listed {
                 args.discovered_models

@@ -1247,6 +1247,7 @@ mod tests {
             };
             let configure = Request::Configure {
                 model: "fixture-model".into(),
+                relay_model_override: None,
                 thinking: None,
                 reported_thinking: false,
                 reported_reasoning: None,
