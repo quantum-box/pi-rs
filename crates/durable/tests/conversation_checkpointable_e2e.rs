@@ -31,7 +31,9 @@ enum LiveChildrenControl {
     FailParent,
     FailParentDuringAfter,
     FinishParentWithCancellation,
-    ParkChildren,
+    ParkChildren {
+        park_parent: bool,
+    },
     #[cfg(feature = "test-hooks")]
     PausePreparation {
         reached: Arc<tokio::sync::Semaphore>,
@@ -117,7 +119,7 @@ impl DurableAsyncTool for LiveChildrenTool {
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
         if self.name == "leaf" {
-            if matches!(self.control, LiveChildrenControl::ParkChildren) {
+            if matches!(self.control, LiveChildrenControl::ParkChildren { .. }) {
                 let parked_again = resume.checkpoint.is_some();
                 let until_millis = if parked_again {
                     std::time::SystemTime::now()
@@ -157,6 +159,24 @@ impl DurableAsyncTool for LiveChildrenTool {
             return Ok(DurableToolStep::Complete(Outcome::Succeeded(
                 args["value"].as_str().unwrap().into(),
             )));
+        }
+        if matches!(
+            self.control,
+            LiveChildrenControl::ParkChildren { park_parent: true }
+        ) {
+            if resume.checkpoint.is_some() {
+                return Ok(DurableToolStep::Complete(Outcome::Succeeded("done".into())));
+            }
+            let left = host
+                .start_child("left", "leaf", json!({"value":"left"}))
+                .await?;
+            let right = host
+                .start_child("right", "leaf", json!({"value":"right"}))
+                .await?;
+            return Ok(DurableToolStep::Park {
+                checkpoint: json!({"waiting_on_children": true}),
+                wait: DurableWait::All(vec![left, right]),
+            });
         }
         let (left, right) = tokio::try_join!(
             host.start_child_now("left", "leaf", json!({"value":"left"})),
@@ -1039,17 +1059,31 @@ async fn exercise_parent_cancellation_subjects(control: LiveChildrenControl) {
 
 #[tokio::test]
 async fn abort_retains_subjects_of_replay_safe_children_still_parked() {
-    exercise_parked_child_subjects(false).await;
+    exercise_parked_child_subjects(false, false).await;
 }
 
 #[tokio::test]
 async fn abort_rejects_an_older_park_attempt_and_a_replaced_park_result() {
-    exercise_parked_child_subjects(true).await;
+    exercise_parked_child_subjects(false, true).await;
 }
 
-async fn exercise_parked_child_subjects(replace_evidence: bool) {
+#[tokio::test]
+async fn abort_retains_subjects_of_replay_safe_children_woken_before_reservation() {
+    exercise_parked_child_subjects(true, false).await;
+}
+
+#[tokio::test]
+async fn abort_after_wake_rejects_an_older_park_attempt_and_a_replaced_park_result() {
+    exercise_parked_child_subjects(true, true).await;
+}
+
+async fn exercise_parked_child_subjects(wake_before_abort: bool, replace_evidence: bool) {
     use durable_store::{Check, Expected, Mutation};
-    use pi_rs_durable::{task::TaskOwner, task_store::TaskStore};
+    use pi_rs_durable::{
+        runtime::Harness,
+        task::{TaskOwner, WaitFor},
+        task_store::{TaskStore, WakeResult},
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -1059,11 +1093,13 @@ async fn exercise_parked_child_subjects(replace_evidence: bool) {
         None,
         false,
         false,
-        LiveChildrenParent::Controlled(LiveChildrenControl::ParkChildren),
+        LiveChildrenParent::Controlled(LiveChildrenControl::ParkChildren {
+            park_parent: wake_before_abort,
+        }),
         false,
     );
-    let mut scheduler = Scheduler::open(&path, options).unwrap();
-    let driver = scheduler.start_tasks(registry).unwrap();
+    let mut scheduler = Scheduler::open(&path, options.clone()).unwrap();
+    let driver = scheduler.start_tasks(registry.clone()).unwrap();
     let conversation = scheduler
         .create_conversation(Config {
             model: "test".into(),
@@ -1151,13 +1187,77 @@ async fn exercise_parked_child_subjects(replace_evidence: bool) {
         }
     }
 
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        scheduler.abort_and_wait(conversation),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let deliveries = if wake_before_abort {
+        // Keep the driver stopped across the wake and abort commits so there
+        // cannot be a second reservation between them.
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+        let mut harness = Harness::open_paused(&path, options).unwrap();
+        for child in &children {
+            let id = child.task.id();
+            let parked = tasks.load(id).unwrap().unwrap();
+            let TaskState::Waiting(WaitFor::RegistryChange { until_millis, .. }) =
+                parked.task.state()
+            else {
+                panic!("expected the second park");
+            };
+            let saved = serde_json::to_value(&parked.task).unwrap();
+            let park_attempt = &saved["retired_attempt_id"];
+            assert!(park_attempt.is_string());
+            assert!(matches!(
+                tasks.poll_wait(&parked, *until_millis).unwrap(),
+                WakeResult::Woken { signal: None }
+            ));
+            let ready = tasks.load(id).unwrap().unwrap().task;
+            assert_eq!(ready.state(), &TaskState::Ready);
+            assert_eq!(ready.checkpoint(), parked.task.checkpoint());
+            assert!(!ready.abort_requested());
+
+            harness.request_abort_task(id).unwrap();
+            let aborted = tasks.load(id).unwrap().unwrap().task;
+            assert_eq!(aborted.state(), &TaskState::Ready);
+            assert_eq!(aborted.checkpoint(), parked.task.checkpoint());
+            assert!(aborted.abort_requested());
+            let saved = serde_json::to_value(&aborted).unwrap();
+            assert_eq!(&saved["aborted_park_attempt"], park_attempt);
+        }
+
+        let driver = harness.start_tasks(registry).unwrap();
+        let cancel = pi_rs_core::CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for child in &children {
+                driver
+                    .wait_for_task(child.task.id(), &cancel)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let deliveries = harness
+            .subscribe_extension_reports()
+            .unwrap()
+            .read(0, 16)
+            .unwrap();
+        driver.shutdown().unwrap();
+        deliveries
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            scheduler.abort_and_wait(conversation),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let deliveries = scheduler
+            .subscribe_extension_reports()
+            .unwrap()
+            .read(0, 16)
+            .unwrap();
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+        deliveries
+    };
     let mut left_id = None;
     for record in children {
         let child = tasks.load(record.task.id()).unwrap().unwrap().task;
@@ -1176,11 +1276,7 @@ async fn exercise_parked_child_subjects(replace_evidence: bool) {
         let saved = serde_json::to_value(&child).unwrap();
         assert_eq!(saved["nested_tool_subject"], expected);
     }
-    let reports: Vec<_> = scheduler
-        .subscribe_extension_reports()
-        .unwrap()
-        .read(0, 16)
-        .unwrap()
+    let reports: Vec<_> = deliveries
         .into_iter()
         .filter(|delivery| delivery.batch.phase == "subject_dropped")
         .collect();
@@ -1194,8 +1290,6 @@ async fn exercise_parked_child_subjects(replace_evidence: bool) {
         assert_eq!(report.batch.conversation_id, conversation);
         assert_eq!(report.batch.reports[0].error, "leaf subject unavailable");
     }
-    driver.shutdown().unwrap();
-    scheduler.shutdown().await.unwrap();
 }
 
 #[cfg(feature = "test-hooks")]

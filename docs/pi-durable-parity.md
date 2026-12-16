@@ -675,9 +675,10 @@ transaction checks the versions along the ownership chain. If the writer is
 busy when recording the final arguments, the child retries without holding
 the task gate between attempts. Cancellation can stop the retry before the
 tool runs.
-An owned replay-safe child cancelled while parked retains its subject if the
-committed wait, execution arguments and park result belong to the same
-attempt. Waiting at an admission gate does not establish execution intent.
+An owned replay-safe child cancelled while parked or after wake and before
+its next reservation retains its subject if the committed wait, execution
+arguments and park result belong to the same attempt. Waiting at an admission
+gate does not establish execution intent.
 After a wake, an interrupted call can retain a subject from the confirmed
 wake intent even if no after result was saved. An interrupted first execution
 of a non-replay-safe child can also retain its subject when the original

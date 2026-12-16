@@ -1079,7 +1079,7 @@ pub struct KnownConversationCancel {
     commit_state: KnownCancelCommitState,
     identity: Option<Arc<crate::nested_identity::IdentityLease>>,
     attachment: Option<Arc<KnownCancelAttachment>>,
-    receipt: Option<ConversationCancelReceipt>,
+    receipt: Option<Box<ConversationCancelReceipt>>,
     snapshot_check: Option<durable_store::Check>,
     nested: bool,
     #[cfg_attr(not(feature = "experimental-graph-scope"), allow(dead_code))]
@@ -1114,7 +1114,7 @@ impl KnownConversationCancel {
             commit_state,
             identity: Some(Arc::new(identity)),
             attachment: None,
-            receipt: Some(receipt),
+            receipt: Some(Box::new(receipt)),
             snapshot_check: Some(snapshot_check),
             nested,
             graph_start_boundary,

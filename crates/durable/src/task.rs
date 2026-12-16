@@ -239,9 +239,11 @@ impl Task {
             if self.replay_safe
                 && self.task_tool
                 && matches!(self.owner, TaskOwner::Task(_))
-                && matches!(self.state, TaskState::Waiting(_))
+                && matches!(self.state, TaskState::Waiting(_) | TaskState::Ready)
                 && self.checkpoint.phase == "replay-safe-async-wait"
             {
+                // Waking a park leaves its retired attempt in place until
+                // reservation. Abort cleanup still has to verify that park.
                 self.aborted_park_attempt = self.retired_attempt_id;
             }
             self.abort_requested = true;
@@ -1018,12 +1020,13 @@ mod tests {
     }
 
     #[test]
-    fn abort_remembers_the_park_attempt_only_while_still_waiting() {
+    fn abort_remembers_the_park_attempt_before_the_next_reservation() {
         let dispatch = Uuid::new_v4();
         for (phase, woke, expected) in [
             ("replay-safe-async-wait", false, Some(dispatch)),
-            ("replay-safe-async-wait", true, None),
+            ("replay-safe-async-wait", true, Some(dispatch)),
             ("replay-safe-async-hook-gate", false, None),
+            ("replay-safe-async-hook-gate", true, None),
         ] {
             let mut running = Task::new(
                 Uuid::new_v4(),
