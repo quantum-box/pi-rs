@@ -668,16 +668,25 @@ extension report subscription indexes the saved warning on its next read,
 including after reopening. The terminal transaction stores the warning
 independently of the observer's index. Ordinary cancellation similarly retains
 the subject of an owned child whose exact execution attempt recorded validated
-final arguments. A claimed interruption after wake can retain the subject
+final arguments, including when its parent failed and is still draining its
+children. The terminal transaction checks the marked parent's version along
+with the rest of the ownership chain. If the writer is busy when recording the
+final arguments, the child retries without holding the task gate between
+attempts. Cancellation can stop the retry before the tool runs.
+A claimed interruption after wake can retain the subject
 from the authenticated wake intent even when no selected after result was
 saved. The interrupted outcome still requires reconciliation. Older ordinary
 executions without final argument evidence have no subject on cancellation.
 A standalone nested tool also retains its subject at the restart limit
-when cleanup runs and the execution reservation has a matching intent with
-validated arguments. Settlement uses the saved cleanup receipt, including
-any warning. Reopening a completed cleanup does not recompute the subject.
-Model-issued calls, attempts without a verified intent, and attempts beyond
-the limit that skip cleanup do not acquire a subject.
+when cleanup runs and a verified execution intent has matching validated
+arguments. If the final reservation stopped before recording intent, recovery
+can use the versioned intent it retained from an earlier attempt in the same
+restart sequence. A changed checkpoint, committed wait, or definition
+migration clears that reference. Existing records without the reference still
+support a verified intent for the final reservation. Settlement uses the saved
+cleanup receipt, including any warning. Reopening a completed cleanup does not
+recompute the subject. Model-issued calls, calls without a verified intent, and
+attempts beyond the limit that skip cleanup do not acquire a subject.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.

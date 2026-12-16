@@ -138,6 +138,14 @@ macro_rules! declare_task_schema {
             }
         }
 
+        /// Versioned execution intent established during restart recovery.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(crate) struct RestartSubjectIntent {
+            pub(crate) attempt: Uuid,
+            pub(crate) version: u64,
+        }
+
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         pub struct Task {
             id: Uuid,
@@ -165,6 +173,9 @@ macro_rules! declare_task_schema {
             /// Consecutive recoveries since the last changed checkpoint.
             restarts: u32,
             restart_limit: u32,
+            /// Last verified dispatch within the current restart sequence.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            recovered_restart_subject_intent: Option<RestartSubjectIntent>,
             #[serde(default)]
             delivered_signal: Option<Uuid>,
             #[serde(default)]

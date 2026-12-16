@@ -19,7 +19,19 @@ use pi_rs_durable::{
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
+#[derive(Clone)]
+enum LiveChildrenControl {
+    Normal,
+    FailParent,
+    #[cfg(feature = "test-hooks")]
+    PausePreparation {
+        reached: Arc<tokio::sync::Semaphore>,
+        resume: Arc<tokio::sync::Semaphore>,
+    },
+}
+
 struct LiveChildrenTool {
+    control: LiveChildrenControl,
     name: &'static str,
     entered: Arc<tokio::sync::Semaphore>,
     release: Arc<tokio::sync::Semaphore>,
@@ -42,6 +54,11 @@ impl Tool for LiveChildrenTool {
     async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
         if self.name == "leaf" {
             arguments["path"] = json!("normalized/path");
+            #[cfg(feature = "test-hooks")]
+            if let LiveChildrenControl::PausePreparation { reached, resume } = &self.control {
+                reached.add_permits(1);
+                resume.acquire().await.unwrap().forget();
+            }
         }
         Ok(arguments)
     }
@@ -111,6 +128,10 @@ impl DurableAsyncTool for LiveChildrenTool {
                 .await
                 .is_err()
         );
+        if matches!(self.control, LiveChildrenControl::FailParent) {
+            self.entered.acquire_many(2).await.unwrap().forget();
+            return Err("parent failed while children were running".into());
+        }
         for (child, expected) in [&left, &right].into_iter().zip(&self.expected_outputs) {
             let result = host
                 .wait_child_result(child, Duration::from_secs(15))
@@ -223,6 +244,7 @@ impl Tool for CrashOrdinaryRoot {
 enum LiveChildrenParent {
     Checkpointable { unsafe_parent: bool },
     Ordinary { unsafe_parent: bool },
+    Controlled(LiveChildrenControl),
 }
 
 fn live_children_setup(
@@ -235,9 +257,12 @@ fn live_children_setup(
     expect_uncertain_child: bool,
 ) -> (Options, Registry) {
     let ordinary_root = matches!(parent, LiveChildrenParent::Ordinary { .. });
-    let unsafe_parent = match parent {
+    let (unsafe_parent, control) = match parent {
         LiveChildrenParent::Checkpointable { unsafe_parent }
-        | LiveChildrenParent::Ordinary { unsafe_parent } => unsafe_parent,
+        | LiveChildrenParent::Ordinary { unsafe_parent } => {
+            (unsafe_parent, LiveChildrenControl::Normal)
+        }
+        LiveChildrenParent::Controlled(control) => (false, control),
     };
     let mut registry = Registry::default();
     let mut adapters = Vec::new();
@@ -254,6 +279,7 @@ fn live_children_setup(
             )
         } else {
             Arc::new(LiveChildrenTool {
+                control: control.clone(),
                 name,
                 entered: entered.clone(),
                 release: release.clone(),
@@ -527,6 +553,7 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
     let leaf = register_conversation_replay_safe_durable_tool(
         &mut registry,
         Arc::new(LiveChildrenTool {
+            control: LiveChildrenControl::Normal,
             name: "leaf",
             entered: entered.clone(),
             release: release.clone(),
@@ -573,6 +600,7 @@ async fn exercise_registered_leaf(
     let leaf_registration = leaf.register();
     let parent = parent.unwrap_or_else(|| {
         Arc::new(LiveChildrenTool {
+            control: LiveChildrenControl::Normal,
             name: "root",
             entered: Arc::new(tokio::sync::Semaphore::new(0)),
             release: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -776,6 +804,181 @@ async fn immediately_admitted_children_can_settle_under_an_unsafe_parent() {
 #[tokio::test]
 async fn aborting_an_unsafe_parent_cancels_immediately_admitted_children() {
     exercise_immediately_admitted_siblings(true, true, true, false).await;
+}
+
+#[tokio::test]
+async fn failed_parent_keeps_running_child_subjects_and_warning() {
+    use pi_rs_durable::{task::TaskOwner, task_store::TaskStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (options, registry) = live_children_setup(
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        None,
+        false,
+        false,
+        LiveChildrenParent::Controlled(LiveChildrenControl::FailParent),
+        false,
+    );
+    let mut scheduler = Scheduler::open(&path, options).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler.submit(conversation, None, "work".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), scheduler.wait(conversation))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let store = durable_store::Store::open(&path).unwrap();
+    let records = TaskStore::new(&store).list().unwrap();
+    let parent = records
+        .iter()
+        .find(|record| record.task.owner() == &TaskOwner::Conversation(conversation))
+        .unwrap();
+    assert!(matches!(
+        parent.task.state(),
+        TaskState::Failed(reason) if reason == "parent failed while children were running"
+    ));
+    let children: Vec<_> = records
+        .iter()
+        .filter(|record| record.task.owner() == &TaskOwner::Task(parent.task.id()))
+        .collect();
+    assert_eq!(children.len(), 2);
+    for child in &children {
+        assert_eq!(child.task.state(), &TaskState::Cancelled);
+        let saved = serde_json::to_value(&child.task).unwrap();
+        if child.task.input()["value"] == "left" {
+            assert_eq!(
+                saved["nested_tool_subject"],
+                json!({"Err":"leaf subject unavailable"})
+            );
+        } else {
+            assert_eq!(
+                saved["nested_tool_subject"],
+                json!({"Ok":{"path":"normalized/path"}})
+            );
+        }
+        assert!(saved["nested_cancel_subject"].is_null());
+    }
+    let left = children
+        .iter()
+        .find(|child| child.task.input()["value"] == "left")
+        .unwrap();
+    let reports: Vec<_> = scheduler
+        .subscribe_extension_reports()
+        .unwrap()
+        .read(0, 16)
+        .unwrap()
+        .into_iter()
+        .filter(|delivery| delivery.batch.phase == "subject_dropped")
+        .collect();
+    let [warning] = reports.as_slice() else {
+        panic!("expected exactly one subject warning: {reports:?}");
+    };
+    assert_eq!(warning.batch.operation_id, left.task.id());
+    assert_eq!(warning.batch.conversation_id, conversation);
+    assert_eq!(warning.batch.reports[0].error, "leaf subject unavailable");
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn nested_execution_arguments_retry_without_waiting_for_sqlite_writer() {
+    use pi_rs_durable::{
+        task::TaskOwner, task_scheduler::hook_fence_test_hook, task_store::TaskStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let reached = Arc::new(tokio::sync::Semaphore::new(0));
+    let resume = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (options, registry) = live_children_setup(
+        entered.clone(),
+        release.clone(),
+        None,
+        false,
+        false,
+        LiveChildrenParent::Controlled(LiveChildrenControl::PausePreparation {
+            reached: reached.clone(),
+            resume: resume.clone(),
+        }),
+        false,
+    );
+    let mut scheduler = Scheduler::open(&path, options).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler.submit(conversation, None, "work".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reached.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    let store = durable_store::Store::open(&path).unwrap();
+    let records = TaskStore::new(&store).list().unwrap();
+    let left = records
+        .iter()
+        .find(|record| {
+            matches!(record.task.owner(), TaskOwner::Task(_))
+                && record.task.input()["value"] == "left"
+        })
+        .unwrap();
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    hook_fence_test_hook::install(left.task.id(), "execution-arguments-busy", move || {
+        let _ = busy_tx.send(());
+    });
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    resume.add_permits(2);
+    let busy = tokio::time::timeout(Duration::from_secs(2), busy_rx).await;
+    let started_while_locked = entered.available_permits();
+    writer.execute_batch("ROLLBACK").unwrap();
+    busy.expect("the argument record waited for SQLite's busy timeout")
+        .unwrap();
+    assert_eq!(started_while_locked, 0);
+
+    tokio::time::timeout(Duration::from_secs(10), entered.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let key = format!(
+        "durable/checkpointable-cancel-subject/{}/arguments",
+        left.task.id()
+    );
+    let entry = store.get(key.as_bytes()).unwrap().unwrap();
+    let proof: Value = serde_json::from_slice(&entry.value).unwrap();
+    let reservation = serde_json::to_value(&left.task).unwrap();
+    assert!(!reservation["attempt_id"].is_null());
+    assert_eq!(proof["attempt"], reservation["attempt_id"]);
+    assert_eq!(proof["arguments"]["path"], "normalized/path");
+
+    release.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(15), scheduler.wait(conversation))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(scheduler.conversation(conversation).unwrap().messages.iter().any(
+        |message| matches!(message, Message::Tool { content, .. } if content == "left+right")
+    ));
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
 }
 
 #[tokio::test]

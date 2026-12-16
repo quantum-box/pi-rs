@@ -4486,7 +4486,7 @@ impl Handler for Executor {
                 }
                 return Err("normalized arguments do not match schema".into());
             }
-            admission.record_cancel_subject_arguments(cancellation, &args)?;
+            admission.record_cancel_subject_arguments(cancellation, &args).await?;
             let context = ToolContext {
                 operation_id: task.id(),
                 cancellation: cancellation.clone(),

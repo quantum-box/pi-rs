@@ -44,6 +44,7 @@ impl Task {
             retired_attempt_id: None,
             restarts: 0,
             restart_limit,
+            recovered_restart_subject_intent: None,
             delivered_signal: None,
             typed_wake: None,
             registry_wake: None,
@@ -186,6 +187,7 @@ impl Task {
     pub(crate) fn migrate(&mut self, version: u32, input: Value, checkpoint: Checkpoint) {
         self.definition_version = version;
         self.input = input;
+        self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         // Migration does not consume a child wake or unfreeze a replayed one.
         self.checkpoint = checkpoint;
@@ -210,6 +212,7 @@ impl Task {
             && self.interrupted_dispatch_attempt.is_none()
             && self.woken_interrupted_attempt.is_none()
             && self.restarts == 0
+            && self.recovered_restart_subject_intent.is_none()
             && self.attempt_id.is_none()
             && self.nested_tool_subject.is_none()
             && self.nested_cancel_subject.is_none()
@@ -228,6 +231,7 @@ impl Task {
             return Err(TransitionError::InvalidState);
         }
         self.restart_internal_abort = false;
+        self.recovered_restart_subject_intent = None;
         if !self.abort_requested {
             self.abort_requested = true;
             self.retired_attempt_id = None;
@@ -274,6 +278,17 @@ impl Task {
     }
     pub fn restart_limit(&self) -> u32 {
         self.restart_limit
+    }
+
+    pub(crate) fn recovered_restart_subject_intent(&self) -> Option<RestartSubjectIntent> {
+        self.recovered_restart_subject_intent
+    }
+
+    pub(crate) fn set_recovered_restart_subject_intent(
+        &mut self,
+        intent: Option<RestartSubjectIntent>,
+    ) {
+        self.recovered_restart_subject_intent = intent;
     }
 
     /// Wake reason retained through recovery until progress, parking, or termination.
@@ -447,6 +462,7 @@ impl Task {
         }
         self.checkpoint = checkpoint;
         self.restarts = 0;
+        self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -536,6 +552,7 @@ impl Task {
         }
         self.state = TaskState::Waiting(condition);
         self.attempt_id = None;
+        self.recovered_restart_subject_intent = None;
         Ok(())
     }
 
@@ -558,6 +575,7 @@ impl Task {
         self.require_running()?;
         self.state = TaskState::Succeeded(result);
         self.attempt_id = None;
+        self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -681,7 +699,9 @@ impl Task {
         if self.abort_requested {
             return Ok(());
         }
+        let recovered_intent = self.recovered_restart_subject_intent;
         self.request_abort()?;
+        self.recovered_restart_subject_intent = recovered_intent;
         self.restart_internal_abort = true;
         Ok(())
     }
@@ -717,6 +737,7 @@ impl Task {
         }
         self.state = TaskState::Failed("restart limit".into());
         self.attempt_id = None;
+        self.recovered_restart_subject_intent = None;
         self.retired_attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
@@ -763,6 +784,7 @@ impl Task {
         self.nested_tool_subject = None;
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
+        self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -813,6 +835,7 @@ impl Task {
         self.state = TaskState::Cancelled;
         self.attempt_id = None;
         self.retired_attempt_id = None;
+        self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;

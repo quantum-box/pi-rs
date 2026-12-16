@@ -11548,6 +11548,7 @@ mod tests {
 
     struct RestartSubjectTool {
         subjects: Arc<AtomicUsize>,
+        executions: Option<Arc<AtomicUsize>>,
         warn: bool,
     }
 
@@ -11595,7 +11596,13 @@ mod tests {
             _: DurableToolResume,
             _: &dyn DurableTaskHost,
         ) -> Result<DurableToolStep, String> {
-            panic!("the recovered child must not execute")
+            let Some(executions) = &self.executions else {
+                panic!("the recovered child must not execute");
+            };
+            assert_eq!(executions.fetch_add(1, Ordering::SeqCst), 0);
+            Ok(DurableToolStep::Complete(Outcome::Succeeded(
+                "tool ran".into(),
+            )))
         }
     }
 
@@ -11621,53 +11628,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let subjects = Arc::new(AtomicUsize::new(0));
-            let mut hooks = crate::extension::Registry::default();
-            hooks
-                .install_identified(
-                    crate::extension::Extension {
-                        name: "restart-subject".into(),
-                        hooks: vec![Arc::new(RestartCleanupHook(root.to_owned()))],
-                        ..Default::default()
-                    },
-                    crate::extension::ExtensionIdentity::new(
-                        1,
-                        "restart-subject-test-v1".into(),
-                        vec!["hook".into()],
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-            let mut host =
-                StandaloneBeforeHookHost::open(root.join("db"), Registry::default()).unwrap();
-            let child = host
-                .register_replay_safe_durable_tool_with_restart_after(
-                    Arc::new(RestartSubjectTool {
-                        subjects: subjects.clone(),
-                        warn: case == "reopened-warning",
-                    }),
-                    "restart-subject-child-v1",
-                    1,
-                    vec![],
-                    &hooks.snapshot(),
-                    &["restart-subject".into()],
-                    ReplaySafeAuthorization::host_attests_replay_safe(),
-                    RestartAfterAuthorization::host_attests_cleanup_safe(),
-                )
-                .unwrap();
-            let parent = if case == "root" {
-                child
-            } else {
-                host.register_replay_safe_durable_tool_with_hook(
-                    Arc::new(AbortParentTool),
-                    "restart-subject-parent-v1",
-                    1,
-                    vec![child],
-                    "restart-subject-parent-hook-v1",
-                    Arc::new(NoopDurableHook),
-                    ReplaySafeAuthorization::host_attests_replay_safe(),
-                )
-                .unwrap()
-            };
+            let (host, parent) = restart_subject_host(
+                root,
+                subjects.clone(),
+                None,
+                case == "reopened-warning",
+                case == "root",
+            );
             let root_id = host.start_replay_safe_root(&parent, json!({}), 2).unwrap();
             let mut scheduler = host.into_scheduler_for_test();
             let registry = scheduler.registry_for_test();
@@ -11839,6 +11806,203 @@ mod tests {
             } else {
                 assert!(first.is_empty());
             }
+        }
+    }
+
+    fn restart_subject_host(
+        root: &std::path::Path,
+        subjects: Arc<AtomicUsize>,
+        executions: Option<Arc<AtomicUsize>>,
+        warn: bool,
+        use_tool_as_root: bool,
+    ) -> (StandaloneBeforeHookHost, Arc<crate::task_tool::TaskTool>) {
+        let mut hooks = crate::extension::Registry::default();
+        hooks
+            .install_identified(
+                crate::extension::Extension {
+                    name: "restart-subject".into(),
+                    hooks: vec![Arc::new(RestartCleanupHook(root.to_owned()))],
+                    ..Default::default()
+                },
+                crate::extension::ExtensionIdentity::new(
+                    1,
+                    "restart-subject-test-v1".into(),
+                    vec!["hook".into()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut host =
+            StandaloneBeforeHookHost::open(root.join("db"), Registry::default()).unwrap();
+        let child = host
+            .register_replay_safe_durable_tool_with_restart_after(
+                Arc::new(RestartSubjectTool {
+                    subjects,
+                    executions,
+                    warn,
+                }),
+                "restart-subject-child-v1",
+                1,
+                vec![],
+                &hooks.snapshot(),
+                &["restart-subject".into()],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+                RestartAfterAuthorization::host_attests_cleanup_safe(),
+            )
+            .unwrap();
+        if use_tool_as_root {
+            return (host, child);
+        }
+        let parent = host
+            .register_replay_safe_durable_tool_with_hook(
+                Arc::new(AbortParentTool),
+                "restart-subject-parent-v1",
+                1,
+                vec![child],
+                "restart-subject-parent-hook-v1",
+                Arc::new(NoopDurableHook),
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        (host, parent)
+    }
+
+    #[test]
+    fn restart_subject_survives_undispatched_retries_after_a_real_dispatch() {
+        use crate::task::{TaskOwner, TaskState};
+        use crate::task_scheduler::{Scheduler, TickReservation};
+        use crate::task_store::{Save, TaskStore};
+        use durable_store::Mutation;
+
+        for (restart_limit, case) in [
+            (2, "unchanged"),
+            (3, "reopen-cleanup"),
+            (2, "replaced-intent"),
+            (2, "changed-arguments"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let subjects = Arc::new(AtomicUsize::new(0));
+            let executions = Arc::new(AtomicUsize::new(0));
+            let (host, parent) = restart_subject_host(
+                dir.path(),
+                subjects.clone(),
+                Some(executions.clone()),
+                false,
+                false,
+            );
+            let root = host
+                .start_replay_safe_root(&parent, json!({}), restart_limit)
+                .unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+            let registry = scheduler.registry_for_test();
+            let owner = scheduler.owner();
+            let store = owner.store();
+            let tasks = TaskStore::new(store);
+            let child = (0..8)
+                .find_map(|_| {
+                    assert!(scheduler.tick(0).unwrap());
+                    tasks.list().unwrap().into_iter().find(|record| {
+                        record.task.owner() == &TaskOwner::Task(root)
+                            && record.task.checkpoint().phase == "replay-safe-async-prepared"
+                    })
+                })
+                .expect("child did not prepare its arguments")
+                .task
+                .id();
+            assert!(matches!(
+                tasks.load(root).unwrap().unwrap().task.state(),
+                TaskState::Waiting(_)
+            ));
+            let reserve_child = |scheduler: &mut Scheduler| {
+                (0..8)
+                    .find_map(|_| match scheduler.reserve_tick(0).unwrap() {
+                        TickReservation::Progress(true) => None,
+                        TickReservation::Invocation(invocation) => {
+                            assert_eq!(invocation.task_id(), child);
+                            Some(invocation)
+                        }
+                        _ => panic!("child was not reserved"),
+                    })
+                    .expect("child made no progress")
+            };
+            let invocation = reserve_child(&mut scheduler);
+            let dispatched = tasks.load(child).unwrap().unwrap().task;
+            let dispatch_key = format!(
+                "durable/replay-safe-async/{child}/{}/intent",
+                dispatched.attempt_id().unwrap()
+            )
+            .into_bytes();
+            assert!(store.get(&dispatch_key).unwrap().is_none());
+            // The actual executor writes intent and enters the tool. Lose its
+            // uncommitted outcome before it can advance to the after checkpoint.
+            drop(invocation.execute().unwrap());
+            let original_intent = store.get(&dispatch_key).unwrap().unwrap();
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
+            drop(scheduler);
+
+            for restarts in 1..restart_limit {
+                scheduler = Scheduler::attach(owner.clone(), registry.clone()).unwrap();
+                let retry = reserve_child(&mut scheduler);
+                let running = tasks.load(child).unwrap().unwrap().task;
+                let attempt = running.attempt_id().unwrap();
+                assert_ne!(Some(attempt), dispatched.attempt_id());
+                assert_eq!(running.restarts(), restarts);
+                assert_eq!(running.checkpoint(), dispatched.checkpoint());
+                let key = format!("durable/replay-safe-async/{child}/{attempt}/intent");
+                assert!(store.get(key.as_bytes()).unwrap().is_none());
+                // Lose the new reservation without running its executor.
+                drop(retry);
+                drop(scheduler);
+            }
+            if case == "replaced-intent" {
+                store
+                    .commit(
+                        &[],
+                        &[Mutation::Put {
+                            key: dispatch_key,
+                            value: original_intent.value,
+                        }],
+                    )
+                    .unwrap();
+            }
+            if case == "changed-arguments" {
+                let mut running = tasks.load(child).unwrap().unwrap();
+                let mut record = serde_json::to_value(&running.task).unwrap();
+                record["checkpoint"]["data"]["arguments"]["path"] = json!("unrelated");
+                running.task = serde_json::from_value(record).unwrap();
+                tasks.save(&[Save::Update(&running)]).unwrap();
+            }
+
+            scheduler = Scheduler::attach(owner.clone(), registry.clone()).unwrap();
+            let completed = reserve_child(&mut scheduler).execute().unwrap();
+            if case == "reopen-cleanup" {
+                drop(completed);
+                drop(scheduler);
+                scheduler = Scheduler::attach(owner.clone(), registry).unwrap();
+                for _ in 0..8 {
+                    if tasks.load(child).unwrap().unwrap().task.is_terminal() {
+                        break;
+                    }
+                    assert!(scheduler.tick(0).unwrap());
+                }
+            } else {
+                scheduler.settle_invocation(completed).unwrap();
+            }
+            let failed = tasks.load(child).unwrap().unwrap().task;
+            assert!(
+                matches!(failed.state(), TaskState::Failed(reason) if reason == "restart limit"),
+                "{case}",
+            );
+            let expected = Ok(json!({"path":"validated"}).as_object().unwrap().clone());
+            let has_subject = matches!(case, "unchanged" | "reopen-cleanup");
+            assert_eq!(
+                failed.nested_tool_subject(),
+                has_subject.then_some(&expected),
+                "{case}",
+            );
+            assert_eq!(subjects.load(Ordering::SeqCst), usize::from(has_subject));
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
+            assert!(read_restart_after_result(store, child).unwrap().is_some());
         }
     }
 

@@ -5462,6 +5462,13 @@ fn display_fork_origin_key(child: Uuid) -> Vec<u8> {
     format!("runtime/display-fork-origin/{child}").into_bytes()
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointableAncestors<'a> {
+    Live,
+    Terminal(&'a std::collections::HashSet<Uuid>),
+    AbortedFailureDrain,
+}
+
 pub struct Harness {
     pub(crate) owner: Arc<OwnedStore>,
     merged_source: Option<Arc<MergedSourceLease>>,
@@ -17771,7 +17778,7 @@ impl Harness {
             false,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )
     }
@@ -17802,7 +17809,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )?);
         Ok(checks)
@@ -17842,7 +17849,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             Some((*conversation, edge.version)),
         )?);
         let root = tasks
@@ -17859,7 +17866,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )?);
         Ok(checks)
@@ -17880,7 +17887,24 @@ impl Harness {
             registry,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
+        )
+    }
+
+    /// Presentation evidence for ordinary cancellation after execution intent.
+    /// A marked failed ancestor waits in CompletingFailed until its children
+    /// settle. Include its version without granting any callback admission.
+    pub(crate) fn checkpointable_nested_cutoff_conversation_checks(
+        &self,
+        task: &crate::task::Task,
+        registry: &crate::task_scheduler::Registry,
+    ) -> Result<(Uuid, Vec<Check>), Error> {
+        self.checkpointable_nested_cancel_checks_inner(
+            task,
+            registry,
+            false,
+            false,
+            CheckpointableAncestors::AbortedFailureDrain,
         )
     }
 
@@ -17897,7 +17921,7 @@ impl Harness {
             registry,
             true,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
         )
     }
 
@@ -17914,7 +17938,7 @@ impl Harness {
             registry,
             true,
             false,
-            authenticated_ancestors,
+            CheckpointableAncestors::Terminal(authenticated_ancestors),
         )
     }
 
@@ -17930,7 +17954,7 @@ impl Harness {
             registry,
             false,
             true,
-            &Default::default(),
+            CheckpointableAncestors::Live,
         )
     }
 
@@ -17940,7 +17964,7 @@ impl Harness {
         registry: &crate::task_scheduler::Registry,
         terminal: bool,
         candidate: bool,
-        authenticated_ancestors: &std::collections::HashSet<Uuid>,
+        ancestors: CheckpointableAncestors<'_>,
     ) -> Result<(Uuid, Vec<Check>), Error> {
         if task.abort_requested() == candidate
             || task.state()
@@ -17979,13 +18003,7 @@ impl Harness {
         let mut checks = self.checkpointable_cancel_root_capability_checks(conversation)?;
         checks.extend(ancestry_checks);
         checks.extend(self.checkpointable_conversation_checks_inner(
-            task,
-            registry,
-            !candidate,
-            false,
-            terminal,
-            authenticated_ancestors,
-            None,
+            task, registry, !candidate, false, terminal, ancestors, None,
         )?);
         Ok((conversation, checks))
     }
@@ -18041,7 +18059,7 @@ impl Harness {
             true,
             true,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )
     }
@@ -18054,7 +18072,7 @@ impl Harness {
         cleanup: bool,
         allow_failed_root: bool,
         allow_cancelled_child: bool,
-        authenticated_ancestors: &std::collections::HashSet<Uuid>,
+        ancestors: CheckpointableAncestors<'_>,
         allowed_owned_edge: Option<(Uuid, u64)>,
     ) -> Result<Vec<Check>, Error> {
         let store = self.owner.store();
@@ -18070,6 +18088,15 @@ impl Harness {
                 .load(next)
                 .map_err(|e| Error::Invalid(format!("task load: {e}")))?
                 .ok_or_else(|| Error::Invalid("checkpointable owner missing".into()))?;
+            let draining_failed_ancestor = next != task.id()
+                && matches!(ancestors, CheckpointableAncestors::AbortedFailureDrain)
+                && stored.task.abort_requested()
+                && matches!(
+                    stored.task.state(),
+                    crate::task::TaskState::CompletingFailed(_)
+                );
+            let authenticated_terminal =
+                matches!(ancestors, CheckpointableAncestors::Terminal(ids) if ids.contains(&next));
             if (next == task.id() && stored.task != *task)
                 || (!stored.task.replay_safe()
                     && !registry.is_conversation_checkpointable_task(&stored.task))
@@ -18085,10 +18112,11 @@ impl Harness {
                             stored.task.state(),
                             crate::task::TaskState::Cancelled | crate::task::TaskState::Failed(_)
                         )
-                        && authenticated_ancestors.contains(&next)))
+                        && authenticated_terminal))
                 || (stored.task.is_completing()
                     && !(stored.task.retains_task_children_on_success()
-                        && matches!(stored.task.state(), crate::task::TaskState::Completing(_))))
+                        && matches!(stored.task.state(), crate::task::TaskState::Completing(_)))
+                    && !draining_failed_ancestor)
                 || stored.task.is_background()
             {
                 return Err(Error::Invalid("checkpointable owner unavailable".into()));
