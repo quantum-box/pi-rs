@@ -2025,11 +2025,12 @@ discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
 a prompt will run the model, after command dispatch and input hooks.
-Before waiting, native reconciles the current registrations. It cancels
-withdrawn or superseded attempts. A replacement starts after cleanup of the
-previous connection. If registrations change during the wait, completed
-connections for unchanged servers remain available for publication. Current
-attempts share the same deadline, including time spent waiting for cleanup.
+Native reconciles the current registrations before waiting and again when they
+change during the wait. It cancels withdrawn or superseded attempts, including
+connections still waiting for discovery. A replacement starts after cleanup of
+the previous connection. Completed connections for unchanged servers remain
+available for publication. Current attempts share the original deadline,
+including time spent waiting for cleanup.
 If worker prompt preparation starts a declared connection that fails, its
 automatic retry is deferred to a later prompt.
 Once a server publishes tools, model requests and tool dispatch use the last successful

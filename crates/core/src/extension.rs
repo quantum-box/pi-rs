@@ -3390,6 +3390,12 @@ impl Registry {
         self.mcp_servers.snapshot()
     }
 
+    /// Watch changes to the live MCP server declarations on this registry.
+    #[doc(hidden)]
+    pub fn subscribe_mcp_registration_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.mcp_servers.subscribe_registration_changes()
+    }
+
     pub(crate) fn isolate_mcp_runtime(&mut self) {
         self.mcp_servers = Arc::new(self.mcp_servers.copy_registrations());
     }
