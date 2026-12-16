@@ -1814,22 +1814,14 @@ pub async fn track_tool_result_presence(
                 .tool_result_update_with_presence(call, outcome, context, state, host)
                 .await?;
             let tracking = STRUCTURED_PATCH_PRESERVATION.with(std::cell::Cell::get);
+            if let Some(updated) = &mut result {
+                outcome.reconcile_mcp_projection_after_hook(updated);
+            }
             let same_content = result
                 .as_ref()
                 .is_none_or(|updated| same_tool_result_content(outcome, updated));
             let preserves = same_content
                 && explicit.unwrap_or(tracking.0 == Some(true) && (!has_host || tracking.1));
-            // An extension built with an older SDK can return the unchanged
-            // data and replacement details without transferring the marker.
-            if same_content
-                && let Outcome::StructuredWithDetails {
-                    details: original, ..
-                } = outcome
-                && let Some(Outcome::StructuredWithDetails { data, details, .. }) = &mut result
-                && original != &*details
-            {
-                outcome.retain_mcp_projection_on_details_change(data);
-            }
             Ok((result, Some(preserves)))
         })
         .await

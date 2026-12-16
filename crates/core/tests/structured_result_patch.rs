@@ -204,3 +204,143 @@ async fn mcp_projection_survives_current_and_older_details_hooks() {
         assert_eq!(data["content"][0]["uri"], "mock://notes");
     }
 }
+
+#[tokio::test]
+async fn mcp_projection_tracks_the_link_across_structured_hook_edits() {
+    struct ReplaceResult(Outcome);
+
+    #[async_trait::async_trait]
+    impl pi_rs_core::Extension for ReplaceResult {
+        fn id(&self) -> &str {
+            "mcp-structured-result-hook"
+        }
+
+        async fn tool_result_update_with_presence(
+            &self,
+            _: &pi_rs_core::ToolCall,
+            _: &Outcome,
+            _: &pi_rs_core::ToolContext,
+            _: Option<&pi_rs_core::ExtensionState>,
+            _: Option<std::sync::Arc<dyn pi_rs_core::ToolHost>>,
+        ) -> pi_rs_core::ExtensionResult<(Option<Outcome>, Option<bool>)> {
+            Ok((Some(self.0.clone()), Some(true)))
+        }
+    }
+
+    let origin = json!(["fixture", "lookup"]);
+    let data = json!({
+        "content": [
+            {"type":"text","text":"original"},
+            {"type":"resource_link","uri":"mock://notes","name":"Notes"}
+        ],
+        "structuredContent":{"text":"original"},
+        "piRsLinkSource":origin,
+        "piRsResourceReader":"application field",
+    });
+    let marked = Outcome::StructuredWithDetails {
+        data: data.clone(),
+        attachments: vec![],
+        details: json!({"piRsMcpProjection":"piRsLinkSource","note":"keep"}),
+    };
+    let wrapped = ToolResultPatchV2 {
+        details: Some(json!({"note":"keep"})),
+        ..Default::default()
+    }
+    .apply(&marked)
+    .unwrap();
+    let unmarked = Outcome::StructuredWithDetails {
+        data,
+        attachments: vec![],
+        details: json!({"note":"keep"}),
+    };
+    let call = pi_rs_core::ToolCall {
+        id: "id".into(),
+        name: "mcp__fixture__lookup".into(),
+        arguments: "{}".into(),
+    };
+    let context = pi_rs_core::ToolContext {
+        operation_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        cancellation: pi_rs_core::CancellationToken::new(),
+    };
+
+    for (original, has_origin) in [(&marked, true), (&wrapped, true), (&unmarked, false)] {
+        let Outcome::StructuredWithDetails { data, details, .. } = original else {
+            unreachable!();
+        };
+        for rewrite_link in [false, true] {
+            let uri = if rewrite_link {
+                "mock://different"
+            } else {
+                "mock://notes"
+            };
+            let mut edited = data.clone();
+            edited["content"][0]["text"] = json!("redacted");
+            edited["content"][1]["uri"] = json!(uri);
+            edited["structuredContent"]["text"] = json!("redacted");
+
+            for replacement_details in [Some(details.clone()), Some(json!(["hook"])), None] {
+                let replacement = match &replacement_details {
+                    Some(details) => Outcome::StructuredWithDetails {
+                        data: edited.clone(),
+                        attachments: vec![],
+                        details: details.clone(),
+                    },
+                    None => Outcome::Structured {
+                        data: edited.clone(),
+                        attachments: vec![],
+                    },
+                };
+                let (updated, unchanged) = pi_rs_core::track_tool_result_presence(
+                    &ReplaceResult(replacement),
+                    &call,
+                    original,
+                    &context,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(unchanged, Some(false));
+
+                let updated = updated.unwrap();
+                let retained = has_origin && !rewrite_link;
+                assert_eq!(
+                    updated.mcp_projection_field(),
+                    retained.then_some("piRsLinkSource")
+                );
+                let (data, details) = match updated {
+                    Outcome::StructuredWithDetails { data, details, .. } => (data, Some(details)),
+                    Outcome::Structured { data, .. } => (data, None),
+                    other => panic!("expected structured outcome, got {other:?}"),
+                };
+                assert_eq!(data["content"][0]["text"], "redacted");
+                assert_eq!(data["content"][1]["uri"], uri);
+                assert_eq!(data["structuredContent"]["text"], "redacted");
+                assert_eq!(data["piRsResourceReader"], "application field");
+
+                if retained {
+                    assert_eq!(
+                        Outcome::mcp_projection_origin(&data["piRsLinkSource"]),
+                        &origin
+                    );
+                    assert_eq!(
+                        details,
+                        replacement_details.or(Some(serde_json::Value::Null))
+                    );
+                } else if has_origin {
+                    assert!(data.get("piRsLinkSource").is_none());
+                    let expected_details = match replacement_details {
+                        Some(value) if value.get("piRsMcpProjection").is_some() => {
+                            Some(json!({"note":"keep"}))
+                        }
+                        value => value,
+                    };
+                    assert_eq!(details, expected_details);
+                } else {
+                    assert_eq!(data["piRsLinkSource"], origin);
+                    assert_eq!(details, replacement_details);
+                }
+            }
+        }
+    }
+}
