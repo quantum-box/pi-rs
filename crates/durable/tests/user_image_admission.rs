@@ -818,6 +818,7 @@ enum ImageHostCompletion {
     ToolFailure,
     HostError,
     WithChild { image_first: bool },
+    AfterChildWake { start_new_child: bool },
     ObserveAbort(std::sync::mpsc::Sender<[Result<(), String>; 2]>),
 }
 
@@ -863,10 +864,12 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
         &self,
         _: Value,
         _: pi_rs_core::ToolContext,
-        _: pi_rs_durable::async_task_tool::DurableToolResume,
+        resume: pi_rs_durable::async_task_tool::DurableToolResume,
         host: &dyn pi_rs_durable::async_task_tool::DurableTaskHost,
     ) -> Result<pi_rs_durable::async_task_tool::DurableToolStep, String> {
-        use pi_rs_durable::async_task_tool::{DurableToolStep, FittedTaskInput};
+        use pi_rs_durable::async_task_tool::{
+            AsyncTaskResult, DurableToolStep, DurableWait, FittedTaskInput,
+        };
         self.entered
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let request = || FittedTaskInput {
@@ -900,6 +903,30 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
                     host.submit_fitted_user_blocks(request()).await?;
                 }
             }
+            ImageHostCompletion::AfterChildWake { start_new_child } => {
+                let child = host
+                    .start_child("child", "image_host_child", json!({}))
+                    .await?;
+                let Some(checkpoint) = resume.checkpoint else {
+                    return Ok(DurableToolStep::Park {
+                        checkpoint: json!({"child_id": child.task_id()}),
+                        wait: DurableWait::All(vec![child]),
+                    });
+                };
+                assert_eq!(checkpoint, json!({"child_id": child.task_id()}));
+                assert_eq!(resume.ended, vec![child.task_id()]);
+                assert_eq!(
+                    host.child_result(&child).await?,
+                    Some(AsyncTaskResult::Outcome(Outcome::Succeeded(
+                        "child completed".into()
+                    )))
+                );
+                if start_new_child {
+                    host.start_child("other-child", "image_host_child", json!({}))
+                        .await?;
+                }
+                host.submit_fitted_user_blocks(request()).await?;
+            }
             ImageHostCompletion::ObserveAbort(ref results) => {
                 // Poll the processor first. Keep the waiter alive when its peer fails.
                 let (preparing, waiting) = tokio::join!(
@@ -918,9 +945,9 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostTool {
             }
         }
         let outcome = match self.completion {
-            ImageHostCompletion::Success | ImageHostCompletion::WithChild { .. } => {
-                Outcome::Succeeded("staged".into())
-            }
+            ImageHostCompletion::Success
+            | ImageHostCompletion::WithChild { .. }
+            | ImageHostCompletion::AfterChildWake { .. } => Outcome::Succeeded("staged".into()),
             ImageHostCompletion::ToolFailure => Outcome::Failed(IMAGE_HOST_FAILURE.into()),
             ImageHostCompletion::HostError => return Err(IMAGE_HOST_FAILURE.into()),
             ImageHostCompletion::ObserveAbort(_) => unreachable!(),
@@ -1697,7 +1724,7 @@ impl pi_rs_durable::async_task_tool::DurableAsyncTool for ImageHostChild {
 }
 
 #[tokio::test]
-async fn checkpointable_tool_must_stage_images_before_its_child_in_the_same_step() {
+async fn checkpointable_tool_image_admission_distinguishes_child_reads_from_writes() {
     use pi_rs_durable::async_task_tool::{
         ReplaySafeAuthorization, register_conversation_replay_safe_durable_tool,
     };
@@ -1705,7 +1732,23 @@ async fn checkpointable_tool_must_stage_images_before_its_child_in_the_same_step
     use pi_rs_durable::task::{TaskOwner, TaskState, scheduler::Registry};
     use pi_rs_durable::task_store::TaskStore;
 
-    for image_first in [false, true] {
+    for (completion, expect_image) in [
+        (ImageHostCompletion::WithChild { image_first: true }, true),
+        (ImageHostCompletion::WithChild { image_first: false }, false),
+        (
+            ImageHostCompletion::AfterChildWake {
+                start_new_child: false,
+            },
+            true,
+        ),
+        (
+            ImageHostCompletion::AfterChildWake {
+                start_new_child: true,
+            },
+            false,
+        ),
+    ] {
+        let resumed = matches!(completion, ImageHostCompletion::AfterChildWake { .. });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let processor = Arc::new(Processor::default());
@@ -1725,7 +1768,7 @@ async fn checkpointable_tool_must_stage_images_before_its_child_in_the_same_step
             &mut registry,
             Arc::new(ImageHostTool {
                 admission: Arc::new(UserImageAdmission::new(processor.clone())),
-                completion: ImageHostCompletion::WithChild { image_first },
+                completion,
                 target: Arc::default(),
                 entered: Arc::default(),
             }),
@@ -1768,7 +1811,7 @@ async fn checkpointable_tool_must_stage_images_before_its_child_in_the_same_step
             .iter()
             .find(|record| record.task.owner() == &TaskOwner::Conversation(owner))
             .expect("parent task must be recorded");
-        if image_first {
+        if expect_image {
             assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
             assert_eq!(inputs.len(), 1);
             let blocks = inputs[0].input_blocks.as_ref().unwrap();
@@ -1777,17 +1820,27 @@ async fn checkpointable_tool_must_stage_images_before_its_child_in_the_same_step
             assert_eq!(binding.message_id, blocks.message_id);
             assert_eq!(binding.entry.kind, "app.host-image");
             assert_eq!(binding.entry.data, Some(json!(null)));
-            assert_eq!(tasks.len(), 2);
             assert_eq!(
                 parent.task.state(),
                 &TaskState::Succeeded(
                     serde_json::to_value(Outcome::Succeeded("staged".into())).unwrap()
                 )
             );
+        } else {
+            assert!(processor.0.lock().unwrap().is_empty());
+            assert!(inputs.is_empty());
+            assert_eq!(
+                parent.task.state(),
+                &TaskState::Failed(pi_rs_durable::document::Error::ReadAfterWrite.to_string())
+            );
+        }
+
+        if expect_image || resumed {
+            assert_eq!(tasks.len(), 2);
             let child = tasks
                 .iter()
                 .find(|record| record.task.owner() == &TaskOwner::Task(parent.task.id()))
-                .expect("child must be committed with the image");
+                .expect("the original child must be persisted");
             assert_eq!(
                 child.task.state(),
                 &TaskState::Succeeded(
@@ -1795,13 +1848,7 @@ async fn checkpointable_tool_must_stage_images_before_its_child_in_the_same_step
                 )
             );
         } else {
-            assert!(processor.0.lock().unwrap().is_empty());
-            assert!(inputs.is_empty());
             assert_eq!(tasks.len(), 1);
-            assert_eq!(
-                parent.task.state(),
-                &TaskState::Failed(pi_rs_durable::document::Error::ReadAfterWrite.to_string())
-            );
         }
     }
 }

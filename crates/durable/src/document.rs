@@ -3535,12 +3535,7 @@ impl<'a> TaskDocuments<'a> {
         entry: Option<crate::input_entry::InputEntry>,
         cancel: &pi_rs_core::CancellationToken,
     ) -> Result<(), Error> {
-        if !self.keyed_children.is_empty()
-            || self.entries.as_ref().is_some_and(|entry| entry.4)
-            || !self.signals.batch.mutations.is_empty()
-        {
-            return Err(Error::ReadAfterWrite);
-        }
+        self.check_submission_read_order()?;
         if let Some(entry) = &entry {
             entry
                 .validate()
@@ -3641,6 +3636,20 @@ impl<'a> TaskDocuments<'a> {
         result
     }
 
+    fn check_submission_read_order(&self) -> Result<(), Error> {
+        // Reattaching to an existing child adds only settlement checks.
+        if self
+            .keyed_children
+            .iter()
+            .any(|(_, _, child)| !child.mutations.is_empty())
+            || self.entries.as_ref().is_some_and(|entry| entry.4)
+            || !self.signals.batch.mutations.is_empty()
+        {
+            return Err(Error::ReadAfterWrite);
+        }
+        Ok(())
+    }
+
     fn stage_submission(
         &mut self,
         target: Option<uuid::Uuid>,
@@ -3661,12 +3670,7 @@ impl<'a> TaskDocuments<'a> {
         captured: Option<(uuid::Uuid, durable_store::Entry, Vec<Check>, bool)>,
         after_snapshot: impl FnOnce(),
     ) -> Result<(), Error> {
-        if !self.keyed_children.is_empty()
-            || self.entries.as_ref().is_some_and(|entry| entry.4)
-            || !self.signals.batch.mutations.is_empty()
-        {
-            return Err(Error::ReadAfterWrite);
-        }
+        self.check_submission_read_order()?;
         if request_id.as_ref().is_some_and(String::is_empty) {
             return Err(Error::InvalidSessionAdmission("request ID required".into()));
         }

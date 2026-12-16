@@ -8976,9 +8976,11 @@ rejection of invalid image data before any model request.
 
 A checkpointable tool can commit fitted image input and a new child in the
 same task step by awaiting `submit_fitted_user_blocks` before `start_child`.
-Staging the child first yields `ReadAfterWrite` before image processing. If the
-tool propagates the error, the step discards the staged child. This ordering
-matches [Pi's admission-before-table-write rule](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/durable/src/harness/submissions.ts#L75-L87).
+Staging a new child first yields `ReadAfterWrite` before image processing. If
+the tool propagates the error, the step discards the staged child. A tool can
+reattach to an existing keyed child after waking from a park, read its result,
+and then stage fitted input. The child's read checks still apply at commit.
+This ordering follows [Pi's admission-before-table-write rule](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/durable/src/harness/submissions.ts#L76-L87).
 
 ### Chat Completions prompt cache keys
 

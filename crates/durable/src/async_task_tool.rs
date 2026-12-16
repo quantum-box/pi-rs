@@ -1041,11 +1041,12 @@ pub trait DurableTaskHost: Send + Sync {
     /// Stage a fitted input atomically with the task transition. The caller's
     /// cancellation token is supplied by the host and cannot be overridden.
     ///
-    /// Await this admission before staging a child with [`Self::start_child`]
-    /// in the same step. A staged child makes this method return the
-    /// [`ReadAfterWrite`](crate::document::Error::ReadAfterWrite) error as a
-    /// string before fitting the input. With admission first, the input and
-    /// the child creation can commit together with the task transition.
+    /// Await this admission before staging a new child with [`Self::start_child`]
+    /// in the same step. Staging a new child first returns
+    /// [`ReadAfterWrite`](crate::document::Error::ReadAfterWrite) as a string
+    /// before fitting the input. With admission first, the input and child
+    /// creation can commit together with the task transition. Reattaching to
+    /// an existing keyed child can precede admission in the same step.
     async fn submit_fitted_user_blocks(&self, _input: FittedTaskInput) -> Result<(), String> {
         Err("task image admission is unavailable".into())
     }
