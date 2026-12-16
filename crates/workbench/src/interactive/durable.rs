@@ -1245,17 +1245,19 @@ fn foreground_tool_image_blocks(
         return None;
     }
     let suffix = &content[stream.byte_offset()..];
+    let note = match pi_rs::tool_output_note(suffix) {
+        Some(note) => note,
+        None if suffix.trim().is_empty() => suffix,
+        None => return None,
+    };
     let blocks = outcome.pointer_mut("/data/content")?.take();
     let Value::Array(blocks) = blocks else {
         return None;
     };
-    if blocks.iter().any(|block| block["type"] == "image")
-        && (suffix.trim().is_empty() || suffix.starts_with('\n'))
-    {
-        Some((blocks, suffix.trim_start_matches('\n')))
-    } else {
-        None
-    }
+    blocks
+        .iter()
+        .any(|block| block["type"] == "image")
+        .then_some((blocks, note))
 }
 
 fn foreground_image_line(
@@ -3529,7 +3531,7 @@ for line in sys.stdin:
             attachments: vec![],
         };
         let mut result = outcome.tool_content();
-        result.push_str("\n[WARN metadata_truncated] tool result metadata exceeded 65536 bytes");
+        result.push_str("\r\n[WARN metadata_truncated] tool result metadata exceeded 65536 bytes");
         let plain_json = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
         conversation.event(
             &mut view,
@@ -3602,23 +3604,46 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn foreground_legacy_image_result_without_provenance_keeps_rendering() {
+    fn foreground_legacy_image_results_accept_only_complete_json_with_line_notes() {
         let png = foreground_test_png();
         let content = pi_rs::Outcome::Structured {
             data: json!({"content": [{"type":"image","data":png,"mimeType":"image/png"}]}),
             attachments: vec![],
         }
         .tool_content();
-        let mut images = Vec::new();
-        let lines = foreground_transcript(
-            &json!({"messages":[{"role":"tool","content":content}]}),
-            &mut images,
-        );
-        assert_eq!(images.len(), 1);
-        assert!(matches!(
-            lines.as_slice(),
-            [TranscriptLine::Text { .. }, TranscriptLine::Image { .. }]
-        ));
+        for (text, expected_image, expected_note) in [
+            (content.clone(), true, None),
+            (format!("{content}\nnote"), true, Some("note")),
+            (format!("{content}\r\n\r\nnote"), true, Some("note")),
+            (format!("{content} same line"), false, None),
+            (format!("{content}\ronly CR"), false, None),
+            (
+                format!("{}\r\nnote", content.strip_suffix('}').unwrap()),
+                false,
+                None,
+            ),
+        ] {
+            for message in [
+                json!({"role":"tool","content":text}),
+                json!({"role":"tool","content":"","contentBlocks":[{"type":"text","text":text}]}),
+            ] {
+                let mut images = Vec::new();
+                let lines = foreground_transcript(&json!({"messages":[message]}), &mut images);
+                assert_eq!(images.len(), usize::from(expected_image), "{text:?}");
+                if expected_image {
+                    assert!(matches!(
+                        lines.as_slice(),
+                        [TranscriptLine::Text { .. }, TranscriptLine::Image { .. }, ..]
+                    ));
+                    let note = match &lines[2..] {
+                        [TranscriptLine::Text { text, .. }] => Some(text.as_str()),
+                        [] => None,
+                        other => panic!("unexpected note lines: {}", other.len()),
+                    };
+                    assert_eq!(note, expected_note);
+                }
+            }
+        }
     }
 
     #[test]
