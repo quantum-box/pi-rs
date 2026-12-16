@@ -3089,6 +3089,20 @@ mod tests {
     async fn radius_catalog_discovers_and_invokes_account_classifiers() {
         use clap::Parser;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        async fn assert_cancelled(request: &mut (impl tokio::io::AsyncRead + Unpin)) {
+            // Dropping a response with unread bytes can close the connection
+            // with either a FIN or a reset, depending on the TCP stack.
+            let mut byte = [0; 1];
+            match tokio::time::timeout(Duration::from_secs(8), request.read(&mut byte))
+                .await
+                .expect("cancellation should close the socket")
+            {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected the cancelled connection to close, got {other:?}"),
+            }
+        }
+
         const CHILD: &str = "PI_RS_RADIUS_CLASSIFIER_FIXTURE_MODE";
         if let Ok(mode) = std::env::var(CHILD) {
             let mut args = Cli::parse_from(["pi"]);
@@ -3418,17 +3432,7 @@ mod tests {
                     if status == 206 {
                         request.get_mut().write_all(b"HTTP/1.1 200 Fixture\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
                         std::fs::write(&catalogue_pending, []).unwrap();
-                        let mut remaining = [0; 1];
-                        assert_eq!(
-                            tokio::time::timeout(
-                                Duration::from_secs(8),
-                                request.read(&mut remaining)
-                            )
-                            .await
-                            .expect("cancelled catalogue should close the socket")
-                            .unwrap(),
-                            0
-                        );
+                        assert_cancelled(&mut request).await;
                         continue;
                     }
                     let result = json!({"baseUrl":config_base,"models":[],"classifiers":[
@@ -3468,17 +3472,7 @@ mod tests {
                     if status == 206 {
                         request.get_mut().write_all(b"HTTP/1.1 200 Fixture\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
                         std::fs::write(&pending, []).unwrap();
-                        let mut remaining = [0; 1];
-                        assert_eq!(
-                            tokio::time::timeout(
-                                Duration::from_secs(8),
-                                request.read(&mut remaining)
-                            )
-                            .await
-                            .expect("cancelled image request should close the socket")
-                            .unwrap(),
-                            0
-                        );
+                        assert_cancelled(&mut request).await;
                         continue;
                     }
                     let body = match status {
