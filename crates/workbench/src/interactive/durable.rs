@@ -1,16 +1,20 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
 use clap::Parser;
 use uuid::Uuid;
 
 use super::*;
+use crate::ui::dialog::TranscriptLine;
 use crate::ui::input::{InputEvent, Reader};
 use crate::ui::picker::TreeEntryKind;
 
@@ -108,6 +112,22 @@ impl Drop for Companion {
     }
 }
 
+const FOREGROUND_REFRESH: Duration = Duration::from_millis(250);
+
+struct ForegroundViewer {
+    child: Uuid,
+    dialog: Uuid,
+    request: Option<(Uuid, bool)>,
+    last_refresh: Option<Instant>,
+    stopped: bool,
+    images: Vec<ForegroundImage>,
+}
+
+struct ForegroundImage {
+    digest: [u8; 32],
+    attachment: Arc<InlineAttachment>,
+}
+
 #[derive(Default)]
 struct Conversation {
     session_id: Option<String>,
@@ -129,6 +149,10 @@ struct Conversation {
     history_pending_answers: HashSet<Uuid>,
     history_assistant_messages: HashSet<Uuid>,
     history_tool_invocations: HashSet<Uuid>,
+    foreground_children: Vec<Uuid>,
+    foreground_choices: Option<Vec<Uuid>>,
+    foreground_list_request: Option<Uuid>,
+    foreground_viewer: Option<ForegroundViewer>,
     copy_request: Option<CopyRequest>,
     navigation_pending: bool,
     summary_pending: bool,
@@ -311,6 +335,14 @@ impl Conversation {
             Some("response") => {
                 let id = entry_id(&event["id"]);
                 let command = event["command"].as_str();
+                if command == Some("list_foreground_subagents") {
+                    self.receive_foreground_list(view, id, &event);
+                    return;
+                }
+                if command == Some("get_foreground_subagent") {
+                    self.receive_foreground_view(view, id, &event);
+                    return;
+                }
                 if command == Some("get_last_assistant_text") {
                     if let Some(request) = self.copy_request.take_if(|copy| Some(copy.id) == id) {
                         request.apply(view, args.tui_mode, &event, sessions::copy_text);
@@ -341,6 +373,7 @@ impl Conversation {
                     self.summary_pending = false;
                     if event["success"] == true {
                         self.tree = None;
+                        self.clear_foreground_context(view);
                         self.copy_request = None;
                         view.picker = None;
                         view.clear_streaming_markdown_cache();
@@ -423,6 +456,7 @@ impl Conversation {
                             if changed {
                                 view.clear_streaming_markdown_cache();
                                 if self.session_id.is_some() {
+                                    self.clear_foreground_context(view);
                                     self.copy_request = None;
                                 }
                             }
@@ -548,6 +582,7 @@ impl Conversation {
             Some("agent_start") => self.active = true,
             Some("agent_end") => {
                 self.active = false;
+                self.foreground_children.clear();
                 if !self.compaction_busy() {
                     view.durable_retry_deadline_ms = None;
                 }
@@ -562,6 +597,15 @@ impl Conversation {
                 if operation.is_some() && operation == self.compaction_operation {
                     view.durable_retry_deadline_ms = event["window"]["at"].as_u64();
                 }
+            }
+            Some("durable_foreground_subagents") => {
+                self.foreground_children = event["conversationIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(entry_id)
+                    .take(16)
+                    .collect();
             }
             Some("tool_execution_start") => {
                 show_tool(view, &event["durableInvocation"], &Value::Null);
@@ -703,6 +747,199 @@ impl Conversation {
             return send(json!({"type":"abort"}));
         }
         send(json!({"type":"abort","restoreQueue":true}))
+    }
+
+    fn clear_foreground_context(&mut self, view: &mut View) {
+        self.foreground_children.clear();
+        self.foreground_list_request = None;
+        if self.foreground_choices.take().is_some() {
+            view.picker = None;
+        }
+        if let Some(viewer) = self.foreground_viewer.take() {
+            view.dialogs.retain(|dialog| dialog.id != viewer.dialog);
+        }
+    }
+
+    fn choose_foreground(&mut self, view: &mut View) -> Value {
+        self.tree = None;
+        self.tree_request = None;
+        let children = self.foreground_children.clone();
+        let mut items = vec![Item {
+            label: "main".into(),
+            selection: Selection::Checkout(0),
+        }];
+        items.extend(
+            children
+                .iter()
+                .enumerate()
+                .map(|(index, &child)| foreground_choice_item(index, child)),
+        );
+        view.picker = Some(Picker::new("Conversations", items));
+        self.foreground_choices = Some(children);
+        let id = Uuid::new_v4();
+        self.foreground_list_request = Some(id);
+        json!({"type":"list_foreground_subagents","id":id})
+    }
+
+    fn receive_foreground_list(&mut self, view: &mut View, id: Option<Uuid>, event: &Value) {
+        if id.is_none() || id != self.foreground_list_request {
+            return;
+        }
+        let (Some(choices), Some(picker)) = (&mut self.foreground_choices, &mut view.picker) else {
+            return;
+        };
+        if event["success"] != true {
+            self.foreground_list_request = None;
+            picker.show_feedback(Err(event["error"]
+                .as_str()
+                .unwrap_or("Saved subagent conversations unavailable")
+                .into()));
+            return;
+        }
+        if self.session_id.is_none()
+            || event["data"]["sessionId"].as_str() != self.session_id.as_deref()
+        {
+            return;
+        }
+        self.foreground_list_request = None;
+        let start = choices.len();
+        let mut seen: HashSet<_> = choices.iter().copied().collect();
+        choices.extend(
+            event["data"]["conversationIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(entry_id)
+                .filter(|child| seen.insert(*child)),
+        );
+        picker.append_items(
+            choices[start..]
+                .iter()
+                .enumerate()
+                .map(|(index, &child)| foreground_choice_item(start + index, child))
+                .collect(),
+        );
+    }
+
+    fn pick_foreground(&mut self, view: &mut View, key: Option<KeyEvent>, keys: &Keys) -> bool {
+        let Some(choices) = self.foreground_choices.as_ref() else {
+            return false;
+        };
+        let Some(picker) = view.picker.as_mut() else {
+            return false;
+        };
+        let input = match key {
+            Some(key) => picker.input(key, keys),
+            None => picker.activate_mouse_selection(keys),
+        };
+        match input {
+            Input::Cancel | Input::Select(Selection::Checkout(0)) => {
+                view.picker = None;
+                self.foreground_choices = None;
+                self.foreground_list_request = None;
+            }
+            Input::Select(Selection::Checkout(row)) => {
+                if let Some(&child) = choices.get((row - 1) as usize) {
+                    view.picker = None;
+                    self.foreground_choices = None;
+                    self.foreground_list_request = None;
+                    self.open_foreground_view(view, child);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn open_foreground_view(&mut self, view: &mut View, child: Uuid) {
+        let dialog = Uuid::new_v4();
+        let mut overlay = crate::ui::dialog::Dialog::new(
+            dialog,
+            pi_rs::UiRequest::Custom {
+                title: format!("Subagent {child}"),
+                lines: vec![],
+                actions: vec![],
+                timeout: None,
+            },
+        );
+        overlay.refresh_transcript(vec![foreground_line("Loading conversation", "muted")]);
+        view.dialogs.push_front(overlay);
+        self.foreground_viewer = Some(ForegroundViewer {
+            child,
+            dialog,
+            request: None,
+            last_refresh: None,
+            stopped: false,
+            images: Vec::new(),
+        });
+    }
+
+    fn foreground_input(&mut self, view: &mut View, key: KeyEvent, keys: &Keys) -> bool {
+        let Some(viewer) = &self.foreground_viewer else {
+            return false;
+        };
+        if let Some(dialog) = view
+            .dialog_mut()
+            .filter(|dialog| dialog.id == viewer.dialog)
+            && dialog.input(key, keys).is_some()
+        {
+            view.dialogs.pop_front();
+            self.foreground_viewer = None;
+        }
+        true
+    }
+
+    fn refresh_foreground_view(&mut self, send: impl FnOnce(Value) -> Result<()>) -> Result<()> {
+        let Some(viewer) = self.foreground_viewer.as_mut() else {
+            return Ok(());
+        };
+        let final_refresh = !self.foreground_children.contains(&viewer.child);
+        if viewer.stopped
+            || viewer.request.is_some()
+            || viewer
+                .last_refresh
+                .is_some_and(|at| at.elapsed() < FOREGROUND_REFRESH)
+        {
+            return Ok(());
+        }
+        let id = Uuid::new_v4();
+        send(json!({"type": "get_foreground_subagent", "conversationId": viewer.child, "id": id}))?;
+        viewer.request = Some((id, final_refresh));
+        viewer.last_refresh = Some(Instant::now());
+        Ok(())
+    }
+
+    fn receive_foreground_view(&mut self, view: &mut View, id: Option<Uuid>, event: &Value) {
+        let Some(viewer) = self.foreground_viewer.as_mut() else {
+            return;
+        };
+        let Some((request, final_refresh)) = viewer.request else {
+            return;
+        };
+        if id != Some(request) {
+            return;
+        }
+        viewer.request = None;
+        viewer.stopped = final_refresh && event["data"]["isRunning"] != true;
+        let Some(dialog) = view
+            .dialog_mut()
+            .filter(|dialog| dialog.id == viewer.dialog)
+        else {
+            return;
+        };
+        if event["success"] == true
+            && entry_id(&event["data"]["conversationId"]) == Some(viewer.child)
+        {
+            dialog.refresh_transcript(foreground_transcript(&event["data"], &mut viewer.images));
+        } else {
+            viewer.stopped = true;
+            dialog.set_error(
+                event["error"]
+                    .as_str()
+                    .unwrap_or("Subagent view unavailable")
+                    .into(),
+            );
+        }
     }
 
     fn submit(
@@ -974,6 +1211,230 @@ impl Conversation {
         }
         Ok(true)
     }
+}
+
+fn foreground_choice_item(index: usize, child: Uuid) -> Item {
+    Item {
+        label: format!("Subagent {child}"),
+        selection: Selection::Checkout(index as u64 + 1),
+    }
+}
+
+fn foreground_line(text: &str, color: &'static str) -> TranscriptLine {
+    TranscriptLine::Text {
+        text: text.into(),
+        color,
+    }
+}
+
+fn foreground_image_line(
+    block: &Value,
+    previous: &[ForegroundImage],
+    images: &mut Vec<ForegroundImage>,
+) -> TranscriptLine {
+    let digest = Sha256::new()
+        .chain_update(block["mimeType"].as_str().unwrap_or_default())
+        .chain_update([0])
+        .chain_update(block["data"].as_str().unwrap_or_default())
+        .finalize()
+        .into();
+    // Keep the same placement identity while the companion republishes a snapshot.
+    let attachment = previous
+        .get(images.len())
+        .filter(|image| image.digest == digest)
+        .map(|image| image.attachment.clone())
+        .or_else(|| tool_result_image(block));
+    let Some(attachment) = attachment else {
+        return foreground_line("[image unavailable]", "toolOutput");
+    };
+    images.push(ForegroundImage {
+        digest,
+        attachment: attachment.clone(),
+    });
+    TranscriptLine::Image {
+        attachment,
+        placeholder: tool_image_placeholder(block),
+    }
+}
+
+fn foreground_block_lines(
+    blocks: &[Value],
+    color: &'static str,
+    previous_images: &[ForegroundImage],
+    images: &mut Vec<ForegroundImage>,
+    lines: &mut Vec<TranscriptLine>,
+) {
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("image") => lines.push(foreground_image_line(block, previous_images, images)),
+            Some("text") => {
+                if let Some(text) = block["text"].as_str() {
+                    foreground_text_lines(text, color, lines);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn foreground_text_lines(text: &str, color: &'static str, lines: &mut Vec<TranscriptLine>) {
+    let cleaned;
+    let text = if color == "toolOutput" {
+        cleaned = crate::ui::render::strip_shell_ansi(text);
+        cleaned.as_str()
+    } else {
+        text
+    };
+    lines.extend(text.lines().map(|line| foreground_line(line, color)));
+}
+
+fn foreground_content_lines(
+    message: &Value,
+    color: &'static str,
+    previous_images: &[ForegroundImage],
+    images: &mut Vec<ForegroundImage>,
+) -> Vec<TranscriptLine> {
+    let mut lines = Vec::new();
+    let blocks = message["contentBlocks"].as_array();
+    let content = message["content"].as_str().unwrap_or_default();
+    let is_structured = message["is_structured"].as_bool();
+    let projection = if color != "toolOutput" {
+        None
+    } else if let Some(blocks) = blocks {
+        pi_rs::project_bound_tool_output_images(blocks, is_structured)
+    } else {
+        pi_rs::project_tool_output_images(content, is_structured)
+    };
+    if let Some(projected) = projection {
+        foreground_block_lines(
+            &projected.blocks,
+            color,
+            previous_images,
+            images,
+            &mut lines,
+        );
+        if let Some(blocks) = blocks {
+            foreground_block_lines(&blocks[1..], color, previous_images, images, &mut lines);
+        }
+    } else if let Some(blocks) = blocks {
+        foreground_block_lines(blocks, color, previous_images, images, &mut lines);
+    } else {
+        foreground_text_lines(content, color, &mut lines);
+        if message["role"] == "user_with_images"
+            && let Some(native_images) = message["images"].as_array()
+        {
+            for image in native_images {
+                lines.push(foreground_image_line(image, previous_images, images));
+            }
+        }
+    }
+    lines
+}
+
+fn foreground_call_title(call: &Value, name: &str) -> String {
+    let arguments = call["arguments"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let detail = arguments.as_ref().and_then(|args| {
+        args.get("path")
+            .or_else(|| args.get("command"))
+            .or_else(|| args.get("pattern"))
+            .and_then(Value::as_str)
+    });
+    match detail.filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!(
+            "Tool · {name} {}",
+            crate::ui::render::strip_shell_ansi(detail)
+        ),
+        None => format!("Tool · {name}"),
+    }
+}
+
+fn foreground_transcript(data: &Value, images: &mut Vec<ForegroundImage>) -> Vec<TranscriptLine> {
+    let previous_images = std::mem::take(images);
+    let mut groups: Vec<Vec<TranscriptLine>> = Vec::new();
+    let mut pending: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for message in data["messages"].as_array().into_iter().flatten() {
+        let (label, color) = match message["role"].as_str() {
+            Some("user" | "user_with_images") => ("User", "userMessageText"),
+            Some("assistant") => ("Assistant", "text"),
+            Some("tool") => ("Tool", "toolOutput"),
+            _ => continue,
+        };
+        let mut content = foreground_content_lines(message, color, &previous_images, images);
+        let call_group = message["call_id"]
+            .as_str()
+            .filter(|_| label == "Tool")
+            .and_then(|id| pending.get_mut(id))
+            .and_then(VecDeque::pop_front);
+        if let Some(index) = call_group {
+            groups[index].append(&mut content);
+        } else if label == "Tool" && content.is_empty() {
+            groups.push(vec![foreground_line("Tool · no output", "toolTitle")]);
+        } else if !content.is_empty() {
+            let mut group = vec![foreground_line(label, "muted")];
+            group.append(&mut content);
+            groups.push(group);
+        }
+        if label == "Assistant" {
+            for call in message["calls"].as_array().into_iter().flatten() {
+                let Some(name) = call["name"].as_str().filter(|name| !name.is_empty()) else {
+                    continue;
+                };
+                if let Some(id) = call["id"].as_str() {
+                    pending.entry(id).or_default().push_back(groups.len());
+                }
+                groups.push(vec![foreground_line(
+                    &foreground_call_title(call, name),
+                    "toolTitle",
+                )]);
+            }
+        }
+    }
+    if let Some(text) = data
+        .pointer("/live/partial/text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        let mut group = vec![foreground_line("Assistant", "muted")];
+        foreground_text_lines(text, "text", &mut group);
+        groups.push(group);
+    }
+    let tool_partial = &data["toolProgress"]["partial"];
+    let tool_output = tool_partial["text"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map_or_else(|| message_text(tool_partial), str::to_owned);
+    let active_group = data["activeToolCallId"]
+        .as_str()
+        .and_then(|id| pending.get(id))
+        .and_then(|indices| indices.front().copied());
+    if let Some(index) = active_group {
+        let group = &mut groups[index];
+        if let TranscriptLine::Text { text, .. } = &mut group[0] {
+            text.push_str(" (running)");
+        }
+        foreground_text_lines(&tool_output, "toolOutput", group);
+    } else {
+        let mut group = Vec::new();
+        if let Some(name) = data["activeTool"].as_str().filter(|name| !name.is_empty()) {
+            group.push(foreground_line(
+                &format!("Tool · {name} (running)"),
+                "toolTitle",
+            ));
+        } else if data["toolProgress"]["state"] == "running" {
+            group.push(foreground_line("Tool running", "muted"));
+        } else if !tool_output.is_empty() {
+            group.push(foreground_line("Tool", "muted"));
+        }
+        foreground_text_lines(&tool_output, "toolOutput", &mut group);
+        groups.push(group);
+    }
+    let mut lines: Vec<_> = groups.into_iter().flatten().collect();
+    if lines.is_empty() {
+        lines.push(foreground_line("Waiting for output", "muted"));
+    }
+    lines
 }
 
 fn entry_id(value: &Value) -> Option<Uuid> {
@@ -1423,7 +1884,8 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         false,
     )
     .unwrap_or_else(|_| Theme::system());
-    let (keys, keybindings_warning) = Keys::load_with_warning()?;
+    let (mut keys, keybindings_warning) = Keys::load_with_warning()?;
+    keys.enable_durable_agents_binding();
     if let Some(warning) = keybindings_warning {
         view.append(&format!("Warning: {warning}"));
         conversation.keybindings_warning = Some(warning);
@@ -1478,6 +1940,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
             view.durable_queue
                 .refresh(Instant::now(), |request| worker.send(request))?;
             dirty |= view.expire_flash();
+            conversation.refresh_foreground_view(|request| worker.send(request))?;
             dirty |= view.poll_clipboard();
             // The companion reports changes to the window, not each tick.
             let retry_seconds = view.durable_retry_seconds();
@@ -1517,6 +1980,11 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     deferred_input.push_back(event);
                 }
                 Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if conversation.foreground_input(&mut view, key, &keys)
+                        || conversation.pick_foreground(&mut view, Some(key), &keys)
+                    {
+                        continue;
+                    }
                     if let Some((LocalEditor::BranchSummary(record), mut dialog)) =
                         view.local_editor.take()
                     {
@@ -1591,6 +2059,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         "app.session.fork" => {
                             conversation.request_tree(&mut worker, TreeAction::Fork)?
                         }
+                        "app.session.agents" => {
+                            worker.send(conversation.choose_foreground(&mut view))?
+                        }
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
                             worker.send(json!({"type":"clear_queue","includeContent":true}))?
@@ -1616,6 +2087,13 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                                 TreeAction::Checkout
                             };
                             conversation.request_tree(&mut worker, action)?;
+                        }
+                        "tui.input.submit"
+                            if view.editor.text.trim() == "/agents"
+                                && view.draft_images.is_empty() =>
+                        {
+                            view.editor.take();
+                            worker.send(conversation.choose_foreground(&mut view))?;
                         }
                         "tui.input.submit" | "app.message.followUp" => {
                             if action == "tui.input.submit"
@@ -1650,7 +2128,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         && let Some(row) =
                             usize::from(mouse.row).checked_sub(view.fullscreen_header_rows)
                     {
-                        if matches!(picker.mouse(mouse.kind, row), MouseInput::Activate) {
+                        if matches!(picker.mouse(mouse.kind, row), MouseInput::Activate)
+                            && !conversation.pick_foreground(&mut view, None, &keys)
+                        {
                             conversation.pick_tree(&mut view, &args, None, &keys, |request| {
                                 worker.send(request)
                             })?;
@@ -1667,6 +2147,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     });
                 }
                 Some(InputEvent::Event(Event::Paste(text))) => {
+                    if conversation.foreground_viewer.is_some() {
+                        continue;
+                    }
                     if let Some((_, dialog)) = &mut view.local_editor {
                         dialog.paste(&text);
                     } else if let Some(picker) = &mut view.picker {
@@ -2816,6 +3299,887 @@ for line in sys.stdin:
         assert!(view.lines.iter().any(
             |entry| matches!(entry, Entry::Notice(text) if text.contains("history unavailable"))
         ));
+    }
+
+    #[test]
+    fn foreground_transcript_names_running_tool_before_first_output() {
+        let lines = foreground_transcript(
+            &json!({
+                "messages": [{"role":"user","content":"child prompt"}],
+                "activeTool": "bash",
+                "toolProgress": {"state":"running","partial":{"content":[]}}
+            }),
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            lines.last(),
+            Some(TranscriptLine::Text { text, color: "toolTitle" })
+                if text == "Tool · bash (running)"
+        ));
+    }
+
+    #[test]
+    fn foreground_transcript_restores_quiet_calls_and_pairs_each_saved_result() {
+        let png = foreground_test_png();
+        let plain_json =
+            r#"{"data":{"content":[{"type":"image","data":"AA=="}]},"attachments":[]}"#;
+        let mut images = Vec::new();
+        let lines = foreground_transcript(
+            &json!({
+                "messages": [
+                    {"role":"assistant","content":"","calls":[
+                        {"id":"reused","name":"read","arguments":"{\"path\":\"empty.txt\"}"},
+                        {"id":"image","name":"read","arguments":"{\"path\":\"sample.png\"}"}
+                    ]},
+                    {"role":"tool","call_id":"reused","content":"","is_structured":false},
+                    {"role":"tool","call_id":"image","content":"","contentBlocks":[
+                        {"type":"text","text":"before image"},
+                        {"type":"image","data":png,"mimeType":"image/png"},
+                        {"type":"text","text":"after image"}
+                    ]},
+                    {"role":"assistant","content":"","calls":[
+                        {"id":"reused","name":"read","arguments":"{\"path\":\"plain.json\"}"}
+                    ]},
+                    {"role":"tool","call_id":"reused","content":"","is_structured":false,"contentBlocks":[
+                        {"type":"text","text":plain_json}
+                    ]},
+                    {"role":"assistant","content":"saved answer"}
+                ],
+                "activeTool":null, "toolProgress":null,
+            }),
+            &mut images,
+        );
+        let rendered: Vec<_> = lines
+            .iter()
+            .map(|line| match line {
+                TranscriptLine::Text { text, .. } => text.as_str(),
+                TranscriptLine::Image { placeholder, .. } => placeholder.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "Tool · read empty.txt",
+                "Tool · read sample.png",
+                "before image",
+                "[image · image/png]",
+                "after image",
+                "Tool · read plain.json",
+                plain_json,
+                "Assistant",
+                "saved answer",
+            ]
+        );
+        assert_eq!(images.len(), 1);
+    }
+
+    #[test]
+    fn foreground_transcript_keeps_empty_results_without_their_calls() {
+        let lines = foreground_transcript(
+            &json!({
+                "messages": [
+                    {"role":"tool","call_id":"older-native-call","content":"","is_structured":false},
+                    {"role":"tool","call_id":"older-block-call","content":"",
+                        "contentBlocks":[{"type":"text","text":""}]},
+                    {"role":"assistant","content":"saved answer"}
+                ]
+            }),
+            &mut Vec::new(),
+        );
+        let text: Vec<_> = lines
+            .iter()
+            .map(|line| match line {
+                TranscriptLine::Text { text, color } => (text.as_str(), *color),
+                TranscriptLine::Image { .. } => panic!("unexpected image"),
+            })
+            .collect();
+        assert_eq!(
+            text,
+            [
+                ("Tool · no output", "toolTitle"),
+                ("Tool · no output", "toolTitle"),
+                ("Assistant", "muted"),
+                ("saved answer", "text"),
+            ]
+        );
+    }
+
+    #[test]
+    fn foreground_transcript_keeps_wrapped_image_payload_out_of_text() {
+        let png = foreground_test_png();
+        let outcome = pi_rs::Outcome::Structured {
+            data: json!({"content":[{"type":"image","data":png,"mimeType":"image/png"}]}),
+            attachments: vec![],
+        };
+        let body = format!(
+            "{}\n[WARN metadata_truncated] tool result metadata exceeded 65536 bytes",
+            outcome.tool_content()
+        );
+        let lines = foreground_transcript(
+            &json!({
+                "messages":[{"role":"tool","content":"","contentBlocks":[
+                    {"type":"text","text":body},
+                    {"type":"text","text":"after block"}
+                ]}]
+            }),
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            lines.as_slice(),
+            [
+                TranscriptLine::Text { text: label, .. },
+                TranscriptLine::Image { placeholder, .. },
+                TranscriptLine::Text { text: diagnostic, .. },
+                TranscriptLine::Text { text: tail, .. }
+            ] if label == "Tool"
+                && placeholder == "[image · image/png]"
+                && diagnostic.contains("metadata_truncated")
+                && tail == "after block"
+        ));
+    }
+
+    #[test]
+    fn foreground_transcript_marks_the_saved_call_when_progress_is_null() {
+        let lines = foreground_transcript(
+            &json!({
+                "messages":[{"role":"assistant","content":"","calls":[
+                    {"id":"quiet","name":"read","arguments":"{\"path\":\"empty.txt\"}"}
+                ]}],
+                "activeTool":"read",
+                "activeToolCallId":"quiet",
+                "toolProgress":null,
+            }),
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            lines.as_slice(),
+            [TranscriptLine::Text { text, color: "toolTitle" }]
+                if text == "Tool · read empty.txt (running)"
+        ));
+    }
+
+    #[test]
+    fn foreground_transcript_keeps_checkpointable_tool_progress() {
+        let lines = foreground_transcript(
+            &json!({"toolProgress": {"partial": {"text": "checkpoint saved"}}}),
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            lines.as_slice(),
+            [
+                TranscriptLine::Text { text: label, color: "muted" },
+                TranscriptLine::Text { text, color: "toolOutput" },
+            ] if label == "Tool" && text == "checkpoint saved"
+        ));
+    }
+
+    fn foreground_test_png() -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+            "../../tests/fixtures/gemini-decision-images/sample.png"
+        ))
+    }
+
+    #[test]
+    fn foreground_user_images_use_the_parent_image_settings() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View {
+            graphics: Renderer::test_with_protocol(Some(images::Protocol::Kitty)),
+            ..View::default()
+        };
+        let mut conversation = Conversation::default();
+        let child = Uuid::new_v4();
+        conversation.open_foreground_view(&mut view, child);
+        let mut request = Value::Null;
+        conversation
+            .refresh_foreground_view(|frame| {
+                request = frame;
+                Ok(())
+            })
+            .unwrap();
+
+        let png = foreground_test_png();
+        let native = |text: &str| {
+            json!(pi_rs::Message::UserWithImages {
+                content: text.into(),
+                images: vec![pi_rs::ImageContent {
+                    data: png.clone(),
+                    mime_type: "image/png".into(),
+                }],
+            })
+        };
+        let mut ordered = native("fallback text");
+        ordered["contentBlocks"] = json!([
+            {"type":"image","data":png,"mimeType":"image/png"},
+            {"type":"text","text":"ordered text"}
+        ]);
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_foreground_subagent","id":request["id"],
+                "success":true,"data":{"conversationId":child,"messages":[
+                    native("native text"), native(""), ordered
+                ]}
+            }),
+        );
+        assert_eq!(
+            conversation
+                .foreground_viewer
+                .as_ref()
+                .unwrap()
+                .images
+                .len(),
+            3
+        );
+
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let settings = tempfile::tempdir().unwrap();
+        let path = settings.path().join("settings.json");
+        for show_images in [true, false] {
+            let content = json!({"terminal":{"showImages":show_images,"imageWidthCells":1}});
+            std::fs::write(&path, content.to_string()).unwrap();
+            args.settings =
+                crate::config::Settings::load_from_paths(settings.path(), false, &path).unwrap();
+            let rows = view.regular_overlay(&args, &theme, 100, 48, 50, &keys).rows;
+            assert_eq!(rows.iter().any(|row| row.image.is_some()), show_images);
+            let text = rows
+                .iter()
+                .flat_map(|row| &row.spans)
+                .map(|span| span.text.as_str())
+                .collect::<String>();
+            assert!(!text.contains(png.as_str()));
+            assert!(!text.contains("fallback text"));
+            if show_images {
+                assert!(text.contains("Usernative textUserUserordered text"));
+                assert!(!text.contains("[image · image/png]"));
+            } else {
+                assert!(text.contains(concat!(
+                    "Usernative text[image · image/png]",
+                    "User[image · image/png]",
+                    "User[image · image/png]ordered text",
+                )));
+                assert_eq!(text.matches("[image · image/png]").count(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_completed_tool_image_uses_the_parent_image_settings() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View {
+            graphics: Renderer::test_with_protocol(Some(images::Protocol::Kitty)),
+            ..View::default()
+        };
+        let mut conversation = Conversation::default();
+        let child = Uuid::new_v4();
+        conversation.open_foreground_view(&mut view, child);
+        let mut request = Value::Null;
+        conversation
+            .refresh_foreground_view(|value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap();
+
+        let png = foreground_test_png();
+        let outcome = pi_rs::Outcome::Structured {
+            data: json!({"content": [
+                {"type":"text","text":"before image"},
+                {"type":"image","data":png,"mimeType":"image/png"},
+                {"type":"text","text":"after image"}
+            ]}),
+            attachments: vec![],
+        };
+        let mut result = outcome.tool_content();
+        result.push_str("\r\n[WARN metadata_truncated] tool result metadata exceeded 65536 bytes");
+        let plain_json = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_foreground_subagent","id":request["id"],
+                "success":true,"data":{"conversationId":child,"messages":[
+                    {"role":"tool","content":result,"is_structured":true},
+                    {"role":"tool","content":plain_json,"is_structured":false},
+                    {"role":"assistant","content":"final answer"}
+                ]}
+            }),
+        );
+        assert_eq!(
+            conversation
+                .foreground_viewer
+                .as_ref()
+                .unwrap()
+                .images
+                .len(),
+            1
+        );
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let settings = tempfile::tempdir().unwrap();
+        let path = settings.path().join("settings.json");
+        let load_settings = |show_images| {
+            let content = json!({"terminal":{"showImages":show_images,"imageWidthCells":1}});
+            std::fs::write(&path, content.to_string()).unwrap();
+            crate::config::Settings::load_from_paths(settings.path(), false, &path).unwrap()
+        };
+        args.settings = load_settings(true);
+        let draw =
+            |view: &View, args: &Cli| view.regular_overlay(args, &theme, 100, 48, 50, &keys).rows;
+        let joined = |lines: &[Line]| {
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+
+        let rendered = draw(&view, &args);
+        let image_row = rendered.iter().position(|row| row.image.is_some()).unwrap();
+        assert!(joined(&rendered[..image_row]).contains("before image"));
+        assert!(joined(&rendered[image_row..]).contains("after image"));
+        let text = joined(&rendered);
+        assert!(text.contains("tool result metadata exceeded"));
+        assert!(text.contains(plain_json));
+        assert!(text.contains("final answer"));
+        assert!(!text.contains(png.as_str()));
+        assert!(!text.contains("[image · image/png]"));
+
+        args.settings = load_settings(false);
+        let hidden = draw(&view, &args);
+        assert!(hidden.iter().all(|row| row.image.is_none()));
+        let text = joined(&hidden);
+        assert!(text.contains("before image[image · image/png]after image"));
+        assert!(text.contains(plain_json));
+        assert!(!text.contains(png.as_str()));
+
+        view.graphics = Renderer::test_with_protocol(None);
+        args.settings = load_settings(true);
+        let unsupported = draw(&view, &args);
+        assert!(unsupported.iter().all(|row| row.image.is_none()));
+        let text = joined(&unsupported);
+        assert!(text.contains("before image[image · image/png]after image"));
+        assert!(text.contains(plain_json));
+        assert!(!text.contains(png.as_str()));
+    }
+
+    #[test]
+    fn foreground_legacy_image_results_accept_only_complete_json_with_line_notes() {
+        let png = foreground_test_png();
+        let content = pi_rs::Outcome::Structured {
+            data: json!({"content": [{"type":"image","data":png,"mimeType":"image/png"}]}),
+            attachments: vec![],
+        }
+        .tool_content();
+        for (text, expected_image, expected_note) in [
+            (content.clone(), true, None),
+            (format!("{content}\nnote"), true, Some("note")),
+            (format!("{content}\r\n\r\nnote"), true, Some("note")),
+            (format!("{content} same line"), false, None),
+            (format!("{content}\ronly CR"), false, None),
+            (
+                format!("{}\r\nnote", content.strip_suffix('}').unwrap()),
+                false,
+                None,
+            ),
+        ] {
+            for message in [
+                json!({"role":"tool","content":text}),
+                json!({"role":"tool","content":"","contentBlocks":[{"type":"text","text":text}]}),
+            ] {
+                let mut images = Vec::new();
+                let lines = foreground_transcript(&json!({"messages":[message]}), &mut images);
+                assert_eq!(images.len(), usize::from(expected_image), "{text:?}");
+                if expected_image {
+                    assert!(matches!(
+                        lines.as_slice(),
+                        [TranscriptLine::Text { .. }, TranscriptLine::Image { .. }, ..]
+                    ));
+                    let note = match &lines[2..] {
+                        [TranscriptLine::Text { text, .. }] => Some(text.as_str()),
+                        [] => None,
+                        other => panic!("unexpected note lines: {}", other.len()),
+                    };
+                    assert_eq!(note, expected_note);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_saved_images_keep_quotes_references_and_warnings() {
+        let png = foreground_test_png();
+        let quote = pi_rs::Outcome::Structured {
+            data: json!({"content":[{"type":"image","mimeType":"image/png","data":png}]}),
+            attachments: vec![],
+        }
+        .tool_content();
+        let warning = "[warn] saved tool result";
+        let mut images = Vec::new();
+        let native = json!({"messages":[
+            {"role":"tool","content":"","is_structured":true,"contentBlocks":[
+                {"type":"text","text":quote},
+                {"type":"image","data":png,"mimeType":"image/png"},
+                {"type":"text","text":warning}
+            ]}
+        ]});
+        let lines = foreground_transcript(&native, &mut images);
+        assert_eq!(images.len(), 1);
+        assert!(matches!(
+            lines.as_slice(),
+            [_, TranscriptLine::Text { text: caption, .. }, TranscriptLine::Image { .. },
+                TranscriptLine::Text { text: note, .. }] if caption == &quote && note == warning
+        ));
+
+        let mut envelope: Value = serde_json::from_str(&quote).unwrap();
+        envelope["attachments"] = json!([{"id":"asset","media_type":"image/png"}]);
+        envelope["data"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"image","id":"asset","mimeType":"image/png"}));
+        let wrapped = |envelope: &Value| {
+            json!({"messages":[
+                {"role":"tool","content":format!("{envelope}\r\n{warning}"),"is_structured":true}
+            ]})
+        };
+        let lines = foreground_transcript(&wrapped(&envelope), &mut images);
+        assert_eq!(images.len(), 1);
+        assert!(matches!(
+            lines.as_slice(),
+            [_, TranscriptLine::Text { text: residual, .. }, TranscriptLine::Image { .. },
+                TranscriptLine::Text { text: note, .. }]
+                if residual.contains("asset") && !residual.contains(png.as_str()) && note == warning
+        ));
+        envelope["data"]["content"][0]["data"] = json!("!");
+        let lines = foreground_transcript(&wrapped(&envelope), &mut images);
+        assert!(images.is_empty());
+        assert!(matches!(
+            lines.as_slice(),
+            [_, TranscriptLine::Text { text: residual, .. }, TranscriptLine::Text { text: note, .. }]
+                if residual == &envelope.to_string() && note == warning
+        ));
+    }
+
+    #[test]
+    fn foreground_legacy_inline_json_read_stays_literal() {
+        let png = foreground_test_png();
+        let content = json!({
+            "data":{"content":[{"type":"image","data":png,"mimeType":"image/png"}]},
+            "status":"pending"
+        })
+        .to_string();
+        let mut images = Vec::new();
+        let lines = foreground_transcript(
+            &json!({"messages":[{"role":"tool","content":content}]}),
+            &mut images,
+        );
+        assert!(images.is_empty());
+        assert!(matches!(
+            lines.as_slice(),
+            [TranscriptLine::Text { .. }, TranscriptLine::Text { text, .. }] if text == &content
+        ));
+    }
+
+    #[test]
+    fn switching_foreground_children_ignores_the_first_childs_late_image_response() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let keys = Keys::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let png = foreground_test_png();
+        view.editor.replace("keep this draft".into());
+        view.draft_images.push(pi_rs::ImageContent {
+            data: png.clone(),
+            mime_type: "image/png".into(),
+        });
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"durable_foreground_subagents","conversationIds":[first,second]
+            }),
+        );
+        let choose = |conversation: &mut Conversation, view: &mut View, index| {
+            let _ = conversation.choose_foreground(view);
+            for _ in 0..index {
+                assert!(conversation.pick_foreground(view, Some(key(KeyCode::Down)), &keys));
+            }
+            assert!(conversation.pick_foreground(view, Some(key(KeyCode::Enter)), &keys));
+            let mut request = Value::Null;
+            conversation
+                .refresh_foreground_view(|value| {
+                    request = value;
+                    Ok(())
+                })
+                .unwrap();
+            request
+        };
+        let first_request = choose(&mut conversation, &mut view, 1);
+        assert_eq!(first_request["conversationId"], json!(first));
+        assert!(conversation.foreground_input(&mut view, key(KeyCode::Esc), &keys));
+        let second_request = choose(&mut conversation, &mut view, 2);
+        assert_eq!(second_request["conversationId"], json!(second));
+        assert_ne!(first_request["id"], second_request["id"]);
+
+        let old = pi_rs::Outcome::Structured {
+            data: json!({"content": [
+                {"type":"text","text":"first child output"},
+                {"type":"image","data":png,"mimeType":"image/png"}
+            ]}),
+            attachments: vec![],
+        };
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_foreground_subagent","id":first_request["id"],
+                "success":true,"data":{"conversationId":first,"messages":[
+                    {"role":"tool","content":old.tool_content()}
+                ]}
+            }),
+        );
+        let displayed = |view: &View| {
+            view.dialog()
+                .unwrap()
+                .render(&Theme::system(), 100, 16, &keys)
+                .into_iter()
+                .flat_map(|line| line.spans)
+                .map(|span| span.text)
+                .collect::<String>()
+        };
+        assert!(displayed(&view).contains("Loading conversation"));
+        assert!(!displayed(&view).contains("first child output"));
+        assert!(
+            conversation
+                .foreground_viewer
+                .as_ref()
+                .unwrap()
+                .images
+                .is_empty()
+        );
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_foreground_subagent","id":second_request["id"],
+                "success":true,"data":{"conversationId":second,"messages":[
+                    {"role":"assistant","content":"second child output"}
+                ]}
+            }),
+        );
+        assert!(displayed(&view).contains("second child output"));
+        assert!(!displayed(&view).contains("first child output"));
+        assert!(conversation.foreground_input(&mut view, key(KeyCode::Esc), &keys));
+        assert!(view.dialog().is_none());
+        assert_eq!(view.editor.text, "keep this draft");
+        assert_eq!(view.draft_images[0].data, png);
+    }
+
+    #[test]
+    fn foreground_picker_opens_saved_child_and_ignores_lists_from_other_sessions() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let keys = Keys::default();
+        let source = Uuid::new_v4();
+        let destination = Uuid::new_v4();
+        let old_child = Uuid::new_v4();
+        let saved_child = Uuid::new_v4();
+        let state = |session| {
+            json!({
+                "type":"response","command":"get_state","success":true,
+                "data":{"sessionId":session}
+            })
+        };
+        let listing = |id: &Value, session, child| {
+            json!({
+                "type":"response","command":"list_foreground_subagents","success":true,"id":id,
+                "data":{"sessionId":session,"conversationIds":[child]}
+            })
+        };
+
+        view.editor.replace("parent draft".into());
+        conversation.event(&mut view, &mut args, state(source));
+        let old = conversation.choose_foreground(&mut view);
+        conversation.event(&mut view, &mut args, state(destination));
+        let current = conversation.choose_foreground(&mut view);
+        for response in [
+            listing(&old["id"], destination, old_child),
+            listing(&current["id"], source, old_child),
+        ] {
+            conversation.event(&mut view, &mut args, response);
+            assert_eq!(conversation.foreground_choices.as_deref(), Some(&[][..]));
+        }
+        conversation.event(
+            &mut view,
+            &mut args,
+            listing(&current["id"], destination, saved_child),
+        );
+        assert_eq!(
+            conversation.foreground_choices.as_deref(),
+            Some(&[saved_child][..])
+        );
+        assert!(conversation.foreground_children.is_empty());
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Down)), &keys));
+        assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Enter)), &keys));
+        let mut request = Value::Null;
+        conversation
+            .refresh_foreground_view(|frame| {
+                request = frame;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(request["conversationId"], json!(saved_child));
+        conversation.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_foreground_subagent","success":true,"id":request["id"],
+            "data":{"conversationId":saved_child,"isRunning":true,"activeTool":"bash"}
+        }));
+        let viewer = conversation.foreground_viewer.as_mut().unwrap();
+        assert!(!viewer.stopped, "the child is still running");
+        viewer.last_refresh = None;
+        conversation
+            .refresh_foreground_view(|frame| {
+                request = frame;
+                Ok(())
+            })
+            .unwrap();
+
+        conversation.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_foreground_subagent","success":true,"id":request["id"],
+            "data":{"conversationId":saved_child,"isRunning":false,
+                "messages":[{"role":"assistant","content":"saved answer"}]}
+        }));
+        assert!(conversation.foreground_viewer.as_ref().unwrap().stopped);
+        let lines = view
+            .dialog()
+            .unwrap()
+            .render(&Theme::system(), 80, 16, &keys);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.text == "saved answer")
+        );
+
+        assert!(conversation.foreground_input(&mut view, key(KeyCode::Esc), &keys));
+        assert_eq!(view.editor.text, "parent draft");
+    }
+
+    #[test]
+    fn foreground_context_changes_with_the_session_id_rather_than_the_title() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let source = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let state = |session, title| {
+            json!({
+                "type":"response","command":"get_state","success":true,
+                "data":{"sessionId":session,"sessionName":title}
+            })
+        };
+        conversation.event(&mut view, &mut args, state(source, "Original title"));
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_foreground_subagents","conversationIds":[child]}),
+        );
+        conversation.open_foreground_view(&mut view, child);
+        let dialog = conversation.foreground_viewer.as_ref().unwrap().dialog;
+
+        conversation.event(&mut view, &mut args, state(source, "Renamed session"));
+        assert_eq!(view.session_name.as_deref(), Some("Renamed session"));
+        assert_eq!(conversation.foreground_children, [child]);
+        assert!(view.dialogs.iter().any(|entry| entry.id == dialog));
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            state(Uuid::new_v4(), "Renamed session"),
+        );
+        assert_eq!(view.session_name.as_deref(), Some("Renamed session"));
+        assert!(conversation.foreground_children.is_empty());
+        assert!(conversation.foreground_viewer.is_none());
+        assert!(view.dialogs.iter().all(|entry| entry.id != dialog));
+    }
+
+    #[test]
+    fn foreground_view_stays_after_failed_fork_and_is_cleared_on_success() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        view.editor.replace("parent draft".into());
+        let source = Uuid::new_v4();
+        let fork = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_foreground_subagents","conversationIds":[child]}),
+        );
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_state","success":true,
+                "data":{"sessionId":source}}),
+        );
+        assert_eq!(conversation.foreground_children, [child]);
+        conversation.open_foreground_view(&mut view, child);
+        let dialog = conversation.foreground_viewer.as_ref().unwrap().dialog;
+        let mut request = Value::Null;
+        conversation
+            .refresh_foreground_view(|value| {
+                request = value;
+                Ok(())
+            })
+            .unwrap();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":false,"error":"fixture refused the fork"}),
+        );
+        assert_eq!(conversation.foreground_children, [child]);
+        assert!(view.dialogs.iter().any(|entry| entry.id == dialog));
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":true,
+                "data":{"sessionId":fork,"messages":[]}}),
+        );
+        assert!(conversation.foreground_children.is_empty());
+        assert!(conversation.foreground_viewer.is_none());
+        assert!(view.dialogs.iter().all(|entry| entry.id != dialog));
+
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"get_foreground_subagent","id":request["id"],
+                "success":true,"data":{"conversationId":child,"live":"old output"}}),
+        );
+        conversation
+            .refresh_foreground_view(|_| panic!("old child was polled after the fork"))
+            .unwrap();
+        assert_eq!(view.editor.text, "parent draft");
+    }
+
+    #[test]
+    fn foreground_overlay_follows_the_child_and_preserves_the_parent_draft() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let keys = Keys::default();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let child = Uuid::from_u128(1);
+        view.editor.replace("keep this draft".into());
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"durable_foreground_subagents", "conversationIds":[child]}),
+        );
+        let _ = conversation.choose_foreground(&mut view);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Down)), &keys));
+        assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Enter)), &keys));
+        let mut request = None;
+        conversation
+            .refresh_foreground_view(|frame| {
+                request = Some(frame);
+                Ok(())
+            })
+            .unwrap();
+        let request = request.unwrap();
+        assert_eq!(request["conversationId"], json!(child));
+        assert_eq!(request["type"], "get_foreground_subagent");
+        conversation
+            .refresh_foreground_view(|_| panic!("request is still pending"))
+            .unwrap();
+        let response = |id, text| {
+            json!({
+                "type":"response","command":"get_foreground_subagent","success":true,"id":id,
+                "data":{"conversationId":child,"messages":[{"role":"user","content":"child prompt"}],
+                "live":{"state":"running","partial":{"text":text}},
+                "toolProgress":{"partial":{"content":[
+                    {"type":"text","text":"\u{1b}[32mfirst shell line\u{1b}[0m"},
+                    {"type":"image","text":"unsupported content"},
+                    {"type":"text","text":"second shell line"}
+                ]}}}
+            })
+        };
+        conversation.event(&mut view, &mut args, response(json!(Uuid::nil()), "stale"));
+        conversation.event(
+            &mut view,
+            &mut args,
+            response(request["id"].clone(), "live output"),
+        );
+        let drawn = view
+            .dialog()
+            .unwrap()
+            .render(&Theme::system(), 100, 16, &keys)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .map(|span| span.text)
+            .collect::<String>();
+        assert!(drawn.contains("child prompt"));
+        assert!(drawn.contains("live output"));
+        assert!(drawn.contains("first shell line"));
+        assert!(drawn.contains("second shell line"));
+        assert!(!drawn.contains("unsupported content"));
+        assert!(!drawn.contains('\u{1b}'));
+        assert!(!drawn.contains("[32m"), "running ANSI leaked: {drawn:?}");
+        assert!(!drawn.contains("stale"));
+
+        conversation.event(&mut view, &mut args, json!({
+            "type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"parent answer"}]}
+        }));
+        conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
+        conversation
+            .foreground_viewer
+            .as_mut()
+            .unwrap()
+            .last_refresh = None;
+        let mut last = None;
+        conversation
+            .refresh_foreground_view(|frame| {
+                last = Some(frame);
+                Ok(())
+            })
+            .unwrap();
+        let last = last.unwrap();
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response", "command":"get_foreground_subagent", "success":true,
+            "id":last["id"], "data":{"conversationId":child,"messages":[
+                {"role":"tool","content":"\u{1b}[31mfinished\u{1b}[0m"},
+                {"role":"assistant","content":"final answer"}
+            ]}}),
+        );
+        let drawn = view
+            .dialog()
+            .unwrap()
+            .render(&Theme::system(), 100, 16, &keys)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .map(|span| span.text)
+            .collect::<String>();
+        assert!(drawn.contains("final answer"));
+        assert!(drawn.contains("finished"));
+        assert!(!drawn.contains("[31m"), "completed ANSI leaked: {drawn:?}");
+        conversation
+            .refresh_foreground_view(|_| panic!("final snapshot was already received"))
+            .unwrap();
+        assert!(conversation.foreground_input(&mut view, key(KeyCode::Esc), &keys));
+        assert!(view.dialog().is_none());
+        assert_eq!(view.editor.text, "keep this draft");
+        assert!(matches!(view.lines.last(), Some(Entry::Assistant(_))));
     }
 
     #[test]

@@ -5906,7 +5906,7 @@ render_call_id: None,
             lines = picker_lines;
         }
         let modal_cursor = if let Some(dialog) = self.dialog() {
-            lines = dialog.render(theme, width, body_height, keys);
+            lines = dialog.render_with_transcript_options(theme, width, body_height, keys, output);
             dialog.cursor(width, body_height)
         } else {
             self.picker
@@ -6373,7 +6373,13 @@ render_call_id: None,
         if let Some(dialog) = self.dialog() {
             return RegularOverlay {
                 widgets: Vec::new(),
-                rows: dialog.render(theme, width, dialog_height, keys),
+                rows: dialog.render_with_transcript_options(
+                    theme,
+                    width,
+                    dialog_height,
+                    keys,
+                    self.base_transcript_options(args, false),
+                ),
                 cursor: dialog.cursor(width, dialog_height),
             };
         }
@@ -6728,18 +6734,19 @@ fn tool_result_parts(blocks: &[Value], omit_text: bool) -> Vec<ToolPart> {
             Some("text") if !omit_text => value["text"]
                 .as_str()
                 .map(|text| ToolPart::Text(text.into())),
-            Some("image") => {
-                let image = serde_json::from_value::<pi_rs::ImageContent>(value.clone())
-                    .ok()
-                    .map(InlineAttachment::new);
-                Some(match image {
-                    Some(image) => ToolPart::Image(image),
-                    None => ToolPart::Text("[image unavailable]".into()),
-                })
-            }
+            Some("image") => Some(tool_result_image(value).map_or_else(
+                || ToolPart::Text("[image unavailable]".into()),
+                ToolPart::Image,
+            )),
             _ => None,
         })
         .collect()
+}
+
+fn tool_result_image(block: &Value) -> Option<std::sync::Arc<InlineAttachment>> {
+    serde_json::from_value::<pi_rs::ImageContent>(block.clone())
+        .ok()
+        .map(InlineAttachment::new)
 }
 
 fn codemode_progress_text(details: &Value) -> Option<String> {
@@ -6779,14 +6786,18 @@ fn display_tool_blocks(blocks: &[Value], omit_text: bool) -> String {
         .iter()
         .filter_map(|block| match block["type"].as_str() {
             Some("text") if !omit_text => block["text"].as_str().map(str::to_owned),
-            Some("image") => Some(format!(
-                "[image · {}]",
-                block["mimeType"].as_str().unwrap_or("image")
-            )),
+            Some("image") => Some(tool_image_placeholder(block)),
             _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn tool_image_placeholder(block: &Value) -> String {
+    format!(
+        "[image · {}]",
+        block["mimeType"].as_str().unwrap_or("image")
+    )
 }
 
 fn edit_result_details(outcome: &pi_rs::Outcome) -> Option<&Value> {

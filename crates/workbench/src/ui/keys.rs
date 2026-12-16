@@ -241,6 +241,15 @@ impl Keys {
         }
     }
 
+    pub(crate) fn enable_durable_agents_binding(&mut self) {
+        let default = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+        if !self.bindings.values().flatten().any(|key| *key == default) {
+            self.bindings
+                .entry("app.session.agents".into())
+                .or_insert_with(|| vec![default]);
+        }
+    }
+
     pub fn matches(&self, action: &str, key: KeyEvent) -> bool {
         let key = normalize(key);
         self.bindings.get(action).is_some_and(|keys| {
@@ -633,6 +642,36 @@ mod tests {
                 if windows_keys { 1 } else { 2 }
             );
         }
+    }
+
+    #[test]
+    fn durable_agents_key_respects_user_bindings() {
+        let default = parse("alt+a").unwrap();
+        let mut durable = Keys::default();
+        assert_eq!(durable.action(default, false), None);
+        durable.enable_durable_agents_binding();
+        assert_eq!(durable.action(default, false), Some("app.session.agents"));
+
+        let mut overridden = Keys::default();
+        overridden.set_test_binding("app.session.agents", "alt+h");
+        overridden.enable_durable_agents_binding();
+        assert!(!overridden.matches("app.session.agents", default));
+        assert_eq!(
+            overridden.action(parse("alt+h").unwrap(), false),
+            Some("app.session.agents")
+        );
+
+        let mut disabled = Keys::default();
+        disabled
+            .bindings
+            .insert("app.session.agents".into(), vec![]);
+        disabled.enable_durable_agents_binding();
+        assert_eq!(disabled.action(default, false), None);
+
+        let mut occupied = Keys::default();
+        occupied.set_test_binding("app.session.tree", "alt+a");
+        occupied.enable_durable_agents_binding();
+        assert_eq!(occupied.action(default, false), Some("app.session.tree"));
     }
 
     #[test]

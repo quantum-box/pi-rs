@@ -40,6 +40,10 @@ For explicit order preservation, construct
 [Google image references](https://ai.google.dev/gemini-api/docs/generate-content/function-calling#multimodal)
 instead of the upstream representation. It requires recognized Gemini 3+
 models for images, supports PNG, JPEG and WebP, and rejects empty result arrays.
+Durable retains the original text of a structured tool envelope when ordered
+Google cannot represent its inferred images for an image-capable model. Its next request sends that text
+with any line notes. Explicit image blocks still follow the ordered format's
+model and MIME requirements.
 The separate identity prevents silently changing the mode on reopen. Fake HTTP
 tests verify the body but not real provider acceptance or model interpretation.
 
