@@ -1540,6 +1540,16 @@ pub trait Model: Send + Sync {
         crate::estimate_message_tokens(message)
     }
 
+    /// Estimate selected messages by their indices in the complete request.
+    /// Adapters can project messages with their surrounding history before counting them.
+    #[doc(hidden)]
+    fn estimate_selected_message_tokens(&self, request: &ModelRequest, indices: &[usize]) -> u64 {
+        indices
+            .iter()
+            .map(|&index| self.estimate_message_tokens(request, &request.messages[index]))
+            .fold(0_u64, u64::saturating_add)
+    }
+
     /// Estimate the complete request, including provider-specific message serialization.
     fn estimate_request_tokens(&self, request: &ModelRequest) -> u64 {
         let mut base = request.clone();

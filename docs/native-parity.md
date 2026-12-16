@@ -3288,7 +3288,8 @@ and cache warming replays. Context hooks can reserialize equivalent arguments,
 including reordering JSON object keys, without losing the origin of an unchanged
 result. Call IDs, tool names, arguments, and results identify the matching
 occurrence. Identical pairs with conflicting origins retain their original
-payload.
+payload. When the runtime reuses measured context usage, it projects trailing
+tool results in conversation order before estimating their tokens.
 
 Earlier journals with reader metadata still project their saved reads. A result
 that predates the structured flag can use its legacy reader name and matching

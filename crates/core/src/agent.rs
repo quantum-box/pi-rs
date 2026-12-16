@@ -5234,11 +5234,29 @@ impl<'agent> Agent<'agent> {
                         .estimate_message_tokens(request, message)
                         .saturating_sub(crate::estimate_message_tokens(message).max(output_tokens))
                 });
-        let trailing = entries
-            .into_iter()
-            .filter(|(source, _)| *source > anchor)
-            .map(|(_, message)| self.model.estimate_message_tokens(request, &message))
-            .fold(0_u64, u64::saturating_add);
+        // The request may include a summary before the conversation and system
+        // messages between its entries. Pair the remaining messages in order so
+        // identical tool results still refer to their original occurrences.
+        let conversation = request
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !matches!(message, Message::System { .. }));
+        let Some(prefix) = conversation.clone().count().checked_sub(entries.len()) else {
+            return self.model.estimate_request_tokens(request);
+        };
+        let mut trailing_indices = Vec::new();
+        for ((source, saved), (index, message)) in entries.iter().zip(conversation.skip(prefix)) {
+            if saved != message {
+                return self.model.estimate_request_tokens(request);
+            }
+            if *source > anchor {
+                trailing_indices.push(index);
+            }
+        }
+        let trailing = self
+            .model
+            .estimate_selected_message_tokens(request, &trailing_indices);
         estimate
             .usage_tokens
             .saturating_add(anchor_extra)
