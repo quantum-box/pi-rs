@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use pi_rs::{
     Error, Extension, Outcome, Result, Tool, ToolContext, ToolSpec, is_mcp_input_schema_declarable,
 };
+#[cfg(test)]
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{
     RoleClient,
     model::{
@@ -29,8 +31,6 @@ use rmcp::{
         },
     },
 };
-#[cfg(test)]
-use rmcp::transport::StreamableHttpClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

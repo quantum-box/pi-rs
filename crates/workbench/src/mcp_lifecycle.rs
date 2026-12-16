@@ -23,8 +23,8 @@ use rmcp::{
     transport::{
         Transport,
         streamable_http_client::{
-            SseError, StreamableHttpClient, StreamableHttpClientTransportConfig,
-            StreamableHttpClientTransport, StreamableHttpError, StreamableHttpPostResponse,
+            SseError, StreamableHttpClient, StreamableHttpClientTransport,
+            StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
         },
     },
 };
