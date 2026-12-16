@@ -1166,7 +1166,11 @@ impl McpExtension {
                 remote_name: definition.name.to_string(),
                 logical_name: name.logical.clone(),
                 legacy_name: name.legacy.clone(),
-                shared_exclusion_name: name.shared_exclusion_name.clone(),
+                exclusions: McpToolExclusions::new(
+                    &name.logical,
+                    name.legacy.as_deref(),
+                    name.shared_exclusion_name.clone(),
+                ),
                 spec,
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
@@ -1228,9 +1232,13 @@ impl McpExtension {
                 tools.push(Arc::new(McpTool {
                     connection: connection.clone(),
                     remote_name: name.into(),
+                    exclusions: McpToolExclusions::new(
+                        &logical,
+                        legacy.as_deref(),
+                        shared_exclusion_name,
+                    ),
                     logical_name: logical,
                     legacy_name: legacy,
-                    shared_exclusion_name,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1275,9 +1283,13 @@ impl McpExtension {
                 tools.push(Arc::new(McpTool {
                     connection: connection.clone(),
                     remote_name: name.into(),
+                    exclusions: McpToolExclusions::new(
+                        &logical,
+                        legacy.as_deref(),
+                        shared_exclusion_name,
+                    ),
                     logical_name: logical,
                     legacy_name: legacy,
-                    shared_exclusion_name,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1331,12 +1343,17 @@ impl McpExtension {
         for index in order {
             let tool = &self.tools[index];
             let owner = tool.owner();
-            if let Some(shared) = &tool.shared_exclusion_name {
-                names
-                    .shared_exclusions
-                    .insert(owner.clone(), shared.clone());
+            // Rediscovery can change the logical and legacy names of a surviving
+            // tool when another member appears or disappears. Keep the exclusion
+            // keys attached to its owner, even while that member is absent.
+            let history = names.exclusions.entry(owner.clone()).or_default();
+            history
+                .aliases
+                .extend(tool.exclusions.aliases.iter().cloned());
+            if let Some(shared) = &tool.exclusions.shared {
+                history.shared = Some(shared.clone());
             }
-            let shared_exclusion_name = names.shared_exclusions.get(&owner).cloned();
+            let exclusions = history.clone();
             let name = if let Some(name) = names
                 .assigned
                 .get(&owner)
@@ -1355,11 +1372,11 @@ impl McpExtension {
                 names.assign(owner, name.clone());
                 name
             };
-            if name != tool.spec.name || shared_exclusion_name != tool.shared_exclusion_name {
+            if name != tool.spec.name || exclusions != tool.exclusions {
                 let updated = Arc::make_mut(&mut updated);
                 let tool = Arc::make_mut(&mut updated.tools[index]);
                 tool.spec.name = name;
-                tool.shared_exclusion_name = shared_exclusion_name;
+                tool.exclusions = exclusions;
             }
         }
         if !Arc::ptr_eq(self, &updated) {
@@ -1411,28 +1428,29 @@ impl McpExtension {
             .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
     }
 
-    /// Additional `--exclude-tools` keys for legacy names and shortened collisions.
+    /// Current and historical `--exclude-tools` aliases for each owner.
     #[doc(hidden)]
     pub fn tool_exclusion_aliases(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         self.tools.iter().flat_map(|tool| {
             let published = tool.spec.name.as_str();
-            [
-                tool.legacy_name.as_deref(),
-                tool.shared_exclusion_name.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(move |&alias| alias != published)
-            .map(move |alias| (published, alias))
+            tool.exclusions
+                .aliases
+                .iter()
+                .map(String::as_str)
+                .filter(move |&alias| alias != published)
+                .map(move |alias| (published, alias))
         })
     }
 
-    /// Normalized unshortened search names keyed by published name.
+    /// Names for all MCP search documents, using the published name for unshortened tools.
     #[doc(hidden)]
     pub fn tool_search_original_names(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.tools.iter().filter_map(|tool| {
-            tool.unshortened_search_name()
-                .map(|name| (tool.spec.name.as_str(), name))
+        self.tools.iter().map(|tool| {
+            let published = tool.spec.name.as_str();
+            (
+                published,
+                tool.unshortened_search_name().unwrap_or(published),
+            )
         })
     }
 
@@ -1525,7 +1543,7 @@ struct McpTool {
     remote_name: String,
     logical_name: String,
     legacy_name: Option<String>,
-    shared_exclusion_name: Option<String>,
+    exclusions: McpToolExclusions,
     spec: ToolSpec,
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
@@ -1700,9 +1718,21 @@ fn mcp_tool_outcome(mut data: Value, server: &str, member: &str) -> Outcome {
             fields.insert("piRsLinkSource".to_owned(), json!([server, member]));
         }
     }
-    Outcome::Structured {
-        data,
-        attachments: vec![],
+    mcp_projection_outcome(data, "piRsLinkSource")
+}
+
+fn mcp_projection_outcome(data: Value, field: &str) -> Outcome {
+    if data.get(field).is_some() {
+        Outcome::StructuredWithDetails {
+            data,
+            attachments: vec![],
+            details: json!({"piRsMcpProjection": field}),
+        }
+    } else {
+        Outcome::Structured {
+            data,
+            attachments: vec![],
+        }
     }
 }
 
@@ -1969,7 +1999,8 @@ fn scope_tokens(required: &str) -> Option<Vec<String>> {
 impl McpTool {
     fn unshortened_search_name(&self) -> Option<&str> {
         let name = self
-            .shared_exclusion_name
+            .exclusions
+            .shared
             .as_deref()
             .unwrap_or(&self.logical_name);
         (name != self.spec.name).then_some(name)
@@ -2094,7 +2125,10 @@ impl McpTool {
                         Err(error) => return Outcome::Failed(error.to_string()),
                     }
                 } else if self.remote_name == "read_resource" {
-                    with_reader_origin(data, &self.spec.name, &self.logical_name)
+                    return mcp_projection_outcome(
+                        with_reader_origin(data, &self.spec.name, &self.logical_name),
+                        "piRsResourceReader",
+                    );
                 } else {
                     data
                 };
@@ -2771,8 +2805,26 @@ pub struct McpToolNames {
     assigned: BTreeMap<McpToolOwner, String>,
     // Keep the owner even if a later registration assigns it a different name.
     reserved: BTreeMap<String, McpToolOwner>,
-    // A published alias can outlive the collision that created its exclusion key.
-    shared_exclusions: BTreeMap<McpToolOwner, String>,
+    exclusions: BTreeMap<McpToolOwner, McpToolExclusions>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct McpToolExclusions {
+    aliases: BTreeSet<String>,
+    // Search uses the normalized spelling without a disambiguating hash.
+    shared: Option<String>,
+}
+
+impl McpToolExclusions {
+    fn new(logical: &str, legacy: Option<&str>, shared: Option<String>) -> Self {
+        let overlength = (logical.len() > MAX_MCP_TOOL_NAME_LENGTH).then_some(logical);
+        let aliases = [overlength, legacy, shared.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        Self { aliases, shared }
+    }
 }
 
 impl McpToolNames {
@@ -3547,7 +3599,7 @@ for line in sys.stdin:
             remote_name: "work".into(),
             logical_name: "mcp__fixture__work".into(),
             legacy_name: None,
-            shared_exclusion_name: None,
+            exclusions: Default::default(),
             spec: ToolSpec {
                 name: "work".into(),
                 description: "fixture".into(),
@@ -4189,7 +4241,7 @@ for line in sys.stdin:
             remote_name: "mutate".into(),
             logical_name: "mcp__fixture__mutate".into(),
             legacy_name: None,
-            shared_exclusion_name: None,
+            exclusions: Default::default(),
             spec: ToolSpec {
                 name: "mutate".into(),
                 description: "fixture".into(),
@@ -4478,6 +4530,12 @@ for line in sys.stdin:
         assert_eq!(renamed["piRsResourceReader"], alias);
         assert_eq!(recorded["piRsResourceReader"], name);
         assert_eq!(recorded["contents"], body["contents"]);
+        let reader = mcp_projection_outcome(recorded, "piRsResourceReader");
+        assert!(matches!(
+            reader,
+            Outcome::StructuredWithDetails { details, .. }
+                if details["piRsMcpProjection"] == "piRsResourceReader"
+        ));
         assert_eq!(
             with_reader_origin(
                 supplied.clone(),
@@ -4506,9 +4564,10 @@ for line in sys.stdin:
             "docs",
             "v2__lookup",
         );
-        let Outcome::Structured { data, .. } = result else {
+        let Outcome::StructuredWithDetails { data, details, .. } = result else {
             unreachable!()
         };
+        assert_eq!(details["piRsMcpProjection"], "piRsLinkSource");
         assert_eq!(data["piRsLinkSource"], json!(["docs", "v2__lookup"]));
         assert_eq!(data["content"][0], block);
         assert_eq!(

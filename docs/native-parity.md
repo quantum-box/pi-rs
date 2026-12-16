@@ -2835,14 +2835,13 @@ specified. For shorter names that collide across servers or extensions, only
 the published spelling selects the tool. If two overlength names coincide,
 select by published name. Exact and wildcard exclusions also match the shared
 unshortened name when tools on one server collide after normalization and need
-shortening. An exclusion of a shared key excludes every matching tool and
-continues to apply when a surviving tool keeps its published alias after the
-collision disappears.
-`--exclude-tools` also matches names published before UTF-16 normalization,
-including the earlier collision suffix when applicable.
+shortening. Published names and each owner's individual and shared exclusion
+keys survive catalog changes during the session. This includes names published
+before UTF-16 normalization and their earlier collision suffixes.
 `tool_search` ranks shortened names using their normalized unshortened names as
-additional search terms, including the shared spelling of colliding tools. It
-returns the registered name for the next model call.
+additional search terms, including the shared spelling of colliding tools. Exact
+MCP name queries use Pi's UTF-16 normalization and return the registered name
+for the next model call.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
@@ -3209,8 +3208,11 @@ For results containing resource links the native client reserves
 `piRsLinkSource` on the result envelope for the original server and member.
 It replaces any value supplied by the server and leaves `content` and
 `structuredContent` unchanged. The journal retains the resource-reader and
-link-source fields for model projection. Codemode omits them from the MCP
-response, including when replaying a saved result. The model sees a read command
+link-source fields for model projection and records which field the MCP adapter
+added. Codemode uses that evidence to omit the internal field from live and
+replayed responses. For older saved results it requires a registered MCP
+namespace and a matching result shape. Extension response fields are preserved
+when there is no evidence of MCP provenance. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting
