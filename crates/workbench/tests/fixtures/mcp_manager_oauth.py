@@ -37,6 +37,21 @@ class OAuth(http.server.BaseHTTPRequestHandler):
     token_requests = 0
     bearer_requests = 0
     disconnected = False
+    fail_next_listing = False
+    hold_initialized = False
+    hold_listing = False
+    session_version = None
+    session_started = threading.Event()
+    initialized = threading.Event()
+    release_initialized = threading.Event()
+    listing = threading.Event()
+    release_listing = threading.Event()
+    initialize_before_delete = threading.Event()
+    delete_requests = 0
+    delete_requests_lock = threading.Lock()
+    deleting = threading.Event()
+    release_delete = threading.Event()
+    deleted = threading.Event()
 
     @property
     def base(self):
@@ -67,6 +82,19 @@ class OAuth(http.server.BaseHTTPRequestHandler):
         else:
             self.reply(405)
 
+    def do_DELETE(self):
+        assert self.path == "/mcp"
+        assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
+        with self.delete_requests_lock:
+            type(self).delete_requests += 1
+        assert self.headers.get("Authorization") == "Bearer fixture-access"
+        assert self.headers.get("X-Fixture-Route") == "configured"
+        assert self.headers.get("Mcp-Protocol-Version") == self.session_version
+        self.deleting.set()
+        assert self.release_delete.wait(4), "session cleanup response was never released"
+        self.deleted.set()
+        self.reply(204)
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path == "/token":
@@ -91,18 +119,47 @@ class OAuth(http.server.BaseHTTPRequestHandler):
             return
         type(self).bearer_requests += 1
         req = json.loads(body)
+        headers = None
         if req["method"] == "initialize":
+            use_session = self.fail_next_listing or self.hold_initialized or self.hold_listing
+            if use_session and not self.deleted.is_set():
+                if self.session_started.is_set():
+                    self.initialize_before_delete.set()
+                    self.reply(409, {"error": "previous session still active"})
+                    return
+                type(self).session_version = req["params"]["protocolVersion"]
+                self.session_started.set()
+                headers = {"Mcp-Session-Id": "fixture-sign-in"}
             result = {
                 "protocolVersion": req["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fixture", "version": "1"},
             }
+        elif req["method"] == "notifications/initialized":
+            if self.hold_initialized and not self.deleted.is_set():
+                assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
+                self.initialized.set()
+                assert self.release_initialized.wait(8), "initialized response was never released"
+            self.reply(202)
+            return
         elif req["method"] == "tools/list":
+            if self.hold_listing and not self.deleted.is_set():
+                assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
+                self.listing.set()
+                assert self.release_listing.wait(8), "tool listing response was never released"
+            if self.fail_next_listing and not self.deleted.is_set():
+                assert self.headers.get("Mcp-Session-Id") == "fixture-sign-in"
+                self.reply(200, {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {"code": -32000, "message": "fixture tool listing failure"},
+                })
+                return
             result = {"tools":[{"name":"managed","inputSchema":{"type":"object"}}]}
         else:
             self.reply(202)
             return
-        self.reply(200, {"jsonrpc":"2.0","id":req["id"],"result":result})
+        self.reply(200, {"jsonrpc":"2.0","id":req["id"],"result":result}, headers)
 
     def log_message(self, format, *args):
         pass
@@ -145,24 +202,27 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         executable.chmod(0o755)
     base = f"http://127.0.0.1:{oauth.server_port}"
     config = home/"mcp.json"
-    config.write_text(json.dumps({"mcpServers": {"fixture": {
+    fixture = {
         "url": base + "/mcp",
         "oauth": {"clientId": "fixture-client"},
         "headers": {"X-Fixture-Route": "configured"},
         "exposure": "direct",
-    }}}))
+    }
+    if sys.argv[2:] == ["interrupt-initialized-short-timeout"]:
+        fixture["timeout"] = 2
+    config.write_text(json.dumps({"mcpServers": {"fixture": fixture}}))
     saved = config.read_bytes()
     (home/"settings.json").write_text(json.dumps({"radiusIntroShown": True}))
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 125, 0, 0))
     endpoint = f"http://127.0.0.1:{chat.server_port}/v1/chat/completions"
     process = subprocess.Popen([
-        sys.argv[1], "--endpoint", endpoint, "--model", "fixture",
+        sys.argv[1], "--provider", "ollama", "--endpoint", endpoint, "--model", "fixture",
         "--offline", "--no-trust", "--tui-mode", "fullscreen",
     ],
         cwd=root,
         env={
-            **os.environ,
+            "HOME": str(home),
             "PI_RS_HOME": str(home),
             "TERM": "xterm-256color",
             "PATH": str(browser) + os.pathsep + os.environ.get("PATH", ""),
@@ -177,9 +237,27 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
     )
     os.close(slave)
 
-    def expect(*patterns):
-        data = b""
-        deadline = time.monotonic() + 12
+    pending_output = bytearray()
+
+    def wait_for_server(event, timeout):
+        # Drain redraws while the UI makes progress on a bounded PTY.
+        deadline = time.monotonic() + timeout
+        while not event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return event.is_set()
+            if select.select([master], [], [], min(.05, remaining))[0]:
+                chunk = os.read(master, 65536)
+                if not chunk:
+                    break
+                pending_output.extend(chunk)
+        return event.is_set()
+
+    def expect(*patterns, timeout=12, absent=False):
+        # Preserve early output, including states a negative assertion must reject.
+        data = bytes(pending_output)
+        pending_output.clear()
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if select.select([master], [], [], .15)[0]:
                 try:
@@ -188,18 +266,24 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
                     break
             text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data).decode(errors="replace")
             if all(pattern in text for pattern in patterns):
+                assert not absent, (patterns, text)
                 return
-        raise AssertionError((patterns, data[-4500:].decode(errors="replace")))
+        if not absent:
+            raise AssertionError((patterns, data[-4500:].decode(errors="replace")))
     def send(keys):
         os.write(master, keys)
-    def manager():
+    def expect_server_list():
+        # A previous frame can contain both "MCP servers need attention"
+        # and the fixture name before the selection dialog is ready.
+        expect("MCP servers", "› fixture ·", "Enter confirm")
+    def manager(*patterns):
         send(b"/mcp\r")
-        expect("MCP servers", "fixture")
+        expect_server_list()
         send(b"\r")
-        expect("MCP server · fixture", "Exposure")
+        expect("MCP server · fixture", "Exposure", *patterns)
     def close_manager():
         send(b"\x1b")
-        expect("MCP servers")
+        expect_server_list()
         send(b"\x1b")
         expect("Enter to send")
         time.sleep(.15)
@@ -210,8 +294,61 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         time.sleep(.7)
         assert len(Chat.offered) == previous + 1, Chat.offered
         return {tool for tool in Chat.offered[-1] if tool.startswith("mcp__")}
-    try:
-        expect("Enter to send")
+    def interrupt_first_prompt(stage):
+        OAuth.fail_next_listing = stage == "interrupt-first-prompt"
+        OAuth.hold_initialized = stage in (
+            "interrupt-initialized",
+            "interrupt-initialized-short-timeout",
+        )
+        OAuth.hold_listing = stage == "interrupt-rejected-connection"
+        send(b"First prompt\r")
+        expect("Sign in to MCP fixture", "Open the browser to connect")
+        send(b"y")
+        if OAuth.hold_initialized:
+            assert wait_for_server(OAuth.initialized, 8), "initialized notification did not arrive"
+        else:
+            if OAuth.hold_listing:
+                assert wait_for_server(OAuth.listing, 8), "post-sign-in tool listing did not arrive"
+                data = json.loads(saved)
+                data["mcpServers"]["fixture"]["exposure"] = "hidden"
+                config.write_text(json.dumps(data))
+                OAuth.release_listing.set()
+            assert wait_for_server(OAuth.deleting, 8), "post-sign-in session cleanup did not start"
+        assert OAuth.token_requests == 1
+
+        send(b"\x1b[27u")
+        expect("execution cancelled", timeout=2)
+        assert not Chat.offered, Chat.offered
+        hold_delete_until = 0.0
+        if OAuth.hold_initialized:
+            assert wait_for_server(OAuth.deleting, 3), "interruption did not promptly start session cleanup"
+            # Keep 202 blocked through reconnect and hold DELETE past the short startup deadline.
+            hold_delete_until = time.monotonic() + 2.25
+        if OAuth.hold_listing:
+            config.write_bytes(saved)
+        manager("Reconnect")
+        send(b"r")
+        expect("Status · connecting", timeout=2)
+        pending_delete_wait = max(.3, hold_delete_until - time.monotonic())
+        assert not wait_for_server(OAuth.initialize_before_delete, pending_delete_wait), (
+            "initialize raced the pending DELETE"
+        )
+        assert not OAuth.deleted.is_set()
+
+        OAuth.release_delete.set()
+        expect("Reconnected", "Status · connected", "Tools · 1")
+        OAuth.release_initialized.set()
+        assert not OAuth.initialize_before_delete.is_set()
+        assert OAuth.token_requests == 1
+        close_manager()
+        assert prompt("Prompt after reconnect") == {"mcp__fixture__managed"}, Chat.offered
+        if OAuth.hold_initialized:
+            with OAuth.delete_requests_lock:
+                assert OAuth.delete_requests == 1, (
+                    f"expected one DELETE for fixture-sign-in, got {OAuth.delete_requests}"
+                )
+
+    def manager_sign_in_and_sign_out():
         manager()
         send(b"i")
         expect("Signed in", "Sign out", "Tools · 1")
@@ -239,18 +376,36 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         authorization = urllib.parse.urlsplit(capture.read_text())
         parameters = urllib.parse.parse_qs(authorization.query)
         callback = parameters["redirect_uri"][0]
+        OAuth.fail_next_listing = True
         for state in ["fixture-wrong-state", parameters["state"][0]]:
             redirect = callback + "?" + urllib.parse.urlencode({"state": state, "code": "fixture-code"})
             send(redirect.encode() + b"\r")
             if state == "fixture-wrong-state":
                 expect("Invalid redirect URL")
                 assert OAuth.token_requests == 1
-        expect("Signed in", "Tools · 1")
+        assert wait_for_server(OAuth.deleting, 8), "post-sign-in tool listing failure did not start cleanup"
+        assert OAuth.token_requests == 2
+        expect("Status · failed", timeout=0.5, absent=True)
+        assert not OAuth.deleted.is_set()
+        OAuth.release_delete.set()
+        expect("Status · failed", "Tools · 0")
+        send(b"r")
+        expect("Status · connected", "Tools · 1")
         assert OAuth.token_requests == 2
         OAuth.disconnected = True
         send(b"r")
-        expect("Status · disconnected", "Tools · 0")
+        expect("Status · failed", "Tools · 0")
+
+    try:
+        expect("Enter to send")
+        if len(sys.argv) > 2:
+            interrupt_first_prompt(sys.argv[2])
+        else:
+            manager_sign_in_and_sign_out()
     finally:
+        OAuth.release_initialized.set()
+        OAuth.release_listing.set()
+        OAuth.release_delete.set()
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:

@@ -1706,10 +1706,19 @@ async fn run_worker(
         Ok::<_, Error>(startup_trigger)
     };
     // Stop after the parent has given startup and accepted controls their grace period.
-    let mut startup_trigger = tokio::select! {
+    let startup_result = tokio::select! {
         biased;
-        _ = stop.cancelled(), if rpc_phase.is_some() => None,
-        result = startup => result?,
+        _ = stop.cancelled(), if rpc_phase.is_some() => Ok(None),
+        result = startup => result,
+    };
+    let mut startup_trigger = match startup_result {
+        Ok(trigger) => trigger,
+        Err(error) => {
+            // Discovery can already own MCP sessions. Join cleanup before
+            // exiting the worker and preserve the startup error.
+            let _ = runtime.close().await;
+            return Err(error);
+        }
     };
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
@@ -1730,6 +1739,33 @@ async fn run_worker(
         }));
     } else if !stop.is_cancelled() {
         output(json!({"type":"backend_ready"}));
+    }
+    let mcp_notice_cancel = CancellationToken::new();
+    let _mcp_notice_guard = mcp_notice_cancel.clone().drop_guard();
+    if args.terminal_managed_worker {
+        let notice = runtime.mcp_startup_auth_notice();
+        let ui = ui.clone();
+        let cancel = mcp_notice_cancel.clone();
+        tokio::spawn(async move {
+            let message = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                message = notice => message,
+            };
+            if !cancel.is_cancelled()
+                && let Some(message) = message
+            {
+                let _ = pi_rs::ExtensionUi::request(
+                    ui.as_ref(),
+                    pi_rs::UiRequest::Notify {
+                        message,
+                        level: Some("warning".into()),
+                    },
+                    cancel,
+                )
+                .await;
+            }
+        });
     }
     let mut resume_inputs = ResumeInputs::default();
     let mut post_run_inputs = Vec::new();
@@ -2166,12 +2202,16 @@ async fn run_worker(
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
             .then(|| {
-                LiveModelRun::new(
+                let mut run = LiveModelRun::new(
                     &args,
                     rpc_agent,
                     session_id,
                     runtime.provider.mcp_catalog.clone(),
-                )
+                );
+                if let Some(hooks) = rpc_selection_hooks.filter(|_| rpc_agent) {
+                    run.control = pi_rs::LiveModelControl::with_catalog_usage(hooks.catalog_usage.clone());
+                }
+                run
             });
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
@@ -2209,15 +2249,8 @@ async fn run_worker(
         // before either task-local scope so wrapping and polling it cannot
         // copy that state through several Windows debug stack frames.
         let operation = Box::pin(async {
-            if !rpc_agent
-                && matches!(
-                    &request,
-                    Request::Prompt { .. }
-                        | Request::TriggerCustom { .. }
-                        | Request::McpStatus { inspect: false }
-                )
-            {
-                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, None).await?;
+            if matches!(&request, Request::McpStatus { inspect: false }) {
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, false, None).await?;
             }
             let session = run_session.insert(args.open_session()?);
             let command_scope = extension_input_enabled
@@ -2267,22 +2300,6 @@ async fn run_worker(
                 entries
             };
             emit_refreshed_entries(refreshed);
-            if rpc_agent {
-                session
-                    .wait_with_live_model(
-                        &mut |event| observe_snapshot(event, args.trace, &snapshot),
-                        prepare_worker_mcp(
-                            &mut runtime,
-                            &args,
-                            ui.as_ref(),
-                            &cancel,
-                            Some(&shutdown_prompt),
-                        ),
-                    )
-                    .await?;
-                snapshot.lock().expect("session snapshot").share_base =
-                    Some(Arc::new(runtime.share_base()));
-            }
             *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
             cache_capture.initialize(session, &runtime.registry);
             let agent = runtime.agent(&args, session);
@@ -2372,13 +2389,25 @@ async fn run_worker(
                     if pending_worker_run(session) != Some(run_id) {
                         return Err(Error::Session("run is no longer pending".into()));
                     }
-                    agent_preflight = rpc_agent;
                     if rpc_agent && session.pending_before_agent_start_run() == Some(run_id) {
                         rpc_preflight_input_id = Some(run_id);
                     }
                     if startup_run.is_none() {
                         begin_prompt_preparation()?;
                     }
+                    let agent = prepare_worker_run(
+                        &mut runtime,
+                        &args,
+                        ui.as_ref(),
+                        &cancel,
+                        rpc_agent.then_some(&shutdown_prompt),
+                        session,
+                        &snapshot,
+                    )
+                    .await?;
+                    *render_registry.lock().expect("tool renderer registry") =
+                        agent.registry.clone();
+                    agent_preflight = rpc_agent;
                     let answer = Box::pin(agent.run_correlated_for_worker(
                         session,
                         run_id,
@@ -2425,42 +2454,15 @@ async fn run_worker(
                     }
                     if queued_only {
                         begin_prompt_preparation()?;
-                        let mut observe_delivery = |event: pi_rs::Notification<'_>| {
-                            // Delivery can commit input before returning Cancelled.
-                            if let pi_rs::Notification::Committed(record) = &event {
-                                match &record.event {
-                                    pi_rs::Event::User { input_id: Some(id), .. }
-                                    | pi_rs::Event::UserWithImages { input_id: Some(id), .. } => {
-                                        agent_preflight = false;
-                                        if prompt_response.is_none() {
-                                            prompt_response = resume_inputs.take_prompt(*id);
-                                        }
-                                    }
-                                    pi_rs::Event::CustomMessageDelivered { .. } => {
-                                        agent_preflight = false;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            observer(event);
-                        };
-                        let delivered = if rpc_agent {
-                            agent
-                                .apply_rpc_queued_inputs(session, &cancel, &mut observe_delivery)
-                                .await?
-                        } else {
-                            agent
-                                .apply_queued_inputs_with_lifecycle(
-                                    session,
-                                    &cancel,
-                                    &mut observe_delivery,
+                        if session.queued_inputs().is_empty()
+                            && !session.queued_custom_messages().iter().any(|(_, message)| {
+                                matches!(
+                                    message.delivery,
+                                    pi_rs::CustomMessageDelivery::Steer
+                                        | pi_rs::CustomMessageDelivery::FollowUp
                                 )
-                                .await?
-                        };
-                        // Other prompts are already queued, even if this batch
-                        // starts a model run for an earlier steering input.
-                        resume_inputs.acknowledge_prompts();
-                        if !delivered {
+                            })
+                        {
                             return Ok(());
                         }
                     }
@@ -2555,7 +2557,9 @@ async fn run_worker(
                         let prepared = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
-                            result = runtime.registry.prepare_input_in_session(event, session, &mut observer) => result?,
+                            result = runtime.registry.prepare_input_in_session(
+                                event, session, &mut observer,
+                            ) => result?,
                         };
                         let Some(prepared) = prepared else {
                             pending_discovery_trigger = session.pending_custom_trigger();
@@ -2586,8 +2590,66 @@ async fn run_worker(
                     }
                     // Let an input hook acknowledge a handled prompt before
                     // rejecting a continuation after shutdown.
-                    begin_prompt_preparation()?;
                     if !queued_only {
+                        begin_prompt_preparation()?;
+                    }
+                    let agent = prepare_worker_run(
+                        &mut runtime,
+                        &args,
+                        ui.as_ref(),
+                        &cancel,
+                        rpc_agent.then_some(&shutdown_prompt),
+                        session,
+                        &snapshot,
+                    )
+                    .await?;
+                    *render_registry.lock().expect("tool renderer registry") =
+                        agent.registry.clone();
+                    if queued_only {
+                        let mut observe_delivery = |event: pi_rs::Notification<'_>| {
+                            // Delivery can commit input before returning Cancelled.
+                            if let pi_rs::Notification::Committed(record) = &event {
+                                match &record.event {
+                                    pi_rs::Event::User {
+                                        input_id: Some(id), ..
+                                    }
+                                    | pi_rs::Event::UserWithImages {
+                                        input_id: Some(id), ..
+                                    } => {
+                                        agent_preflight = false;
+                                        if prompt_response.is_none() {
+                                            prompt_response = resume_inputs.take_prompt(*id);
+                                        }
+                                    }
+                                    pi_rs::Event::CustomMessageDelivered { .. } => {
+                                        agent_preflight = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            observer(event);
+                        };
+                        let delivered = if rpc_agent {
+                            agent
+                                .apply_rpc_queued_inputs(session, &cancel, &mut observe_delivery)
+                                .await?
+                        } else {
+                            agent
+                                .apply_queued_inputs_with_lifecycle(
+                                    session,
+                                    &cancel,
+                                    &mut observe_delivery,
+                                )
+                                .await?
+                        };
+                        // Other prompts are already queued, even if this batch
+                        // starts a model run for an earlier steering input.
+                        resume_inputs.acknowledge_prompts();
+                        if !delivered {
+                            return Ok(());
+                        }
+                        begin_prompt_preparation()?;
+                    } else {
                         agent_preflight = rpc_agent;
                     }
                     let run_id = Uuid::new_v4();
@@ -2670,20 +2732,10 @@ async fn run_worker(
                         &arguments,
                         &mut observer,
                     )?;
-                    if !matches!(submission, Submission::Handled) {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(Error::Cancelled),
-                            result = async {
-                                runtime.authorize_pending_mcp(&args, ui.as_ref(), &cancel).await?;
-                                runtime.refresh_mcp(&args).await
-                            } => result?,
-                        }
-                        *render_registry.lock().expect("tool renderer registry") =
-                            runtime.registry.clone();
-                        let agent = runtime.agent(&args, session);
-                        let run_id = Uuid::new_v4();
-                        let input = if let Submission::UserMessage(input) = submission {
+                    let input = match submission {
+                        Submission::Handled => return Ok(()),
+                        Submission::TriggerCustomMessage => None,
+                        Submission::UserMessage(input) => {
                             let Some(input) = agent
                                 .prepare_extension_user_input_in_session(
                                     session,
@@ -2697,32 +2749,43 @@ async fn run_worker(
                                 return Ok(());
                             };
                             Some((input.text, input.images))
-                        } else {
-                            None
-                        };
-                        let answer = Box::pin(agent.run_correlated_for_worker(
-                            session,
-                            run_id,
-                            input,
-                            true,
-                            &mut queued,
-                            &cancel,
-                            &mut |_| Ok(()),
-                            &mut |event| match event {
-                                pi_rs::AgentEvent::Notification(event) => observer(event),
-                                event if args.trace => {
-                                    let mut event = super::agent_stream_event_json(event);
-                                    if args.mode == Some(super::OutputMode::Rpc) {
-                                        super::attach_redacted_reasoning(&mut event);
-                                    }
-                                    output(super::trace_agent_event_json(event));
+                        }
+                    };
+                    let agent = prepare_worker_run(
+                        &mut runtime,
+                        &args,
+                        ui.as_ref(),
+                        &cancel,
+                        None,
+                        session,
+                        &snapshot,
+                    )
+                    .await?;
+                    *render_registry.lock().expect("tool renderer registry") =
+                        agent.registry.clone();
+                    let run_id = Uuid::new_v4();
+                    let answer = Box::pin(agent.run_correlated_for_worker(
+                        session,
+                        run_id,
+                        input,
+                        true,
+                        &mut queued,
+                        &cancel,
+                        &mut |_| Ok(()),
+                        &mut |event| match event {
+                            pi_rs::AgentEvent::Notification(event) => observer(event),
+                            event if args.trace => {
+                                let mut event = super::agent_stream_event_json(event);
+                                if args.mode == Some(super::OutputMode::Rpc) {
+                                    super::attach_redacted_reasoning(&mut event);
                                 }
-                                _ => {}
-                            },
-                        ))
-                        .await?;
-                        output(json!({"type":"answer","content":answer}));
-                    }
+                                output(super::trace_agent_event_json(event));
+                            }
+                            _ => {}
+                        },
+                    ))
+                    .await?;
+                    output(json!({"type":"answer","content":answer}));
                 }
                 Request::Compact {
                     summary: Some(summary),
@@ -2822,9 +2885,9 @@ async fn run_worker(
                 }
                 Request::McpStatus { inspect } => {
                     if inspect {
-                        runtime.manage_mcp(&args, ui.as_ref(), &cancel).await?;
+                        runtime.manage_mcp(&args, &ui, &cancel).await?;
                     } else {
-                        runtime.mcp_status(&args)?;
+                        runtime.mcp_status(&args).await?;
                     }
                 }
                 Request::Review {
@@ -3153,6 +3216,7 @@ async fn run_worker(
             );
         }
     }
+    mcp_notice_cancel.cancel();
     resume_inputs.acknowledge_prompts();
     finish_with_usage(rpc_commands.drain(), &mut queued, &args, &snapshot).await;
     while let Ok(request) = requests.try_recv() {
@@ -3199,30 +3263,44 @@ async fn run_worker(
     runtime.close().await
 }
 
+async fn prepare_worker_run<'a>(
+    runtime: &'a mut runtime::Runtime,
+    args: &'a Cli,
+    ui: &dyn pi_rs::ExtensionUi,
+    cancel: &CancellationToken,
+    shutdown_prompt: Option<&CancellationToken>,
+    session: &mut Session,
+    snapshot: &Mutex<SessionSnapshot>,
+) -> Result<pi_rs::Agent<'a>> {
+    let preparation = prepare_worker_mcp(runtime, args, ui, cancel, true, shutdown_prompt);
+    let mut observe = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
+    session
+        .wait_for_tool_catalog(&mut observe, preparation)
+        .await?;
+    snapshot.lock().expect("session snapshot").share_base = Some(Arc::new(runtime.share_base()));
+    Ok(runtime.agent(args, session))
+}
+
 async fn prepare_worker_mcp(
     runtime: &mut runtime::Runtime,
     args: &Cli,
     ui: &dyn pi_rs::ExtensionUi,
     cancel: &CancellationToken,
+    first_prompt: bool,
     shutdown_prompt: Option<&CancellationToken>,
 ) -> Result<()> {
+    let prepare = runtime.prepare_mcp(args, ui, cancel, first_prompt);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Error::Cancelled),
-        result = async {
-            runtime.authorize_pending_mcp(args, ui, cancel).await?;
-            let refresh = runtime.refresh_mcp(args);
-            if let Some(shutdown) = shutdown_prompt {
-                tokio::select! {
-                    biased;
-                    // Let a ready refresh (including disabled MCP) finish.
-                    result = refresh => result,
-                    _ = shutdown.cancelled() => Err(Error::Cancelled),
-                }
-            } else {
-                refresh.await
+        result = prepare => result,
+        // Let preparation that is already ready finish during startup drain.
+        _ = async {
+            match shutdown_prompt {
+                Some(shutdown) => shutdown.cancelled().await,
+                None => std::future::pending().await,
             }
-        } => result,
+        } => Err(Error::Cancelled),
     }
 }
 
@@ -4949,7 +5027,10 @@ struct RpcSelectionNotification {
 }
 
 #[derive(Clone)]
-struct RpcSelectionHooks(mpsc::UnboundedSender<Option<RpcSelectionNotification>>);
+struct RpcSelectionHooks {
+    notifications: mpsc::UnboundedSender<Option<RpcSelectionNotification>>,
+    catalog_usage: pi_rs::CatalogUsageRoute,
+}
 
 impl RpcSelectionHooks {
     fn start(
@@ -4958,7 +5039,9 @@ impl RpcSelectionHooks {
         timeout: std::time::Duration,
         trace: bool,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (notifications, mut receiver) = mpsc::unbounded_channel();
+        let catalog_usage = pi_rs::CatalogUsageRoute::default();
+        let task_catalog_usage = catalog_usage.clone();
         let task = tokio::spawn(async move {
             while let Some(Some(RpcSelectionNotification {
                 event,
@@ -4970,6 +5053,7 @@ impl RpcSelectionHooks {
                 let model = matches!(event, LifecycleEvent::ModelSelect { .. });
                 let mut observer = |event: pi_rs::Notification<'_>| observe(event, trace);
                 let inputs = &inputs;
+                let catalog_usage = &task_catalog_usage;
                 let notify = pi_rs::notify_extension_lifecycle_with_usage(
                     &registry,
                     event,
@@ -4978,7 +5062,22 @@ impl RpcSelectionHooks {
                     &mut observer,
                     false,
                     |usage, scope| async move {
-                        AgentInput::request_usage(inputs, usage, Some(session_id), &scope, None).await
+                        AgentInput::request_usage_with(
+                            usage,
+                            Some(session_id),
+                            &scope,
+                            None,
+                            |input| async move {
+                                if let Some(input) = catalog_usage.route(input) {
+                                    inputs
+                                        .send(input)
+                                        .await
+                                        .map_err(|_| "session is closed".to_owned())?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await
                     },
                 );
                 let result = if model {
@@ -4999,7 +5098,13 @@ impl RpcSelectionHooks {
                 let _ = done.send(result);
             }
         });
-        (Self(sender), task)
+        (
+            Self {
+                notifications,
+                catalog_usage,
+            },
+            task,
+        )
     }
 
     fn enqueue(
@@ -5009,7 +5114,7 @@ impl RpcSelectionHooks {
         session_id: Uuid,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         let (done, completion) = oneshot::channel();
-        self.0
+        self.notifications
             .send(Some(RpcSelectionNotification {
                 event,
                 states,
@@ -5030,7 +5135,7 @@ impl RpcSelectionHooks {
             "forced shutdown".to_owned()
         } else {
             // All acknowledged notifications precede this marker.
-            let _ = self.0.send(None);
+            let _ = self.notifications.send(None);
             tokio::select! {
                 result = tokio::time::timeout(RPC_SELECTION_TIMEOUT, &mut task) => {
                     match result {

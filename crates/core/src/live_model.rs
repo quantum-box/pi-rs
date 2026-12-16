@@ -1,7 +1,9 @@
 //! A host can prepare a replacement route while a model request is active.
 use std::sync::{Arc, Mutex};
 
-use crate::{Limits, Model, Notification, Result, Session};
+use tokio::sync::mpsc;
+
+use crate::{AgentInput, Limits, Model, Notification, Result, Session};
 
 /// A fully configured model to adopt at the next request boundary.
 pub struct LiveModelSelection {
@@ -22,11 +24,41 @@ pub(crate) struct StagedSelection {
     pub journaled: bool,
 }
 
+/// Routes selection-hook usage to the current journal owner during catalog discovery.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct CatalogUsageRoute {
+    sender: Arc<Mutex<Option<mpsc::UnboundedSender<AgentInput>>>>,
+}
+
+impl CatalogUsageRoute {
+    /// Return the request to the caller for normal queuing if there is no catalog wait.
+    pub fn route(&self, input: AgentInput) -> Option<AgentInput> {
+        debug_assert!(matches!(input, AgentInput::AppendUsage { .. }));
+        let sender = self.sender.lock().expect("catalog selection usage");
+        match sender.as_ref() {
+            Some(sender) => sender.send(input).err().map(|error| error.0),
+            None => Some(input),
+        }
+    }
+}
+
+struct CatalogUsageScope<'a> {
+    route: &'a CatalogUsageRoute,
+}
+
+impl Drop for CatalogUsageScope<'_> {
+    fn drop(&mut self) {
+        *self.route.sender.lock().expect("catalog selection usage") = None;
+    }
+}
+
 #[derive(Default)]
 struct LiveModelState {
     selection: Mutex<Option<StagedSelection>>,
     pending: Mutex<Option<PendingSelection>>,
     ready: tokio::sync::Notify,
+    catalog_usage: Option<CatalogUsageRoute>,
 }
 
 /// Shared with the host while the agent owns the session journal.
@@ -34,6 +66,14 @@ struct LiveModelState {
 pub struct LiveModelControl(Arc<LiveModelState>);
 
 impl LiveModelControl {
+    #[doc(hidden)]
+    pub fn with_catalog_usage(catalog_usage: CatalogUsageRoute) -> Self {
+        Self(Arc::new(LiveModelState {
+            catalog_usage: Some(catalog_usage),
+            ..LiveModelState::default()
+        }))
+    }
+
     /// Replace any selection that has not reached a request boundary yet.
     pub fn select(&self, selection: Arc<LiveModelSelection>) {
         self.stage(selection, false);
@@ -158,6 +198,44 @@ impl Session {
                 result = &mut future => return result,
             }
         }
+    }
+
+    /// Service selection-hook usage while the journal owner waits for the model's tool catalog.
+    #[doc(hidden)]
+    pub async fn wait_for_tool_catalog<T>(
+        &mut self,
+        observe: &mut (dyn FnMut(Notification<'_>) + Send),
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let Some(route) = self
+            .live_model
+            .as_ref()
+            .and_then(|control| control.0.catalog_usage.clone())
+        else {
+            return self.wait_with_live_model(observe, future).await;
+        };
+        let (sender, mut usage) = mpsc::unbounded_channel();
+        *route.sender.lock().expect("catalog selection usage") = Some(sender);
+        let scope = CatalogUsageScope { route: &route };
+        tokio::pin!(future);
+        let mut result = loop {
+            tokio::select! {
+                biased;
+                Some(input) = usage.recv() => {
+                    if let Err(error) = input.apply(self, observe) {
+                        break Err(error);
+                    }
+                }
+                result = self.wait_with_live_model(observe, &mut future) => break result,
+            }
+        };
+        // Sending and clearing share a lock, so accepted writes are ready to drain.
+        drop(scope);
+        while let Ok(input) = usage.try_recv() {
+            let applied = input.apply(self, observe);
+            result = result.and_then(|value| applied.map(|()| value));
+        }
+        result
     }
 
     /// Persist a prepared selection while retaining the exclusive journal lock.

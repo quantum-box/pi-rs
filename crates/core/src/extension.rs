@@ -4,6 +4,7 @@ use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -501,9 +502,13 @@ where
         ),
     }
     tokio::pin!(future);
+    let live_model = session.live_model.clone();
     'callback: loop {
         tokio::select! {
             biased;
+            control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                control.commit_pending(session, observer);
+            }
             result = &mut future => break Ok(result),
             request = async {
                 tokio::select! {
@@ -2902,6 +2907,25 @@ pub trait RegistryRefresher: Send + Sync {
     async fn refresh_for_dispatch(&self, current: &Registry) -> Result<Option<RegistryUpdate>> {
         self.refresh(current).await
     }
+
+    /// Prepare or wait for optional discovery before the model catalog refresh.
+    async fn wait_for_model(&self, _budget: Duration) {}
+
+    /// Whether this call needs a new catalog at its position in the tool turn.
+    fn refreshes_before_call(&self, _current: &Registry, _name: &str) -> bool {
+        false
+    }
+
+    /// Refresh using the arguments that will actually reach the tool.
+    async fn refresh_before_call(
+        &self,
+        _current: &Registry,
+        _name: &str,
+        _arguments: &Value,
+        _budget: Duration,
+    ) -> Result<Option<RegistryUpdate>> {
+        Ok(None)
+    }
 }
 
 /// Host presentation invoked only after a tool has passed authorization.
@@ -4209,9 +4233,37 @@ impl Registry {
         }
     }
 
+    pub(crate) async fn wait_for_model(&self, budget: Duration) {
+        if let Some(refresher) = &self.refresher {
+            refresher.wait_for_model(budget).await;
+        }
+    }
+
     pub(crate) async fn refreshed_for_dispatch(&self) -> Result<Option<RegistryUpdate>> {
         match &self.refresher {
             Some(refresher) => refresher.refresh_for_dispatch(self).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn refreshes_before_call(&self, name: &str) -> bool {
+        self.refresher
+            .as_ref()
+            .is_some_and(|refresher| refresher.refreshes_before_call(self, name))
+    }
+
+    pub(crate) async fn refreshed_before_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        budget: Duration,
+    ) -> Result<Option<RegistryUpdate>> {
+        match &self.refresher {
+            Some(refresher) => {
+                refresher
+                    .refresh_before_call(self, name, arguments, budget)
+                    .await
+            }
             None => Ok(None),
         }
     }

@@ -11,16 +11,20 @@ use std::time::{Duration, Instant};
 use pi_rs::{
     Error, Extension, Outcome, Result, Tool, ToolContext, ToolSpec, is_mcp_input_schema_declarable,
 };
+#[cfg(test)]
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{
     RoleClient,
     model::{
         CallToolResponse, ErrorData, PaginatedRequestParams, ProtocolVersion, SubscriptionFilter,
     },
     service::{
-        ClientInitializeError, ClientServiceExt, NotificationContext, RunningService, ServiceError,
+        ClientInitializeError, ClientServiceExt, NotificationContext, Peer, RunningService,
+        ServiceError,
     },
     transport::{
-        StreamableHttpClientTransport, TokioChildProcess, Transport,
+        Transport,
+        async_rw::AsyncRwTransport,
         streamable_http_client::{
             InsufficientScopeError, StreamableHttpClient, StreamableHttpClientTransportConfig,
             StreamableHttpError,
@@ -33,14 +37,14 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::mcp_lifecycle::{
-    DiscoveryTransport, InitializeObservation, InitializeTransport, Protocol, Rejection,
-    STARTUP_LIMIT, ServerRequestCancellation,
+    DiscoveryTransport, HttpStartupClient, HttpStartupClose, HttpTransport, InitializeObservation,
+    InitializeTransport, Protocol, Rejection, STARTUP_LIMIT, ServerRequestCancellation,
 };
 use crate::mcp_progress::{self, ProgressTransport, ToolProgress};
 use crate::mcp_provider_auth::ProviderClient;
 pub use crate::mcp_provider_auth::TokenResolver;
 use crate::mcp_resource_compat::ResourceCompatibility;
-use crate::process_cleanup::Children;
+use crate::process_cleanup::{Children, Process};
 
 mod server_summary;
 
@@ -177,6 +181,7 @@ impl ServerConfig {
 
 #[derive(Clone, Default)]
 struct NativeClient {
+    stdio_process: Option<Process>,
     server_name: Option<Arc<str>>,
     workspace_root: Option<WorkspaceRoot>,
     interaction: Arc<std::sync::Mutex<Option<Interaction>>>,
@@ -494,6 +499,9 @@ impl Connection {
             return Err(Error::Config("MCP connection is closed".into()));
         }
         if service.is_closed() || service.peer().is_transport_closed() {
+            if self.config.command.is_some() {
+                close_stdio_service(&mut service).await?;
+            }
             let replacement = McpExtension::connect_with_http_clients(
                 &self.name,
                 &self.config,
@@ -549,6 +557,18 @@ impl Connection {
         replacement.close().await;
         Ok(())
     }
+
+    async fn close_transport(&self) {
+        let mut service = self.service.lock().await;
+        if self.config.command.is_some() {
+            if let Err(error) = close_stdio_service(&mut service).await {
+                eprintln!("MCP {} subprocess cleanup failed: {error}", self.name);
+            }
+        } else {
+            // The HTTP transport drains its worker and joins its bounded session cleanup.
+            let _ = service.close().await;
+        }
+    }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -591,6 +611,46 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
         signal.listening.store(false, Ordering::SeqCst);
         signal.changed();
     });
+}
+
+/// Holds an initialized connection until discovery succeeds or startup cleanup finishes.
+#[doc(hidden)]
+pub struct McpStartupConnection {
+    cancel: pi_rs::CancellationToken,
+    initializing_http: AtomicBool,
+    processes: Children,
+    connection: Mutex<Option<Arc<Connection>>>,
+}
+
+impl McpStartupConnection {
+    pub fn new(cancel: pi_rs::CancellationToken) -> Self {
+        Self {
+            cancel,
+            initializing_http: AtomicBool::new(false),
+            processes: Children::default(),
+            connection: Mutex::new(None),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn initializing_http(&self) -> bool {
+        self.initializing_http.load(Ordering::Relaxed)
+    }
+
+    pub async fn close(&self) {
+        let connection = self
+            .connection
+            .lock()
+            .expect("MCP startup connection")
+            .take();
+        if let Some(connection) = connection {
+            connection.close_transport().await;
+        }
+        // A cancelled handshake may never have installed a RunningService.
+        if let Err(error) = self.processes.clone().finish().await {
+            eprintln!("MCP startup subprocess cleanup failed: {error}");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -741,7 +801,7 @@ impl McpExtension {
         provider_token: Option<TokenResolver>,
         clients: HttpClients,
     ) -> Result<Self> {
-        Self::connect_inner(name, config, workspace, provider_token, clients, None).await
+        Self::connect_inner(name, config, workspace, provider_token, clients, None, None).await
     }
 
     #[doc(hidden)]
@@ -753,6 +813,28 @@ impl McpExtension {
         http_options: Option<HttpOptionsWithProxyHosts>,
         owned_stdio: Option<&Children>,
     ) -> Result<Self> {
+        Self::connect_with_startup_tracking(
+            name,
+            config,
+            workspace,
+            provider_token,
+            http_options,
+            owned_stdio,
+            None,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn connect_with_startup_tracking(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &Path,
+        provider_token: Option<TokenResolver>,
+        http_options: Option<HttpOptionsWithProxyHosts>,
+        owned_stdio: Option<&Children>,
+        startup: Option<Arc<McpStartupConnection>>,
+    ) -> Result<Self> {
         Self::connect_inner(
             name,
             config,
@@ -763,6 +845,7 @@ impl McpExtension {
                 factory: None,
             },
             owned_stdio,
+            startup,
         )
         .await
     }
@@ -774,6 +857,7 @@ impl McpExtension {
         provider_token: Option<TokenResolver>,
         clients: HttpClients,
         owned_stdio: Option<&Children>,
+        startup: Option<Arc<McpStartupConnection>>,
     ) -> Result<Self> {
         if name.is_empty()
             || !name
@@ -833,6 +917,8 @@ impl McpExtension {
         let protocol = config.protocol(name)?;
         let mut identity = connection_identity(name, config, workspace)?;
         let mut oauth_generation = None;
+        let process_owner =
+            owned_stdio.or_else(|| startup.as_ref().map(|startup| &startup.processes));
         let service = if let Some(command) = &config.command {
             if config.url.is_some()
                 || config
@@ -854,7 +940,7 @@ impl McpExtension {
             }
             let mut environment = BTreeMap::new();
             for (key, value) in &config.env {
-                let value = resolve_value_with_cleanup(value, owned_stdio).await?;
+                let value = resolve_value_with_cleanup(value, process_owner).await?;
                 identity.update(json!([key, value]).to_string());
                 environment.insert(key, value);
             }
@@ -873,21 +959,19 @@ impl McpExtension {
                 wrap_process(process)
             };
             let native = NativeClient::for_server(name, workspace).await;
-            match owned_stdio {
-                Some(owner) => {
-                    start_stdio_service(native, protocol, timeout, || {
-                        let (transport, process) = owned_stdio_transport(spawn_command(), owner)?;
-                        Ok((transport, Some(process)))
-                    })
-                    .await?
-                }
-                None => {
-                    start_stdio_service(native, protocol, timeout, || {
-                        Ok((TokioChildProcess::new(spawn_command())?, None))
-                    })
-                    .await?
-                }
+            let local = Children::default();
+            let owner = process_owner.unwrap_or(&local);
+            let result = start_stdio_service(native, protocol, timeout, || {
+                let transport = OwnedStdio::spawn(spawn_command(), owner)?;
+                let process = transport.process.clone();
+                Ok((transport, Some(process)))
+            })
+            .await;
+            if result.is_err() && process_owner.is_none() {
+                // No startup coordinator will join a failed local handshake.
+                local.finish().await?;
             }
+            result?
         } else if let Some(url) = &config.url {
             if config
                 .transport
@@ -902,7 +986,7 @@ impl McpExtension {
                 let name: reqwest_mcp::header::HeaderName = name
                     .parse()
                     .map_err(|_| Error::Config("invalid MCP header name".into()))?;
-                let resolved = resolve_value_with_cleanup(value, owned_stdio).await?;
+                let resolved = resolve_value_with_cleanup(value, process_owner).await?;
                 identity.update(json!([name.as_str(), resolved]).to_string());
                 let value = resolved
                     .parse()
@@ -917,10 +1001,15 @@ impl McpExtension {
             // Keep the actual status so only HTTP 400 can select discovery.
             let status = Arc::new(AtomicU16::new(0));
             let observer = Arc::clone(&status);
+            let endpoint = reqwest_mcp::Url::parse(url)
+                .map_err(|_| Error::Config("invalid MCP resource URL".into()))?;
             let client = clients
                 .builder(HttpClientKind::Resource)
                 .observe_post_status(move |status| {
                     observer.store(status.as_u16(), Ordering::Relaxed)
+                })
+                .observe_initialize_session(endpoint, |id| {
+                    crate::mcp_lifecycle::observe_initialize_session(id);
                 })
                 .redirect(reqwest_mcp::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10));
@@ -941,7 +1030,9 @@ impl McpExtension {
             let client = client
                 .build()
                 .map_err(|error| Error::Config(error.to_string()))?;
+            let mut close_startup = None;
             let initialize = async {
+                let close_startup = &mut close_startup;
                 let transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .custom_headers(headers);
                 if use_oauth {
@@ -962,7 +1053,15 @@ impl McpExtension {
                         dispatch_closed: client.dispatch_state.clone(),
                         ..NativeClient::for_server(name, workspace).await
                     };
-                    start_http_service(native, client, transport_config, protocol, &status).await
+                    start_http_service(
+                        native,
+                        client,
+                        transport_config,
+                        protocol,
+                        &status,
+                        close_startup,
+                    )
+                    .await
                 } else if let Some(resolver) = provider_token.clone() {
                     let client = ProviderClient {
                         client,
@@ -975,6 +1074,7 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
+                        close_startup,
                     )
                     .await
                 } else {
@@ -984,6 +1084,7 @@ impl McpExtension {
                         transport_config,
                         protocol,
                         &status,
+                        close_startup,
                     )
                     .await
                 }
@@ -1012,13 +1113,38 @@ impl McpExtension {
                     }
                 })
             };
-            tokio::time::timeout(timeout.min(STARTUP_LIMIT), initialize)
-                .await
+            if let Some(startup) = &startup {
+                startup.initializing_http.store(true, Ordering::Relaxed);
+            }
+            let result = {
+                let initialize = tokio::time::timeout(timeout.min(STARTUP_LIMIT), initialize);
+                let cancel = async {
+                    match &startup {
+                        Some(startup) => startup.cancel.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let mut initialize = std::pin::pin!(initialize);
+                tokio::select! {
+                    biased;
+                    _ = cancel => None,
+                    result = &mut initialize => Some(result),
+                }
+            };
+            // Abort the pending HTTP exchange and wait for the tracked session's
+            // DELETE within the transport close budget, even on cancellation.
+            if let Some(close) = close_startup {
+                close.await;
+            }
+            if let Some(startup) = &startup {
+                startup.initializing_http.store(false, Ordering::Relaxed);
+            }
+            result
+                .ok_or(Error::Cancelled)?
                 .map_err(|_| Error::Config(format!("MCP {name} initialization timed out")))??
         } else {
             return Err(Error::Config(format!("MCP {name} needs command or url")));
         };
-        listen_for_tool_changes(&service, config.command.is_some()).await;
         let connection = Arc::new(Connection {
             identity: RwLock::new(ConnectionIdentity {
                 digest: format!("{:x}", identity.finalize()),
@@ -1034,7 +1160,18 @@ impl McpExtension {
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
-        Self::discover(connection, config.exposure.clone()).await
+        if let Some(startup) = &startup {
+            *startup.connection.lock().expect("MCP startup connection") = Some(connection.clone());
+            if startup.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+        }
+        listen_for_tool_changes(&*connection.service.lock().await, config.command.is_some()).await;
+        let result = Self::discover(connection.clone(), config.exposure.clone()).await;
+        if result.is_err() && startup.is_none() {
+            connection.close_transport().await;
+        }
+        result
     }
 
     /// Reload definitions while keeping the established transport and remote state.
@@ -1044,24 +1181,81 @@ impl McpExtension {
     }
 
     /// Keep a notified catalog between turns and poll when notifications are unavailable.
+    /// A failed listing keeps the last successful snapshot eligible for another recheck.
     pub async fn refresh_if_changed(&self) -> Result<Option<Self>> {
-        let service = self.connection.active_service().await?;
-        let signal = &service.service().catalog;
-        if Arc::ptr_eq(signal, &self.catalog.signal) {
+        match self.catalog_recheck() {
+            Some(recheck) => Ok(recheck.await),
+            None => Ok(None),
+        }
+    }
+
+    /// Prepare a bounded read from the live peer without waiting for a tool or reconnecting.
+    #[doc(hidden)]
+    pub fn catalog_recheck(
+        &self,
+    ) -> Option<impl std::future::Future<Output = Option<Self>> + Send + use<>> {
+        let service = self.connection.service.try_lock().ok()?;
+        if self.is_retired() || service.is_closed() || service.peer().is_transport_closed() {
+            return None;
+        }
+        let signal = service.service().catalog.clone();
+        let revision = signal.revision.load(Ordering::SeqCst);
+        if Arc::ptr_eq(&signal, &self.catalog.signal) {
             let no_tools = service
                 .peer_info()
                 .is_some_and(|info| info.capabilities.tools.is_none());
             let unchanged = signal.listening.load(Ordering::SeqCst)
-                && signal.revision.load(Ordering::SeqCst) == self.catalog.revision
+                && revision == self.catalog.revision
                 && self.catalog.checked_at.elapsed() < CATALOG_FALLBACK;
             if no_tools || unchanged {
-                return Ok(None);
+                return None;
             }
         }
+        let peer = service.peer().clone();
         drop(service);
-        Self::discover(self.connection.clone(), self.exposure.clone())
+        let connection = self.connection.clone();
+        let exposure = self.exposure.clone();
+        let timeout = connection.timeout.min(STARTUP_LIMIT);
+        Some(async move {
+            match Self::list_catalog(
+                connection.clone(),
+                exposure,
+                peer,
+                signal,
+                revision,
+                timeout,
+            )
             .await
-            .map(Some)
+            {
+                Ok(refreshed) => Some(refreshed),
+                Err(_) => {
+                    eprintln!(
+                        "MCP {}: tool catalog refresh failed. Keeping the previous catalog.",
+                        connection.name
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Check whether a background refresh still describes the current service.
+    pub async fn catalog_is_current(&self) -> bool {
+        self.matches_live_service(&*self.connection.service.lock().await)
+    }
+
+    /// Check a finished recheck against the current service when its lock is available.
+    #[doc(hidden)]
+    pub fn try_catalog_is_current(&self) -> Option<bool> {
+        let service = self.connection.service.try_lock().ok()?;
+        Some(self.matches_live_service(&service))
+    }
+
+    fn matches_live_service(&self, service: &McpService) -> bool {
+        !self.is_retired()
+            && !service.is_closed()
+            && !service.peer().is_transport_closed()
+            && Arc::ptr_eq(&self.catalog.signal, &service.service().catalog)
     }
 
     /// Rebuild the local declarations from the last catalog without restarting the server.
@@ -1074,20 +1268,32 @@ impl McpExtension {
     }
 
     async fn discover(connection: Arc<Connection>, exposure: Option<String>) -> Result<Self> {
-        let name = &connection.name;
         let timeout = connection.timeout;
         let service = connection.service.lock().await;
-        let info = service.peer_info();
+        let peer = service.peer().clone();
         let signal = service.service().catalog.clone();
-        // A notification received during discovery leaves this snapshot dirty.
         let revision = signal.revision.load(Ordering::SeqCst);
+        drop(service);
+        Self::list_catalog(connection, exposure, peer, signal, revision, timeout).await
+    }
+
+    async fn list_catalog(
+        connection: Arc<Connection>,
+        exposure: Option<String>,
+        peer: Peer<RoleClient>,
+        signal: Arc<CatalogSignal>,
+        revision: u64,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let name = &connection.name;
+        let info = peer.peer_info();
         let definitions = if info
             .as_ref()
             .is_some_and(|info| info.capabilities.tools.is_some())
         {
-            let service = &*service;
+            let peer = &peer;
             let listing = all_pages("tools/list", |params| async move {
-                let result = service.list_tools(Some(params)).await?;
+                let result = peer.list_tools(Some(params)).await?;
                 Ok((result.tools, result.next_cursor))
             });
             tokio::time::timeout(timeout, listing)
@@ -1101,6 +1307,7 @@ impl McpExtension {
         };
         let catalog = Arc::new(CatalogSnapshot {
             signal,
+            // A notification received during discovery leaves this snapshot dirty.
             revision,
             checked_at: Instant::now(),
             definitions,
@@ -1112,7 +1319,6 @@ impl McpExtension {
                 .is_some_and(|info| info.capabilities.prompts.is_some()),
             instructions: info.and_then(|info| info.instructions.clone()),
         });
-        drop(service);
         Ok(Self::from_catalog(connection, catalog, exposure))
     }
 
@@ -1321,76 +1527,6 @@ impl McpExtension {
             exposure,
         }
     }
-    /// Assign names before installing this catalog. Keep the original snapshot
-    /// when its names already match so callers can compare extension instances.
-    #[doc(hidden)]
-    pub fn with_registered_tool_names(
-        self: &Arc<Self>,
-        names: &mut McpToolNames,
-        is_registered: impl Fn(&str) -> bool,
-    ) -> Arc<Self> {
-        let preferred: BTreeSet<_> = self
-            .tools
-            .iter()
-            .map(|tool| tool.spec.name.as_str())
-            .collect();
-        let mut order: Vec<_> = (0..self.tools.len()).collect();
-        order.sort_by_key(|&index| {
-            let tool = &self.tools[index];
-            (tool.resource, tool.remote_name.as_str())
-        });
-        let mut updated = Arc::clone(self);
-        for index in order {
-            let tool = &self.tools[index];
-            let owner = tool.owner();
-            // Rediscovery can change the logical and legacy names of a surviving
-            // tool when another member appears or disappears. Keep the exclusion
-            // keys attached to its owner, even while that member is absent.
-            let history = names.exclusions.entry(owner.clone()).or_default();
-            history
-                .aliases
-                .extend(tool.exclusions.aliases.iter().cloned());
-            if let Some(shared) = &tool.exclusions.shared {
-                history.shared = Some(shared.clone());
-            }
-            let exclusions = history.clone();
-            let name = if let Some(name) = names
-                .assigned
-                .get(&owner)
-                .filter(|name| !is_registered(name))
-            {
-                name.clone()
-            } else {
-                let taken = |name: &str| names.reserved.contains_key(name) || is_registered(name);
-                let name = if taken(&tool.spec.name) {
-                    shortened_mcp_tool_name(&self.server_name, &tool.remote_name, |candidate| {
-                        taken(candidate) || preferred.contains(candidate)
-                    })
-                } else {
-                    tool.spec.name.clone()
-                };
-                names.assign(owner, name.clone());
-                name
-            };
-            if name != tool.spec.name || exclusions != tool.exclusions {
-                let updated = Arc::make_mut(&mut updated);
-                let tool = Arc::make_mut(&mut updated.tools[index]);
-                tool.spec.name = name;
-                tool.exclusions = exclusions;
-            }
-        }
-        if !Arc::ptr_eq(self, &updated) {
-            let updated = Arc::make_mut(&mut updated);
-            updated.deferred = self
-                .tools
-                .iter()
-                .zip(&updated.tools)
-                .filter(|(original, _)| self.deferred.contains(&original.spec.name))
-                .map(|(_, tool)| tool.spec.name.clone())
-                .collect();
-        }
-        updated
-    }
 
     /// Original server tool names from this discovery snapshot, including hidden tools.
     pub fn remote_tool_names(&self) -> &[String] {
@@ -1403,7 +1539,12 @@ impl McpExtension {
 
     /// Whether the running HTTP connection uses saved MCP OAuth credentials.
     pub fn uses_oauth(&self) -> bool {
-        self.connection.identity().oauth_generation.is_some()
+        self.oauth_generation().is_some()
+    }
+
+    /// The saved OAuth login generation bound to this connection.
+    pub fn oauth_generation(&self) -> Option<Uuid> {
+        self.connection.identity().oauth_generation
     }
 
     /// Registered tool names and their original members for model result projection.
@@ -1476,6 +1617,11 @@ impl McpExtension {
             .filter(|tool| self.deferred.contains(&tool.name))
             .collect()
     }
+    /// Whether two catalog snapshots use the same transport.
+    pub fn shares_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connection, &other.connection)
+    }
+
     /// Immediately prevent further requests to an obsolete catalog connection.
     pub fn retire(&self) -> bool {
         let was_closed = self.connection.closed.swap(true, Ordering::SeqCst);
@@ -1493,13 +1639,12 @@ impl McpExtension {
 
     pub async fn close(&self) {
         self.retire();
-        let _ = self
-            .connection
-            .service
-            .lock()
-            .await
-            .close_with_timeout(Duration::from_secs(5))
-            .await;
+        self.connection.close_transport().await;
+    }
+
+    #[doc(hidden)]
+    pub async fn close_unpublished(&self) {
+        self.close().await;
     }
     pub fn tool_count(&self) -> usize {
         self.tools.len()
@@ -1789,6 +1934,17 @@ fn transient_http_initialization(error: &ClientInitializeError) -> bool {
 
 type McpService = RunningService<RoleClient, NativeClient>;
 
+async fn close_stdio_service(service: &mut McpService) -> std::io::Result<()> {
+    // The transport bounds its graceful shutdown before killing and reaping.
+    let _ = service.close().await;
+    // Keep a process handle even if the task panicked or a previous close
+    // future was dropped after taking rmcp's join handle.
+    if let Some(process) = &service.service().stdio_process {
+        process.terminate().await?;
+    }
+    Ok(())
+}
+
 async fn discover_once<T: Transport<RoleClient> + 'static>(
     native: NativeClient,
     transport: T,
@@ -1812,18 +1968,20 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
     native: NativeClient,
     protocol: Protocol,
     timeout: Duration,
-    spawn: impl Fn() -> Result<(T, Option<crate::process_cleanup::Process>)>,
+    spawn: impl Fn() -> Result<(T, Option<Process>)>,
 ) -> Result<McpService> {
     let name = native.server_name.clone().unwrap_or_default();
     let failure = |error| Error::Config(format!("MCP {name} initialization failed: {error}"));
     let timed_out = || Error::Config(format!("MCP {name} initialization timed out"));
     let timeout = timeout.min(STARTUP_LIMIT);
-    let transport = |transport| {
+    let transport = |native: &NativeClient, transport| {
         let logging = crate::mcp_log::LoggingTransport::new(transport, native.server_name.clone());
         native.progress_transport(ResourceCompatibility(logging))
     };
     let (first, child) = spawn()?;
-    let first = transport(first);
+    let mut native = native;
+    native.stdio_process = child.clone();
+    let first = transport(&native, first);
     if protocol == Protocol::Stateless {
         return tokio::time::timeout(timeout, discover_once(native, first, false))
             .await
@@ -1880,43 +2038,43 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
         .expect("MCP startup transport")
         .take()
         .expect("failed MCP discovery returned transport");
+    // Close stdin before respawning. OwnedStdio bounds the grace period
+    // and terminates the process group or job before returning.
+    let _ = first.close().await;
     if let Some(child) = child {
+        // Retry termination and reaping if the transport close failed.
         child.terminate().await?;
-    } else {
-        // Dropping the child transport kills its process group before respawn.
-        let _ = tokio::time::timeout(timeout, first.close()).await;
     }
     drop(first);
-    let (next, _) = spawn()?;
-    let next = transport(next);
+    let (next, child) = spawn()?;
+    native.stdio_process = child;
+    let next = transport(&native, next);
     match tokio::time::timeout(timeout, discover_once(native, next, false)).await {
         Ok(Ok(service)) => Ok(service),
         _ => Err(failure(initial_error)),
     }
 }
 
-async fn start_http_service<C: StreamableHttpClient + Clone>(
+async fn start_http_service<C: StreamableHttpClient + Sync>(
     native: NativeClient,
     client: C,
     config: StreamableHttpClientTransportConfig,
     protocol: Protocol,
     status: &AtomicU16,
+    close_startup: &mut Option<HttpStartupClose>,
 ) -> std::result::Result<McpService, ClientInitializeError> {
-    let transport = || {
-        let transport = crate::mcp_log::LoggingTransport::new(
-            StreamableHttpClientTransport::with_client(client.clone(), config.clone()),
-            native.server_name.clone(),
-        );
-        native.progress_transport(ResourceCompatibility(transport))
-    };
+    let transport = || http_transport(&native, client.clone(), config.clone());
     for delay in [Some(250), Some(1000), None] {
         status.store(0, Ordering::Relaxed);
         let result = if protocol == Protocol::Stateless {
             discover_once(native.clone(), transport(), false).await
         } else {
             let observation = Arc::new(Mutex::new(InitializeObservation::default()));
+            let (tracked, close) =
+                HttpStartupClient::track(client.clone(), config.clone(), observation.clone());
+            *close_startup = Some(close);
             let first = InitializeTransport::new(
-                transport(),
+                http_transport(&native, tracked.clone(), config.clone()),
                 Arc::new(Mutex::default()),
                 observation.clone(),
             );
@@ -1925,8 +2083,14 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
                 .serve_with_lifecycle(first, protocol.lifecycle())
                 .await
             {
-                Ok(service) => Ok(service),
+                Ok(service) => {
+                    tracked.hand_off();
+                    *close_startup = None;
+                    Ok(service)
+                }
                 Err(error) => {
+                    close_startup.as_mut().expect("HTTP startup cleanup").await;
+                    *close_startup = None;
                     let status = status.load(Ordering::Relaxed);
                     let rejection = Rejection::classify(
                         &error,
@@ -1953,6 +2117,18 @@ async fn start_http_service<C: StreamableHttpClient + Clone>(
         }
     }
     unreachable!("last initialization attempt has no retry")
+}
+
+fn http_transport<C: StreamableHttpClient>(
+    native: &NativeClient,
+    client: C,
+    config: StreamableHttpClientTransportConfig,
+) -> impl Transport<RoleClient, Error = StreamableHttpError<C::Error>> + use<C> {
+    let transport = crate::mcp_log::LoggingTransport::new(
+        HttpTransport::new(client, config),
+        native.server_name.clone(),
+    );
+    native.progress_transport(ResourceCompatibility(transport))
 }
 
 fn call_error(error: ServiceError) -> CallError {
@@ -2003,14 +2179,6 @@ impl McpTool {
             .as_deref()
             .unwrap_or(&self.logical_name);
         (name != self.spec.name).then_some(name)
-    }
-
-    fn owner(&self) -> McpToolOwner {
-        (
-            self.connection.name.clone(),
-            self.remote_name.clone(),
-            self.resource,
-        )
     }
 
     async fn invoke_call(
@@ -2729,32 +2897,90 @@ impl Tool for McpTool {
         }
     }
 }
-fn owned_stdio_transport(
-    mut command: process_wrap::tokio::CommandWrap,
-    owner: &Children,
-) -> Result<(
-    rmcp::transport::async_rw::AsyncRwTransport<
-        RoleClient,
-        tokio::process::ChildStdout,
-        tokio::process::ChildStdin,
-    >,
-    crate::process_cleanup::Process,
-)> {
-    use std::process::Stdio;
-    command
-        .command_mut()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let (process, (stdout, stdin)) = owner.spawn(command, |child| {
-        (
-            child.stdout().take().expect("piped MCP stdout"),
-            child.stdin().take().expect("piped MCP stdin"),
-        )
-    })?;
-    Ok((
-        rmcp::transport::async_rw::AsyncRwTransport::new(stdout, stdin),
-        process,
-    ))
+struct OwnedStdio {
+    pipe: AsyncRwTransport<RoleClient, StdioOutput, tokio::process::ChildStdin>,
+    stdout: StdioOutput,
+    process: Process,
+}
+
+// Share the read half with the raw shutdown drain. The transport reads it
+// during normal operation and only the drain reads it after closing stdin.
+#[derive(Clone)]
+struct StdioOutput(Arc<Mutex<tokio::process::ChildStdout>>);
+
+impl tokio::io::AsyncRead for StdioOutput {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut stdout = self.0.lock().expect("MCP stdout");
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut *stdout), cx, buf)
+    }
+}
+
+impl OwnedStdio {
+    fn spawn(mut command: process_wrap::tokio::CommandWrap, owner: &Children) -> Result<Self> {
+        use std::process::Stdio;
+        command
+            .command_mut()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let (process, (stdout, stdin)) = owner.spawn(command, |child| {
+            (
+                child.stdout().take().expect("piped MCP stdout"),
+                child.stdin().take().expect("piped MCP stdin"),
+            )
+        })?;
+        let stdout = StdioOutput(Arc::new(Mutex::new(stdout)));
+        Ok(Self {
+            pipe: AsyncRwTransport::new(stdout.clone(), stdin),
+            stdout,
+            process,
+        })
+    }
+}
+
+impl Transport<RoleClient> for OwnedStdio {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        message: rmcp::service::TxJsonRpcMessage<RoleClient>,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
+        self.pipe.send(message)
+    }
+
+    async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleClient>> {
+        self.pipe.receive().await
+    }
+
+    async fn close(&mut self) -> std::io::Result<()> {
+        // A blocked write can hold rmcp's stdin lock after its response drain.
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), self.pipe.close()).await,
+            Ok(Ok(()))
+        ) {
+            return self.process.terminate().await;
+        }
+
+        // A server can write before exiting on EOF. Read without decoding,
+        // and let process cleanup win even if a descendant holds stdout open.
+        let close = self.process.close_stdio();
+        tokio::pin!(close);
+        let mut sink = tokio::io::sink();
+        tokio::select! {
+            biased;
+            result = &mut close => result,
+            _ = tokio::io::copy(&mut self.stdout, &mut sink) => close.await,
+        }
+    }
+}
+
+impl Drop for OwnedStdio {
+    fn drop(&mut self) {
+        self.process.signal_on_drop();
+    }
 }
 
 fn wrap_process(process: tokio::process::Command) -> process_wrap::tokio::CommandWrap {
@@ -2793,20 +3019,6 @@ fn legacy_normalize(name: &str) -> String {
 const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
 
-type McpToolOwner = (String, String, bool);
-
-/// Registered names remain reserved across catalog refreshes and reconnects.
-#[doc(hidden)]
-#[derive(Clone, Default)]
-pub struct McpToolNames {
-    // Identity includes the original server and member and distinguishes
-    // synthesized resource/prompt operations from tools offered by a server.
-    assigned: BTreeMap<McpToolOwner, String>,
-    // Keep the owner even if a later registration assigns it a different name.
-    reserved: BTreeMap<String, McpToolOwner>,
-    exclusions: BTreeMap<McpToolOwner, McpToolExclusions>,
-}
-
 #[derive(Clone, Default, PartialEq, Eq)]
 struct McpToolExclusions {
     aliases: BTreeSet<String>,
@@ -2826,36 +3038,43 @@ impl McpToolExclusions {
     }
 }
 
-impl McpToolNames {
+impl McpToolNameOwners {
     /// Resolve an exact published name, including aliases and removed members.
     #[doc(hidden)]
     pub fn model_content_owner(&self, name: &str) -> Option<(&str, &str, bool)> {
-        let (server, member, auxiliary) = self.reserved.get(name)?;
-        Some((server, member, *auxiliary && member == "read_resource"))
+        let owner = self.reserved.get(name)?;
+        Some((
+            &owner.server,
+            &owner.remote_name,
+            owner.auxiliary && owner.remote_name == "read_resource",
+        ))
     }
 
     fn assign(&mut self, owner: McpToolOwner, name: String) {
-        self.assigned.insert(owner.clone(), name.clone());
+        self.names.insert(owner.clone(), name.clone());
         self.reserved.insert(name, owner);
     }
 
-    /// Reserve literal short names across the whole unpublished startup catalog.
-    /// When two tools have the same literal name, the first server keeps it.
+    /// Reserve literal names before assigning aliases within an unpublished batch.
+    /// The first server wins when two owners have the same literal name.
     #[doc(hidden)]
     pub fn reserve_startup_short_names<'a>(
         &mut self,
         servers: impl IntoIterator<Item = &'a McpExtension>,
-        is_registered: impl Fn(&str) -> bool,
+        occupied: impl Fn(&str) -> bool,
     ) {
         for server in servers {
             let prefix = server.connection.tool_namespace();
             for tool in &server.tools {
                 let literal = format!("{prefix}__{}", normalize(&tool.remote_name));
                 if tool.spec.name == literal
-                    && !is_registered(&literal)
+                    && !occupied(&literal)
                     && !self.reserved.contains_key(&literal)
                 {
-                    self.assign(tool.owner(), literal);
+                    let owner = McpToolOwner::new(&server.server_name, tool);
+                    if !self.names.contains_key(&owner) {
+                        self.assign(owner, literal);
+                    }
                 }
             }
         }
@@ -3001,6 +3220,130 @@ fn mcp_auxiliary_tool_name(
         shared_exclusion_name: None,
         logical,
         published,
+    }
+}
+
+/// Published names remain reserved during this runtime, including after withdrawal.
+#[derive(Clone, Default)]
+pub struct McpToolNameOwners {
+    names: BTreeMap<McpToolOwner, String>,
+    reserved: BTreeMap<String, McpToolOwner>,
+    exclusions: BTreeMap<McpToolOwner, McpToolExclusions>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct McpToolOwner {
+    server: String,
+    remote_name: String,
+    // A server can offer a real tool named just like a resource or prompt helper.
+    auxiliary: bool,
+}
+
+impl McpToolOwner {
+    fn new(server: &str, tool: &McpTool) -> Self {
+        Self {
+            server: server.to_owned(),
+            remote_name: tool.remote_name.clone(),
+            auxiliary: tool.resource,
+        }
+    }
+}
+
+impl McpToolNameOwners {
+    /// Keep each remote tool's published name when a later catalog adds a literal collision.
+    pub fn resolve(&self, server: Arc<McpExtension>) -> Arc<McpExtension> {
+        self.resolve_with_occupied(server, |_| false)
+    }
+
+    /// Resolve against both the published MCP names and other registered tools.
+    #[doc(hidden)]
+    pub fn resolve_with_occupied(
+        &self,
+        mut server: Arc<McpExtension>,
+        occupied: impl Fn(&str) -> bool,
+    ) -> Arc<McpExtension> {
+        let mut changes = Vec::new();
+        let mut restore = Vec::new();
+        let mut used = None;
+        for (index, tool) in server.tools.iter().enumerate() {
+            let owner = McpToolOwner::new(&server.server_name, tool);
+            // Rediscovery may change aliases even if the published name is stable.
+            if let Some(previous) = self.exclusions.get(&owner)
+                && (!previous.aliases.is_subset(&tool.exclusions.aliases)
+                    || (previous.shared.is_some() && tool.exclusions.shared.is_none()))
+            {
+                restore.push((index, previous));
+            }
+            let name = if let Some(previous) = self.names.get(&owner).filter(|name| !occupied(name))
+            {
+                if previous == &tool.spec.name {
+                    continue;
+                }
+                previous.clone()
+            } else if self.reserved.contains_key(&tool.spec.name) || occupied(&tool.spec.name) {
+                let used = used.get_or_insert_with(|| {
+                    let prefix = format!("{}__", server.connection.tool_namespace());
+                    let mut names: BTreeSet<_> =
+                        mcp_tool_names(&server.server_name, &prefix, &server.catalog.definitions)
+                            .into_values()
+                            .map(|name| name.published)
+                            .collect();
+                    names.extend(server.tools.iter().map(|tool| tool.spec.name.clone()));
+                    names
+                });
+                let name =
+                    shortened_mcp_tool_name(&server.server_name, &tool.remote_name, |candidate| {
+                        self.reserved.contains_key(candidate)
+                            || used.contains(candidate)
+                            || occupied(candidate)
+                    });
+                used.insert(name.clone());
+                name
+            } else {
+                continue;
+            };
+            changes.push((index, name));
+        }
+        if !changes.is_empty() || !restore.is_empty() {
+            let extension = Arc::make_mut(&mut server);
+            for (index, previous) in restore {
+                let tool = Arc::make_mut(&mut extension.tools[index]);
+                tool.exclusions
+                    .aliases
+                    .extend(previous.aliases.iter().cloned());
+                if tool.exclusions.shared.is_none() {
+                    tool.exclusions.shared.clone_from(&previous.shared);
+                }
+            }
+            // Check deferred membership against the old names before assigning any new names.
+            let mut deferred = Vec::new();
+            for (index, name) in changes {
+                let tool = Arc::make_mut(&mut extension.tools[index]);
+                if extension.deferred.remove(&tool.spec.name) {
+                    deferred.push(name.clone());
+                }
+                tool.spec.name = name;
+            }
+            extension.deferred.extend(deferred);
+        }
+        server
+    }
+
+    /// Record names only after the registry accepts the complete update.
+    pub fn remember(&mut self, server: &McpExtension) {
+        for tool in &server.tools {
+            let owner = McpToolOwner::new(&server.server_name, tool);
+            if !tool.exclusions.aliases.is_empty() || tool.exclusions.shared.is_some() {
+                let history = self.exclusions.entry(owner.clone()).or_default();
+                history
+                    .aliases
+                    .extend(tool.exclusions.aliases.iter().cloned());
+                if tool.exclusions.shared.is_some() {
+                    history.shared.clone_from(&tool.exclusions.shared);
+                }
+            }
+            self.assign(owner, tool.spec.name.clone());
+        }
     }
 }
 
@@ -3181,6 +3524,144 @@ for line in sys.stdin:
         reply["error"] = {"code": -32601, "message": "Method unavailable"}
     print(json.dumps(reply), flush=True)
 "#;
+
+    #[tokio::test]
+    async fn notified_catalog_retries_failed_listing_and_allows_manual_refresh() {
+        let script = r#"
+import json, sys
+
+lists = iter(["old", None, "updated", None, "manual"])
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if request["method"] == "initialize":
+        reply["result"] = {
+            "protocolVersion": "2025-11-25",
+            "serverInfo": {"name": "fixture", "version": "1"},
+            "capabilities": {"tools": {"listChanged": True}},
+        }
+    elif request["method"] == "tools/list":
+        name = next(lists)
+        if name is None:
+            reply["error"] = {"code": -32603, "message": "listing failed"}
+        else:
+            reply["result"] = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+    elif request["method"] == "tools/call":
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+        reply["result"] = {"content": []}
+    else:
+        reply["error"] = {"code": -32601, "message": "Method unavailable"}
+    print(json.dumps(reply), flush=True)
+"#;
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let workspace = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(json!({
+            "command": command, "args": ["-c", script], "timeout": 5,
+        }))
+        .unwrap();
+        let server = McpExtension::connect("fixture", &config, workspace.path())
+            .await
+            .unwrap();
+        assert_eq!(server.remote_tool_names(), ["old"]);
+        assert!(server.refresh_if_changed().await.unwrap().is_none());
+
+        server
+            .connection
+            .service
+            .lock()
+            .await
+            .call_tool_once(serde_json::from_value(json!({"name": "old"})).unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.catalog.signal.revision.load(Ordering::SeqCst) == server.catalog.revision {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("tool list change notification");
+
+        assert!(server.refresh_if_changed().await.unwrap().is_none());
+        assert_eq!(server.remote_tool_names(), ["old"]);
+        let updated = server.refresh_if_changed().await.unwrap().unwrap();
+        assert_eq!(updated.remote_tool_names(), ["updated"]);
+        assert!(updated.refresh_if_changed().await.unwrap().is_none());
+
+        assert!(updated.refresh().await.is_err());
+        assert_eq!(updated.remote_tool_names(), ["updated"]);
+        let refreshed = updated.refresh().await.unwrap();
+        assert_eq!(refreshed.remote_tool_names(), ["manual"]);
+        assert!(refreshed.refresh_if_changed().await.unwrap().is_none());
+        refreshed.close().await;
+    }
+
+    #[tokio::test]
+    async fn catalog_recheck_leaves_reconnect_to_the_next_tool_call() {
+        let script = r#"
+import json, pathlib, sys
+
+with pathlib.Path(sys.argv[1]).open("a") as starts:
+    starts.write("started\n")
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        result = {
+            "protocolVersion": "2025-11-25",
+            "serverInfo": {"name": "fixture", "version": "1"},
+            "capabilities": {"tools": {}},
+        }
+    elif request["method"] == "tools/list":
+        result = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
+    elif request["method"] == "tools/call":
+        assert request["params"]["name"] == "hello"
+        result = {"content": [{"type": "text", "text": "welcome back"}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+        let workspace = tempfile::tempdir().unwrap();
+        let starts = workspace.path().join("starts");
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let config = serde_json::from_value(json!({
+            "command": command, "args": ["-c", script, starts], "timeout": 5,
+        }))
+        .unwrap();
+        let server = McpExtension::connect("fixture", &config, workspace.path())
+            .await
+            .unwrap();
+        let tool = server.tools().pop().unwrap();
+        server
+            .connection
+            .service
+            .lock()
+            .await
+            .close()
+            .await
+            .unwrap();
+
+        assert!(server.refresh_if_changed().await.unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+        assert_eq!(server.remote_tool_names(), ["hello"]);
+
+        let result = tool
+            .invoke(
+                json!({}),
+                ToolContext {
+                    operation_id: Uuid::new_v4(),
+                    cancellation: pi_rs::CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!result.is_error(), "{result:?}");
+        assert!(result.tool_content().contains("welcome back"), "{result:?}");
+        assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+        server.close().await;
+    }
 
     #[tokio::test]
     async fn codemode_names_mcp_output_types() {
@@ -4673,6 +5154,177 @@ for line in sys.stdin:
         assert_eq!(published_mcp_tool_names(server, prefix, &reversed), names);
     }
 
+    #[tokio::test]
+    async fn provider_names_stay_with_the_first_mcp_server() {
+        let workspace = tempfile::tempdir().unwrap();
+        let long_server = format!("docs__{}", "s".repeat(54));
+        let literal = format!("{}_b92fef78", "s".repeat(44));
+        let shared = format!("mcp__docs__{literal}");
+
+        let config = |remote: &str| {
+            let definitions = json!([{"name":remote,"inputSchema":{"type":"object"}}]);
+            let command = if cfg!(windows) { "python" } else { "python3" };
+            serde_json::from_value(json!({
+                "command":command,
+                "args":["-c", STATIC_TOOL_SERVER, definitions.to_string()],
+                "exposure":"direct",
+            }))
+            .unwrap()
+        };
+        let long_config = config("lookup");
+        let docs_config = config(&literal);
+        let long = Arc::new(
+            McpExtension::connect(&long_server, &long_config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        let docs = Arc::new(
+            McpExtension::connect("docs", &docs_config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(long.tools[0].spec.name, shared);
+        assert_eq!(docs.tools[0].spec.name, shared);
+
+        for (first, second, remote, second_config) in [
+            (&long, &docs, literal.as_str(), &docs_config),
+            (&docs, &long, "lookup", &long_config),
+        ] {
+            let mut registry = pi_rs::Registry::default();
+            let mut owners = McpToolNameOwners::default();
+            let first = owners.resolve(first.clone());
+            registry.register(first.clone()).unwrap();
+            owners.remember(&first);
+
+            let renamed = owners.resolve(second.clone());
+            assert!(second.shares_connection(&renamed));
+            assert!(!Arc::ptr_eq(second, &renamed));
+            let fallback = &renamed.tools[0].spec.name;
+            assert_eq!(
+                fallback,
+                &shortened_mcp_tool_name(&second.server_name, remote, |name| name
+                    == shared.as_str())
+            );
+            assert_ne!(fallback, &shared);
+            assert_eq!(renamed.tools[0].remote_name, remote);
+            registry.register(renamed.clone()).unwrap();
+            owners.remember(&renamed);
+            assert_eq!(
+                registry.registered_tool(&shared).unwrap().extension_id,
+                first.id()
+            );
+
+            let refreshed = owners.resolve(Arc::new(second.refresh().await.unwrap()));
+            assert_eq!(&refreshed.tools[0].spec.name, fallback);
+            assert!(registry.replace(refreshed.clone()).unwrap());
+
+            let deferred = owners.resolve(Arc::new(refreshed.with_exposure("deferred".into())));
+            assert_eq!(&deferred.deferred_tools()[0].name, fallback);
+            assert!(deferred.shares_connection(&renamed));
+            assert!(registry.replace(deferred).unwrap());
+
+            // Neither withdrawal nor a new transport releases the first server's name.
+            registry.try_unregister(first.id()).unwrap();
+            let reconnected = Arc::new(
+                McpExtension::connect(&second.server_name, second_config, workspace.path())
+                    .await
+                    .unwrap(),
+            );
+            let reconnected = owners.resolve(reconnected);
+            assert!(!reconnected.shares_connection(&renamed));
+            assert_eq!(&reconnected.tools[0].spec.name, fallback);
+            registry.try_unregister(second.id()).unwrap();
+            registry.register(reconnected.clone()).unwrap();
+            assert!(registry.registered_tool(&shared).is_none());
+            assert_eq!(
+                registry.registered_tool(fallback).unwrap().extension_id,
+                second.id()
+            );
+            reconnected.close().await;
+        }
+        long.close().await;
+        docs.close().await;
+    }
+
+    #[tokio::test]
+    async fn published_alias_calls_the_same_remote_tool_after_catalog_changes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let config = |script: &str, tools: Value| -> ServerConfig {
+            serde_json::from_value(json!({
+                "command":command,
+                "args":["-c", script, tools.to_string()],
+                "exposure":"deferred",
+            }))
+            .unwrap()
+        };
+        let spec = |name: &str| json!({"name":name,"inputSchema":{"type":"object"}});
+        let first_config = config(STATIC_TOOL_SERVER, json!([spec("lookup")]));
+        let first = McpExtension::connect("docs__api", &first_config, workspace.path())
+            .await
+            .unwrap();
+        let mut owners = McpToolNameOwners::default();
+        owners.remember(&first);
+        let remote = "api__lookup";
+        let literal = "api__lookup_e582f920";
+        let alias = format!("mcp__docs__{literal}");
+        let lists = json!([
+            [spec(remote)],
+            [spec(literal), spec(remote)],
+            [spec(literal)],
+            [spec(remote), spec(literal)]
+        ]);
+        let script = STATIC_TOOL_SERVER
+            .replace(
+                "for line in sys.stdin:",
+                "lists = iter(json.loads(sys.argv[1]))\nfor line in sys.stdin:",
+            )
+            .replace(
+                "\"tools\": json.loads(sys.argv[1])",
+                "\"tools\": next(lists)",
+            );
+        let mut docs = owners.resolve(Arc::new(
+            McpExtension::connect("docs", &config(&script, lists), workspace.path())
+                .await
+                .unwrap(),
+        ));
+        owners.remember(&docs);
+        assert_eq!(docs.tools[0].spec.name, alias);
+        let mut added = None;
+        for present in [true, false, true] {
+            docs = owners.resolve(Arc::new(docs.refresh().await.unwrap()));
+            owners.remember(&docs);
+            let mut dispatched = BTreeSet::new();
+            for tool in &docs.tools {
+                let exposed = &tool.spec.name;
+                assert!(docs.deferred.contains(exposed));
+                assert!(dispatched.insert(exposed.clone()));
+                let expected = if exposed == &alias {
+                    remote
+                } else {
+                    assert_eq!(added.get_or_insert_with(|| exposed.clone()), exposed);
+                    literal
+                };
+                let result = tool
+                    .invoke(
+                        json!({}),
+                        ToolContext {
+                            operation_id: Uuid::new_v4(),
+                            cancellation: pi_rs::CancellationToken::new(),
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Outcome::Structured { data, .. } if data["content"][0]["text"] == expected)
+                );
+            }
+            assert_eq!(dispatched.contains(&alias), present);
+            assert_eq!(dispatched.len(), 1 + usize::from(present));
+        }
+        docs.close().await;
+        first.close().await;
+    }
+
     #[test]
     fn long_names_cannot_displace_existing_short_aliases() {
         // The prefix takes 11 bytes, leaving 44 for the stem and 9 for the hash.
@@ -4821,6 +5473,10 @@ for line in sys.stdin:
         assert_eq!(resolve_value("!printf fixture").await.unwrap(), "fixture");
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_http_startup_tests.rs"]
+mod http_startup_tests;
 
 #[cfg(test)]
 #[path = "mcp_cancellation_tests.rs"]
