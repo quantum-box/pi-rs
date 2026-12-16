@@ -194,6 +194,10 @@ Upstream was rechecked at commit `04fd0897e4df737cd8422bc99085d6953da804ec` on 2
 
 Companion RPC exposes the same snapshot through `get_tree` and `get_entries`, including an exclusive `since` entry ID for `get_entries`. Tool result errors use metadata from the original observation. Reused call IDs and compaction do not change that association. Entries without a stored timestamp use the Unix epoch. A compacted entry with a recorded retained ID exposes the summary and `firstKeptEntryId`, with `tokensBefore` set to zero. Older compactions without that ID expose the persisted summary message.
 
+**Display-entry checkout**
+
+A placed custom display entry can be selected in the same session by its original ID, including in an inherited branch. Checkout and fork authenticate the original placement with the same ordered display-entry proof. Checkout restores the model context at that position and preserves the archived entries and current document values.
+
 **Moving within a conversation**
 
 The Durable terminal uses `navigate_entry` for `/tree`. Selecting a user message chooses its parent, or an empty root, and returns the original text and images for an empty editor. Other entries use an inclusive cut. The `checkout_entry` RPC always includes the selected entry. The `/fork` command uses `fork_at_entry` to create a new conversation at an inclusive cut.
