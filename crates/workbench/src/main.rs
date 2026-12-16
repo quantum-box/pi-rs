@@ -619,12 +619,18 @@ impl Cli {
     }
 
     fn model_image_resize(&self) -> Option<pi_rs_workbench::image_profile::ImageResizeProfile> {
+        self.model_image_resize_for(&self.provider, &self.model)
+    }
+
+    fn model_image_resize_for(
+        &self,
+        provider: &Provider,
+        model: &str,
+    ) -> Option<pi_rs_workbench::image_profile::ImageResizeProfile> {
         if !self.settings.resize_model_images() {
             return None;
         }
-        self.model_profiles
-            .model(&self.provider, &self.model)?
-            .image_resize()
+        self.model_profiles.model(provider, model)?.image_resize()
     }
 
     fn allow_model_probes(&self) -> bool {
@@ -3825,6 +3831,7 @@ async fn execute(
             }
             }
         }
+        let extension_input = command_input.is_some();
         if let Some(event) = command_input {
             if let Some(event) = agent.prepare_extension_user_input_in_session(&mut session, event, &cancel, &mut observer).await? {
                 input = Some(event.text);
@@ -3837,26 +3844,39 @@ async fn execute(
                 continue;
             }
         }
-        let run_id = input_trigger.or_else(|| {
-            if index == Some(0) {
-                args.run_id.or_else(|| {
-                    input.is_none().then(|| {
-                        session.pending_extension_boundary_run()
-                            .or_else(|| session.pending_before_agent_start_run())
-                    }).flatten()
-                })
-            } else {
-                None
-            }
-        }).unwrap_or_else(Uuid::new_v4);
-        let image_record = if images.is_empty() {
-            None
-        } else {
-            if cli_prompt_is_recorded(&session, run_id) {
-                return Err(Error::DuplicateRun(run_id));
-            }
-            agent.append_prompt_with_images(&mut session, input.take().unwrap_or_default(), images, run_id, &cancel, &mut observer).await?;
+        let run_id = input_trigger
+            .or_else(|| {
+                if index == Some(0) {
+                    args.run_id.or_else(|| {
+                        input.is_none().then(|| {
+                            session.pending_extension_boundary_run()
+                                .or_else(|| session.pending_before_agent_start_run())
+                        }).flatten()
+                    })
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(Uuid::new_v4);
+        if !images.is_empty()
+            && cli_prompt_is_recorded(&session, run_id)
+        {
+            return Err(Error::DuplicateRun(run_id));
+        }
+        let image_record = if !extension_input && !images.is_empty() {
+            agent
+                .append_prompt_with_images(
+                    &mut session,
+                    input.take().unwrap_or_default(),
+                    std::mem::take(&mut images),
+                    run_id,
+                    &cancel,
+                    &mut observer,
+                )
+                .await?;
             session.records().last()
+        } else {
+            None
         };
         if args.mode == Some(OutputMode::Json) {
             output(json!({"type":"agent_start"}));
@@ -3871,8 +3891,18 @@ async fn execute(
         } else {
             &mut receiver
         };
-        let answer = agent.run_correlated_with_events(
-            &mut session, run_id, input, run_inputs, &cancel, &mut event_observer,
+        let answer = with_cli_user_image_preparer(
+            &args,
+            Box::pin(agent.run_correlated_with_start_and_images(
+                &mut session,
+                run_id,
+                input,
+                images,
+                run_inputs,
+                &cancel,
+                &mut |_| {},
+                &mut event_observer,
+            )),
         ).await;
         if let Some(stream) = &mut stream {
             let aborted = matches!(&answer, Err(Error::Cancelled));
@@ -4084,6 +4114,23 @@ fn pending_cli_trigger(args: &Cli, session: &Session) -> Option<Uuid> {
         .filter(|id| args.run_id != Some(*id))
 }
 
+async fn with_cli_user_image_preparer<F: std::future::Future>(
+    args: &Cli,
+    operation: F,
+) -> F::Output {
+    let image_profile = args.model_image_resize();
+    let auto_resize = args.settings.resize_model_images();
+    pi_rs::with_user_image_preparer(
+        move |mut text, mut images, _| async move {
+            backend::resize_extension_images(&mut text, &mut images, image_profile, auto_resize)
+                .await?;
+            Ok((text, images))
+        },
+        operation,
+    )
+    .await
+}
+
 async fn run_pending_custom_trigger(
     args: &Cli,
     runtime: &runtime::Runtime,
@@ -4095,16 +4142,18 @@ async fn run_pending_custom_trigger(
     };
     let agent = runtime.agent(args, session);
     let (_sender, mut inputs) = mpsc::channel::<pi_rs::AgentInput>(32);
-    let answer = agent
-        .run_correlated(
+    let answer = with_cli_user_image_preparer(
+        args,
+        Box::pin(agent.run_correlated(
             session,
             run_id,
             None,
             &mut inputs,
             &CancellationToken::new(),
             observer,
-        )
-        .await?;
+        )),
+    )
+    .await?;
     output(json!({"type":"answer", "content":answer}));
     Ok(())
 }

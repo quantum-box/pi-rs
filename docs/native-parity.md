@@ -7050,22 +7050,60 @@ available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
 RPC. The host normalizes text blocks with newlines, runs input hooks with
 `InputSource::Extension`, and journals the result as a user message.
 A handled input does not start a turn. An idle command can submit one initial
-user message.
+user message. For image-bearing input, Workbench saves the text and original
+images with the run marker in the native journal so an interrupted preflight
+can resume. The copy is retained in native JSONL and stays outside the
+transcript. Stores without record metadata write a separate recovery record
+before the run marker. That record is enough to resume the same pending run.
+Workbench passes the original images to `before_agent_start` and saves the
+hook results before preparing images. With `images.autoResize` enabled,
+Workbench uses the selected model's resize profile when available and Pi's
+defaults otherwise.
+The saved hook results and prepared input are reused on resume. A later switch
+during `agent_start` can change the model used for the first request while the
+request and transcript keep the prepared images. When a run is cancelled during
+replay of a prior `turn_end`, automatic pre-start compaction, or
+`before_agent_start`, Workbench prepares the admitted images for the selected
+model and records the result. A run-wide abort during pre-start compaction
+still records the admitted input when a hard summary budget error takes
+precedence and the run fails. Cancelling during image preparation takes effect
+after the prepared input is saved and before the first turn request. Cancelling
+during `agent_start` records the prepared input or retains the direct RPC
+attachment already in the transcript. For these cancelled image prompts, RPC emits
+`agent_start` and `turn_start` before the user message notifications, then sends
+`agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
+each image that fails preparation and appends the reason to the user text.
+The terminal draws committed user text and images using the same content for
+live display and replay.
 
 A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
 snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
-session owner records the queue entries. The same delivery modes are
-available to model-invoked tools through `ToolHost::send_user_message` on
-the native agent. The executable protocol advertises `active_input_commands`
+session owner records the queue entries. The queue retains the original
+attachments until delivery, when Workbench applies the same image preparation
+rules. Like Pi, the worker prepares images once before the message-start
+hook. Switching models during that hook leaves the already delivered image
+unchanged for both the transcript and the request.
+For terminal input, command lookup
+trims leading and trailing Pi whitespace. An unmatched draft keeps its
+original whitespace, including indentation and spaces within a path. The same
+delivery modes are available to model-invoked tools through
+`ToolHost::send_user_message` on the native agent. Workbench keeps those queued
+attachments in their original form until delivery, then applies
+`images.autoResize` using the delivery model's profile. The executable protocol
+advertises `active_input_commands`
 and negotiates the tool host call with `has_user_messages`. The browser SDK
 does not load native executable extensions.
 
 Extension input is literal. Pi also provides opt-in prompt-template,
 skill, and slash-command expansion, and supports user-input sends from
 additional lifecycle callbacks. Those surfaces remain open in Rust.
-[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652) ·
+[Pi preflight image preparation](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/agent-session.ts#L2057-L2088) ·
+[Pi queued image delivery](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L1226-L1231) ·
+[Pi terminal submission](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3448-L3453) ·
+[Pi live user messages](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3760-L3767)
 
 ### Active-run native custom messages
 
@@ -7492,9 +7530,8 @@ cancellation, an explicit adapter budget failure, or a summary that exceeds
 its allowance stops the run. If the cancelled summary was dispatched, usage
 settlement runs before preflight returns cancellation. Journal failures, including
 writes requested by the failed-compaction hook, and usage settlement failures
-also stop it. Cancelling preflight or the native agent-start hook stops the run
-before RPC emits `agent_start`. RPC reports a started prompt after compaction
-and the startup hooks complete,
+also stop it. RPC reports a started prompt after compaction and the startup
+hooks complete,
 following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
 If a run is interrupted during pre-start compaction, recovery settles the latest
 dispatched summary attempt using its recorded usage and metadata. It compares
@@ -8454,13 +8491,32 @@ selection replaces only the current word, preserving text to the right of
 the cursor. Enter and the configured `app.message.followUp` key submit the
 completed command from the slash command-name menu. Both keys insert a file
 completion and leave the draft in the editor. Tab inserts the selected
-completion, and Escape keeps the original draft.
+completion, and Escape keeps the original draft. Command submission accepts
+Pi's leading whitespace, including a BOM. Ordinary prompts keep their draft
+whitespace, and confirming a multi-component absolute path leaves the completed
+path in the editor. Explicitly submitting a slash-led draft checks the full
+normalized command name in the worker, including a name such as `ops/status`.
+When a draft starts with whitespace or a BOM and command lookup misses,
+ordinary prompt handling receives the original draft, including all leading
+and trailing whitespace. Unregistered `/skill:name` invocations also keep
+their original whitespace, even without leading padding. Other unregistered
+slash commands without leading whitespace report `Unknown command. Use /help.`,
+including multi-component names.
+[Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash
 command alongside the native commands, with descriptions and inline argument
 hints. Built-in command metadata takes precedence over a same-named prompt
-template. Native command-name matching uses prefixes.
+template. Slash command names use Pi's case-insensitive fuzzy score, with
+matches on bare skill names ordered before matches found through the full
+skill invocation. Equal scores preserve the native resource load order,
+including explicit path order and path-sorted directory scans. Native
+absolute paths with multiple components use file completion. An active `@`
+file token takes precedence over slash-name ranking, including after a tab
+or nonbreaking space. Native file completion keeps the `@` prefix in the
+inserted text.
+[Pinned Pi file and slash provider](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/tui/src/autocomplete.ts#L338-L385)
 [Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 
