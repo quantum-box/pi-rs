@@ -558,8 +558,9 @@ with the December 15, 2026 models.dev v2 snapshot. Each Team region lists
 If a saved default names the retired `qwen4-max-preview`, or a Team model
 removed in this snapshot, startup selects an available model on an official
 endpoint. On a custom relay, startup, RPC `new_session`, and session resume
-use the same catalog rule for saved bundled and retired IDs. The exact saved
-ID takes precedence. A single case-insensitive match on the same route
+use the same catalog rule for saved bundled and retired IDs, including a
+previously advertised spelling of a bundled ID. The exact saved ID takes
+precedence. A single case-insensitive match on the same route
 supplies the request spelling. If a confirmed list has no exact match and
 the folded spelling is absent or ambiguous, selection falls back to an
 available model or reports that none is available. An exact scoped ID can
@@ -604,7 +605,9 @@ Cycling in either direction follows scope order and stays on the current
 model when it is the sole candidate. If a Qwen relay lists one matching ID
 with different casing, cycling uses that spelling when both IDs share the
 listing's route. The scope position and thinking suffix still apply. The advertised ID's settings
-take precedence, with the original ID's settings as a fallback.
+take precedence, with the original ID's settings as a fallback. When a live
+selection takes effect, image reads and queued images use that selection's
+resize limits during the same run. An explicit selection clears the alias.
 A model definition in `models.json` or a model-specific endpoint or
 authorization keeps the scoped choice available. A literal scoped ID can
 select a retired model whose authorization comes from `modelOverrides`.
@@ -9062,9 +9065,9 @@ account each candidate would use, while keeping explicit local model definitions
 eligible. RPC cycling skips excluded candidates and continues in scope order.
 It uses the existing snapshot for these checks and restores the matching catalog
 when it selects a model on that account. RPC `set_model` checks the confirmed
-destination catalog before recording the selection. Locally defined models
-remain eligible, and routes without a confirmed account catalog use their
-ordinary model list.
+destination catalog before recording the selection or probing `/models`.
+Locally defined models remain eligible, and routes without a confirmed
+account catalog use their ordinary model list.
 A refresh that completes during a reply still allows steering and follow-up
 input in the active session. Before sending, the terminal checks the queued
 message against the 8 MiB serialized size limit,

@@ -2669,6 +2669,21 @@ fn command_cancellable(
             {
                 (model_value(args, &provider, model), None)
             } else {
+                if provider_id == "openrouter" && !args.model_profiles.has_openrouter_catalog() {
+                    // The active model can suspend the account filter. Check the
+                    // requested route's snapshot before considering live discovery.
+                    let mut destination = args.clone();
+                    destination.provider = provider.clone();
+                    destination.model = model.to_owned();
+                    destination.model_is_literal = true;
+                    let profiles =
+                        crate::openrouter_catalog::reuse(&destination, args.model_profiles.clone());
+                    if profiles.has_openrouter_catalog()
+                        && !profiles.has_model_definition(&provider, model)
+                    {
+                        return Err(not_found());
+                    }
+                }
                 // Keep exact IDs from the last successful relay discovery.
                 // Before the first success, allow a saved retired ID retained in the scope.
                 let retained = keeps_relay_catalog(args, &provider)
@@ -2770,7 +2785,12 @@ fn command_cancellable(
                 return Err(not_found());
             }
             selected.record_model_selection(&mut selected.open_session()?)?;
-            let value = if args.model_profiles.revision() == selected.model_profiles.revision() {
+            let cleared_alias = args.provider == selected.provider
+                && args.model == selected.model
+                && args.saved_relay_model().is_some();
+            let value = if !cleared_alias
+                && args.model_profiles.revision() == selected.model_profiles.revision()
+            {
                 value
             } else {
                 model_value(&selected, &selected.provider, &selected.model)
@@ -6408,6 +6428,99 @@ mod tests {
     }
 
     #[test]
+    fn qwen_resume_restores_a_previously_advertised_spelling_of_a_bundled_model() {
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const SAVED: &str = "QWEN3.6-FLASH";
+        const BUNDLED: &str = "qwen3.6-flash";
+        const VARIANT: &str = "Qwen3.6-Flash";
+        const DEFAULT: &str = "qwen4-max";
+        const ALTERNATE: &str = "https://other-relay.example/v1";
+
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .select_provider_model(Some(PROVIDER), SAVED, Some("high"))
+            .unwrap();
+        session
+            .append_user_with_images("history".into(), vec![], None)
+            .unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = crate::model_profiles::Profiles::parse(&json!({})).unwrap();
+        let bundled = builtin
+            .model(&builtin.provider(PROVIDER).unwrap(), BUNDLED)
+            .unwrap();
+        for (advertised, local, expected, alias) in [
+            (vec![BUNDLED, DEFAULT], json!([]), BUNDLED, true),
+            (vec![VARIANT, DEFAULT], json!([]), VARIANT, true),
+            (vec![BUNDLED, VARIANT, DEFAULT], json!([]), DEFAULT, false),
+            (vec![BUNDLED, SAVED, DEFAULT], json!([]), SAVED, false),
+            (
+                vec![BUNDLED, DEFAULT],
+                json!([{"id":BUNDLED,"baseUrl":ALTERNATE}]),
+                DEFAULT,
+                false,
+            ),
+            (
+                vec![BUNDLED, DEFAULT],
+                json!([{"id":SAVED,"baseUrl":ALTERNATE,"maxTokens":4096}]),
+                SAVED,
+                false,
+            ),
+        ] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {
+                    "baseUrl":"https://relay.example/v1",
+                    "apiKey":"fixture",
+                    "models":local,
+                    "modelOverrides":{
+                        (SAVED):{"maxTokens":8192},
+                        (BUNDLED):{"contextWindow":120000}
+                    }
+                }}
+            }))
+            .unwrap();
+            let provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.provider = provider.clone();
+            args.endpoint = args.model_profiles.endpoint(&provider).into();
+            args.model = DEFAULT.into();
+            args.remember_initial_selection();
+            args.remember_advertised_models(CompleteCatalog {
+                provider,
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(advertised.iter().map(|id| (*id).to_owned()).collect()),
+                generation: 0,
+            });
+
+            args.restore_session_model(&session).unwrap();
+            assert_eq!(args.model, expected, "advertised: {advertised:?}");
+            assert_eq!(args.thinking.as_deref(), Some("high"));
+            assert_eq!(args.recorded_model(), if alias { SAVED } else { expected });
+            if alias {
+                let metadata = args.selected_model_metadata().unwrap();
+                assert_eq!(metadata.max_tokens, Some(8192));
+                if expected == BUNDLED {
+                    assert_eq!(metadata.context_window, Some(120_000));
+                    args.session = directory.path().join("explicit.jsonl");
+                    let selection = command(
+                        &json!({"type":"set_model","provider":PROVIDER,"modelId":BUNDLED}),
+                        &mut args,
+                        &mut None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(selection["maxTokens"], json!(bundled.max_tokens));
+                    assert_eq!(args.recorded_model(), BUNDLED);
+                } else {
+                    assert_eq!(metadata.context_window, bundled.context_window);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn qwen_history_restore_refreshes_the_catalog_after_a_same_directory_proxy_change() {
         use std::io::BufReader;
         use std::net::TcpListener;
@@ -7625,18 +7738,51 @@ mod tests {
     }
 
     #[test]
-    fn rpc_set_model_checks_the_confirmed_destination_openrouter_catalog() {
+    fn rpc_set_model_checks_the_confirmed_destination_openrouter_catalog_without_probing() {
         use crate::openrouter_catalog::{SessionCatalog, account};
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_OPENROUTER_SET_MODEL_SNAPSHOT";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rpc::tests::rpc_set_model_checks_the_confirmed_destination_openrouter_catalog_without_probing",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .env("NO_PROXY", "127.0.0.1")
+                .env_remove("no_proxy")
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
 
         const ALLOWED: &str = "openai/gpt-6.2-sol";
         const MASKED: &str = "anthropic/claude-fable-5.2";
         const ALTERNATE: &str = "fixture/alternate";
         const LOCAL: &str = "fixture/local";
+        const UNKNOWN: &str = "fixture/unknown";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let directory = tempfile::tempdir().unwrap();
         let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
         args.session = directory.path().join("session.jsonl");
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
             "providers": {"openrouter": {
+                "baseUrl": base,
                 "apiKey": "fixture-a",
                 "models": [
                     {"id": ALTERNATE, "baseUrl": "http://127.0.0.1:1/v1",
@@ -7689,6 +7835,57 @@ mod tests {
             set_model(&mut args, MASKED),
             Err(Error::Config(message)) if message == expected_error
         ));
+        listener.set_nonblocking(true).unwrap();
+        let (done, stop) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = std::io::BufReader::new(&mut stream);
+                        let mut headers = String::new();
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                                break;
+                            }
+                            headers.push_str(&line);
+                        }
+                        // Answer the request so the regression fails without waiting for a timeout.
+                        let body = r#"{"data":[{"id":"fixture/unknown"}]}"#;
+                        write!(
+                            reader.get_mut(),
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                        return Some(headers);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("{error}"),
+                }
+                if !matches!(
+                    stop.recv_timeout(Duration::from_millis(5)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return None;
+                }
+            }
+        });
+        let unknown = set_model(&mut args, UNKNOWN);
+        drop(done);
+        let request = server.join().unwrap();
+        assert!(request.is_none(), "unexpected model discovery: {request:?}");
+        let expected_error = format!("Model not found: openrouter/{UNKNOWN}");
+        assert!(matches!(
+            unknown,
+            Err(Error::Config(message)) if message == expected_error
+        ));
+
         let after = Session::snapshot(&args.session).unwrap();
         assert_eq!(after.records().len(), before.records().len());
         assert_eq!(after.model_selection(), before.model_selection());

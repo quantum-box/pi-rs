@@ -1860,11 +1860,13 @@ impl Cli {
                 .model_profiles
                 .configured_model_ids(provider)
                 .any(|id| id == model)
-            && self.model_profiles.has_model_definition_for_endpoint(
+            && (self.model_profiles.has_model_definition_for_endpoint(
                 provider,
                 model,
                 self.endpoint_for(provider),
-            )
+            ) || self
+                .model_profiles
+                .has_folded_bundled_model(provider, model))
             && self.models_share_catalog_route(provider, Some(model), None)
     }
 
@@ -2298,6 +2300,10 @@ impl Cli {
                     .model_ids(&provider)
                     .iter()
                     .any(|id| id == &model)
+                    || (restored_qwen_relay
+                        && self
+                            .advertised_models(&provider)
+                            .is_some_and(|ids| ids.contains(&model)))
                     || self
                         .discovered_models
                         .iter()
@@ -2668,7 +2674,7 @@ impl Cli {
             .is_some_and(|id| {
                 self.saved_qwen_default_needs_catalog(&provider, id)
                     || (!self.model_explicit
-                        && self.model_profiles.has_model_definition(&provider, id)
+                        && !self.is_retired_qwen_relay_model(&provider, id)
                         && self.saved_qwen_model_needs_catalog(&provider, id))
             })
             .then(|| provider.clone());

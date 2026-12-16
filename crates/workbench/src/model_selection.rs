@@ -2754,7 +2754,8 @@ mod tests {
                 args.discovered_models
                     .push(("together".into(), retired.into()));
             }
-            args.restore_branch_selection(retired.into(), None, Some("together"));
+            args.restore_branch_selection(retired.into(), None, Some("together"))
+                .unwrap();
             assert_eq!(
                 args.model, expected,
                 "{catalog_endpoint:?}, listed={listed}"

@@ -14456,10 +14456,7 @@ fn qwen_relay_advertised_spelling_keeps_bundled_limits_in_print_rpc_and_resume()
         Some((BUNDLED.into(), Some("high".into())))
     );
 
-    let mut resume = isolated_cli_command(&workspace);
-    resume
-        .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
-        .arg(&history);
+    let resume = qwen_relay_resume_command(&workspace, &history);
     let (_, _, body) = qwen_relay_print_request_with_command(
         resume,
         &["--max-output-tokens", "100000"],
@@ -14635,10 +14632,7 @@ fn qwen_relay_resume_resolves_the_model_selected_after_the_last_request() {
         Some((SAVED.into(), Some("low".into())))
     );
 
-    let mut resume = isolated_cli_command(&workspace);
-    resume
-        .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
-        .arg(&history);
+    let resume = qwen_relay_resume_command(&workspace, &history);
     let (_, authorization, body) =
         qwen_relay_print_request_with_command(resume, &[], listener, &[ADVERTISED]);
     assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
@@ -14709,10 +14703,7 @@ fn qwen_saved_models_skip_ambiguous_relay_spellings_without_an_exact_match() {
                     .append_user_with_images("saved conversation".into(), vec![], None)
                     .unwrap();
             }
-            let mut resume = isolated_cli_command(&workspace);
-            resume
-                .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
-                .arg(&history);
+            let resume = qwen_relay_resume_command(&workspace, &history);
             let (_, authorization, body) = qwen_relay_print_request_with_command(
                 resume,
                 &[],
@@ -14744,10 +14735,7 @@ fn qwen_saved_models_skip_ambiguous_relay_spellings_without_an_exact_match() {
                 .append_user_with_images("saved conversation".into(), vec![], None)
                 .unwrap();
         }
-        let mut resume = isolated_cli_command(&workspace);
-        resume
-            .args(["--offline", "--no-trust", "--no-mcp", "--resume"])
-            .arg(&history);
+        let resume = qwen_relay_resume_command(&workspace, &history);
         let (_, _, body) =
             qwen_relay_print_request_with_command(resume, &[], listener, &[upper, title]);
         assert_eq!(body["model"], upper, "{body}");
@@ -15887,6 +15875,14 @@ fn qwen_relay_selection_and_restoration_keep_model_routes_separate() {
     }
 }
 
+fn qwen_relay_resume_command(workspace: &std::path::Path, history: &std::path::Path) -> Command {
+    let mut resume = isolated_cli_command(workspace);
+    resume
+        .args(["--offline", "--no-trust", "--no-mcp"])
+        .arg(format!("--resume={}", history.display()));
+    resume
+}
+
 fn qwen_relay_print_request(
     root: &std::path::Path,
     flags: &[&str],
@@ -15947,7 +15943,8 @@ fn qwen_relay_print_request_with_command(
             Some((first, authorization, serde_json::from_slice(&body).unwrap()))
         })
     });
-    // Set the CLI cap above the relay limits so the request reveals the model cap.
+    // Both CLI budgets must exceed the model limit for it to affect the request.
+    command.args(["--output-budget", "100000"]);
     if !flags.contains(&"--max-output-tokens") {
         command.args(["--max-output-tokens", "100000"]);
     }

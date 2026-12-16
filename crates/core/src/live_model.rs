@@ -197,7 +197,8 @@ pub struct ObservedLiveModel {
     pub provider: String,
     pub model: String,
     pub thinking: Option<String>,
-    pub has_distinct_recorded_model: bool,
+    /// The journal ID when the relay uses a different request ID.
+    pub recorded_model: Option<String>,
 }
 
 thread_local! {
@@ -232,7 +233,7 @@ fn observe_selection(
         provider: selection.request_provider.clone(),
         model: selection.model.clone(),
         thinking: selection.thinking.clone(),
-        has_distinct_recorded_model: selection.model != recorded_model,
+        recorded_model: (selection.model != recorded_model).then(|| recorded_model.to_owned()),
     };
     let _restore = Restore(LIVE_MODEL.with(|current| current.replace(Some(model))));
     for record in records {

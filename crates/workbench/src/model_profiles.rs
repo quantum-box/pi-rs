@@ -2553,6 +2553,19 @@ impl Profiles {
         BUILTIN_MODELS.get(provider.id()).map_or(&[], Vec::as_slice)
     }
 
+    fn folded_bundled_model(&self, provider: &Provider, id: &str) -> Option<&ConfiguredModel> {
+        let mut matches = self
+            .bundled_models(provider)
+            .iter()
+            .filter(|model| model.id.eq_ignore_ascii_case(id));
+        let model = matches.next()?;
+        matches.next().is_none().then_some(model)
+    }
+
+    pub(super) fn has_folded_bundled_model(&self, provider: &Provider, id: &str) -> bool {
+        self.folded_bundled_model(provider, id).is_some()
+    }
+
     pub fn model_ids(&self, provider: &Provider) -> Vec<String> {
         if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
             return Vec::new();
@@ -2633,6 +2646,7 @@ impl Profiles {
             .or_else(|| {
                 let saved = self.relay_override_source(provider, id, endpoint)?;
                 self.definition_for_endpoint(provider, saved, endpoint)
+                    .or_else(|| self.folded_bundled_model(provider, saved))
             });
         self.model_with_definition(provider, id, definition, Some(endpoint))
     }
@@ -2677,7 +2691,7 @@ impl Profiles {
             && alias.endpoint == endpoint
             && alias.advertised == id
             && super::model_selection::is_qwen_token_plan(provider)
-            && !self.has_model_definition(provider, id))
+            && !self.configured_model_ids(provider).any(|model| model == id))
         .then_some(alias.saved.as_str())
     }
 

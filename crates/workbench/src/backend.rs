@@ -401,6 +401,24 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
+// The live request can move to a relay alias after this run has started.
+// Reconstruct the matching profile from the journal notification so that a
+// newer staged selection cannot change the settings for this request.
+fn live_tool_profile(
+    initial: &Cli,
+    selected: &pi_rs::ObservedLiveModel,
+) -> Option<Box<Cli>> {
+    if selected.recorded_model.is_none() && initial.model_profiles.relay_model_override.is_none() {
+        return None;
+    }
+    let mut args = Box::new(initial.clone());
+    args.model_profiles.relay_model_override = selected.recorded_model.as_deref().and_then(|id| {
+        let provider = initial.model_profiles.provider(&selected.provider)?;
+        initial.relay_model_override(&provider, id, &selected.model)
+    });
+    Some(args)
+}
+
 pub(super) fn terminal_live_model_request(id: Uuid, selected: &Cli) -> Value {
     json!({
         "type": "select_live_model",
@@ -2295,11 +2313,6 @@ async fn run_worker(
             let mut tool_model_context = live_model
                 .as_ref()
                 .map(|_| runtime.live_tool_model_context(&args, session));
-            let explicit_model_args = args.saved_relay_model().map(|_| {
-                let mut explicit = args.clone();
-                explicit.model_profiles.relay_model_override = None;
-                explicit
-            });
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
                 match &event {
@@ -2341,14 +2354,10 @@ async fn run_worker(
                             }
                             _ => None,
                         };
+                        let profile = selection.and_then(|selected| live_tool_profile(&args, selected));
                         let tool_model = if let Some(selection) = selection {
-                            let profile_args = if selection.has_distinct_recorded_model {
-                                &args
-                            } else {
-                                explicit_model_args.as_ref().unwrap_or(&args)
-                            };
                             Some((
-                                profile_args,
+                                profile.as_deref().unwrap_or(&args),
                                 selection.provider.as_str(),
                                 selection.model.as_str(),
                                 selection.thinking.as_deref(),
@@ -5291,7 +5300,7 @@ mod relay_live_model_tests {
                     assert_eq!(target.model, advertised);
                     assert_eq!(target.provider, provider);
                     assert_eq!(target.thinking.as_deref(), Some("low"));
-                    assert!(target.has_distinct_recorded_model);
+                    assert_eq!(target.recorded_model.as_deref(), Some(saved));
                     saw_thinking_change = true;
                 }
             };
@@ -5346,6 +5355,35 @@ mod relay_live_model_tests {
                 .unwrap()
         );
         let live = state.into_inner().unwrap().live_model.unwrap();
+        // At this boundary the worker still holds the initial arguments. The
+        // image limits used by read and queued input must already have changed.
+        let mut observed = false;
+        live.control
+            .apply_staged(&mut session, &mut |event| {
+                if let pi_rs::Notification::Committed(record) = event
+                    && matches!(record.event, pi_rs::Event::ModelSelected { .. })
+                {
+                    let target = pi_rs::observed_live_model().unwrap();
+                    let profile = live_tool_profile(&args, &target).unwrap();
+                    assert_eq!(target.recorded_model.as_deref(), Some(saved));
+                    assert_eq!(
+                        profile
+                            .model_image_resize_for(&args.provider, &target.model)
+                            .unwrap()
+                            .max_width,
+                        Some(16)
+                    );
+                    let explicit = pi_rs::ObservedLiveModel {
+                        recorded_model: None,
+                        ..target
+                    };
+                    let plain = live_tool_profile(&profile, &explicit).unwrap();
+                    assert!(plain.model_profiles.relay_model_override.is_none());
+                    observed = true;
+                }
+            })
+            .unwrap();
+        assert!(observed);
         let snapshot = Mutex::new(SessionSnapshot::from_session(&session, false));
         let (adopted, _, _) =
             settle_live_model(live, &args, &snapshot, Some(&mut session)).unwrap();
