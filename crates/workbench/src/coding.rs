@@ -9481,13 +9481,28 @@ mod tests {
         let preview_error = preview_local_edit(root.path(), &invalid)
             .unwrap()
             .unwrap_err();
+        struct EditHost;
+        #[async_trait::async_trait]
+        impl ToolHost for EditHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Vec::new()
+            }
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!("local edits do not call other tools")
+            }
+        }
+
+        // Compare the preview to the model-facing diagnostic. A direct invoke
+        // returns the SDK failure before the host separates text and error state.
         let result = editor
-            .invoke(
+            .invoke_with_host(
                 invalid,
                 ToolContext {
                     operation_id: uuid::Uuid::new_v4(),
                     cancellation: pi_rs::CancellationToken::new(),
                 },
+                None,
+                Arc::new(EditHost),
             )
             .await;
         assert!(result.is_error(), "{result:?}");
