@@ -3964,10 +3964,10 @@ mod tests {
                 json!(["fixture", "lookup"]),
             ),
             (
-                "mcp__fixture__abcd1234",
+                "mcp__fixture__read_resource_abcd1234",
                 read,
                 "piRsResourceReader",
-                json!("mcp__fixture__abcd1234"),
+                json!("mcp__fixture__read_resource_abcd1234"),
             ),
         ];
         for (name, expected, field, origin) in cases {

@@ -1815,7 +1815,7 @@ impl Session {
         let branch = self.path(record_id);
         let ops = operations(&branch);
         ensure_settled(ops.clone())?;
-        Ok(project_messages(&branch, ops))
+        Ok(self.project_message_entries(&branch, ops).into_iter().map(|(_, message)| message).collect())
     }
 
     /// Snapshot a settled branch for use as model input. Failed or cancelled
@@ -1837,7 +1837,7 @@ impl Session {
         let ops = operations(&branch);
         ensure_settled(ops.clone())?;
         let excluded = failed_assistant_records(&branch);
-        Ok(project_message_entries(&branch, ops)
+        Ok(self.project_message_entries(&branch, ops)
             .into_iter()
             .filter_map(|(source, message)| (!excluded.contains(&source)).then_some(message))
             .collect())
@@ -1912,12 +1912,12 @@ impl Session {
     /// Current projected messages and the journal record that supplied each one.
     pub fn current_message_entries(&self) -> Vec<(u64, Message)> {
         let branch = self.branch();
-        project_message_entries(&branch, operations(&branch))
+        self.project_message_entries(&branch, operations(&branch))
     }
 
     pub(crate) fn current_message_entries_at(&self, target: u64) -> Vec<(u64, Message)> {
         let path = self.path(target);
-        project_message_entries(&path, operations(&path))
+        self.project_message_entries(&path, operations(&path))
     }
 
     /// Measured context when usable, otherwise a visible-content estimate.
@@ -5887,17 +5887,9 @@ pub(crate) fn system_transcript(
     Some(SystemTranscript { leading, updates })
 }
 
-fn project_messages(
-    branch: &[&Record],
-    operations: Vec<(Invocation, OperationState)>,
-) -> Vec<Message> {
-    project_message_entries(branch, operations)
-        .into_iter()
-        .map(|(_, message)| message)
-        .collect()
-}
-
+impl Session {
 fn project_message_entries(
+    &self,
     branch: &[&Record],
     operations: Vec<(Invocation, OperationState)>,
 ) -> Vec<(u64, Message)> {
@@ -5914,7 +5906,25 @@ fn project_message_entries(
         ));
     }
     messages.extend(conversation_entries(branch, operations));
+    // Only a saved adapter assignment can identify a shortened resource read.
+    // A current catalog could have reassigned the very same public name.
+    for (source, message) in &mut messages {
+        if let Message::Tool { content, is_structured: Some(true), .. } = message
+            && let Some(reader) = self.record_metadata(*source)
+                .and_then(|metadata| metadata.get("piRsResourceReader"))
+                .and_then(serde_json::Value::as_str)
+            && let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(content)
+            && let Some(data) = envelope.get_mut("data")
+            && data.is_object() && data.get("piRsResourceReader").is_none()
+        {
+            data["piRsResourceReader"] = serde_json::json!(reader);
+            if matches!(Outcome::mcp_projection_origin_in(data), Some(("piRsResourceReader", _))) {
+                *content = envelope.to_string();
+            }
+        }
+    }
     messages
+}
 }
 
 /// Failed assistant records remain visible in history, but are never model input.
