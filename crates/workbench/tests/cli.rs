@@ -14141,6 +14141,178 @@ fn qwen_relay_explicit_model_spelling_controls_request_headers() {
 }
 
 #[test]
+fn explicit_qwen_model_binds_the_inline_key_to_its_exact_route() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const KEY: &str = "fixture-inline-key";
+    const PRIMARY: &str = "qwen4-max";
+    const ALTERNATE: &str = "QWEN4-MAX";
+
+    for (id, explicit_provider, pinned, listing_status, route, expected_project) in [
+        (PRIMARY, false, false, Some(200), "/v1", Some("primary")),
+        (PRIMARY, false, false, Some(503), "/v1", Some("primary")),
+        (PRIMARY, true, false, Some(503), "/v1", Some("primary")),
+        (
+            ALTERNATE,
+            true,
+            false,
+            None,
+            "/alternate/v1",
+            Some("alternate"),
+        ),
+        (PRIMARY, true, true, Some(200), "/pinned/v1", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let pinned_endpoint = format!("{origin}/pinned/v1/chat/completions");
+        let profiles = json!({"providers": {
+            (PROVIDER): {
+                "baseUrl": format!("{origin}/v1"),
+                "headers": {"X-Project": "primary"},
+                "models": [{
+                    "id": ALTERNATE,
+                    "baseUrl": format!("{origin}/alternate/v1"),
+                    "headers": {"X-Project": "alternate"},
+                }],
+            },
+            "ollama": {"baseUrl": "http://127.0.0.1:1/v1"}
+        }});
+        std::fs::write(root.path().join("models.json"), profiles.to_string()).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                let mut headers = std::collections::BTreeMap::new();
+                for line in reader.by_ref().lines().map(std::result::Result::unwrap) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                if first.starts_with("GET ") {
+                    let expected = format!("GET {route}/models ");
+                    if !first.starts_with(&expected) {
+                        write!(socket, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        return None;
+                    }
+                    assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                    let (status, body) = match listing_status {
+                        Some(503) => ("503 Service Unavailable", String::new()),
+                        Some(200) => ("200 OK", json!({"data": [{"id": PRIMARY}]}).to_string()),
+                        _ => panic!("unexpected model lookup: {first}"),
+                    };
+                    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    listed = true;
+                    return None;
+                }
+
+                assert!(
+                    first.starts_with(&format!("POST {route}/chat/completions ")),
+                    "{first}"
+                );
+                assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                assert_eq!(
+                    headers.get("x-project").map(String::as_str),
+                    expected_project
+                );
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["model"], id);
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some(listed)
+            })
+        });
+
+        let reference = format!("{PROVIDER}/{id}");
+        let mut command = relay_fixture_cli(root.path(), false);
+        command.args(["--api-key", KEY, "--model", &reference]);
+        if explicit_provider {
+            command.args(["--provider", PROVIDER]);
+        }
+        if pinned {
+            command.args(["--endpoint", &pinned_endpoint]);
+        }
+        if listing_status.is_some() {
+            command.args(["--models", &reference]);
+        }
+        let output = command
+            .args([
+                "--model-timeout-secs",
+                "5",
+                "--no-extensions",
+                "--no-tools",
+                "--print",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{reference} via {route}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"fixture answer\n");
+        assert_eq!(server.join().unwrap(), listing_status.is_some());
+    }
+}
+
+#[test]
+fn explicit_qwen_model_rejects_an_ambiguous_route_without_using_the_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    for alternate in [
+        json!({"id": "QWEN4-MAX", "baseUrl": format!("{origin}/alternate/v1")}),
+        json!({"id": "QWEN4-MAX", "headers": {"Authorization": "Bearer fixture-alternate"}}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers": {"qwen-token-plan-individual": {
+                "baseUrl": format!("{origin}/v1"),
+                "models": [alternate],
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let output = relay_fixture_cli(root.path(), false)
+            .args([
+                "--api-key",
+                "fixture-inline-key",
+                "--model",
+                "qwen-token-plan-individual/Qwen4-Max",
+                "--model-timeout-secs",
+                "1",
+                "--no-extensions",
+                "--no-tools",
+                "--print",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("is ambiguous for qwen-token-plan-individual"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("QWEN4-MAX, qwen4-max"), "{stderr}");
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+}
+
+#[test]
 fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";

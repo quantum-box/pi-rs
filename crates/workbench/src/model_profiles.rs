@@ -116,7 +116,11 @@ impl RequestHeaders {
         !self.auth_header
             && self.values.contains_key(AUTHORIZATION.as_str())
             && self
-                .static_values(self.values.iter().filter(|(_, value)| !value.starts_with('!')))
+                .static_values(
+                    self.values
+                        .iter()
+                        .filter(|(_, value)| !value.starts_with('!')),
+                )
                 .is_ok_and(|headers| {
                     headers
                         .get(AUTHORIZATION)
@@ -2528,7 +2532,9 @@ impl Profiles {
     }
 
     pub(super) fn openrouter_snapshot(&self) -> Option<&Value> {
-        self.openrouter_catalog.as_ref().map(|catalog| &catalog.snapshot)
+        self.openrouter_catalog
+            .as_ref()
+            .map(|catalog| &catalog.snapshot)
     }
 
     pub(super) fn has_openrouter_catalog(&self) -> bool {
@@ -2622,12 +2628,13 @@ impl Profiles {
         id: &str,
         endpoint: &str,
     ) -> Option<ModelMetadata> {
-        self.model_with_definition(
-            provider,
-            id,
-            self.definition_for_endpoint(provider, id, endpoint),
-            Some(endpoint),
-        )
+        let definition = self
+            .definition_for_endpoint(provider, id, endpoint)
+            .or_else(|| {
+                let saved = self.relay_override_source(provider, id, endpoint)?;
+                self.definition_for_endpoint(provider, saved, endpoint)
+            });
+        self.model_with_definition(provider, id, definition, Some(endpoint))
     }
 
     pub(super) fn has_model_definition_for_endpoint(
@@ -2636,7 +2643,8 @@ impl Profiles {
         id: &str,
         endpoint: &str,
     ) -> bool {
-        self.definition_for_endpoint(provider, id, endpoint).is_some()
+        self.definition_for_endpoint(provider, id, endpoint)
+            .is_some()
     }
 
     fn definition_for_endpoint(
@@ -2668,7 +2676,8 @@ impl Profiles {
         (alias.provider == provider.id()
             && alias.endpoint == endpoint
             && alias.advertised == id
-            && super::model_selection::is_unconfigured_retired_builtin_model(self, provider, id))
+            && super::model_selection::is_qwen_token_plan(provider)
+            && !self.has_model_definition(provider, id))
         .then_some(alias.saved.as_str())
     }
 
@@ -2869,7 +2878,9 @@ pub(super) fn expand_value_with_env(
     .flatten()
 }
 
-pub(super) fn validate_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+pub(super) fn validate_headers(
+    headers: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for (key, value) in headers {
         let key = HeaderName::from_bytes(key.as_bytes())
@@ -4812,7 +4823,8 @@ mod tests {
             assert_eq!(model.mapped_effort("max"), Some(Some("max")));
             let (_, tools) = profiles.responses_tool_transcript_policy(&provider, id, None);
             assert_eq!(tools.get(id), Some(&(true, true)));
-            let (_, system) = profiles.responses_mid_conversation_system_policy(&provider, id, None);
+            let (_, system) =
+                profiles.responses_mid_conversation_system_policy(&provider, id, None);
             assert_eq!(system.get(id), Some(&true));
             let cost = model.cost.as_ref().unwrap().value();
             assert_eq!(cost["input"], 8.0);
@@ -4981,12 +4993,18 @@ mod tests {
                 ["off", "low", "medium", "xhigh"]
             );
             let flash = profiles.model(&provider, "qwen3.8-flash").unwrap();
-            assert_eq!(flash.levels(Adapter::ChatCompletions), model.levels(Adapter::ChatCompletions));
+            assert_eq!(
+                flash.levels(Adapter::ChatCompletions),
+                model.levels(Adapter::ChatCompletions)
+            );
             let glm = profiles.model(&provider, "glm-5.2").unwrap();
             assert_eq!(glm.mapped_effort("off"), Some(None));
             let latest = profiles.model(&provider, "qwen4-max").unwrap();
             assert_eq!(latest.max_tokens, Some(262_144));
-            assert_eq!(latest.levels(Adapter::ChatCompletions).unwrap(), ["off", "low", "high", "xhigh"]);
+            assert_eq!(
+                latest.levels(Adapter::ChatCompletions).unwrap(),
+                ["off", "low", "high", "xhigh"]
+            );
             assert!(profiles.model(&provider, "qwen4-max-preview").is_none());
             let team = !name.contains("individual");
             let glm = profiles.model(&provider, "glm-5.1");
@@ -5030,9 +5048,17 @@ mod tests {
             team.default_endpoint(),
             "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
         ] {
-            assert!(profiles.model_for_endpoint(&team, model_id, endpoint).is_none());
+            assert!(
+                profiles
+                    .model_for_endpoint(&team, model_id, endpoint)
+                    .is_none()
+            );
         }
-        assert!(profiles.model_for_endpoint(&individual, model_id, relay).is_none());
+        assert!(
+            profiles
+                .model_for_endpoint(&individual, model_id, relay)
+                .is_none()
+        );
         assert!(!profiles.model_ids(&team).iter().any(|id| id == model_id));
         assert!(!profiles.has_model_definition(&team, model_id));
         let model = profiles.model_for_endpoint(&team, model_id, relay).unwrap();
@@ -5042,8 +5068,11 @@ mod tests {
         let mut overridden = Profiles::parse(&json!({"providers":{"qwen-token-plan":{
             "baseUrl":relay,
             "modelOverrides":{"MiniMax-M2.5":{"reasoning":false,"maxTokens":8192}}
-        }}})).unwrap();
-        let model = overridden.model_for_endpoint(&team, model_id, relay).unwrap();
+        }}}))
+        .unwrap();
+        let model = overridden
+            .model_for_endpoint(&team, model_id, relay)
+            .unwrap();
         assert_eq!(model.reasoning, Some(false));
         assert_eq!(model.max_tokens, Some(8192));
         assert_eq!(model.context_window, Some(196_608));
@@ -5079,7 +5108,9 @@ mod tests {
         }}})).unwrap();
         let endpoint = configured.model_endpoint(&team, model_id).unwrap();
         assert_eq!(endpoint, "http://127.0.0.1:5678/v1/chat/completions");
-        let model = configured.model_for_endpoint(&team, model_id, endpoint).unwrap();
+        let model = configured
+            .model_for_endpoint(&team, model_id, endpoint)
+            .unwrap();
         assert_eq!(model.context_window, Some(65_536));
         assert_eq!(model.reasoning, Some(false));
     }

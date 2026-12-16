@@ -579,9 +579,11 @@ pub(super) fn filter_cycle_candidates_for_catalog(
     for patterns in patterns_at {
         for (pattern, source) in patterns {
             let (replacements, _) = scoped_choices([pattern], &catalogs);
-            for choice in replacements.into_iter().filter(|choice| {
-                choice.provider == provider && !source.iter().any(|prior| same_model(prior, choice))
-            }) {
+            // An unqualified pattern can now match a different provider.
+            for choice in replacements
+                .into_iter()
+                .filter(|choice| !source.iter().any(|prior| same_model(prior, choice)))
+            {
                 push_unique(choice);
             }
         }

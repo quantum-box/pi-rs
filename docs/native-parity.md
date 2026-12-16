@@ -605,6 +605,10 @@ in the same directory. The next session selection fetches a fresh list when
 it needs that relay, and earlier lookups cannot publish against the changed
 configuration. Scoped RPC `cycle_model` also skips models absent from the
 latest applicable Qwen relay or Ollama listing, including bundled models.
+If a Qwen relay lists the same scoped ID with different casing, RPC cycling
+uses the advertised spelling when both IDs share the listing's route. The
+scope order and thinking suffix still apply. The advertised ID's settings
+take precedence, with the original ID's settings as a fallback.
 A model definition in `models.json` or a model-specific endpoint or
 authorization keeps the scoped choice available. A literal scoped ID can
 select a retired model whose authorization comes from `modelOverrides`.
@@ -628,13 +632,18 @@ on a custom Qwen relay, `--model provider/id` checks the spelling of `id`
 first, then checks the spelling of the literal `provider/id`. A matching
 configured model or known ID with model overrides keeps its request settings.
 An exact advertised spelling uses its own settings even when a differently
-cased configured model uses the same URL. If neither spelling matches
-exactly, a case-insensitive configured match for the same model takes
-precedence over the advertised match. If the relay has no match, the lookup
-checks the combined catalog. If the complete reference has no match, a valid
-thinking suffix is parsed and the same lookup runs on the base ID.
+cased configured model uses the same URL. An exact bundled ID keeps its URL
+and request settings when discovery fails or a differently cased definition
+uses another route. A single advertised alias can provide the relay spelling
+for an exact bundled ID on the same route. A case-insensitive configured
+match has precedence over the advertised spelling when both use the same
+route. When there is no exact match, conflicting routes or multiple configured
+or advertised spellings require an exact model ID. If the complete reference has no match,
+a valid thinking suffix is parsed and the same lookup runs on the base ID.
 These rules also apply with an explicit `--provider`. The explicit
-`--endpoint` flag still takes precedence over model URLs.
+`--endpoint` flag takes precedence over model URLs. A CLI key is bound to
+the resolved endpoint before discovery and is held back while the route is
+ambiguous.
 User catalog entries keep their configured IDs. The international providers
 default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
@@ -9099,9 +9108,10 @@ filter. The resulting scope update refreshes OpenRouter choices and preserves
 the existing choices and thinking levels for other providers. Returning to
 the original account can restore its matching snapshot from memory or disk.
 When that snapshot excludes a scoped cycle candidate, the workbench resolves
-its original scope pattern against the destination account before advancing.
-The replacement follows the configured cycle order and the pattern's thinking
-level.
+its original scope pattern with the destination OpenRouter catalog and the
+other providers' current catalogs before advancing. An unqualified pattern can
+select a model from another provider. The replacement follows the configured
+cycle order and the pattern's thinking level.
 
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. An HTTP 404 from

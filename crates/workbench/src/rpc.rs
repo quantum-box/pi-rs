@@ -3421,6 +3421,7 @@ fn start_model_listing(args: &Cli) -> mpsc::Receiver<Result<AvailableModels>> {
 #[derive(Default)]
 struct AvailableModels {
     choices: Vec<super::model_selection::ScopedChoice>,
+    relay_overrides: Vec<super::model_profiles::RelayModelOverride>,
     rows: Vec<Value>,
     restore_catalogs: Vec<CompleteCatalog>,
 }
@@ -3450,7 +3451,11 @@ fn cycle_model(
         }
     };
     check_cancelled()?;
-    let mut choices = available_models(args, false)?.choices;
+    let AvailableModels {
+        mut choices,
+        relay_overrides,
+        ..
+    } = available_models(args, false)?;
     super::openrouter_catalog::filter_cycle_candidates(args, &mut choices);
     let mut route_error = None;
     loop {
@@ -3458,12 +3463,17 @@ fn cycle_model(
         let Some(next) = super::model_selection::next_model(args, &choices, false) else {
             return route_error.map_or(Ok(Some(Value::Null)), Err);
         };
-        let prepared = args.prepare_model_change(
+        let relay_override = relay_overrides
+            .iter()
+            .find(|alias| alias.provider == next.provider.id() && alias.advertised == next.model)
+            .cloned();
+        let prepared = args.prepare_model_change_with_relay_override(
             next.provider.clone(),
             next.model.clone(),
             next.thinking.clone(),
             pi_rs::ModelSelectSource::Cycle,
             super::ModelChangeMode::Idle,
+            relay_override,
         );
         check_cancelled()?;
         match prepared {
@@ -3494,29 +3504,68 @@ fn cycle_model(
     }
 }
 
-fn scoped_cycle_choice_available(
-    args: &Cli,
-    choice: &super::model_selection::ScopedChoice,
-) -> bool {
+fn scoped_cycle_model<'a>(
+    args: &'a Cli,
+    choice: &'a super::model_selection::ScopedChoice,
+) -> Option<&'a str> {
     let provider = &choice.provider;
+    let model = &choice.model;
     if provider != &Provider::Ollama && !keeps_relay_catalog(args, provider) {
-        return true;
+        return Some(model);
     }
     let Some(advertised) = args.advertised_models(provider) else {
-        return true;
+        return Some(model);
     };
-    let model = &choice.model;
+    // A provider-wide listing cannot exclude a configured model or one with its own route.
     if advertised.contains(model)
         || args
             .model_profiles
             .configured_model_ids(provider)
             .any(|id| id == model.as_str())
+        || !args.models_share_catalog_route(provider, Some(model), None)
     {
-        return true;
+        return Some(model);
     }
+    if provider == &Provider::Ollama {
+        return None;
+    }
+    advertised
+        .iter()
+        .find(|id| {
+            args.qwen_catalog_matches(provider, model, id)
+                && args.model_profiles.model_adapter(provider, model)
+                    == args.model_profiles.model_adapter(provider, id)
+        })
+        .map(String::as_str)
+}
 
-    // A provider-wide listing cannot exclude a model routed with its own endpoint or headers.
-    !args.models_share_catalog_route(provider, Some(model), None)
+fn scoped_cycle_choices(args: &Cli) -> AvailableModels {
+    let mut available = AvailableModels::default();
+    for choice in &args.model_scope {
+        let Some(model) = scoped_cycle_model(args, choice) else {
+            continue;
+        };
+        let mut candidate = choice.clone();
+        if model != choice.model {
+            // Give an exact scope entry its own position and thinking level.
+            if args
+                .model_scope
+                .iter()
+                .chain(&available.choices)
+                .any(|entry| entry.provider == choice.provider && entry.model == model)
+            {
+                continue;
+            }
+            available.relay_overrides.extend(args.relay_model_override(
+                &choice.provider,
+                &choice.model,
+                model,
+            ));
+            candidate.model = model.to_owned();
+        }
+        available.choices.push(candidate);
+    }
+    available
 }
 
 fn available_models_at(
@@ -3527,12 +3576,7 @@ fn available_models_at(
     use super::model_selection::ScopedChoice;
     args.model_profiles.relay_model_override = None;
     if !include_details && args.has_model_scope() {
-        let mut choices = std::mem::take(&mut args.model_scope);
-        choices.retain(|choice| scoped_cycle_choice_available(&args, choice));
-        return Ok(AvailableModels {
-            choices,
-            ..Default::default()
-        });
+        return Ok(scoped_cycle_choices(&args));
     }
     super::model_selection::discover_models(move || async move {
         let cache = super::operation_models::LlamaCachePolicy::ReadOnly;
@@ -6278,6 +6322,107 @@ mod tests {
     }
 
     #[test]
+    fn scoped_rpc_cycle_uses_the_refreshed_qwen_id_spelling() {
+        use crate::model_selection::Catalog;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const CURRENT: &str = "qwen4-max";
+        const ORIGINAL: &str = "qwen4-max-preview";
+        const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+
+        let root = tempfile::tempdir().unwrap();
+        for separate_route in [false, true] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            args.workspace = root.path().into();
+            args.session = root.path().join(format!("qwen-{separate_route}.jsonl"));
+            let models = if separate_route {
+                json!([{"id": ADVERTISED, "baseUrl": "https://other-relay.example/v1"}])
+            } else {
+                json!([])
+            };
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {
+                    "baseUrl": "https://relay.example/v1",
+                    "apiKey": "fixture-default",
+                    "models": models,
+                    "modelOverrides": {(ORIGINAL): {"maxTokens": 8192}}
+                }}
+            }))
+            .unwrap();
+            let provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.provider = provider.clone();
+            args.endpoint = args.model_profiles.endpoint(&provider).into();
+            args.model = CURRENT.into();
+            let scope = Catalog::static_models(
+                &args,
+                provider.clone(),
+                vec![CURRENT.into(), ORIGINAL.into(), ADVERTISED.into()],
+            );
+            args.resolve_model_scope(
+                vec![
+                    format!("{PROVIDER}/{CURRENT}"),
+                    format!("{PROVIDER}/{ORIGINAL}:low"),
+                ],
+                &[scope],
+            );
+            let listing = |args: &mut Cli, ids: &[&str]| {
+                let models = ids.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+                let mut catalog = Catalog::static_models(args, provider.clone(), models.clone());
+                let rows = models
+                    .iter()
+                    .map(|id| model_value_without_cache(args, &provider, id))
+                    .collect();
+                catalog.advertised_models = Some(models);
+                AvailableModels {
+                    rows,
+                    restore_catalogs: vec![
+                        rpc_restore_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                    ],
+                    ..Default::default()
+                }
+                .list_response(args)
+            };
+            let cycle = |args: &mut Cli| {
+                command(&json!({"type":"cycle_model"}), args, &mut None)
+                    .unwrap()
+                    .unwrap()
+            };
+
+            listing(&mut args, &[CURRENT, ORIGINAL, ADVERTISED]);
+            assert_eq!(cycle(&mut args)["model"]["id"], ORIGINAL);
+            assert_eq!(cycle(&mut args)["model"]["id"], CURRENT);
+
+            // Publish the refreshed get_available_models catalog through its RPC response path.
+            let response = listing(&mut args, &[CURRENT, ADVERTISED]);
+            assert_eq!(response["models"][1]["id"], ADVERTISED);
+            assert_eq!(args.model, CURRENT);
+            let cycled = cycle(&mut args);
+            if separate_route {
+                assert_eq!(cycled, Value::Null);
+                continue;
+            }
+            assert_eq!(cycled["model"]["id"], ADVERTISED);
+            assert_eq!(cycled["model"]["maxTokens"], 8192);
+            assert_eq!(cycled["thinkingLevel"], "low");
+            assert_eq!(cycled["isScoped"], true);
+            assert_eq!(args.recorded_model(), ORIGINAL);
+            assert_eq!(args.model_scope[1].model, ORIGINAL);
+
+            let explicit = command(
+                &json!({"type":"set_model", "provider":PROVIDER, "modelId":ADVERTISED}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(explicit["id"], ADVERTISED);
+            assert_ne!(explicit["maxTokens"], 8192);
+            assert_eq!(args.recorded_model(), ADVERTISED);
+            assert_eq!(cycle(&mut args)["model"]["id"], CURRENT);
+        }
+    }
+
+    #[test]
     fn pending_rpc_model_listing_retries_with_current_proxy_settings() {
         const PROVIDER: &str = "qwen-token-plan-individual";
         let directory = tempfile::tempdir().unwrap();
@@ -7777,6 +7922,90 @@ mod tests {
                 settled.model_profiles.openrouter_snapshot()
             );
         }
+    }
+
+    #[test]
+    fn rpc_cycle_model_resolves_bare_scope_to_openai_after_openrouter_account_change() {
+        use crate::model_selection::cached_catalogs;
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "openai/gpt-6.2-sol-pro";
+        const ALTERNATE: &str = "fixture/alternate";
+        const DIRECT: &str = "gpt-6.2-sol";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openrouter": {
+                    "apiKey": "fixture-a",
+                    "models": [
+                        {"id": ALTERNATE, "baseUrl": "http://127.0.0.1:1/v1",
+                         "headers": {"Authorization": "Bearer fixture-b"}}
+                    ],
+                    "modelOverrides": {(MASKED): {"rank": -2}}
+                },
+                "openai": {
+                    "apiKey": "fixture-c",
+                    "modelOverrides": {(DIRECT): {"rank": -1}}
+                }
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        assert!(
+            !args
+                .model_profiles
+                .has_model_definition(&args.provider, MASKED)
+        );
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+
+        command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(args.model, ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![
+                format!("openrouter/{ALTERNATE}"),
+                "gpt-6.2-so:medium".into(),
+            ],
+            &catalogs,
+        );
+        assert_eq!(args.model_scope.len(), 2);
+        assert_eq!(args.model_scope[0].model, ALTERNATE);
+        assert_eq!(args.model_scope[1].provider.id(), "openrouter");
+        assert_eq!(args.model_scope[1].model, MASKED);
+
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["provider"], "openai");
+        assert_eq!(cycled["model"]["id"], DIRECT);
+        assert_eq!(cycled["thinkingLevel"], "medium");
+        assert_eq!(cycled["isScoped"], true);
+        assert_eq!(args.model_token().as_deref(), Some("fixture-c"));
+        assert_eq!(
+            Session::snapshot(&args.session).unwrap().model_selection(),
+            Some((DIRECT.into(), Some("openai".into())))
+        );
     }
 
     #[test]
