@@ -415,6 +415,17 @@ impl Stream {
             } => {
                 self.user(user_content(&content, &images), events);
             }
+            Event::CustomMessage { message } if args.mode == Some(super::OutputMode::Rpc) => {
+                Self::emit_message(&custom_message_value(&message, timestamp()), events);
+            }
+            Event::SourceEntry { format, .. }
+                if self.rpc_agent == RpcAgentState::Active
+                    && self.retry_attempt == RetryAttempt::EndedBeforeResend
+                    && format == "pi-rs:before-settle-activity-v1" =>
+            {
+                self.retry_attempt = RetryAttempt::Initial;
+                events.push(json!({"type":"agent_start"}));
+            }
             Event::CustomMessageDelivered { message, .. }
                 if self.rpc_agent != RpcAgentState::Idle =>
             {
@@ -1358,9 +1369,10 @@ mod streaming_tool_tests {
 
     #[test]
     fn rpc_custom_message_after_cancelled_backoff_does_not_start_a_turn() {
-        let args = Cli::parse_from(["pi"]);
-        let custom = Event::CustomMessageDelivered {
+        let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+        let input = pi_rs::QueuedCustomMessage {
             id: Uuid::new_v4(),
+            delivery: pi_rs::CustomMessageDelivery::AfterTurn,
             message: pi_rs::CustomMessage {
                 custom_type: "fixture".into(),
                 content: pi_rs::ContextContent::Text("extension context".into()),
@@ -1387,7 +1399,22 @@ mod streaming_tool_tests {
                 assert_eq!(events[2]["type"], "auto_retry_end");
             }
             events.clear();
-            stream.record(custom.clone(), &args, &mut events);
+            stream.record(
+                Event::CustomMessageQueued {
+                    input: input.clone(),
+                },
+                &args,
+                &mut events,
+            );
+            assert!(events.is_empty());
+            stream.record(
+                Event::CustomMessageDelivered {
+                    id: input.id,
+                    message: input.message.clone(),
+                },
+                &args,
+                &mut events,
+            );
             let kinds: Vec<_> = events
                 .iter()
                 .map(|event| event["type"].as_str().unwrap())
@@ -1395,8 +1422,6 @@ mod streaming_tool_tests {
             if cancelled {
                 assert_eq!(kinds, ["message_start", "message_end"]);
                 assert!(stream.messages.is_empty());
-                assert!(stream.settle(true, false).is_empty());
-                assert!(stream.aborted());
             } else {
                 assert_eq!(
                     kinds,
@@ -1409,7 +1434,94 @@ mod streaming_tool_tests {
             assert_eq!(start, end);
             assert_eq!(end["role"], "custom");
             assert_eq!(end["content"], "extension context");
+
+            if cancelled {
+                let mut direct = input.message.clone();
+                direct.content = pi_rs::ContextContent::Text("agent_settled context".into());
+                stream.record(Event::CustomMessage { message: direct }, &args, &mut events);
+                assert_eq!(events.len(), 4);
+                assert_eq!(events[2]["type"], "message_start");
+                assert_eq!(events[3]["type"], "message_end");
+                assert_eq!(events[2]["message"], events[3]["message"]);
+                assert_eq!(events[3]["message"]["content"], "agent_settled context");
+                assert!(stream.messages.is_empty());
+                assert!(stream.settle(true, false).is_empty());
+                assert!(stream.aborted());
+            }
         }
+    }
+
+    #[test]
+    fn rpc_before_settle_continuation_opens_an_activity_after_retry_failure() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+        let mut stream = Stream {
+            rpc_agent: RpcAgentState::Active,
+            retryable_failure: true,
+            ..Default::default()
+        };
+        let mut events = stream.observe(&json!({"type":"auto_retry_start","attempt":1}), &args);
+        events.extend(stream.observe(
+            &json!({"type":"auto_retry_end","success":false,"finalError":"Request hook failed"}),
+            &args,
+        ));
+        stream.record(
+            Event::SourceEntry {
+                format: "pi-rs:before-settle-activity-v1".into(),
+                entry: Value::Null,
+            },
+            &args,
+            &mut events,
+        );
+        let request = Uuid::new_v4();
+        stream.record(
+            Event::ModelRequested {
+                model: "fixture".into(),
+                messages: 2,
+                tools: 0,
+                max_output_tokens: 32,
+                request_id: Some(request),
+                context_head: None,
+                context_sha256: None,
+                context_transformed: None,
+                context_configuration_sha256: None,
+                tool_decision: None,
+            },
+            &args,
+            &mut events,
+        );
+        stream.record(
+            Event::Assistant {
+                content: "continued".into(),
+                invocations: Vec::new(),
+                usage: None,
+                request_id: Some(request),
+            },
+            &args,
+            &mut events,
+        );
+        events.extend(stream.settle(false, true));
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "agent_end",
+                "auto_retry_start",
+                "auto_retry_end",
+                "agent_start",
+                "turn_start",
+                "message_start",
+                "message_end",
+                "turn_end",
+                "agent_end",
+            ]
+        );
+        assert_eq!(events[0]["willRetry"], true);
+        assert_eq!(events[8]["willRetry"], false);
+        assert_eq!(events[8]["success"], true);
+        assert_eq!(events[8]["messages"][0], events[6]["message"]);
     }
 
     #[test]

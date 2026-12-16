@@ -15,7 +15,7 @@ struct Fixture {
     summary_failure: Option<&'static str>,
     retryable_overflow: Option<std::ops::Range<usize>>,
     transient_failure_at: Option<usize>,
-    fail_first_preparation: AtomicBool,
+    preparation_failures_left: AtomicUsize,
     length_limited_turn: Option<usize>,
     stream_partial_before_failure: bool,
     summary_settlement: Option<Arc<SummarySettlement>>,
@@ -41,7 +41,13 @@ impl Model for Fixture {
         &'a self,
         _: &ModelRequest,
     ) -> pi_rs_core::Result<Option<Arc<dyn Model + 'a>>> {
-        if self.fail_first_preparation.swap(false, Ordering::SeqCst) {
+        if self
+            .preparation_failures_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
             return Err(Error::RetryableModel("temporary preparation outage".into()));
         }
         Ok(None)
@@ -401,7 +407,13 @@ impl pi_rs_core::Extension for RetrySettlementHook {
 }
 
 #[tokio::test]
-async fn aborting_response_retry_reports_an_aborted_settlement() {
+async fn cancelling_only_backoff_and_aborting_the_run_settle_differently() {
+    for abort_run in [false, true] {
+        check_response_retry_settlement(abort_run).await;
+    }
+}
+
+async fn check_response_retry_settlement(abort_run: bool) {
     use pi_rs_core::{Notification, RetryEvent};
 
     let model = Arc::new(Fixture {
@@ -420,15 +432,19 @@ async fn aborting_response_retry_reports_an_aborted_settlement() {
     let result = session
         .prompt_with_observer("cancel response retry", &mut |event| {
             if matches!(event, Notification::Retry(RetryEvent::Start { .. })) {
-                controls.abort_retry().unwrap();
+                if abort_run {
+                    controls.abort();
+                } else {
+                    controls.abort_retry().unwrap();
+                }
             }
         })
         .await;
 
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(*hook.0.lock().unwrap(), [true]);
-    assert!(settlements.try_recv().unwrap().aborted);
+    assert_eq!(*hook.0.lock().unwrap(), [abort_run]);
+    assert_eq!(settlements.try_recv().unwrap().aborted, abort_run);
     assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
 }
 
@@ -1238,7 +1254,7 @@ async fn resume_model_preparation_retry_preserves_its_selected_steering_batch() 
     };
 
     let model = Arc::new(Fixture {
-        fail_first_preparation: AtomicBool::new(true),
+        preparation_failures_left: AtomicUsize::new(1),
         ..Fixture::default()
     });
     let mut session = SessionBuilder::new(model.clone(), "fixture")
@@ -1317,6 +1333,14 @@ async fn resume_model_preparation_retry_preserves_its_selected_steering_batch() 
     ] {
         let mut prefix = records[..=cutoff].to_vec();
         if legacy {
+            for record in &mut prefix[..selected] {
+                if let Event::SourceEntry { format, .. } = &mut record.event
+                    && format == "pi-rs:preparation-retry-v1"
+                {
+                    // Keep record IDs and parent links while simulating the older writer.
+                    *format = "fixture:legacy-preparation".into();
+                }
+            }
             let Event::SourceEntry { entry, .. } = &mut prefix[selected].event else {
                 unreachable!("retry batch checkpoint");
             };
@@ -1398,6 +1422,122 @@ async fn resume_model_preparation_retry_preserves_its_selected_steering_batch() 
         assert_eq!(delivered, [first, second, late], "{name}");
         assert!(journal.queued_inputs().is_empty(), "{name}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_during_second_preparation_backoff_selects_a_new_steering_batch() {
+    use pi_rs_core::{Message, Notification, RetryEvent};
+
+    let model = Arc::new(Fixture {
+        preparation_failures_left: AtomicUsize::new(2),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    let settings = RetrySettings {
+        max_retries: 2,
+        base_delay_ms: 100,
+        max_agent_delay_ms: 100,
+        ..RESPONSE_RETRY
+    };
+    let controls = session.controls();
+    controls.set_retry_settings(settings).unwrap();
+    controls.set_auto_compaction_enabled(false).unwrap();
+    let backoffs = [tokio::sync::Notify::new(), tokio::sync::Notify::new()];
+    let mut observe = |event: Notification<'_>| {
+        if let Notification::Retry(RetryEvent::Start { attempt, .. }) = event {
+            backoffs[(attempt - 1) as usize].notify_one();
+        }
+    };
+    let (answer, (first, second)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                session.prompt_with_observer("question", &mut observe),
+                async {
+                    backoffs[0].notified().await;
+                    let first = controls.steer("first steer").await.unwrap();
+                    backoffs[1].notified().await;
+                    let second = controls.steer("second steer").await.unwrap();
+                    (first, second)
+                }
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+
+    let journal = session.journal().unwrap();
+    let records = journal.records();
+    let cutoff = records
+        .iter()
+        .position(
+            |record| matches!(&record.event, Event::InputQueued { input } if input.id == second),
+        )
+        .unwrap();
+    let prefix = &records[..=cutoff];
+    assert!(prefix.iter().any(|record| {
+        matches!(record.event, Event::User { input_id: Some(id), .. } if id == first)
+    }));
+    assert!(!prefix.iter().any(|record| {
+        matches!(record.event, Event::ModelRequested { .. })
+            || matches!(&record.event, Event::SourceEntry { format, entry }
+                if format == "pi-rs:retry-input-batch-v1" && entry["attempt"] == 2)
+    }));
+    let run_id = records[cutoff].run_id.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("second-backoff.jsonl");
+    Session::from_records(prefix.to_vec())
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+
+    let resumed_model = Arc::new(Fixture::default());
+    let mut resumed = SessionBuilder::new(resumed_model.clone(), "fixture")
+        .open(&path)
+        .unwrap();
+    resumed.controls().set_retry_settings(settings).unwrap();
+    resumed
+        .controls()
+        .set_auto_compaction_enabled(false)
+        .unwrap();
+    let mut events = resumed.subscribe();
+    assert_eq!(resumed.resume().await.unwrap(), "response");
+    let requests = resumed_model.turn_messages.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let prompts: Vec<_> = requests[0]
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["question", "first steer", "second steer"]);
+    drop(requests);
+
+    let starts: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            SessionEvent::Retry(RetryEvent::Start { attempt, .. }) => Some(attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, [2]);
+    let journal = resumed.journal().unwrap();
+    let delivered: Vec<_> = journal
+        .records()
+        .iter()
+        .filter_map(|record| match record.event {
+            Event::User {
+                input_id: Some(id), ..
+            } if id == first || id == second => {
+                assert_eq!(record.run_id, Some(run_id));
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, [first, second]);
+    assert!(journal.queued_inputs().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

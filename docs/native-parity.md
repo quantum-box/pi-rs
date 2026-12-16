@@ -2692,14 +2692,19 @@ or a provider response can accept one steering batch and leaves follow-ups
 queued. Before delivery, the journal records the selected queue entries and
 retry attempt. SDK resume completes the saved batch from the entries still
 queued, including when model preparation failed before any provider request
-was recorded. Older checkpoints without an attempt number still preserve
-which queue entries belong to the batch. Inputs accepted after selection
-remain queued until the next request boundary. Journals written without a
+was recorded. Scheduling another preparation retry closes the previous batch
+before backoff begins. A resume during that backoff retains the new retry
+number and selects from the current steering queue. Older checkpoints without
+an attempt number still preserve which queue entries belong to the batch.
+Inputs accepted after selection remain queued until the next request boundary. Journals written without a
 batch checkpoint retain their legacy replay behavior. Summary requests still
-count toward the run's request and output limits. Cancelling a response retry
-during backoff with `abort_retry` reports an aborted settlement to RPC, the SDK,
-and extension lifecycle hooks. RPC sends message notifications for context-only
-extension messages committed during that settlement without starting another turn.
+count toward the run's request and output limits. Cancelling only the response retry
+with `abort_retry` ends backoff without aborting the agent run. RPC, the SDK,
+and extension lifecycle hooks receive `aborted: false` in that case and
+`aborted: true` when the host aborts the run. RPC sends one pair of message notifications for
+each context-only extension message committed during the final drain or appended
+by the settled hook. A continuation granted by `agent_before_settle` after a
+pre-resend failure has its own RPC `agent_start` and `agent_end`.
 
 An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary

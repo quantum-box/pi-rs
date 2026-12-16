@@ -2108,6 +2108,7 @@ async fn run_worker(
         }
         let mut completed_shells = Vec::new();
         let mut run_session = None;
+        let mut failed_response_retry = false;
         let mut cache_capture = super::cache_warming::Capture::new(
             &args,
             matches!(&request, Request::Prompt { .. }),
@@ -2204,7 +2205,17 @@ async fn run_worker(
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
                 match &event {
+                    pi_rs::Notification::Retry(pi_rs::RetryEvent::End { success, .. }) => {
+                        failed_response_retry = !success;
+                    }
+                    pi_rs::Notification::RunStarted { .. }
+                    | pi_rs::Notification::Retry(pi_rs::RetryEvent::Start { .. }) => {
+                        failed_response_retry = false;
+                    }
                     pi_rs::Notification::Committed(record) => {
+                        if matches!(record.event, pi_rs::Event::ModelRequested { .. }) {
+                            failed_response_retry = false;
+                        }
                         if let (pi_rs::Event::Run { state, .. }, Some(run_id)) =
                             (&record.event, record.run_id)
                         {
@@ -2994,12 +3005,18 @@ async fn run_worker(
         {
             output(json!({"type":"error","message":error.to_string()}));
         }
-        let aborted = worker_run_aborted(
-            &result,
-            agent_preflight && !started,
-            committed_initial_input || (rpc_agent && started),
-            &cancel,
-        );
+        // abort_retry ends the wait without asking to abort the whole agent run.
+        // Both operations return Cancelled, but only abort signals the run token.
+        let retry_only = failed_response_retry
+            && matches!(result, Err(Error::Cancelled))
+            && !cancel.is_cancelled();
+        let aborted = !retry_only
+            && worker_run_aborted(
+                &result,
+                agent_preflight && !started,
+                committed_initial_input || (rpc_agent && started),
+                &cancel,
+            );
         output(json!({
             "type":"agent_settled",
             "success":result.is_ok(),

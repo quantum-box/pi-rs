@@ -6769,6 +6769,9 @@ async fn headless_streams_delimit_retried_model_attempts() {
             kinds, expected,
             "{mode}, {rejects} rejects, abort={abort_retry}"
         );
+        if abort_retry && !shutdown_during_retry {
+            assert_eq!(events.last().unwrap()["aborted"], false, "{events:?}");
+        }
         let failed = &events[5];
         assert_eq!(failed["willRetry"], true);
         assert_eq!(failed["success"], false);
