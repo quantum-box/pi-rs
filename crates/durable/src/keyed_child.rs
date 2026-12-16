@@ -42,6 +42,12 @@ pub(crate) struct NamespacedBinding {
     pub(crate) requested: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct NamespacedAdmission {
+    pub(crate) binding: NamespacedBinding,
+    pub(crate) child_deadline_millis: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     tool: String,
@@ -61,6 +67,8 @@ struct Identity {
 struct Record {
     child: Uuid,
     identity: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_deadline_millis: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -229,6 +237,35 @@ pub(crate) fn bound_tool_identity(
     Ok(Some(serde_json::from_str(&record.identity.tool)?))
 }
 
+/// Look up an already admitted child without launching or resolving a tool.
+pub(crate) fn admitted_tool_child(
+    store: &Store,
+    parent: Uuid,
+    key: &str,
+    namespace: Option<&str>,
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<(Uuid, Option<i64>)>, Error> {
+    let Some(entry) = store.get(&record_key(parent, key))? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_slice(&entry.value)?;
+    if !record.identity.task_tool || &record.identity.arguments != arguments {
+        return Ok(None);
+    }
+    let same_tool = match (&record.identity.namespace, namespace) {
+        (Some(binding), Some(namespace)) => {
+            binding.namespace == namespace && binding.requested == name
+        }
+        (None, None) => {
+            let identity: crate::task_tool::Identity = serde_json::from_str(&record.identity.tool)?;
+            identity.tool_name() == name
+        }
+        _ => false,
+    };
+    Ok(same_tool.then_some((record.child, record.child_deadline_millis)))
+}
+
 /// The admitted tool's result format, read by the exact parent, key, and child.
 pub(crate) fn tool_identity_for_child(
     store: &Store,
@@ -279,14 +316,18 @@ pub(crate) fn prepare_call(
     tool: &str,
     arguments: &Value,
     child: &Task,
-    namespace: Option<NamespacedBinding>,
+    admission: Option<NamespacedAdmission>,
 ) -> Result<Prepared, Error> {
+    let (namespace, child_deadline_millis) = admission
+        .map(|admission| (Some(admission.binding), admission.child_deadline_millis))
+        .unwrap_or_default();
     let kind = child
         .kind()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Invalid)?;
     if !valid_key(key)
         || tool.is_empty()
+        || child_deadline_millis.is_some_and(|at| at < 0)
         || child.owner() != &TaskOwner::Task(parent.task.id())
         || child.id().is_nil()
         || child.id() == parent.task.id()
@@ -367,6 +408,7 @@ pub(crate) fn prepare_call(
         value: serde_json::to_vec(&Record {
             child: child.id(),
             identity: identity.clone(),
+            child_deadline_millis,
         })?,
     });
     Ok(Prepared {
@@ -424,6 +466,7 @@ pub(crate) fn prepare_staged_parent(
             value: serde_json::to_vec(&Record {
                 child: child.id(),
                 identity,
+                child_deadline_millis: None,
             })?,
         }],
     })
@@ -504,6 +547,114 @@ mod tests {
         .unwrap()
         .registered_versioned("tool-task".into(), safe, 1, input)
         .unwrap()
+    }
+
+    #[test]
+    fn namespaced_admission_keeps_its_first_deadline_across_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.sqlite");
+        let store = Store::open(&path).unwrap();
+        let parent = parent(&store);
+        let root = parent.task.id();
+        let make_admission = |deadline| NamespacedAdmission {
+            binding: NamespacedBinding {
+                namespace: "files".into(),
+                requested: "files__lookup".into(),
+            },
+            child_deadline_millis: Some(deadline),
+        };
+        let arguments = json!({});
+        let original = child(2, root, true, arguments.clone()).into_task_tool();
+        let prepared = prepare_call(
+            &store,
+            &parent,
+            "lookup",
+            "tool",
+            &arguments,
+            &original,
+            Some(make_admission(100)),
+        )
+        .unwrap();
+        assert!(
+            admitted_tool_child(
+                &store,
+                root,
+                "lookup",
+                Some("files"),
+                "files__lookup",
+                &arguments
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            TaskStore::new(&store)
+                .load(original.id())
+                .unwrap()
+                .is_none()
+        );
+        store.commit(&prepared.checks, &prepared.mutations).unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        let parent = tasks.load(root).unwrap().unwrap();
+        assert!(tasks.load(original.id()).unwrap().is_some());
+        assert_eq!(
+            admitted_tool_child(
+                &store,
+                root,
+                "lookup",
+                Some("files"),
+                "files__lookup",
+                &arguments
+            )
+            .unwrap(),
+            Some((original.id(), Some(100)))
+        );
+        assert!(
+            admitted_tool_child(
+                &store,
+                root,
+                "lookup",
+                Some("files"),
+                "files__lookup",
+                &json!({"other":true})
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            admitted_tool_child(&store, root, "lookup", None, "files__lookup", &arguments)
+                .unwrap()
+                .is_none()
+        );
+        let retry = child(3, root, true, arguments.clone()).into_task_tool();
+        let prepared = prepare_call(
+            &store,
+            &parent,
+            "lookup",
+            "tool",
+            &arguments,
+            &retry,
+            Some(make_admission(200)),
+        )
+        .unwrap();
+        assert_eq!(prepared.child, original.id());
+        store.commit(&prepared.checks, &prepared.mutations).unwrap();
+        assert!(tasks.load(retry.id()).unwrap().is_none());
+        assert_eq!(
+            admitted_tool_child(
+                &store,
+                root,
+                "lookup",
+                Some("files"),
+                "files__lookup",
+                &arguments
+            )
+            .unwrap(),
+            Some((original.id(), Some(100)))
+        );
     }
 
     fn registered_parent(store: &Store, safe: bool) -> StoredTask {

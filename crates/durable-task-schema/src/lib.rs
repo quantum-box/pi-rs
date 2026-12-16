@@ -59,19 +59,48 @@ macro_rules! declare_task_schema {
             Tasks(Vec<Uuid>),
             /// Wake when any named task ends. An empty set is immediately ready.
             TasksAny(Vec<Uuid>),
+            /// Wake on a terminal direct child or an absolute deadline. At the
+            /// deadline, elapsed time takes precedence over child completion.
+            TasksAnyUntil {
+                children: Vec<Uuid>,
+                until_millis: i64,
+            },
             /// Wait until the scheduler publishes a registry, reopens, or reaches the deadline.
             RegistryChange {
                 observed: Uuid,
                 until_millis: i64,
             },
+            /// Resume for a completed direct child, a registry publication,
+            /// a namespace lookup deadline, or a call or script deadline.
+            TasksAnyOrRegistry {
+                children: Vec<Uuid>,
+                observed: Uuid,
+                registry_until_millis: i64,
+                until_millis: Option<i64>,
+            },
+            /// A script can wait for both task tools and owned conversation submissions.
+            /// Submission receipts remain available for replay after waking.
+            CodeModeWork {
+                children: Vec<Uuid>,
+                submissions: Vec<$signal_key>,
+                /// Earliest per-call deadline, including a nested task call.
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                submission_until_millis: Option<i64>,
+                registry: Option<(Uuid, i64)>,
+                until_millis: Option<i64>,
+            },
             /// Wait for all direct children; a failure cancels the other listed subtrees.
             TasksFailFast(Vec<Uuid>),
         }
 
-        /// Durable wake reason for a typed sleep.
+        /// Durable wake reason for a typed wait.
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         pub enum TypedWake {
             Signal($signal_key),
+            /// A Code Mode submission receipt stays unconsumed for replay.
+            Submission($signal_key),
+            /// A pending call in a mixed task and submission wait reached its deadline.
+            SubmissionDeadline(i64),
             Expired,
             Time,
         }
@@ -123,6 +152,12 @@ macro_rules! declare_task_schema {
             /// task records may have none. This is not by itself an executor lease.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             attempt_id: Option<Uuid>,
+            /// Presentation metadata retained atomically with a nested tool result.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            nested_tool_subject: Option<Result<serde_json::Map<String, Value>, String>>,
+            /// Metadata from a proven cancellation, separate from held success.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            nested_cancel_subject: Option<Result<serde_json::Map<String, Value>, String>>,
             /// Last scheduler attempt whose handler returned and whose transition committed.
             /// This is storage evidence only, not proof that detached work has stopped.
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,6 +171,10 @@ macro_rules! declare_task_schema {
             typed_wake: Option<TypedWake>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             registry_wake: Option<RegistryWake>,
+            /// Namespace deadline for a mixed child/registry wake. Retain it
+            /// through recovery so an observed expiry survives clock rollback.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            registry_wait_deadline_millis: Option<i64>,
             /// Terminal direct children observed by the most recent child wait. Kept
             /// across reservation and replay until the next progress or settlement.
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +182,10 @@ macro_rules! declare_task_schema {
             /// Children named by the wait, retained to refresh ended IDs at reservation.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             wake_children: Option<Vec<Uuid>>,
+            /// Deadline associated with a timed child wake. Present with an
+            /// empty ended list when the deadline won, even after a recovery.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            child_wait_deadline_millis: Option<i64>,
             /// Registration identity; absent on records created by the standalone API.
             #[serde(default)]
             kind: Option<String>,

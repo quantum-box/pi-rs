@@ -554,6 +554,14 @@ pub enum AsyncTaskResult {
     Cancelled,
 }
 impl AsyncTaskCall {
+    pub(crate) fn with_admission_key(self, key: String) -> Self {
+        Self(self.0.with_admission_key(key))
+    }
+
+    pub(crate) fn belongs_to(&self, parent: uuid::Uuid) -> bool {
+        self.0.belongs_to(parent)
+    }
+
     pub fn task_id(&self) -> uuid::Uuid {
         self.0.task_id()
     }
@@ -897,6 +905,22 @@ pub fn read_raw_outcome_for_reconciliation(
 pub enum DurableWait {
     All(Vec<AsyncTaskCall>),
     Any(Vec<AsyncTaskCall>),
+    /// Wait for a child result, a nested-call deadline, or the original
+    /// script deadline. Reaching the script deadline completes the tool.
+    CodeMode(Vec<AsyncTaskCall>),
+    /// Resume for a child or a change to the registry catalog the script used.
+    CodeModeRegistry {
+        calls: Vec<AsyncTaskCall>,
+        observed: uuid::Uuid,
+        until_millis: i64,
+    },
+    /// Park a Code Mode parent on task and foreground submission results.
+    CodeModeWork {
+        calls: Vec<CodeModeChild>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_until_millis: Option<i64>,
+        registry: Option<(uuid::Uuid, i64)>,
+    },
     /// Park a replay-safe tool until a registry publication, a scheduler reopen,
     /// or the persisted absolute Unix millisecond deadline.
     RegistryChange {
@@ -953,6 +977,14 @@ pub(crate) fn durable_progress_key(task: uuid::Uuid, attempt: uuid::Uuid) -> Vec
 
 pub(crate) use replay_safe::live_checkpointable_progress;
 
+/// Child references available to a replayed Code Mode invocation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CodeModeChild {
+    Task(AsyncTaskCall),
+    Foreground(crate::owned_subagent::CodeModeForegroundCall),
+}
+
 /// Start one foreground conversation owned by the current checkpointable task.
 pub struct ForegroundSubagentRequest {
     /// Stable key within the owning task.
@@ -1000,6 +1032,35 @@ pub trait DurableTaskHost: Send + Sync {
         _request: ForegroundSubagentRequest,
     ) -> Result<crate::owned_subagent::Admission, String> {
         Err("foreground subagent admission is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn start_code_mode_foreground(
+        &self,
+        _request: ForegroundSubagentRequest,
+    ) -> Result<crate::owned_subagent::CodeModeForegroundCall, String> {
+        Err("Code Mode foreground subagent admission is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn code_mode_foreground_result(
+        &self,
+        _child: &crate::owned_subagent::CodeModeForegroundCall,
+    ) -> Result<Option<Outcome>, String> {
+        Err("Code Mode foreground subagent result is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    fn admitted_code_mode_foreground(
+        &self,
+        _request: &ForegroundSubagentRequest,
+    ) -> Result<Option<crate::owned_subagent::CodeModeForegroundCall>, String> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn code_mode_submission_deadline_reached(&self) -> Option<i64> {
+        None
     }
 
     /// Wait for the owned submission's settled answer. A timeout leaves the
@@ -1080,7 +1141,111 @@ pub trait DurableTaskHost: Send + Sync {
         Err("immediate checkpointable child admission is unavailable".into())
     }
 
+    #[doc(hidden)]
+    fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, String> {
+        Ok(Vec::new())
+    }
+
+    fn supports_code_mode_start(&self) -> bool {
+        false
+    }
+
+    async fn code_mode_start(
+        &self,
+        _candidate: pi_rs_core::CodeModeStart,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        Err("durable Code Mode startup is unavailable".into())
+    }
+
+    /// Read the Code Mode journal under this replay-safe execution reservation.
+    #[doc(hidden)]
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        _legacy_fingerprint: Option<String>,
+    ) -> Result<pi_rs_core::CodeModeStart, String> {
+        self.code_mode_start(candidate).await
+    }
+
+    async fn code_mode_journal(&self) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        Err("durable Code Mode journal is unavailable".into())
+    }
+
+    /// Persist the acknowledgement and delivery batch before the VM may observe
+    /// these results or launch newly acknowledged calls.
+    async fn commit_code_mode_journal(
+        &self,
+        _batch: crate::code_mode_journal::CodeModeJournalBatch,
+    ) -> Result<crate::code_mode_journal::CodeModeJournal, String> {
+        Err("durable Code Mode journal is unavailable".into())
+    }
+
     async fn child_result(&self, child: &AsyncTaskCall) -> Result<Option<AsyncTaskResult>, String>;
+
+    /// Read which committed direct children have settled in one snapshot.
+    /// Supply calls in call-ID order to break ties within one commit. Read
+    /// their authenticated outcomes using `child_result` before delivering them.
+    /// This does not change the ordering in `DurableToolResume::ended`.
+    async fn settled_children_in_commit_order(
+        &self,
+        _calls: &[AsyncTaskCall],
+    ) -> Result<Vec<uuid::Uuid>, String> {
+        Err("ordered durable child results are unavailable".into())
+    }
+
+    #[doc(hidden)]
+    fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
+        Err("durable Code Mode child settlement is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    fn code_mode_child_deadline_reached(&self) -> Option<i64> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn admitted_code_mode_child(
+        &self,
+        _key: &str,
+        _namespace: Option<&str>,
+        _name: &str,
+        _arguments: &serde_json::Value,
+    ) -> Result<Option<(AsyncTaskCall, Option<i64>)>, String> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    async fn start_code_mode_namespaced_child_now(
+        &self,
+        _request: NamespacedChildRequest,
+        _deadline_millis: i64,
+    ) -> Result<NamespacedChild, String> {
+        Err("durable Code Mode namespace admission is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn code_mode_child_wait_snapshot(
+        &self,
+        _calls: &[AsyncTaskCall],
+    ) -> Result<(Vec<uuid::Uuid>, bool), String> {
+        Err("durable Code Mode child wait is unavailable".into())
+    }
+
+    #[doc(hidden)]
+    async fn code_mode_work_snapshot(
+        &self,
+        _calls: &[CodeModeChild],
+    ) -> Result<(Option<usize>, bool), String> {
+        Err("Code Mode foreground wait is unavailable".into())
+    }
+
+    /// Presentation metadata from the same settled direct child, when supplied.
+    async fn child_subject(
+        &self,
+        _child: &AsyncTaskCall,
+    ) -> Result<Option<pi_rs_core::NestedToolSubject>, String> {
+        Ok(None)
+    }
 
     /// Wait for an immediately admitted child while keeping this attempt
     /// active. A timeout returns `None`; use a park to release the worker
@@ -1175,9 +1340,9 @@ pub fn checkpointable_tool_with_foreground_subagent(
     })
 }
 
-const FOREGROUND_SUBAGENT: &str = "foreground_subagent";
+pub(crate) const FOREGROUND_SUBAGENT: &str = "foreground_subagent";
 
-struct ForegroundSubagent {
+pub(crate) struct ForegroundSubagent {
     config: crate::runtime::Config,
     allowed_tools: Vec<String>,
 }
@@ -1212,7 +1377,10 @@ impl ForegroundSubagent {
         }
     }
 
-    fn request(&self, arguments: serde_json::Value) -> Result<ForegroundSubagentRequest, String> {
+    pub(crate) fn request(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Result<ForegroundSubagentRequest, String> {
         let arguments: ForegroundArguments = serde_json::from_value(arguments)
             .map_err(|_| "foreground subagent requires a key and prompt")?;
         if arguments.key.trim().is_empty()
@@ -1238,6 +1406,15 @@ struct CheckpointableTool {
 }
 
 enum ToolHostRequest {
+    CodeModeRound(
+        pi_rs_core::CodeModeRound,
+        tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeNext>>,
+    ),
+    CodeModeStart {
+        candidate: Box<pi_rs_core::CodeModeStart>,
+        legacy_fingerprint: Option<String>,
+        reply: tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart>>,
+    },
     Progress(
         DurableToolProgress,
         tokio::sync::oneshot::Sender<pi_rs_core::ExtensionResult<()>>,
@@ -1249,7 +1426,7 @@ enum ToolHostRequest {
         cancellation: pi_rs_core::CancellationToken,
         // Admission and cancellation compete for this one-shot claim.
         dispatch_claim: Arc<std::sync::atomic::AtomicBool>,
-        reply: tokio::sync::oneshot::Sender<Outcome>,
+        reply: tokio::sync::oneshot::Sender<pi_rs_core::NestedToolReply>,
     },
 }
 
@@ -1257,6 +1434,9 @@ struct CheckpointableToolHost {
     requests: tokio::sync::mpsc::Sender<ToolHostRequest>,
     tools: Vec<ToolSpec>,
     has_foreground_subagent: bool,
+    code_mode_start: bool,
+    code_mode_rounds: bool,
+    code_mode_namespaces: Vec<pi_rs_core::CodeModeNamespace>,
     next_call: std::sync::atomic::AtomicUsize,
 }
 
@@ -1296,6 +1476,62 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
         result.await.map_err(|_| "durable tool invocation ended")?
     }
 
+    fn supports_code_mode_start(&self) -> bool {
+        self.code_mode_start
+    }
+
+    async fn code_mode_start(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart> {
+        self.code_mode_start_compatible(candidate, None).await
+    }
+
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: pi_rs_core::CodeModeStart,
+        legacy_fingerprint: Option<String>,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeStart> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.requests
+            .send(ToolHostRequest::CodeModeStart {
+                candidate: Box::new(candidate),
+                legacy_fingerprint,
+                reply,
+            })
+            .await
+            .map_err(|_| "durable tool invocation ended")?;
+        result.await.map_err(|_| "durable tool invocation ended")?
+    }
+
+    fn supports_code_mode_rounds(&self) -> bool {
+        self.code_mode_rounds
+    }
+
+    fn supports_code_mode_model_operations(&self) -> bool {
+        self.code_mode_rounds
+            && self
+                .tools
+                .iter()
+                .any(|tool| tool.name == pi_rs_core::CODE_MODE_MODEL_OPERATION)
+    }
+
+    fn code_mode_namespaces(&self) -> &[pi_rs_core::CodeModeNamespace] {
+        &self.code_mode_namespaces
+    }
+
+    async fn advance_code_mode(
+        &self,
+        round: pi_rs_core::CodeModeRound,
+    ) -> pi_rs_core::ExtensionResult<pi_rs_core::CodeModeNext> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.requests
+            .send(ToolHostRequest::CodeModeRound(round, reply))
+            .await
+            .map_err(|_| "durable tool invocation ended")?;
+        result.await.map_err(|_| "durable tool invocation ended")?
+    }
+
     async fn call(&self, name: &str, arguments: serde_json::Value) -> Outcome {
         self.call_with_cancellation(name, arguments, pi_rs_core::CancellationToken::new())
             .await
@@ -1309,6 +1545,17 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
     ) -> Outcome {
         self.request_child(None, name, arguments, cancellation)
             .await
+            .outcome
+    }
+
+    async fn call_with_subject(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: pi_rs_core::CancellationToken,
+    ) -> pi_rs_core::NestedToolReply {
+        self.request_child(None, name, arguments, cancellation)
+            .await
     }
 
     async fn call_with_key(
@@ -1320,6 +1567,7 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
     ) -> Outcome {
         self.request_child(Some(key), name, arguments, cancellation)
             .await
+            .outcome
     }
 }
 
@@ -1330,20 +1578,22 @@ impl CheckpointableToolHost {
         name: &str,
         arguments: serde_json::Value,
         cancellation: pi_rs_core::CancellationToken,
-    ) -> Outcome {
+    ) -> pi_rs_core::NestedToolReply {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         if !self.tools.iter().any(|tool| tool.name == name) {
-            return Outcome::Skipped("nested tool is not registered for this invocation".into());
+            return Outcome::Skipped("nested tool is not registered for this invocation".into())
+                .into();
         }
         let key = match key {
             Some(_) if self.has_foreground_subagent && name == FOREGROUND_SUBAGENT => {
                 return Outcome::Skipped(
                     "foreground subagent takes its key in its arguments".into(),
-                );
+                )
+                .into();
             }
             Some(key) if crate::keyed_child::valid_key(key) => format!("ordinary-tool-key-{key}"),
-            Some(_) => return Outcome::Failed("invalid nested tool key".into()),
+            Some(_) => return Outcome::Failed("invalid nested tool key".into()).into(),
             None => {
                 // An unkeyed call consumes its replay position even if it is
                 // cancelled before it reaches the channel.
@@ -1353,7 +1603,7 @@ impl CheckpointableToolHost {
                             index.checked_add(1)
                         })
                 else {
-                    return Outcome::Failed("nested tool call sequence exhausted".into());
+                    return Outcome::Failed("nested tool call sequence exhausted".into()).into();
                 };
                 format!("ordinary-tool-call-{index}")
             }
@@ -1370,23 +1620,23 @@ impl CheckpointableToolHost {
         };
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Outcome::Skipped("cancelled before nested dispatch".into()),
+            _ = cancellation.cancelled() => return Outcome::Skipped("cancelled before nested dispatch".into()).into(),
             queued = self.requests.send(request) => {
                 if queued.is_err() {
-                    return Outcome::Skipped("durable tool invocation ended".into());
+                    return Outcome::Skipped("durable tool invocation ended".into()).into();
                 }
             }
         }
         tokio::select! {
             biased;
             result = result => result.unwrap_or_else(|_| {
-                Outcome::Unknown("durable tool invocation ended during nested call".into())
+                Outcome::Unknown("durable tool invocation ended during nested call".into()).into()
             }),
             _ = cancellation.cancelled() => {
                 if dispatch_claim.swap(true, Ordering::AcqRel) {
-                    Outcome::Unknown("nested call was cancelled during or after admission".into())
+                    Outcome::Unknown("nested call was cancelled during or after admission".into()).into()
                 } else {
-                    Outcome::Skipped("cancelled before nested dispatch".into())
+                    Outcome::Skipped("cancelled before nested dispatch".into()).into()
                 }
             }
         }
@@ -1397,6 +1647,13 @@ impl CheckpointableToolHost {
 impl Tool for CheckpointableTool {
     fn spec(&self) -> ToolSpec {
         self.tool.spec()
+    }
+
+    fn nested_call_subject(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, serde_json::Value>>> {
+        self.tool.nested_call_subject(arguments)
     }
 
     async fn prepare_arguments(
@@ -1424,10 +1681,26 @@ impl DurableAsyncTool for CheckpointableTool {
         _resume: DurableToolResume,
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
-        let reply = self
+        let result = self
             .run_ordinary(arguments, context, host, OrdinaryInvocation::Plain)
             .await?;
-        Ok(DurableToolStep::Complete(reply.outcome))
+        Ok(if let Some(calls) = result.park {
+            code_mode_park(calls)
+        } else {
+            DurableToolStep::Complete(result.reply.outcome)
+        })
+    }
+}
+
+struct OrdinaryResult {
+    reply: pi_rs_core::ToolReply,
+    park: Option<DurableWait>,
+}
+
+fn code_mode_park(wait: DurableWait) -> DurableToolStep {
+    DurableToolStep::Park {
+        checkpoint: serde_json::json!({"codeMode": 1}),
+        wait,
     }
 }
 
@@ -1443,7 +1716,8 @@ impl CheckpointableTool {
         context: pi_rs_core::ToolContext,
         host: &dyn DurableTaskHost,
         invocation: OrdinaryInvocation<'_>,
-    ) -> Result<pi_rs_core::ToolReply, String> {
+    ) -> Result<OrdinaryResult, String> {
+        use crate::code_mode_dispatch::{CodeModeDispatch, DispatchNext};
         use futures_util::{StreamExt, stream::FuturesUnordered};
 
         let (requests, mut incoming) = tokio::sync::mpsc::channel(1);
@@ -1457,10 +1731,25 @@ impl CheckpointableTool {
             }
             tools.push(ForegroundSubagent::spec());
         }
+        let code_mode_start = host.supports_code_mode_start();
+        let code_mode_rounds = code_mode_start && self.child_timeout.is_some();
+        let code_mode_namespaces = if code_mode_rounds {
+            host.code_mode_namespaces()?
+        } else {
+            Vec::new()
+        };
+        let mut script_start = None;
+        let mut dispatch = None;
+        let mut park = None;
+        let mut dispatch_failure = None;
+        let mut ordinary_call_started = false;
         let ordinary_host = Arc::new(CheckpointableToolHost {
             requests,
             tools,
             has_foreground_subagent,
+            code_mode_start,
+            code_mode_rounds,
+            code_mode_namespaces,
             next_call: std::sync::atomic::AtomicUsize::new(0),
         });
         let invocation = async {
@@ -1486,17 +1775,60 @@ impl CheckpointableTool {
                 outcome = &mut invocation => break outcome,
                 _ = calls.next(), if !calls.is_empty() => {}
                 request = incoming.recv(), if requests_open && calls.len() < 16 => match request {
+                    Some(ToolHostRequest::CodeModeStart {
+                        candidate, legacy_fingerprint, reply,
+                    }) => {
+                        if !reply.is_closed() {
+                            let restored = host.code_mode_start_compatible(*candidate, legacy_fingerprint).await;
+                            if let Ok(start) = &restored {
+                                script_start = Some(start.clone());
+                            }
+                            let _ = reply.send(restored);
+                        }
+                    }
+                    Some(ToolHostRequest::CodeModeRound(round, reply)) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let result: pi_rs_core::ExtensionResult<_> = async {
+                            if !code_mode_rounds || ordinary_call_started || park.is_some() || dispatch_failure.is_some() {
+                                return Err("durable Code Mode child dispatch is unavailable".into());
+                            }
+                            if dispatch.is_none() {
+                                let start = script_start.as_ref().ok_or("missing Code Mode startup")?;
+                                host.cancel_code_mode_children_on_completion()?;
+                                let child_timeout = self.child_timeout.ok_or("missing Code Mode child timeout")?;
+                                dispatch = Some(CodeModeDispatch::load(host, start, child_timeout).await?);
+                            }
+                            match dispatch.as_mut().expect("initialized dispatch").advance(host, self.foreground.as_ref().zip(self.child_timeout), round).await? {
+                                DispatchNext::Vm(next) => Ok(next),
+                                DispatchNext::Park(wait) => {
+                                    park = Some(wait);
+                                    Ok(pi_rs_core::CodeModeNext::Parked)
+                                }
+                            }
+                        }.await;
+                        if let Err(error) = &result {
+                            dispatch_failure.get_or_insert_with(|| error.clone());
+                        }
+                        let _ = reply.send(result);
+                    }
                     Some(ToolHostRequest::Progress(partial, reply)) => {
                         let _ = reply.send(host.report_progress(partial).await);
                     }
                     Some(ToolHostRequest::Call { key, name, arguments, cancellation, dispatch_claim, reply }) => {
+                        if dispatch.is_some() {
+                            let _ = reply.send(Outcome::Skipped("Code Mode child calls require a journalled round".into()).into());
+                            continue;
+                        }
+                        ordinary_call_started = true;
                         let Some(timeout) = self.child_timeout else {
-                            let _ = reply.send(Outcome::Skipped("nested tool calls are unavailable".into()));
+                            let _ = reply.send(Outcome::Skipped("nested tool calls are unavailable".into()).into());
                             continue;
                         };
                         if reply.is_closed() || cancellation.is_cancelled()
                             || dispatch_claim.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                            let _ = reply.send(Outcome::Skipped("cancelled before nested dispatch".into()));
+                            let _ = reply.send(Outcome::Skipped("cancelled before nested dispatch".into()).into());
                             continue;
                         }
                         let child = match self.foreground.as_ref().filter(|_| name == FOREGROUND_SUBAGENT) {
@@ -1510,13 +1842,13 @@ impl CheckpointableTool {
                             Ok(child) => calls.push(async move {
                                 let outcome = tokio::select! {
                                     biased;
-                                    _ = cancellation.cancelled() => Outcome::Unknown("nested call was cancelled after admission".into()),
+                                    _ = cancellation.cancelled() => Outcome::Unknown("nested call was cancelled after admission".into()).into(),
                                     outcome = child.wait(host, timeout) => outcome,
                                 };
                                 let _ = reply.send(outcome);
                             }),
                             Err(reason) => {
-                                let _ = reply.send(Outcome::Failed(reason));
+                                let _ = reply.send(Outcome::Failed(reason).into());
                             }
                         }
                     }
@@ -1524,17 +1856,41 @@ impl CheckpointableTool {
                 },
             }
         };
-        Ok(outcome)
+        Ok(match dispatch_failure {
+            Some(reason) => OrdinaryResult {
+                reply: Outcome::Failed(reason).into(),
+                park: None,
+            },
+            None => OrdinaryResult {
+                reply: outcome,
+                park,
+            },
+        })
     }
 }
 
 impl OrdinaryChild {
-    async fn wait(self, host: &dyn DurableTaskHost, timeout: std::time::Duration) -> Outcome {
+    async fn wait(
+        self,
+        host: &dyn DurableTaskHost,
+        timeout: std::time::Duration,
+    ) -> pi_rs_core::NestedToolReply {
         use crate::runtime::Status;
 
         match self {
             Self::Task(call) => {
-                ordinary_child_outcome(host.wait_child_result(&call, timeout).await)
+                let result = host.wait_child_result(&call, timeout).await;
+                let subject = if matches!(&result, Ok(Some(_))) {
+                    host.child_subject(&call)
+                        .await
+                        .unwrap_or_else(|error| Some(Err(error)))
+                } else {
+                    None
+                };
+                pi_rs_core::NestedToolReply {
+                    outcome: ordinary_child_outcome(result),
+                    subject,
+                }
             }
             Self::Foreground(child) => match host.wait_foreground_subagent(&child, timeout).await {
                 Ok(Some(Status::Done { answer })) => Outcome::SucceededWithDetails {
@@ -1546,12 +1902,13 @@ impl OrdinaryChild {
                     "foreground subagent did not settle before its deadline".into(),
                 ),
                 Err(reason) => Outcome::Unknown(reason),
-            },
+            }
+            .into(),
         }
     }
 }
 
-fn ordinary_child_outcome(result: Result<Option<AsyncTaskResult>, String>) -> Outcome {
+pub(crate) fn ordinary_child_outcome(result: Result<Option<AsyncTaskResult>, String>) -> Outcome {
     match result {
         Ok(Some(AsyncTaskResult::Outcome(outcome))) => outcome,
         Ok(Some(AsyncTaskResult::Failed(reason))) => Outcome::Failed(reason),
@@ -3059,6 +3416,9 @@ mod tests {
                 parameters: json!({}),
             }],
             has_foreground_subagent: false,
+            code_mode_start: false,
+            code_mode_rounds: false,
+            code_mode_namespaces: Vec::new(),
             next_call: AtomicUsize::new(0),
         };
         let (progress_reply, _ack) = tokio::sync::oneshot::channel();
@@ -5559,6 +5919,11 @@ mod tests {
                     if let Some(child) = checkpoint["child"].as_str() {
                         assert_eq!(child, call.task_id().to_string());
                         assert_eq!(checkpoint["name"], name);
+                        assert_eq!(
+                            host.settled_children_in_commit_order(std::slice::from_ref(&call))
+                                .await?,
+                            [call.task_id()]
+                        );
                         if input["assert_alias_rejected"] == true {
                             assert!(
                                 host.start_namespaced_child_now(request("files__Search-Files"))

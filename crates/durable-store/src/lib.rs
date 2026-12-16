@@ -1190,6 +1190,37 @@ pub struct ReadSnapshot<'a> {
 }
 
 impl ReadSnapshot<'_> {
+    /// Read an entry and the commit of its version from this snapshot. A
+    /// missing sequence means the entry predates commit tracking.
+    pub fn get_with_commit(&self, key: &[u8]) -> Result<Option<(Entry, Option<u64>)>, Error> {
+        let entry = self
+            .conn
+            .query_row(
+                "SELECT e.value,e.version,c.sequence FROM durable_store_entries e
+                 LEFT JOIN durable_commit_versions c ON c.key=e.key AND c.version=e.version
+                 WHERE e.key=?1",
+                [key],
+                |row| {
+                    Ok((
+                        Entry {
+                            value: row.get(0)?,
+                            version: row.get(1)?,
+                        },
+                        row.get(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        entry
+            .map(|(entry, commit)| {
+                Ok((
+                    fork_snapshot_packing::unpack_entry(key, entry, None)?,
+                    commit,
+                ))
+            })
+            .transpose()
+    }
+
     /// Return the database put version from this same read snapshot.
     pub fn put_version(&self) -> Result<u64, Error> {
         Ok(self.conn.query_row(

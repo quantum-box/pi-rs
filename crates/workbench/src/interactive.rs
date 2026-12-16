@@ -7613,10 +7613,30 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
 }
 
 pub(super) async fn run(
+    args: Cli,
+    follow_up_prompts: Vec<String>,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    resume_token: Option<String>,
+) -> Result<()> {
+    let mut package_updates = super::packages::package_update_notice::StartupCheck::default();
+    let result = run_terminal(
+        args,
+        follow_up_prompts,
+        ready,
+        resume_token,
+        &mut package_updates,
+    )
+    .await;
+    package_updates.finish().await;
+    result
+}
+
+async fn run_terminal(
     mut args: Cli,
     follow_up_prompts: Vec<String>,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
+    package_updates: &mut super::packages::package_update_notice::StartupCheck,
 ) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(Error::Config(
@@ -7755,6 +7775,7 @@ pub(super) async fn run(
     let mut external_editor: Option<RunningExternalEditor> = None;
     #[cfg(any(unix, windows))]
     let mut editor_colors = None;
+    let mut package_check_trust = None;
     'interactive: loop {
         view.check_dynamic_autocomplete(worker.as_mut());
         if super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -7814,6 +7835,21 @@ pub(super) async fn run(
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => (),
             }
+        }
+        if view.pending_transition.is_some()
+            || args.session_transition.is_some()
+            || package_check_trust.is_some_and(|trusted| trusted != args.trusted)
+        {
+            package_updates.cancel();
+        }
+        if package_check_trust.is_none() && !args.trust_pending {
+            package_check_trust = Some(args.trusted);
+            package_updates.start(&args);
+        }
+        let updates = package_updates.take_ready().await;
+        if !updates.is_empty() {
+            view.append_entry(Entry::PackageUpdates(updates));
+            dirty = true;
         }
         if let Some(receiver) = &view.pending_transition {
             let ready = match receiver.try_recv() {
@@ -10081,6 +10117,7 @@ pub(super) async fn run(
                             view.append("Wait for the shell command to finish");
                             view.editor.replace(input);
                         } else if input.trim() == "/reload" {
+                            package_updates.cancel();
                             view.cache_warming_status = None;
                             view.dialogs.clear();
                             view.ui_status.clear();
@@ -10199,6 +10236,7 @@ pub(super) async fn run(
             _ => {}
         }
     }
+    package_updates.cancel();
     drop(radius_save);
     // Stop terminal input and restore the terminal before any worker teardown,
     // which can block while a running command or extension shuts down.
@@ -11637,7 +11675,11 @@ fn reopen_tree(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
 
 fn confirm_tree(view: &mut View, id: u64) {
     view.tree_confirmation = Some(id);
-    view.picker = Some(Picker::new(
+    view.picker = Some(tree_summary_picker(id));
+}
+
+fn tree_summary_picker(id: u64) -> Picker {
+    Picker::new(
         "Summarize branch?",
         [
             ("No summary", Selection::CheckoutWithoutSummary(id)),
@@ -11653,7 +11695,7 @@ fn confirm_tree(view: &mut View, id: u64) {
             selection,
         })
         .collect(),
-    ));
+    )
 }
 
 fn restore_tree_position(args: &mut Cli, view: &mut View, id: u64) -> Result<()> {
@@ -11718,11 +11760,7 @@ fn start_tree_navigation(
             return Ok(());
         }
     }
-    let configured_reserve = &args.settings.value()["branchSummary"]["reserveTokens"];
-    let reserve_tokens = configured_reserve
-        .as_u64()
-        .or_else(|| configured_reserve.as_f64().map(|tokens| tokens as u64))
-        .unwrap_or(16_384);
+    let reserve_tokens = branch_summary_reserve(args);
     start_request(
         args,
         json!({
@@ -11733,6 +11771,14 @@ fn start_tree_navigation(
     view.branch_error = None;
     view.tree_navigation = Some((id, summarize));
     Ok(())
+}
+
+fn branch_summary_reserve(args: &Cli) -> u64 {
+    let value = &args.settings.value()["branchSummary"]["reserveTokens"];
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|tokens| tokens as u64))
+        .unwrap_or(16_384)
 }
 
 impl ThemeSettings {
