@@ -27,6 +27,8 @@ pub struct Resources {
     pub append_system: String,
     pub skills: BTreeMap<String, Skill>,
     pub prompts: BTreeMap<String, Prompt>,
+    pub(super) skill_load_order: Vec<String>,
+    pub(super) prompt_load_order: Vec<String>,
     pub warnings: Vec<String>,
     collisions: Vec<ResourceCollision>,
     pub packages: super::packages::PackageResources,
@@ -115,8 +117,9 @@ impl Resources {
                 loaded
             }
         };
-        for additional in additions {
-            for (name, skill) in additional.skills {
+        for mut additional in additions {
+            for name in additional.skill_load_order {
+                let skill = additional.skills.remove(&name).expect("loaded skill");
                 if resources
                     .skills
                     .values()
@@ -126,6 +129,7 @@ impl Resources {
                 }
                 match resources.skills.entry(name.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
+                        resources.skill_load_order.push(name);
                         entry.insert(skill);
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
@@ -140,9 +144,11 @@ impl Resources {
                     _ => {}
                 }
             }
-            for (name, prompt) in additional.prompts {
+            for name in additional.prompt_load_order {
+                let prompt = additional.prompts.remove(&name).expect("loaded prompt");
                 match resources.prompts.entry(name.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
+                        resources.prompt_load_order.push(name);
                         entry.insert(prompt);
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
@@ -351,6 +357,7 @@ impl Resources {
             match parse_skill(&path, &mut resources.warnings) {
                 Ok(Some((name, skill))) => match resources.skills.entry(name.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
+                        resources.skill_load_order.push(name);
                         entry.insert(skill);
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
@@ -402,6 +409,7 @@ impl Resources {
                 match parse_prompt(&path) {
                     Ok(prompt) => match resources.prompts.entry(name.into()) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
+                            resources.prompt_load_order.push(name.to_owned());
                             entry.insert(prompt);
                         }
                         std::collections::btree_map::Entry::Occupied(entry)
@@ -487,22 +495,28 @@ impl Resources {
         sections.push(("cwd".into(), workspace.display().to_string()));
         (preamble, sections)
     }
+
+    pub(super) fn has_prompt_command(&self, input: &str) -> bool {
+        split_skill_command(input).is_some_and(|(name, _)| self.skills.contains_key(name))
+            || prompt_template_arguments::split_command(input)
+                .is_some_and(|(name, _)| self.prompts.contains_key(name))
+    }
+
     pub fn expand(&self, input: &str) -> Option<String> {
-        if let Some(command) = input.strip_prefix("/skill:") {
-            let (name, arguments) = command.split_once(' ').unwrap_or((command, ""));
-            if let Some(skill) = self.skills.get(name) {
-                match read_resource(&skill.path).and_then(|text| frontmatter(&text)) {
-                    Ok((_, body)) => {
-                        return Some(pi_rs_workbench::skill_resources::format_skill_invocation(
-                            name,
-                            &skill.path,
-                            &body,
-                            arguments,
-                        ));
-                    }
-                    Err(error) => {
-                        eprintln!("Could not expand skill {}: {error}", skill.path.display())
-                    }
+        if let Some((name, arguments)) = split_skill_command(input)
+            && let Some(skill) = self.skills.get(name)
+        {
+            match read_resource(&skill.path).and_then(|text| frontmatter(&text)) {
+                Ok((_, body)) => {
+                    return Some(pi_rs_workbench::skill_resources::format_skill_invocation(
+                        name,
+                        &skill.path,
+                        &body,
+                        arguments,
+                    ));
+                }
+                Err(error) => {
+                    eprintln!("Could not expand skill {}: {error}", skill.path.display())
                 }
             }
         }
@@ -511,6 +525,12 @@ impl Resources {
         })
     }
 }
+
+fn split_skill_command(input: &str) -> Option<(&str, &str)> {
+    let command = input.strip_prefix("/skill:")?;
+    Some(command.split_once(' ').unwrap_or((command, "")))
+}
+
 fn xml(value: &str) -> String {
     value
         .replace('&', "&amp;")
