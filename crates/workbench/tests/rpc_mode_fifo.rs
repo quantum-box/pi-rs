@@ -4779,7 +4779,11 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     wait_for_callback_file(root, hook, "prompt-entered", Duration::from_secs(20));
     if migrating {
         let reply = rpc.response("prompt");
-        let disposition = if extension_image { "handled" } else { "started" };
+        let disposition = if extension_image {
+            "handled"
+        } else {
+            "started"
+        };
         assert_eq!(reply["success"], true, "{reply}");
         assert_eq!(reply["data"]["disposition"], disposition, "{reply}");
         loop {
