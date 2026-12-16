@@ -1,5 +1,6 @@
 //! Shared local runtime construction for print, RPC and terminal sessions.
 use super::{Cli, DEFAULT_SYSTEM_PROMPT, mcp_config, output, resources};
+use futures_util::FutureExt;
 use pi_rs::{
     Agent, CancellationToken, Extension, ExtensionResult, ExtensionUi, Limits,
     PendingToolNamespace, ProjectResources, Registry, ResolvedToolNamespace, Result, Session,
@@ -664,7 +665,7 @@ impl Runtime {
                 .startups
                 .lock()
                 .expect("MCP startups")
-                .deferred_polls
+                .catalog_polls
                 .remove(&request.name);
             catalog.record_publication(tool_name_owners);
             self.registry = registry;
@@ -1469,26 +1470,15 @@ struct McpStartups {
     pending: std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
     first_model_deadline: Option<tokio::time::Instant>,
-    first_model_refreshed: bool,
-    first_dispatch_deadline: Option<tokio::time::Instant>,
-    deferred_polls: std::collections::BTreeMap<String, McpCatalogPoll>,
+    catalog_polls: std::collections::BTreeMap<String, McpCatalogPoll>,
     published_tool_names: McpToolNameOwners,
     earlier_catalogs: Vec<std::sync::Weak<McpExtension>>,
 }
 
 struct McpCatalogPoll {
     server: Arc<McpExtension>,
-    task: tokio::task::JoinHandle<Result<Option<McpExtension>>>,
-}
-
-impl McpCatalogPoll {
-    fn start(server: &Arc<McpExtension>) -> Self {
-        let polling = server.clone();
-        Self {
-            server: server.clone(),
-            task: tokio::spawn(async move { polling.refresh_if_changed().await }),
-        }
-    }
+    task: tokio::task::JoinHandle<Option<McpExtension>>,
+    ready: Option<Arc<McpExtension>>,
 }
 
 impl Drop for McpCatalogPoll {
@@ -1814,7 +1804,7 @@ impl LiveMcpCatalog {
             .failed
             .retain(|name, _| mcp_namespace_key(name) != namespace);
         startups
-            .deferred_polls
+            .catalog_polls
             .retain(|name, _| mcp_namespace_key(name) != namespace);
         let pending = startups
             .pending
@@ -2150,7 +2140,7 @@ impl LiveMcpCatalog {
         self.startups
             .lock()
             .expect("MCP startups")
-            .deferred_polls
+            .catalog_polls
             .clear();
         for row in self.startup_rows() {
             self.stop_startup(&row.name);
@@ -2193,17 +2183,7 @@ impl LiveMcpCatalog {
 #[async_trait::async_trait]
 impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     async fn refresh(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
-        let update = self.reconcile(current, false).await?;
-        let mut startups = self.startups.lock().expect("MCP startups");
-        // A catalog can first become visible in this update. Its first dispatch
-        // recheck shares the prompt deadline even if no poll was started earlier.
-        startups.first_dispatch_deadline = startups
-            .first_model_deadline
-            .filter(|_| !startups.first_model_refreshed);
-        if startups.first_model_deadline.is_some() {
-            startups.first_model_refreshed = true;
-        }
-        Ok(update)
+        self.reconcile(current, false).await
     }
 
     async fn refresh_for_dispatch(
@@ -2358,69 +2338,51 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
 }
 
 impl LiveMcpCatalog {
-    // Called with the refresh lock so dispatch and model refreshes can share one poll.
-    async fn poll_server(
-        &self,
-        server: &Arc<McpExtension>,
-        first_deadline: Option<tokio::time::Instant>,
-    ) -> Result<Arc<McpExtension>> {
-        let deferred = self
-            .startups
-            .lock()
-            .expect("MCP startups")
-            .deferred_polls
-            .remove(&server.server_name)
-            .filter(|poll| poll.server.shares_connection(server));
-
-        let poll = if let Some(mut poll) = deferred {
-            if poll.task.is_finished() {
-                if let Ok(Ok(refreshed)) = (&mut poll.task).await {
-                    let refreshed = refreshed.map_or_else(|| server.clone(), Arc::new);
-                    // A tool may have rebound the service while this poll was in flight.
-                    if refreshed.catalog_is_current().await {
-                        return Ok(refreshed);
-                    }
-                }
-                McpCatalogPoll::start(server)
+    // Model and dispatch boundaries share one bounded recheck per live server.
+    fn poll_server(&self, server: &Arc<McpExtension>) -> Arc<McpExtension> {
+        let mut startups = self.startups.lock().expect("MCP startups");
+        let name = &server.server_name;
+        if let Some(poll) = startups.catalog_polls.get_mut(name)
+            && poll.server.shares_connection(server)
+        {
+            if poll.ready.is_none() {
+                let Some(result) = (&mut poll.task).now_or_never() else {
+                    return server.clone();
+                };
+                poll.ready = result.ok().flatten().map(Arc::new);
+            }
+            let refreshed = if let Some(ready) = &poll.ready {
+                // A tool call can rebind the service. Keep a finished result
+                // until it can be checked without taking a busy service lock.
+                let Some(current) = ready.try_catalog_is_current() else {
+                    return server.clone();
+                };
+                current.then(|| ready.clone())
             } else {
-                poll
-            }
-        } else if let Some(deadline) = first_deadline {
-            let mut poll = McpCatalogPoll::start(server);
-            if deadline > tokio::time::Instant::now()
-                && let Ok(result) = tokio::time::timeout_at(deadline, &mut poll.task).await
-            {
-                let refreshed = result.map_err(|_| {
-                    pi_rs::Error::Config("MCP tool catalog refresh task failed".into())
-                })??;
-                return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
-            }
-            poll
-        } else {
-            let refreshed = server.refresh_if_changed().await?;
-            return Ok(refreshed.map_or_else(|| server.clone(), Arc::new));
-        };
+                None
+            };
+            startups.catalog_polls.remove(name);
+            return refreshed.unwrap_or_else(|| server.clone());
+        }
 
-        // Once the first deadline expires, publish the last available definitions
-        // while the same poll continues. Later boundaries can adopt its result.
-        self.startups
-            .lock()
-            .expect("MCP startups")
-            .deferred_polls
-            .insert(server.server_name.clone(), poll);
-        Ok(server.clone())
+        startups.catalog_polls.remove(name);
+        if let Some(recheck) = server.catalog_recheck() {
+            startups.catalog_polls.insert(
+                name.clone(),
+                McpCatalogPoll {
+                    server: server.clone(),
+                    task: tokio::spawn(recheck),
+                    ready: None,
+                },
+            );
+        }
+        server.clone()
     }
 
     async fn refresh_dispatch(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
         self.retire_changed_servers(&previous, &self.declared_configs(current));
-        let first_deadline = self
-            .startups
-            .lock()
-            .expect("MCP startups")
-            .first_dispatch_deadline
-            .take();
         let request_catalogs: Vec<_> = self
             .startups
             .lock()
@@ -2443,7 +2405,7 @@ impl LiveMcpCatalog {
                         .iter()
                         .any(|saved| server.shares_connection(saved)))
             {
-                let refreshed_server = self.poll_server(server, first_deadline).await?;
+                let refreshed_server = self.poll_server(server);
                 refreshed.push(refreshed_server.clone());
                 catalog.push(refreshed_server);
             } else {
@@ -2491,7 +2453,7 @@ impl LiveMcpCatalog {
                 self.startups
                     .lock()
                     .expect("MCP startups")
-                    .deferred_polls
+                    .catalog_polls
                     .remove(name);
                 self.close_in_background(server.clone());
             }
@@ -2533,12 +2495,6 @@ impl LiveMcpCatalog {
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
-        let first_refresh_deadline = {
-            let startups = self.startups.lock().expect("MCP startups");
-            startups
-                .first_model_deadline
-                .filter(|_| !startups.first_model_refreshed)
-        };
         loop {
             let registrations = current.registered_mcp_servers();
             let declarations = mcp_config::effective_registered_configs(
@@ -2561,7 +2517,7 @@ impl LiveMcpCatalog {
                 .iter()
                 .filter(|server| !server.is_retired())
             {
-                servers.push(self.poll_server(server, first_refresh_deadline).await?);
+                servers.push(self.poll_server(server));
             }
 
             let connecting = {

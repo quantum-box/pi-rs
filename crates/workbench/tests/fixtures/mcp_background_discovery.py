@@ -1822,6 +1822,7 @@ def check_stalled_catalog_recheck(cli, scenario):
     initial_listing = threading.Event()
     release_initial = threading.Event()
     release_recheck = threading.Event()
+    reject_rechecks = threading.Event()
     rejected_listing = threading.Event()
     initialize_count = 0
     list_count = 0
@@ -1934,14 +1935,14 @@ def check_stalled_catalog_recheck(cli, scenario):
                     except TimeoutError:
                         pass
                     return
-                if listing > 2 and not stateful:
+                if listing > 2 and reject_rechecks.is_set():
                     rejected_listing.set()
                     self.reply(200, {
                         "jsonrpc": "2.0", "id": request["id"],
                         "error": {"code": -32603, "message": "fixture catalog recheck failed"},
                     })
                     return
-                name = "updated" if listing == 2 and release_recheck.is_set() else "hello"
+                name = "updated" if not stateful and release_recheck.is_set() else "hello"
                 result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
             elif method == "tools/call":
                 assert request["params"]["name"] == "hello", request
@@ -2163,10 +2164,14 @@ def check_stalled_catalog_recheck(cli, scenario):
                                     assert worker.expect("agent_settled")["success"]
                                 assert tool not in offered(requests[-1][1]), requests
 
-                                rejected_listing.clear()
-                                worker.send(type="prompt", content="Use the last successful catalog")
+                                reject_rechecks.set()
+                                deadline = time.monotonic() + 5
+                                while not rejected_listing.is_set():
+                                    assert time.monotonic() < deadline, "no rejected recheck"
+                                    worker.send(type="prompt", content="Use the last successful catalog")
+                                    assert worker.expect("agent_settled")["success"]
+                                worker.send(type="prompt", content="Keep the catalog after the failure")
                                 assert worker.expect("agent_settled")["success"]
-                                assert rejected_listing.is_set(), "the next tools/list was never attempted"
                                 assert updated in offered(requests[-1][1]), requests
                                 assert tool not in offered(requests[-1][1]), requests
 
@@ -2189,12 +2194,121 @@ def check_stalled_catalog_recheck(cli, scenario):
             thread.join()
 
 
+def check_post_call_catalog_recheck(cli, printed):
+    called = threading.Event()
+    release_recheck = threading.Event()
+    tool = "mcp__fixture__hello"
+    greeting = "MCP result before recheck"
+    local_result = "independent read during recheck"
+
+    class Mcp(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request["method"]
+            if method == "initialize":
+                result = {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }
+            elif method == "tools/list":
+                if called.is_set():
+                    # Keep listings after the completed tool call slower than
+                    # the model timeout while the client sends its next request.
+                    assert release_recheck.wait(12), "post-call listing was never released"
+                result = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
+            elif method == "tools/call":
+                assert request["params"]["name"] == "hello", request
+                called.set()
+                result = {"content": [{"type": "text", "text": greeting}]}
+            else:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # The client can stop an outstanding listing when it exits.
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), Mcp,
+    ) as mcp:
+        root = Path(directory)
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture": {
+            "url": f"http://127.0.0.1:{mcp.server_port}/mcp",
+            "oauth": False, "timeout": 60, "exposure": "direct",
+        }}}))
+        (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
+        (root / "fixture.txt").write_text(local_result)
+        calls = [(tool, {}), ("read", {"path": "fixture.txt"})]
+        thread = threading.Thread(target=mcp.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with model_fixture(root, calls=calls) as (endpoint, requests, _, _, _):
+                args = command(cli, root, endpoint) + ["--model-timeout-secs", "2"]
+                prompt = "Call both tools and answer"
+                if printed:
+                    args += ["--no-session", "--mode", "json", "--print", prompt]
+                else:
+                    args += ["--terminal-managed-worker", "--session", str(root / "session.jsonl"), "serve"]
+                with subprocess.Popen(
+                    args, cwd=root, env=subprocess_env(),
+                    stdin=subprocess.DEVNULL if printed else subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                ) as process:
+                    worker = Worker(process)
+                    try:
+                        if printed:
+                            worker.expect("message_end", lambda event: (
+                                event["message"]["role"] == "assistant"
+                                and "fixture answer" in json.dumps(event["message"]["content"])
+                            ))
+                        else:
+                            worker.expect("backend_ready")
+                            worker.send(type="prompt", content=prompt)
+                            worker.expect("answer", lambda event: event["content"] == "fixture answer")
+                        settled = worker.expect("agent_settled")
+                        assert (not settled["aborted"] if printed else settled["success"]), settled
+                        assert called.is_set() and len(requests) == 2, requests
+                        assert {tool, "read"} <= offered(requests[0][1]), requests
+                        results = {
+                            message["tool_call_id"]: json.dumps(message)
+                            for message in requests[1][1]["messages"] if message["role"] == "tool"
+                        }
+                        assert greeting in results["call-0"], results
+                        assert local_result in results["call-1"], results
+                        if not printed:
+                            process.stdin.close()
+                        assert process.wait(timeout=5) == 0
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                        worker.reader.join()
+        finally:
+            release_recheck.set()
+            mcp.shutdown()
+            thread.join()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--stdio":
         stdio(Path(sys.argv[2]), sys.argv[3])
     else:
         cli, scenario = sys.argv[1:]
-        if scenario == "discovery":
+        if scenario in ("post-call-recheck-print", "post-call-recheck-serve"):
+            check_post_call_catalog_recheck(cli, printed=scenario.endswith("-print"))
+        elif scenario == "discovery":
             check(cli, "foreground", "direct")
             check(cli, "foreground", "codemode", {"hello": "direct"})
             check(cli, "codemode")

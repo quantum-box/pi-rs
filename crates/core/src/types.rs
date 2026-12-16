@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -1177,6 +1178,114 @@ pub fn model_tool_call_boundaries_requested() -> bool {
         .unwrap_or(false)
 }
 
+/// Recorded reader provenance available during a model operation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelResourceReaderOrigin {
+    Adapter(String),
+    Application,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ModelResourceReaderOrigins(std::sync::Arc<[RecordedResourceReaderOrigin]>);
+
+struct RecordedResourceReaderOrigin {
+    call_id: String,
+    occurrence: usize,
+    content_hash: [u8; 32],
+    origin: ModelResourceReaderOrigin,
+}
+
+tokio::task_local! {
+    static MODEL_RESOURCE_READER_ORIGINS: ModelResourceReaderOrigins;
+}
+
+impl ModelResourceReaderOrigins {
+    pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+        MODEL_RESOURCE_READER_ORIGINS
+            .scope(self.clone(), future)
+            .await
+    }
+
+    pub(crate) fn sync_scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        MODEL_RESOURCE_READER_ORIGINS.sync_scope(self.clone(), f)
+    }
+
+    pub(crate) fn from_entries(session: &crate::Session, entries: &[(u64, Message)]) -> Self {
+        let mut occurrences = std::collections::BTreeMap::new();
+        Self(
+            entries
+                .iter()
+                .filter_map(|(source, message)| {
+                    let Message::Tool {
+                        call_id,
+                        content,
+                        is_structured,
+                        ..
+                    } = message
+                    else {
+                        return None;
+                    };
+                    // Some providers can reuse a call ID on a later turn.
+                    let next = occurrences.entry(call_id).or_insert(0);
+                    let occurrence = *next;
+                    *next += 1;
+                    if *is_structured != Some(true) {
+                        return None;
+                    }
+                    let metadata = session
+                        .record_metadata(*source)
+                        .and_then(|fields| fields.get(MCP_RESOURCE_READER));
+                    let origin = match metadata {
+                        Some(Value::Bool(false)) => ModelResourceReaderOrigin::Application,
+                        Some(Value::String(name)) if is_mcp_reader_name(name) => {
+                            ModelResourceReaderOrigin::Adapter(name.clone())
+                        }
+                        _ => {
+                            let record = session.records().get(source.checked_sub(1)? as usize)?;
+                            let outcome = match &record.event {
+                                crate::Event::ToolFinished { outcome, .. }
+                                | crate::Event::ToolReconciled { outcome, .. } => outcome,
+                                _ => return None,
+                            };
+                            ModelResourceReaderOrigin::Adapter(
+                                outcome.wrapped_mcp_reader_name()?.to_owned(),
+                            )
+                        }
+                    };
+                    Some(RecordedResourceReaderOrigin {
+                        call_id: call_id.clone(),
+                        occurrence,
+                        content_hash: Sha256::digest(content.as_bytes()).into(),
+                        origin,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Opt in to journal provenance when projecting a model's tool result.
+/// Match both the call's occurrence in the request and the unchanged result content.
+#[doc(hidden)]
+pub fn model_resource_reader_origin(
+    call_id: &str,
+    occurrence: usize,
+    content: &str,
+) -> Option<ModelResourceReaderOrigin> {
+    MODEL_RESOURCE_READER_ORIGINS
+        .try_with(|origins| {
+            let entry = origins
+                .0
+                .iter()
+                .find(|entry| entry.call_id == call_id && entry.occurrence == occurrence)?;
+            let hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+            (entry.content_hash == hash).then(|| entry.origin.clone())
+        })
+        .ok()
+        .flatten()
+}
+
 /// Project a detailed stream to its public enriched events.
 pub fn enriched_model_events(stream: DetailedModelStream) -> EnrichedModelStream {
     use futures_util::StreamExt;
@@ -2036,7 +2145,25 @@ impl Outcome {
         }
     }
 
+    fn wrapped_mcp_reader_name(&self) -> Option<&str> {
+        let data = match self {
+            Self::Structured { data, .. } | Self::StructuredWithDetails { data, .. } => data,
+            _ => return None,
+        };
+        let name = marked_mcp_projection_origin(data.get(MCP_RESOURCE_READER)?)?.as_str()?;
+        let (field, _) = Self::mcp_projection_origin_in(data)?;
+        (field == MCP_RESOURCE_READER).then_some(name)
+    }
+
+    pub(crate) fn conversation_tool_content(&self) -> String {
+        self.render_tool_content(self.wrapped_mcp_reader_name().is_some())
+    }
+
     pub fn tool_content(&self) -> String {
+        self.render_tool_content(false)
+    }
+
+    fn render_tool_content(&self, omit_reader_origin: bool) -> String {
         match self {
             Self::Succeeded(output) | Self::SucceededWithDetails { output, .. } => output.clone(),
             Self::Failed(reason) => format!("Tool failed: {reason}"),
@@ -2051,7 +2178,13 @@ impl Outcome {
             Self::Structured { data, attachments }
             | Self::StructuredWithDetails {
                 data, attachments, ..
-            } => serde_json::json!({ "data": data, "attachments": attachments }).to_string(),
+            } => {
+                let mut envelope = serde_json::json!({ "data": data, "attachments": attachments });
+                if omit_reader_origin && let Some(fields) = envelope["data"].as_object_mut() {
+                    fields.shift_remove(MCP_RESOURCE_READER);
+                }
+                envelope.to_string()
+            }
         }
     }
 }

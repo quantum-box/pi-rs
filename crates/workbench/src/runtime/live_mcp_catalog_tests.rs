@@ -4,6 +4,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+async fn wait_for_catalog_polls(catalog: &LiveMcpCatalog) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if catalog
+                .startups
+                .lock()
+                .unwrap()
+                .catalog_polls
+                .values()
+                .all(|poll| poll.task.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("finish catalog rechecks");
+}
+
+// The fixture has just changed its definitions. Leave its new recheck ready
+// for the model or dispatch boundary to adopt.
+async fn prepare_catalog_recheck(catalog: &LiveMcpCatalog) {
+    wait_for_catalog_polls(catalog).await;
+    for server in catalog.servers() {
+        let pending = catalog
+            .startups
+            .lock()
+            .unwrap()
+            .catalog_polls
+            .contains_key(&server.server_name);
+        if pending {
+            catalog.poll_server(&server);
+        }
+        catalog.poll_server(&server);
+    }
+    wait_for_catalog_polls(catalog).await;
+}
+
 #[derive(Default)]
 struct FixtureChanges {
     hide_old: AtomicBool,
@@ -309,10 +348,11 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
                 .has_tool("mcp__sample__shared")
         );
         assert!(updated.has_tool("mcp__sample__shared"));
+        changes.hide_old.store(true, Ordering::SeqCst);
         let reused = catalog.refresh(&updated).await.unwrap().unwrap();
         assert!(reused.registry.has_tool("mcp__sample__old"));
+        wait_for_catalog_polls(&catalog).await;
 
-        changes.hide_old.store(true, Ordering::SeqCst);
         let mut updated = catalog
             .refresh_for_dispatch(&reused.registry)
             .await
@@ -482,19 +522,20 @@ async fn live_mcp_catalog_keeps_published_tools_when_a_recheck_fails() {
             session.prompt("Use the published tool").await.unwrap(),
             "done"
         );
-        assert_eq!(
-            *trace.lock().unwrap(),
-            [
-                "/old",
-                "/old:list-error",
-                "/old:list-error",
-                "/old:call",
-                "/old:list-error",
-            ]
-        );
+        wait_for_catalog_polls(&catalog).await;
+        {
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.first().unwrap(), "/old");
+            assert!(trace.iter().any(|entry| entry == "/old:call"), "{trace:?}");
+            assert!(
+                trace.iter().any(|entry| entry == "/old:list-error"),
+                "{trace:?}"
+            );
+        }
 
         changes.hide_old.store(true, Ordering::SeqCst);
         changes.reject_listing.store(false, Ordering::SeqCst);
+        prepare_catalog_recheck(&catalog).await;
         let updated = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         assert!(!updated.has_tool(TOOL));
         assert!(updated.has_tool("mcp__sample__shared"));
@@ -828,6 +869,8 @@ async fn check_live_mcp_tool_name_owners(allow_background: bool) {
             .unwrap();
         let in_flight = registry.clone();
         let registry = refresh_ready(&catalog, &registry).await;
+        wait_for_catalog_polls(&catalog).await;
+        let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         if allow_background {
             let current = catalog
                 .servers()
@@ -2429,6 +2472,7 @@ async fn live_mcp_catalog_projects_links_using_removed_tool_assignments() {
             ];
 
             changes.hide_old.store(true, Ordering::SeqCst);
+            prepare_catalog_recheck(&catalog).await;
             let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
             assert!(!registry.has_tool(lookup));
             let read_tool = |server: &str| {
@@ -2969,6 +3013,7 @@ async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
     assert!(shortened.iter().all(|name| !registry.has_tool(name)));
 
     changes.hide_old.store(true, Ordering::SeqCst);
+    prepare_catalog_recheck(&catalog).await;
     let refreshed = catalog
         .refresh_for_dispatch(&registry)
         .await
@@ -2996,6 +3041,7 @@ async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
     let mut registry = refreshed.registry;
     for replaced in [true, false] {
         changes.replace_widget.store(replaced, Ordering::SeqCst);
+        prepare_catalog_recheck(&catalog).await;
         registry = catalog
             .refresh_for_dispatch(&registry)
             .await
@@ -3309,7 +3355,7 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
     const DEFERRED: &str = "mcp__sample__late";
     const HIDDEN: &str = "mcp__sample__hidden_bad";
 
-    struct FixtureModel(Arc<FixtureChanges>);
+    struct FixtureModel(Arc<FixtureChanges>, Arc<LiveMcpCatalog>);
     #[async_trait::async_trait]
     impl pi_rs::Model for FixtureModel {
         async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
@@ -3349,6 +3395,7 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
                 assert!(declares(DIRECT));
                 assert!(declares(DEFERRED));
                 self.0.ineligible.store(true, Ordering::SeqCst);
+                prepare_catalog_recheck(&self.1).await;
                 vec![
                     call("stale-direct", DIRECT, json!({})),
                     call("stale-deferred", DEFERRED, json!({})),
@@ -3428,11 +3475,14 @@ async fn live_mcp_catalog_demotes_ineligible_schemas_before_dispatch() {
             .select_mcp_tools(&mut registry, &catalog.servers(), None)
             .unwrap();
         registry.set_refresher(catalog.clone());
-        let mut session = SessionBuilder::new(Arc::new(FixtureModel(changes.clone())), "fixture")
-            .registry(registry)
-            .system_prompt(system_prompt)
-            .in_memory()
-            .unwrap();
+        let mut session = SessionBuilder::new(
+            Arc::new(FixtureModel(changes.clone(), catalog.clone())),
+            "fixture",
+        )
+        .registry(registry)
+        .system_prompt(system_prompt)
+        .in_memory()
+        .unwrap();
         assert_eq!(
             session
                 .prompt("Check the MCP schema transition")

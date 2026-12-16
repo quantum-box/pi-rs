@@ -2,6 +2,7 @@ mod content_order;
 mod display_layout;
 mod tool_items;
 use crate::runtime::time as platform_time;
+use crate::types::ModelResourceReaderOrigins;
 use crate::virtual_model::{self, RoutePlan};
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
@@ -3382,17 +3383,18 @@ impl<'agent> Agent<'agent> {
                     phase: ToolInventoryPhase::RequestPreparation,
                     registry: active.registry,
                 });
-                let (mut request, transformed, transcript, model_prompt_update) = active
-                    .request(
-                        session,
-                        &states,
-                        max_output_tokens,
-                        None,
-                        RequestPurpose::Turn,
-                        cancel,
-                        observer,
-                    )
-                    .await?;
+                let (mut request, transformed, transcript, model_prompt_update, reader_origins) =
+                    active
+                        .request(
+                            session,
+                            &states,
+                            max_output_tokens,
+                            None,
+                            RequestPurpose::Turn,
+                            cancel,
+                            observer,
+                        )
+                        .await?;
                 let selected_agent = &active;
                 let previous_route: Option<RoutePlan> = route_after_compaction.take();
                 let route = if let Some(model) = selected_agent.virtual_model() {
@@ -3490,9 +3492,10 @@ impl<'agent> Agent<'agent> {
                     _ = cancel.cancelled() => Err(Error::Cancelled),
                     result = platform_time::timeout(
                         active.limits.model_timeout,
-                        crate::provider_hooks::ProviderHooks::scope(
-                            header_hooks.clone(), active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
-                        ),
+                        reader_origins.scope(crate::provider_hooks::ProviderHooks::scope(
+                            header_hooks.clone(),
+                            active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
+                        )),
                     ) => result.unwrap_or_else(|_| Err(Error::RetryableModel("model preparation timed out".into()))),
                 } }).await;
                 if let Some(hooks) = header_hooks {
@@ -3567,8 +3570,8 @@ impl<'agent> Agent<'agent> {
                 };
                 let projected_system = transcript
                     .is_some_and(|transcript| transcript.finish(active.model, &mut request));
-                let mut attempt = match active
-                    .prepare_attempt(
+                let mut attempt = match reader_origins
+                    .scope(active.prepare_attempt(
                         session,
                         request,
                         true,
@@ -3576,7 +3579,7 @@ impl<'agent> Agent<'agent> {
                         cancel,
                         observer,
                         Some(followups),
-                    )
+                    ))
                     .await
                 {
                     Ok(attempt) => attempt,
@@ -3643,13 +3646,15 @@ impl<'agent> Agent<'agent> {
                     .await?;
                 let input_tokens = capacity.map_or(0, |_| {
                     let estimate = session.context_budget_estimate();
-                    active.request_budget_tokens(
-                        session,
-                        budget_request,
-                        estimate,
-                        attempt.transformed,
-                        attempt.configuration.as_deref(),
-                    )
+                    reader_origins.sync_scope(|| {
+                        active.request_budget_tokens(
+                            session,
+                            budget_request,
+                            estimate,
+                            attempt.transformed,
+                            attempt.configuration.as_deref(),
+                        )
+                    })
                 });
                 let exceeds = capacity.is_some_and(|window| {
                     input_tokens.saturating_add(u64::from(attempt.request.max_output_tokens))
@@ -3830,8 +3835,8 @@ impl<'agent> Agent<'agent> {
                 let ReplyAttempt {
                     outcome: result,
                     request_id,
-                } = active
-                    .reply(
+                } = reader_origins
+                    .scope(active.reply(
                         session,
                         attempt,
                         true,
@@ -3839,7 +3844,7 @@ impl<'agent> Agent<'agent> {
                         observer,
                         Some(followups),
                         tool_call_sink,
-                    )
+                    ))
                     .await?;
                 failed_route = route.as_ref().and_then(|plan| match &result {
                     Err(Error::Model(message)) => Some(plan.failed(message, ModelFailure::Failed)),
@@ -4824,6 +4829,7 @@ impl<'agent> Agent<'agent> {
         bool,
         Option<crate::journal::SystemTranscriptFallback>,
         Option<String>,
+        ModelResourceReaderOrigins,
     )> {
         let branch = session.branch();
         let summary = branch.iter().rev().find_map(|record| match &record.event {
@@ -4931,6 +4937,7 @@ impl<'agent> Agent<'agent> {
                 content: format!("Prior conversation summary (context only):\n{summary}"),
             });
         }
+        let reader_origins = ModelResourceReaderOrigins::from_entries(session, &conversation);
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
             return Err(Error::Session("there is no conversation to resume".into()));
@@ -5168,7 +5175,13 @@ impl<'agent> Agent<'agent> {
         if let Some(transcript) = &mut transcript {
             transcript.empty_leading_append_only = empty_leading_append_only;
         }
-        Ok((request, transformed, transcript, model_prompt_update))
+        Ok((
+            request,
+            transformed,
+            transcript,
+            model_prompt_update,
+            reader_origins,
+        ))
     }
 
     fn request_budget_tokens(
@@ -8182,7 +8195,7 @@ impl<'agent> Agent<'agent> {
             return Err(Error::Budget);
         }
         abandon_turn_request_for_summary(session, observer)?;
-        let (mut request, transformed, _, _) = self
+        let (mut request, transformed, _, _, reader_origins) = self
             .request(
                 session,
                 states,
@@ -8245,7 +8258,10 @@ impl<'agent> Agent<'agent> {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::Cancelled),
-                    result = platform_time::timeout(active.limits.model_timeout, active.model.prepare_context(&request)) =>
+                    result = platform_time::timeout(
+                        active.limits.model_timeout,
+                        reader_origins.scope(active.model.prepare_context(&request)),
+                    ) =>
                         result.unwrap_or_else(|_| Err(Error::Config("model preparation timed out".into()))),
                 }
             })
@@ -8269,8 +8285,8 @@ impl<'agent> Agent<'agent> {
         let outcome = async {
             loop {
                 request.max_output_tokens = request.max_output_tokens.min(remaining);
-                let mut attempt = active
-                    .prepare_attempt(
+                let mut attempt = reader_origins
+                    .scope(active.prepare_attempt(
                         session,
                         request.clone(),
                         false,
@@ -8278,7 +8294,7 @@ impl<'agent> Agent<'agent> {
                         cancel,
                         observer,
                         inputs.as_deref_mut(),
-                    )
+                    ))
                     .await?;
                 if let Some(plan) = &route {
                     attempt.set_route(plan);
@@ -8286,7 +8302,8 @@ impl<'agent> Agent<'agent> {
                 if session
                     .wait_with_live_model(
                         observer,
-                        active.exceeds_context(attempt.reservation_request(), cancel),
+                        reader_origins
+                            .scope(active.exceeds_context(attempt.reservation_request(), cancel)),
                     )
                     .await?
                 {
@@ -8317,8 +8334,8 @@ impl<'agent> Agent<'agent> {
                 let ReplyAttempt {
                     request_id,
                     outcome: reply,
-                } = active
-                    .reply(
+                } = reader_origins
+                    .scope(active.reply(
                         session,
                         attempt,
                         false,
@@ -8326,7 +8343,7 @@ impl<'agent> Agent<'agent> {
                         observer,
                         inputs.as_deref_mut(),
                         None,
-                    )
+                    ))
                     .await
                     .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?;
                 // An observer can abort at ModelFinished, before settlement.
@@ -8761,8 +8778,7 @@ impl<'agent> Agent<'agent> {
 
 fn model_conversation_entries(session: &Session, path: &[&Record]) -> Vec<(u64, Message)> {
     let excluded = crate::journal::failed_assistant_records(path);
-    session
-        .conversation_entries(path, session.operations())
+    conversation_entries(path, session.operations())
         .into_iter()
         .filter(|(source, _)| !excluded.contains(source))
         .collect()
@@ -19108,80 +19124,15 @@ mod tree_tests {
         let data =
             json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
         let mut marked = data.clone();
-        marked["piRsResourceReader"] = json!(name);
-        let initial = Outcome::StructuredWithDetails {
+        marked["piRsResourceReader"] = json!({"piRsMcpProjectionOrigin": name});
+        let reader = Outcome::Structured {
             data: marked,
             attachments: vec![],
-            details: json!({"piRsMcpProjection":"piRsResourceReader"}),
         };
-        let details = json!({"user":"keep"});
-        let result = crate::ToolResultPatchV2 {
-            details: Some(details.clone()),
-            ..Default::default()
-        }
-        .apply(&initial)
-        .unwrap();
-        let plain = Outcome::StructuredWithDetails {
+        let plain = Outcome::Structured {
             data,
             attachments: vec![],
-            details,
         };
-        let limit = encoded_tool_output_bytes(&plain).unwrap();
-        let too_large = BoundedToolReply::new(result.clone().into(), limit - 1).unwrap();
-        assert!(matches!(too_large.reply.outcome, Outcome::Truncated { .. }));
-        assert!(too_large.record_metadata(name, None).is_none());
-        let bounded = BoundedToolReply::new(result.into(), limit).unwrap();
-        assert_eq!(bounded.reply.outcome, plain);
-        assert!(
-            bounded
-                .record_metadata("mcp__other__read_resource", None)
-                .is_none()
-        );
-        let metadata = bounded.record_metadata(name, Some(10));
-        assert_eq!(
-            metadata,
-            Some(json!({"durationMs":10, "piRsResourceReader":name}))
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("reader.jsonl");
-        let mut session = Session::open(&file).unwrap();
-        let operation_id = Uuid::new_v4();
-        session
-            .append(Event::Assistant {
-                content: String::new(),
-                invocations: vec![Invocation {
-                    operation_id,
-                    call: crate::ToolCall {
-                        id: "read".into(),
-                        name: name.into(),
-                        arguments: json!({"uri":"mock://image"}).to_string(),
-                    },
-                }],
-                usage: None,
-                request_id: None,
-            })
-            .unwrap();
-        session
-            .append(Event::ToolStarted {
-                operation_id,
-                tool_execution: None,
-            })
-            .unwrap();
-        commit_with_reply(
-            &mut session,
-            Event::ToolFinished {
-                operation_id,
-                outcome: bounded.reply.outcome,
-                states: ExtensionStates::new(),
-            },
-            &mut |_| {},
-            None,
-            metadata,
-        )
-        .unwrap();
-        let source = session.records().last().unwrap().id;
-        let expected = session.current_messages();
         let agent = Agent {
             model: &NoModel,
             model_name: "fixture",
@@ -19189,37 +19140,112 @@ mod tree_tests {
             system_prompt: "fixture",
             limits: Limits::default(),
         };
-        for reopen in [false, true] {
-            if reopen {
-                drop(session);
-                session = Session::open_existing(&file).unwrap();
-            }
-            assert_eq!(session.current_messages(), expected);
-            assert_eq!(session.model_conversation_at(source).unwrap(), expected);
-            assert_eq!(session.conversation_at(source).unwrap(), expected);
+        for details in [None, Some(json!({"user":"keep"}))] {
+            let patch = crate::ToolResultPatchV2 {
+                details,
+                ..Default::default()
+            };
+            let result = patch.apply(&reader).unwrap();
+            let expected_outcome = patch.apply(&plain).unwrap();
+            let limit = encoded_tool_output_bytes(&expected_outcome).unwrap();
+            let too_large = BoundedToolReply::new(result.clone().into(), limit - 1).unwrap();
+            assert!(matches!(too_large.reply.outcome, Outcome::Truncated { .. }));
+            assert!(too_large.record_metadata(name, None).is_none());
+            let bounded = BoundedToolReply::new(result.into(), limit).unwrap();
+            assert_eq!(bounded.reply.outcome, expected_outcome);
             assert!(
-                matches!(&session.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &plain)
+                bounded
+                    .record_metadata("mcp__other__read_resource", None)
+                    .is_none()
             );
-            let (request, ..) = agent
-                .request(
-                    &mut session,
-                    &ExtensionStates::new(),
-                    10,
-                    None,
-                    RequestPurpose::Turn,
-                    &CancellationToken::new(),
-                    &mut |_| {},
-                )
-                .await
+            let metadata = bounded.record_metadata(name, Some(10));
+            assert_eq!(
+                metadata,
+                Some(json!({"durationMs":10, "piRsResourceReader":name}))
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("reader.jsonl");
+            let mut session = Session::open(&file).unwrap();
+            let operation_id = Uuid::new_v4();
+            session
+                .append(Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: crate::ToolCall {
+                            id: "read".into(),
+                            name: name.into(),
+                            arguments: json!({"uri":"mock://image"}).to_string(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: None,
+                })
                 .unwrap();
-            assert_eq!(&request.messages[1..], expected.as_slice());
+            session
+                .append(Event::ToolStarted {
+                    operation_id,
+                    tool_execution: None,
+                })
+                .unwrap();
+            commit_with_reply(
+                &mut session,
+                Event::ToolFinished {
+                    operation_id,
+                    outcome: bounded.reply.outcome,
+                    states: ExtensionStates::new(),
+                },
+                &mut |_| {},
+                None,
+                metadata,
+            )
+            .unwrap();
+            let source = session.records().last().unwrap().id;
+            for reopen in [false, true] {
+                if reopen {
+                    drop(session);
+                    session = Session::open_existing(&file).unwrap();
+                }
+                let expected = session.current_messages();
+                let Some(Message::Tool {
+                    call_id, content, ..
+                }) = expected.last()
+                else {
+                    panic!("missing tool response")
+                };
+                assert_eq!(content, &expected_outcome.tool_content());
+                assert_eq!(session.model_conversation_at(source).unwrap(), expected);
+                assert_eq!(session.conversation_at(source).unwrap(), expected);
+                assert!(
+                    matches!(&session.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &expected_outcome)
+                );
+                let (request, _, _, _, origins) = agent
+                    .request(
+                        &mut session,
+                        &ExtensionStates::new(),
+                        10,
+                        None,
+                        RequestPurpose::Turn,
+                        &CancellationToken::new(),
+                        &mut |_| {},
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(&request.messages[1..], expected.as_slice());
+                origins.sync_scope(|| {
+                    assert_eq!(
+                        crate::model_resource_reader_origin(call_id, 0, content),
+                        Some(crate::ModelResourceReaderOrigin::Adapter(name.into())),
+                    );
+                    assert_eq!(crate::model_resource_reader_origin(call_id, 0, "{}"), None);
+                });
+                assert_eq!(
+                    crate::model_resource_reader_origin(call_id, 0, content),
+                    None
+                );
+            }
         }
-        let Some(Message::Tool { content, .. }) = expected.last() else {
-            panic!("missing tool response")
-        };
-        let displayed: serde_json::Value = serde_json::from_str(content).unwrap();
-        assert_eq!(displayed["data"]["piRsResourceReader"], name);
-        assert_eq!(displayed["data"]["contents"][0]["blob"], "YQ==");
     }
 
     #[test]
@@ -21748,7 +21774,7 @@ mod request_privacy_tests {
                     system_prompt: "system",
                     limits: Limits::default(),
                 };
-                let (request, transformed, _, _) = agent
+                let (request, transformed, _, _, _) = agent
                     .request(
                         &mut session,
                         &ExtensionStates::default(),
@@ -21846,7 +21872,7 @@ mod request_privacy_tests {
                     notifications.push(serde_json::to_string(request).unwrap());
                 }
             };
-            let (request, transformed, _, _) = agent
+            let (request, transformed, _, _, _) = agent
                 .request(
                     &mut session,
                     &ExtensionStates::default(),

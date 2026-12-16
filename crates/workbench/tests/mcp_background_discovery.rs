@@ -143,6 +143,12 @@ fn mcp_published_tool_call_completes_during_a_stalled_catalog_recheck() {
 }
 
 #[test]
+fn mcp_post_call_recheck_preserves_the_final_answer_in_print_and_serve() {
+    run_fixture("post-call-recheck-print");
+    run_fixture("post-call-recheck-serve");
+}
+
+#[test]
 fn mcp_reconnect_waits_for_the_previous_http_session_to_close() {
     run_fixture("stalled-recheck-reconnect");
 }

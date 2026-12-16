@@ -1874,14 +1874,17 @@ For agent runs, MCP servers connect in the background and enable their
 discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
-a prompt will run the model, after command dispatch and input hooks. Catalog
-rechecks before the first model request and before dispatching its tool calls
-share that deadline, including for catalogs first published in that request.
-When it expires, model requests and tool dispatch use the last available
-catalog while unfinished rechecks continue in the background. A failed `tools/list`
-recheck keeps the last successful catalog for model requests and tool calls.
-A subsequent successful recheck updates the catalog. Signing out cancels the
-server's outstanding recheck and closes its connection before reporting success.
+a prompt will run the model, after command dispatch and input hooks. Once a
+server publishes tools, model requests and tool dispatch use the last successful
+catalog while automatic `tools/list` rechecks run in the background. Each server
+has at most one outstanding recheck, bounded by its request timeout and ten
+seconds. A completed successful recheck can update the catalog at the next model
+or dispatch boundary. A failed recheck leaves the catalog available for retry at
+a later boundary. A list-change notification makes the catalog eligible for a
+recheck. For a dropped transport, a call to that server or an explicit refresh
+can reconnect. An explicit refresh waits for the resulting list. Signing out
+cancels the server's outstanding recheck and closes its connection before
+reporting success.
 The MCP manager is available during startup. Late tools appear on subsequent
 requests.
 Native extension dependencies, explicit CLI diagnostics, and Radius share
@@ -3359,27 +3362,29 @@ It replaces any value supplied by the server and leaves `content` and
 `structuredContent` unchanged. The journal retains the resource-reader and
 link-source fields for model projection. For new calls and during replay,
 Codemode omits only the field identified by the MCP adapter's recorded
-`piRsMcpProjection` marker. A result patch that replaces `details` stores the
-marker with the reserved field so the replacement details and resource
-origin both survive saving and replay. A link result uses a server/member
-pair and a resource-read result uses the published reader name. The adapter
-supplies a single-key details object. Extra keys make that object application
-data. The runtime validates the origin's shape against the response before
-treating the field as adapter metadata. A hashed reader alias must retain its
-reader member unless the name reaches the 64-byte limit and the member may
-have been shortened. If a result exceeds its byte limit, the runtime can
-omit the embedded origin and measure the complete result again. A hook
-result without details retains its structured form and its original size
-accounting. A hook result with details retains those details, including
-explicit null or a key named like the adapter's marker. If the adapter's
-reader name would put the result over the byte limit, a journal that supports
-record metadata saves the name alongside the result. Live requests and
-resumed sessions use that name to restore images even after a catalog
-change. The saved payload and hook details keep their original byte limit.
-An older journal can still identify its reader by a bare name in the result.
-For new results with an unmarked reader field, record metadata identifies the
-field as application data so it stays in the structured result. A store
-without record metadata falls back to the older reader recognition rules.
+`piRsMcpProjection` marker or the origin wrapper on the field itself. A
+link result uses a server/member pair. New aliased reader results store
+the published reader name in the wrapper, so they do not need adapter
+details. Older results can have a bare origin and a single-key details
+marker. Extra keys make the details object application data. A result
+patch replacing details preserves the adapter's origin in the wrapper.
+The runtime validates the origin against the response shape. A hashed
+reader alias must retain its reader member unless the name reaches the
+64-byte limit and the member may have been shortened.
+
+If a wrapped reader name pushes the result over its byte limit, the runtime
+can omit it and measure the complete result again. At that boundary,
+a journal that supports record metadata saves the name alongside the
+result. Workbench uses that name in live requests and resumed sessions to
+restore images even after a catalog change. A new unmarked reader field can
+also be identified as application data through record metadata. Workbench
+gets this provenance separately from the result. Public session messages
+and ordinary SDK model requests retain application fields and omit the
+adapter's wrapped reader origin. Hook details, including explicit null
+or a key named like the adapter's marker, retain their original size
+accounting. Older journals can still
+identify reads by a bare name in the result. A store without record
+metadata falls back to the older reader recognition rules.
 Omitting a link origin can remove a suggested reader. Codemode keeps fields
 without a valid marker, including application fields in namespaces beginning with
 `mcp__`. The model sees a read command only when the recorded pair matches
@@ -3872,9 +3877,9 @@ string `entryId` format.
 
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
-a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
-asynchronously. The session records usage from this hook during MCP refreshes,
-including a refresh before tool execution. An in-flight model request and its
+a tool, initial MCP discovery, or a turn-end hook. The extension hook starts
+asynchronously. The session records usage from this hook while the first prompt
+waits for direct MCP discovery. An in-flight model request and its
 response metadata keep the original level. The next model request, including
 a follow-up within the same run, uses the new selection.
 For a live llama.cpp router selection, the response reports the worker's
