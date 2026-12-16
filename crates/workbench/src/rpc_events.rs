@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pi_rs::pi_session::wire::custom_message_value;
 #[cfg(test)]
 use pi_rs::pi_session::wire::tool_result_value;
 pub(super) use pi_rs::pi_session::wire::{
@@ -22,7 +23,7 @@ use super::Cli;
 pub(super) struct Stream {
     compact_message_updates: bool,
     rpc_agent: RpcAgentState,
-    rpc_initial_messages: Vec<(Option<Uuid>, Value)>,
+    rpc_initial_messages: Vec<Value>,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -114,7 +115,7 @@ impl Stream {
 
     pub fn flush_rpc_initial_messages(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
-        for (_, message) in std::mem::take(&mut self.rpc_initial_messages) {
+        for message in std::mem::take(&mut self.rpc_initial_messages) {
             self.message(message, &mut events);
         }
         events
@@ -122,16 +123,6 @@ impl Stream {
 
     pub fn set_request_thinking(&mut self, thinking: Option<String>) {
         self.request_thinking = thinking;
-    }
-
-    pub fn has_committed_rpc_initial_input(&self, input_id: Option<&str>) -> bool {
-        input_id
-            .and_then(|id| id.parse::<Uuid>().ok())
-            .is_some_and(|id| {
-                self.rpc_initial_messages
-                    .iter()
-                    .any(|(committed, _)| *committed == Some(id))
-            })
     }
 
     pub fn aborted(&self) -> bool {
@@ -404,15 +395,18 @@ impl Stream {
 
     fn record(&mut self, event: Event, args: &Cli, events: &mut Vec<Value>) {
         match event {
-            Event::User { content, input_id } => {
-                self.user(input_id, user_content(&content, &[]), events);
+            Event::User { content, .. } => {
+                self.user(user_content(&content, &[]), events);
             }
             Event::UserWithImages {
-                content,
-                images,
-                input_id,
+                content, images, ..
             } => {
-                self.user(input_id, user_content(&content, &images), events);
+                self.user(user_content(&content, &images), events);
+            }
+            Event::CustomMessageDelivered { message, .. }
+                if self.rpc_agent != RpcAgentState::Idle =>
+            {
+                self.input_message(custom_message_value(&message, timestamp()), events);
             }
             Event::ModelRequested { .. } if self.summary => {}
             Event::ModelRequested {
@@ -678,16 +672,21 @@ impl Stream {
         }
     }
 
-    fn user(&mut self, input_id: Option<Uuid>, content: Value, events: &mut Vec<Value>) {
-        let message = json!({"role":"user","content":content,"timestamp":timestamp()});
-        if self.rpc_agent == RpcAgentState::Preparing {
-            // Resumed inputs can commit before agent_start. Defer their
-            // message events together while RPC forwards the raw records.
-            self.rpc_initial_messages.push((input_id, message));
-            return;
-        }
-        if self.ended {
+    fn user(&mut self, content: Value, events: &mut Vec<Value>) {
+        if self.ended && self.rpc_agent != RpcAgentState::Preparing {
             self.finish_turn(events);
+        }
+        self.input_message(
+            json!({"role":"user","content":content,"timestamp":timestamp()}),
+            events,
+        );
+    }
+
+    fn input_message(&mut self, message: Value, events: &mut Vec<Value>) {
+        if self.rpc_agent == RpcAgentState::Preparing {
+            // Initial user input and supplements can commit before agent_start.
+            self.rpc_initial_messages.push(message);
+            return;
         }
         self.begin_turn(events);
         self.message(message, events);
@@ -1047,11 +1046,11 @@ pub(super) fn auto_compaction_value(
     }
 }
 
-fn timestamp() -> u64 {
+fn timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis() as i64
 }
 
 #[cfg(test)]
@@ -1357,9 +1356,6 @@ mod streaming_tool_tests {
         stream.prepare_rpc_agent();
         let event = json!({"type":"record","record":record});
         assert!(stream.observe(&event, &args).is_empty());
-        assert!(!stream.has_committed_rpc_initial_input(None));
-        assert!(!stream.has_committed_rpc_initial_input(Some(&Uuid::nil().to_string())));
-        assert!(stream.has_committed_rpc_initial_input(Some(&input_id.to_string())));
         let mut next = event.clone();
         next["record"]["id"] = json!(3);
         next["record"]["event"]["input_id"] = json!(Uuid::from_u128(2));

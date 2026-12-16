@@ -948,7 +948,9 @@ roots.
 An image prompt acknowledged as started remains in the conversation if
 extension migration fails. If abort or shutdown arrives during extension
 migration after RPC acknowledges a prompt as started, the conversation retains
-one copy of the prompt with any message lifecycle edits applied.
+one copy of the prompt with any completed message edits and saved startup
+supplements. A concurrent migration error retains its diagnostic, and
+`agent_settled` reports `aborted: true`.
 
 When resuming queued prompts, RPC delivers one steering batch if steering
 is pending, or one follow-up batch otherwise. RPC emits each message's start
@@ -7200,7 +7202,16 @@ delivery, Workbench retains any remaining admitted messages from the journal
 without running more message hooks. Edits already committed remain in place.
 Migration retries and session resume use the same IDs to deliver each message
 once. The messages remain in the conversation for `get_messages` and
-subsequent turns. A later switch
+subsequent turns. RPC emits `message_start` and `message_end` for each newly
+delivered startup supplement after `agent_start` and `turn_start`. The
+`agent_end.messages` array follows delivery order for both text and image
+prompts. If a recovered preflight is aborted after the starting input was
+committed, RPC sends the run's start and settlement events before replying to
+`abort`, including any supplements delivered during recovery. Previously
+delivered messages stay in history and keep their original journal IDs.
+[Upstream initial message events](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/agent/src/agent-loop.ts#L119-L131)
+
+A later switch
 during `agent_start` can change the model used for the first request while the
 request and transcript keep the prepared images. When a run is cancelled during
 replay of a prior `turn_end`, automatic pre-start compaction, or

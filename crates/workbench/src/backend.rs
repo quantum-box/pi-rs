@@ -1413,16 +1413,16 @@ pub fn run(
 fn worker_run_aborted(
     result: &Result<()>,
     rpc_preflight: bool,
-    admitted_image: bool,
+    admitted: bool,
     cancel: &CancellationToken,
 ) -> bool {
-    // Keep the error result and carry the simultaneous abort to settlement.
-    // RPC checks for the committed image before publishing a preflight run.
-    matches!(result, Err(Error::Cancelled))
-        || (rpc_preflight
-            && cancel.is_cancelled()
-            && (matches!(result, Err(Error::Budget))
-                || (admitted_image && matches!(result, Err(Error::Extension { .. })))))
+    // Keep the error result and carry a concurrent abort to RPC settlement.
+    match result {
+        Err(Error::Cancelled) => true,
+        Err(Error::Budget) if rpc_preflight || admitted => cancel.is_cancelled(),
+        Err(Error::Extension { .. }) if admitted => cancel.is_cancelled(),
+        _ => false,
+    }
 }
 
 async fn run_worker(
@@ -2043,7 +2043,7 @@ async fn run_worker(
                 && (queued_prompt || matches!(&request, Request::TriggerCustom { .. })));
         let mut started = !rpc_agent;
         let mut agent_preflight = rpc_agent && queued_prompt;
-        let mut rpc_precommitted_input = None;
+        let mut rpc_preflight_input_id = None;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
         let session_id = snapshot.lock().expect("session snapshot").session_id();
@@ -2265,6 +2265,9 @@ async fn run_worker(
                         return Err(Error::Session("run is no longer pending".into()));
                     }
                     agent_preflight = rpc_agent;
+                    if rpc_agent && session.pending_before_agent_start_run() == Some(run_id) {
+                        rpc_preflight_input_id = Some(run_id);
+                    }
                     if startup_run.is_none() {
                         begin_prompt_preparation()?;
                     }
@@ -2529,7 +2532,7 @@ async fn run_worker(
                     let answer = if extension_image {
                         if rpc_agent {
                             // A cancelled image preflight can still commit this input.
-                            rpc_precommitted_input = Some(run_id);
+                            rpc_preflight_input_id = Some(run_id);
                         }
                         Box::pin(agent.run_correlated_with_extension_prompt_start(
                             session,
@@ -2926,6 +2929,22 @@ async fn run_worker(
         if idle_callback_operation {
             pending_discovery_trigger = run_session.as_ref().and_then(pending_worker_run);
         }
+        // A resumed preflight can have committed its user message in an earlier
+        // process. Use the selected branch to verify admission without replaying it.
+        let committed_initial_input = !started
+            && cancel.is_cancelled()
+            && rpc_preflight_input_id.is_some_and(|input_id| {
+                run_session.as_ref().is_some_and(|session| {
+                    session.branch().iter().any(|record| {
+                        matches!(
+                            record.event,
+                            pi_rs::Event::User { input_id: Some(id), .. }
+                                | pi_rs::Event::UserWithImages { input_id: Some(id), .. }
+                                if id == input_id
+                        )
+                    })
+                })
+            });
         drop(run_session);
         if result.is_ok()
             && !cancel.is_cancelled()
@@ -2979,23 +2998,18 @@ async fn run_worker(
         let aborted = worker_run_aborted(
             &result,
             agent_preflight && !started,
-            rpc_precommitted_input.is_some(),
+            committed_initial_input || (rpc_agent && started),
             &cancel,
         );
-        let mut settled = json!({
+        output(json!({
             "type":"agent_settled",
             "success":result.is_ok(),
             "aborted":aborted,
             "started":started,
             "preflight":agent_preflight,
-            "_rpc_operation":rpc_operation
-        });
-        if aborted && !started
-            && let Some(input_id) = rpc_precommitted_input
-        {
-            settled["_rpc_precommitted_input"] = json!(input_id);
-        }
-        output(settled);
+            "_rpc_operation":rpc_operation,
+            "_rpc_committed_initial_input":committed_initial_input
+        }));
         #[cfg(debug_assertions)]
         if queued_prompt && let Some(path) = &queue_resume_gate {
             let _ = std::fs::write(path.join("queue-resume-settled"), "");
@@ -5116,7 +5130,13 @@ mod share_context_tests {
         });
         assert!(worker_run_aborted(&migration_error, true, true, &cancel));
         assert!(!worker_run_aborted(&migration_error, true, false, &cancel));
-        assert!(!worker_run_aborted(&migration_error, false, true, &cancel));
+        assert!(worker_run_aborted(&migration_error, false, true, &cancel));
+        assert!(!worker_run_aborted(
+            &migration_error,
+            false,
+            true,
+            &CancellationToken::new(),
+        ));
     }
 
     #[test]

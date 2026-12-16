@@ -1124,9 +1124,13 @@ impl RunCompletion {
     }
 }
 
-fn has_committed_image_prompt(branch: &[&Record], run_id: Uuid) -> bool {
+fn has_committed_starting_user_message(branch: &[&Record], run_id: Uuid) -> bool {
     branch.iter().any(|record| {
-        matches!(record.event, Event::UserWithImages { input_id: Some(id), .. } if id == run_id)
+        matches!(
+            record.event,
+            Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                if id == run_id
+        )
     })
 }
 
@@ -1766,7 +1770,7 @@ impl<'agent> Agent<'agent> {
         Ok(())
     }
 
-    async fn retain_image_start_after_migration_failure(
+    async fn retain_admitted_start_after_migration_failure(
         &self,
         session: &mut Session,
         run_id: Uuid,
@@ -1787,11 +1791,11 @@ impl<'agent> Agent<'agent> {
                 )
             }
         };
-        if source.is_none() && !has_committed_image_prompt(&branch, run_id) {
+        if source.is_none() && !has_committed_starting_user_message(&branch, run_id) {
             return Ok(());
         }
-        // A direct image can already be in the transcript on a resumed run.
-        // Its preflight messages can still be only partly delivered.
+        // A resumed run can already have its user message in the transcript
+        // while some of its preflight messages still need delivery.
         self.commit_starting_image_prompt(session, run_id, source, observer)
             .await?;
         self.retain_admitted_preflight_messages(session, plan, cancel, observer)
@@ -2892,7 +2896,7 @@ impl<'agent> Agent<'agent> {
                         .await?;
                     if image_admitted
                         || prepared_image.is_some()
-                        || has_committed_image_prompt(&session.branch(), run_id)
+                        || has_committed_starting_user_message(&session.branch(), run_id)
                     {
                         self.retain_admitted_preflight_messages(session, plan, cancel, observer)
                             .await?;
@@ -3101,7 +3105,7 @@ impl<'agent> Agent<'agent> {
             crate::lifecycle::notify_idle_with_host(
                 self.registry,
                 session,
-                crate::LifecycleEvent::AgentSettled { aborted: cancelled },
+                crate::LifecycleEvent::AgentSettled { aborted },
                 self.limits.model_timeout,
                 observer,
             )
@@ -3616,7 +3620,7 @@ impl<'agent> Agent<'agent> {
                         && !in_process_continuation
                         && resumable_compaction_run(session).is_none_or(|(id, _, _)| id != run_id)
                     {
-                        self.retain_image_start_after_migration_failure(
+                        self.retain_admitted_start_after_migration_failure(
                             session, run_id, cancel, observer,
                         )
                         .await?;
@@ -3630,8 +3634,6 @@ impl<'agent> Agent<'agent> {
                                 self.edit_input_event(session, event, observer).await
                             };
                             commit(session, event, observer)?;
-                        }
-                        if has_images {
                             let plan = crate::before_agent_start::plan(session, run_id)?;
                             self.retain_admitted_preflight_messages(
                                 session, plan, cancel, observer,
@@ -3842,9 +3844,12 @@ impl<'agent> Agent<'agent> {
             .map(|(id, _)| id)
             .collect();
         // A host or an interrupted preparation may already have delivered this batch.
-        // A scheduled retry opens a new boundary while keeping earlier inputs in
-        // the conversation.
-        let queue_boundary = scheduled_retry.as_ref().map_or(0, |retry| retry.marker_id);
+        // A scheduled retry and an aborted threshold summary can open a new request
+        // boundary while keeping earlier inputs in the conversation.
+        let queue_boundary = scheduled_retry.as_ref().map_or(0, |retry| {
+            threshold_abort_checkpoint(&session.branch(), run_id)
+                .map_or(retry.marker_id, |abort| retry.marker_id.max(abort.id))
+        });
         let mut inputs_delivered =
             resuming && has_unanswered_queue_delivery(session, &current_entries, queue_boundary);
         let mut allow_followups = scheduled_retry.is_none()
@@ -4721,6 +4726,9 @@ impl<'agent> Agent<'agent> {
                                 budget =
                                     budget.saturating_sub(spent.min(u64::from(u32::MAX)) as u32);
                                 states = session.extension_states();
+                                if retry_attempt > 0 {
+                                    inputs_delivered = false;
+                                }
                                 route_after_compaction = route.clone();
                                 continue;
                             }
@@ -5255,8 +5263,10 @@ impl<'agent> Agent<'agent> {
         let states = match self.migrate(session, observer) {
             Ok(states) => states,
             Err(error @ Error::Extension { .. }) => {
-                self.retain_image_start_after_migration_failure(session, run_id, cancel, observer)
-                    .await?;
+                self.retain_admitted_start_after_migration_failure(
+                    session, run_id, cancel, observer,
+                )
+                .await?;
                 return Err(error);
             }
             Err(error) => return Err(error),
