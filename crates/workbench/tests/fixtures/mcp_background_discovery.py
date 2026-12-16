@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import sys
 import tempfile
@@ -59,7 +60,9 @@ def stdio(root, mode):
     }.get(mode, ["hello"])
     gate = {
         "ready": None,
+        "ready-with-helper": None,
         "list": "tools/list",
+        "stubborn-list": "tools/list",
         "exclusive-list": "tools/list",
         "long-name-first": "tools/list",
         "long-name-second": "tools/list",
@@ -68,6 +71,10 @@ def stdio(root, mode):
         "reconnect-success": "tools/list",
         "ordered-search": "tools/list",
     }.get(mode, "initialize")
+    if mode == "ready-with-helper":
+        start_stdio_helper(root)
+    if mode == "stubborn-list":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
@@ -105,6 +112,8 @@ def stdio(root, mode):
         else:
             continue
         if method == gate and not (root / "gated").exists():
+            if mode == "stubborn-list":
+                start_stdio_helper(root)
             timestamp = root / "gate-timestamp"
             timestamp.write_text(str(time.monotonic()))
             timestamp.rename(root / "gated")
@@ -130,6 +139,27 @@ def stdio(root, mode):
         if method == "tools/list":
             marker = "reconnect-listed" if (root / "reconnect-initialized").exists() else "listed"
             (root / marker).touch()
+    if mode == "ready-with-helper":
+        (root / "stdio-eof").touch()
+
+
+def start_stdio_helper(root):
+    # Inherit the MCP process group and stdout. The group must be killed even
+    # when the server exits normally on EOF and this helper keeps stdout open.
+    subprocess.Popen(
+        [sys.executable, __file__, "--stdio-helper", str(root)],
+        stdin=subprocess.DEVNULL,
+    )
+    wait_for(root / "helper-pid", 3)
+
+
+def stdio_helper(root):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    path = root / "helper-pid.tmp"
+    path.write_text(str(os.getpid()))
+    path.rename(root / "helper-pid")
+    while not (root / "stop-helper").exists():
+        time.sleep(0.02)
 
 
 def tool_calls(calls, offset=0):
@@ -242,16 +272,51 @@ def offered(request):
     return {tool["function"]["name"] for tool in request.get("tools", [])}
 
 
-def assert_stopped(pid, deadline):
+def use_linux_subreaper():
+    import ctypes
+
+    # This Python fixture is already isolated in its own process. Adopt orphans
+    # here so the test works even when PID 1 does not reap them.
+    libc = ctypes.CDLL(None, use_errno=True)
+    pr_set_child_subreaper = 36
+    libc.prctl.argtypes = (ctypes.c_int,) + (ctypes.c_ulong,) * 4
+    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def assert_stopped(pid, deadline, *, orphan=False):
     if os.name != "posix":
         return
     while time.monotonic() < deadline:
+        if sys.platform == "linux":
+            try:
+                reaped, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            else:
+                if reaped:
+                    assert orphan, f"CLI orphaned its direct MCP child {pid}"
+                    return
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return
         time.sleep(0.02)
-    raise AssertionError(f"MCP fixture process {pid} survived CLI shutdown")
+    state = None
+    if sys.platform == "linux":
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[-1].split()[:2]
+        except FileNotFoundError:
+            pass
+    raise AssertionError(f"MCP fixture process {pid} was not cleaned up (state, PPID: {state})")
+
+
+def stop_fixture_helper(root):
+    path = root / "helper-pid"
+    (root / "stop-helper").touch()
+    if path.exists():
+        assert_stopped(int(path.read_text()), time.monotonic() + 3, orphan=True)
 
 
 def new_tool_results(request, offset, count):
@@ -648,6 +713,8 @@ def check_foreground_deadline(cli):
 
 
 def check(cli, scenario, exposure="codemode", overrides=None):
+    if sys.platform == "linux" and scenario == "shutdown":
+        use_linux_subreaper()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "independent.txt").write_text("independent tool result")
@@ -1271,9 +1338,12 @@ def check_manager(cli, scenario):
 
 def check_manager_enable(cli, scenario):
     reenable = scenario == "manager-enable-after-stdio-close"
+    with_helper = sys.platform == "linux" and scenario == "manager-enable-disable"
+    if with_helper:
+        use_linux_subreaper()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        mode = "exclusive-list" if reenable else "list"
+        mode = "exclusive-list" if reenable else "stubborn-list" if with_helper else "list"
         configure(root, exposure="deferred", mode=mode, extra_servers=[("ready", "ready")])
         config = root / "mcp.json"
         value = json.loads(config.read_text())
@@ -1344,7 +1414,10 @@ def check_manager_enable(cli, scenario):
                         assert "Status · disabled" in screen and "Tools · 0" in screen, detail
                         assert not (root / "release").exists()
                         assert json.loads(config.read_text())["mcpServers"]["slow"]["enabled"] is False
-                        assert_stopped(pid, time.monotonic() + 3)
+                        deadline = time.monotonic() + 3
+                        assert_stopped(pid, deadline)
+                        if with_helper:
+                            assert_stopped(int((root / "helper-pid").read_text()), deadline, orphan=True)
                         (root / "release").touch()
                     else:
                         if scenario == "manager-enable-stale-transport":
@@ -1384,6 +1457,29 @@ def check_manager_enable(cli, scenario):
                         process.kill()
                         process.wait()
                     worker.reader.join()
+                    if with_helper:
+                        stop_fixture_helper(root)
+
+
+def check_connected_stdio_shutdown(cli):
+    use_linux_subreaper()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="direct", mode="ready-with-helper")
+        with model_fixture(root) as (endpoint, requests, _, _, _):
+            args = command(cli, root, endpoint) + ["--no-session", "-p", "Give a short fixture answer"]
+            try:
+                output = subprocess.run(args, cwd=root, env=subprocess_env(), capture_output=True,
+                                        text=True, timeout=10)
+                assert output.returncode == 0, (output.stdout, output.stderr)
+                assert len(requests) == 1, requests
+                assert "mcp__slow__hello" in offered(requests[0][1]), requests
+                assert (root / "stdio-eof").exists(), "the MCP leader never saw stdin EOF"
+                deadline = time.monotonic() + 3
+                assert_stopped(int((root / "pid").read_text()), deadline)
+                assert_stopped(int((root / "helper-pid").read_text()), deadline, orphan=True)
+            finally:
+                stop_fixture_helper(root)
 
 
 def check_startup_auth_notice(cli):
@@ -1546,43 +1642,67 @@ def check_cancelled_oauth_probe(cli):
 
 
 def check_configuration_failure_cleanup(cli):
+    foreground_listing = threading.Event()
+    release_foreground = threading.Event()
     initializing = threading.Event()
+    release_initialized = threading.Event()
     deleting = threading.Event()
     release_delete = threading.Event()
+    deleted_sessions = []
 
     class Mcp(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            assert self.path == "/mcp"
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if request["method"] == "notifications/initialized":
-                assert self.headers["Mcp-Session-Id"] == "fixture-config"
-                initializing.set()
-                deleting.wait(8)
-                return
-            assert request["method"] == "initialize", request
-            body = json.dumps({
-                "jsonrpc": "2.0",
-                "id": request["id"],
-                "result": {
-                    "protocolVersion": request["params"]["protocolVersion"],
-                    "capabilities": {},
-                    "serverInfo": {"name": "fixture", "version": "1"},
-                },
-            }).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+        def reply(self, status, response=None, session=None):
+            body = json.dumps(response).encode() if response is not None else b""
+            self.send_response(status)
+            if response is not None:
+                self.send_header("Content-Type", "application/json")
+            if session is not None:
+                self.send_header("Mcp-Session-Id", session)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Mcp-Session-Id", "fixture-config")
             self.end_headers()
-            self.wfile.write(body)
+            if body:
+                self.wfile.write(body)
+
+        def do_POST(self):
+            assert self.path in ("/foreground", "/mcp")
+            foreground = self.path == "/foreground"
+            session = "fixture-foreground" if foreground else "fixture-config"
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request["method"]
+            if method == "initialize":
+                result = {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}} if foreground else {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }
+                self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result}, session)
+                return
+            assert self.headers["Mcp-Session-Id"] == session
+            if method == "notifications/initialized":
+                if foreground:
+                    self.reply(202)
+                else:
+                    initializing.set()
+                    release_initialized.wait(8)
+                return
+            assert foreground and method == "tools/list", request
+            foreground_listing.set()
+            assert release_foreground.wait(8), "foreground discovery was never released"
+            self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}})
+
+        def do_GET(self):
+            self.reply(405)
 
         def do_DELETE(self):
-            assert self.path == "/mcp"
-            assert self.headers.get("Mcp-Session-Id") == "fixture-config"
-            deleting.set()
-            assert release_delete.wait(4), "the fixture DELETE response was never released"
-            self.send_response(204)
-            self.end_headers()
+            session = self.headers["Mcp-Session-Id"]
+            assert (self.path, session) in (
+                ("/foreground", "fixture-foreground"), ("/mcp", "fixture-config"),
+            )
+            deleted_sessions.append(session)
+            if self.path == "/mcp":
+                deleting.set()
+                assert release_delete.wait(4), "the fixture DELETE response was never released"
+            self.reply(204)
 
         def log_message(self, *args):
             pass
@@ -1591,27 +1711,25 @@ def check_configuration_failure_cleanup(cli):
         ("127.0.0.1", 0), Mcp,
     ) as mcp:
         root = Path(directory)
-        configure(root, mode="list")
         base = f"http://127.0.0.1:{mcp.server_port}"
-        config = root / "mcp.json"
-        value = json.loads(config.read_text())
-        value["mcpServers"]["http"] = {"url": base + "/mcp", "oauth": False}
-        config.write_text(json.dumps(value))
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": {
+            "foreground": {"url": base + "/foreground", "oauth": False},
+            "http": {"url": base + "/mcp", "oauth": False},
+        }}))
         (root / "settings.json").write_text(json.dumps({
             "radiusIntroShown": True,
             "codemode": {"mode": "invalid"},
         }))
-        # The dependency holds configuration in foreground discovery until the
-        # HTTP server has assigned a session and received initialized.
-        extension = root / "depends-on-stdio.py"
-        extension.write_text('''#!/usr/bin/env python3
-import json
-import sys
-
-assert json.load(sys.stdin)["type"] == "describe"
-print(json.dumps({"version": 1, "response": {"Ok": {
-    "id": "depends-on-stdio", "dependencies": ["mcp-slow"], "tools": [], "commands": [],
-}}}))
+        # Hold configuration at foreground tools/list until the other server
+        # has assigned a session and received initialized.
+        extension = root / "depends-on-foreground.sh"
+        extension.write_text(r'''#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *'"type":"describe"'*) ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' '{"version":1,"response":{"Ok":{"id":"depends-on-foreground","dependencies":["mcp-foreground"],"tools":[],"commands":[]}}}'
 ''')
         extension.chmod(0o755)
         args = command(cli, root, base + "/v1/chat/completions") + [
@@ -1619,16 +1737,25 @@ print(json.dumps({"version": 1, "response": {"Ok": {
         ]
         thread = threading.Thread(target=mcp.serve_forever, daemon=True)
         thread.start()
+        stdout_path = root / "stdout"
+        stderr_path = root / "stderr"
         try:
-            with subprocess.Popen(
-                args, cwd=root, env=subprocess_env(), stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True,
+            with stdout_path.open("w") as stdout, stderr_path.open("w") as stderr, subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdin=subprocess.DEVNULL,
+                stdout=stdout, stderr=stderr,
             ) as process:
+                def expect(event, timeout, stage):
+                    deadline = time.monotonic() + timeout
+                    while not event.wait(0.01):
+                        assert process.poll() is None and time.monotonic() < deadline, (
+                            stage, process.returncode, stdout_path.read_text(errors="replace"), stderr_path.read_text(errors="replace"),
+                        )
+
                 try:
-                    wait_for(root / "gated", 5)
-                    assert initializing.wait(3), "HTTP startup never reached initialized"
-                    (root / "release").touch()
-                    assert deleting.wait(3), "configuration failure did not close the HTTP session"
+                    expect(foreground_listing, 5, "foreground discovery never reached tools/list")
+                    expect(initializing, 3, "HTTP startup never reached initialized")
+                    release_foreground.set()
+                    expect(deleting, 3, "configuration failure did not close the pending HTTP session")
                     try:
                         process.wait(timeout=0.25)
                     except subprocess.TimeoutExpired:
@@ -1636,15 +1763,17 @@ print(json.dumps({"version": 1, "response": {"Ok": {
                     else:
                         raise AssertionError("configuration returned before DELETE settled")
                     release_delete.set()
-                    stdout, stderr = process.communicate(timeout=5)
-                    assert process.returncode != 0, (stdout, stderr)
-                    assert "codemode.mode must be on or only" in stderr, (stdout, stderr)
+                    assert process.wait(timeout=5) != 0
+                    stderr_text = stderr_path.read_text()
+                    assert "codemode.mode must be on or only" in stderr_text, stderr_text
+                    assert sorted(deleted_sessions) == ["fixture-config", "fixture-foreground"], deleted_sessions
                 finally:
-                    (root / "release").touch()
+                    release_foreground.set()
                     release_delete.set()
+                    release_initialized.set()
                     if process.poll() is None:
                         process.kill()
-                        process.communicate()
+                        process.wait()
         finally:
             mcp.shutdown()
             thread.join()
@@ -2321,6 +2450,8 @@ def check_post_call_catalog_recheck(cli, printed):
 if __name__ == "__main__":
     if sys.argv[1] == "--stdio":
         stdio(Path(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1] == "--stdio-helper":
+        stdio_helper(Path(sys.argv[2]))
     else:
         cli, scenario = sys.argv[1:]
         if scenario in ("post-call-recheck-print", "post-call-recheck-serve"):
@@ -2338,6 +2469,8 @@ if __name__ == "__main__":
             "reconnect-after-discovery-failure",
         ):
             check_replace_after_discovery(cli, scenario)
+        elif scenario == "connected-stdio-shutdown":
+            check_connected_stdio_shutdown(cli)
         elif scenario.startswith("manager-enable-"):
             check_manager_enable(cli, scenario)
         elif scenario in (

@@ -193,24 +193,46 @@ async fn completed_attempt<C: StreamableHttpClient + Sync>(
     client: C,
     config: StreamableHttpClientTransportConfig,
     auth: &str,
+    provisional: bool,
 ) {
     let mut close_startup = None;
     let status = AtomicU16::new(0);
     let (get_answered, wait_for_get) = oneshot::channel();
     let app = async {
-        let service = start_http_service(
-            NativeClient::default(),
-            client,
-            config,
-            Protocol::Implicit,
-            &status,
-            &mut close_startup,
-        )
-        .await
-        .unwrap();
-        assert!(close_startup.is_none());
+        let native = NativeClient::default();
+        let service = if provisional {
+            // Let the worker finish its handshake, but leave ownership of the
+            // provisional session with the startup tracker.
+            let (tracked, close) =
+                HttpStartupClient::track(client, config.clone(), Arc::new(Mutex::default()));
+            close_startup = Some(close);
+            let transport = http_transport(&native, tracked, config);
+            native
+                .serve_with_lifecycle(transport, Protocol::Implicit.lifecycle())
+                .await
+                .unwrap()
+        } else {
+            let service = start_http_service(
+                native,
+                client,
+                config,
+                Protocol::Implicit,
+                &status,
+                &mut close_startup,
+            )
+            .await
+            .unwrap();
+            assert!(close_startup.is_none());
+            service
+        };
         wait_for_get.await.unwrap();
         service.cancel().await.unwrap();
+        if let Some(mut close) = close_startup {
+            assert!(
+                futures_util::poll!(&mut close).is_ready(),
+                "cleanup tried a second DELETE after the worker deleted the provisional session"
+            );
+        }
     };
     let fixture = async {
         let mut initialize = Request::accept(listener).await;
@@ -309,7 +331,8 @@ async fn check_attempts<C: StreamableHttpClient + Sync>(
         auth,
     )
     .await;
-    completed_attempt(listener, client, config, auth).await;
+    completed_attempt(listener, client.clone(), config.clone(), auth, true).await;
+    completed_attempt(listener, client, config, auth, false).await;
     assert!(
         timeout(Duration::from_millis(100), listener.accept())
             .await

@@ -4938,6 +4938,7 @@ impl<'agent> Agent<'agent> {
             });
         }
         let reader_origins = ModelResourceReaderOrigins::from_entries(session, &conversation);
+        let mut tool_context_accessed = false;
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
             return Err(Error::Session("there is no conversation to resume".into()));
@@ -5026,6 +5027,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access
@@ -5129,6 +5131,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access.system_content_append_only(request.messages.first(), guarded.first());
@@ -5175,6 +5178,11 @@ impl<'agent> Agent<'agent> {
         if let Some(transcript) = &mut transcript {
             transcript.empty_leading_append_only = empty_leading_append_only;
         }
+        let reader_origins = if tool_context_accessed {
+            reader_origins.after_context_hooks(&original.messages, &request.messages)
+        } else {
+            reader_origins
+        };
         Ok((
             request,
             transformed,
@@ -5230,11 +5238,29 @@ impl<'agent> Agent<'agent> {
                         .estimate_message_tokens(request, message)
                         .saturating_sub(crate::estimate_message_tokens(message).max(output_tokens))
                 });
-        let trailing = entries
-            .into_iter()
-            .filter(|(source, _)| *source > anchor)
-            .map(|(_, message)| self.model.estimate_message_tokens(request, &message))
-            .fold(0_u64, u64::saturating_add);
+        // The request may include a summary before the conversation and system
+        // messages between its entries. Pair the remaining messages in order so
+        // identical tool results still refer to their original occurrences.
+        let conversation = request
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !matches!(message, Message::System { .. }));
+        let Some(prefix) = conversation.clone().count().checked_sub(entries.len()) else {
+            return self.model.estimate_request_tokens(request);
+        };
+        let mut trailing_indices = Vec::new();
+        for ((source, saved), (index, message)) in entries.iter().zip(conversation.skip(prefix)) {
+            if saved != message {
+                return self.model.estimate_request_tokens(request);
+            }
+            if *source > anchor {
+                trailing_indices.push(index);
+            }
+        }
+        let trailing = self
+            .model
+            .estimate_selected_message_tokens(request, &trailing_indices);
         estimate
             .usage_tokens
             .saturating_add(anchor_extra)
@@ -6385,6 +6411,7 @@ impl<'agent> Agent<'agent> {
                 })
                 .flatten();
             let max_output_bytes = self.tool_output_limit(session, &invocation);
+            let origin = ToolResultOrigin::for_tool(prepared.0.tool.as_ref());
             let mut errors = Vec::new();
             let mut collect = |event: Notification<'_>| {
                 if let Notification::ExtensionLifecycleError {
@@ -6421,7 +6448,7 @@ impl<'agent> Agent<'agent> {
                         Some(result_host),
                     )
                     .await;
-                    let mut reply = BoundedToolReply::new(reply, max_output_bytes)?;
+                    let mut reply = BoundedToolReply::new(reply, max_output_bytes, origin)?;
                     if let Some(mut hooks) = message_hooks
                         && !cancel.is_cancelled()
                     {
@@ -12193,56 +12220,51 @@ fn is_programmatic_tool(session: &Session, invocation: &Invocation) -> bool {
     })
 }
 
-/// Preserve a reader's identity outside the bounded result when its embedded
-/// marker alone prevents the response and hook details from fitting.
+/// Origin of the tool instance selected for dispatch, independent of its reply.
+#[derive(Clone, Copy, Default)]
+enum ToolResultOrigin {
+    #[default]
+    Application,
+    McpTool,
+    McpResourceReader,
+}
+
+impl ToolResultOrigin {
+    fn for_tool(tool: &dyn crate::Tool) -> Self {
+        if tool.is_mcp_resource_reader() {
+            Self::McpResourceReader
+        } else if tool.is_mcp_tool() {
+            Self::McpTool
+        } else {
+            Self::Application
+        }
+    }
+}
+
 struct BoundedToolReply {
     reply: ToolReply,
-    omitted_reader: Option<String>,
+    origin: ToolResultOrigin,
 }
 
 impl BoundedToolReply {
-    fn new(mut reply: ToolReply, limit: usize) -> Result<Self> {
-        let reader = match &reply.outcome {
-            Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
-                if reply.outcome.mcp_projection_field() == Some("piRsResourceReader") =>
-            {
-                Outcome::mcp_projection_origin(&data["piRsResourceReader"])
-                    .as_str()
-                    .map(str::to_owned)
-            }
-            _ => None,
-        };
+    fn new(mut reply: ToolReply, limit: usize, origin: ToolResultOrigin) -> Result<Self> {
         reply.outcome = bound_tool_outcome(reply.outcome, limit)?;
-        let omitted_reader = reader.filter(|_| {
-            matches!(&reply.outcome,
-                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
-                    if data.get("piRsResourceReader").is_none()
-            )
-        });
-        Ok(Self {
-            reply,
-            omitted_reader,
-        })
+        Ok(Self { reply, origin })
     }
 
     fn record_metadata(&self, name: &str, duration_ms: Option<u64>) -> Option<serde_json::Value> {
         let mut metadata = duration_ms.map(|duration| serde_json::json!({"durationMs":duration}));
-        let outcome = &self.reply.outcome;
-        if self.omitted_reader.as_deref() == Some(name) && outcome.is_structured() {
-            let fields = metadata.get_or_insert_with(|| serde_json::json!({}));
-            fields["piRsResourceReader"] = serde_json::json!(name);
-        } else if name.starts_with("mcp__")
-            && matches!(outcome,
-                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
-                    if data["contents"].is_array()
-                        && data.get("content").is_none()
-                        && data.get("piRsResourceReader").is_some()
-            )
-            && outcome.mcp_projection_field() != Some("piRsResourceReader")
-        {
-            // Distinguish an application field from bare origins in older journals.
-            let fields = metadata.get_or_insert_with(|| serde_json::json!({}));
-            fields["piRsResourceReader"] = serde_json::Value::Bool(false);
+        if name.starts_with("mcp__") && self.reply.outcome.is_structured() {
+            let reader = match self.origin {
+                ToolResultOrigin::McpResourceReader => Some(serde_json::json!(name)),
+                ToolResultOrigin::Application => Some(serde_json::Value::Bool(false)),
+                // These calls can carry embedded resources, but never resources/read provenance.
+                ToolResultOrigin::McpTool => None,
+            };
+            if let Some(reader) = reader {
+                metadata.get_or_insert_with(|| serde_json::json!({}))
+                    [crate::types::MCP_RESOURCE_READER] = reader;
+            }
         }
         metadata
     }
@@ -19117,18 +19139,12 @@ mod tree_tests {
     }
 
     #[tokio::test]
-    async fn oversized_mcp_reader_keeps_the_image_assignment_outside_the_bounded_payload() {
+    async fn mcp_reader_origin_does_not_count_toward_the_tool_result_limit() {
         use serde_json::json;
 
         let name = "mcp__docs__read_resource_05b6ccda";
         let data =
             json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
-        let mut marked = data.clone();
-        marked["piRsResourceReader"] = json!({"piRsMcpProjectionOrigin": name});
-        let reader = Outcome::Structured {
-            data: marked,
-            attachments: vec![],
-        };
         let plain = Outcome::Structured {
             data,
             attachments: vec![],
@@ -19145,19 +19161,16 @@ mod tree_tests {
                 details,
                 ..Default::default()
             };
-            let result = patch.apply(&reader).unwrap();
             let expected_outcome = patch.apply(&plain).unwrap();
             let limit = encoded_tool_output_bytes(&expected_outcome).unwrap();
-            let too_large = BoundedToolReply::new(result.clone().into(), limit - 1).unwrap();
+            let origin = ToolResultOrigin::McpResourceReader;
+            let too_large =
+                BoundedToolReply::new(expected_outcome.clone().into(), limit - 1, origin).unwrap();
             assert!(matches!(too_large.reply.outcome, Outcome::Truncated { .. }));
             assert!(too_large.record_metadata(name, None).is_none());
-            let bounded = BoundedToolReply::new(result.into(), limit).unwrap();
+            let bounded =
+                BoundedToolReply::new(expected_outcome.clone().into(), limit, origin).unwrap();
             assert_eq!(bounded.reply.outcome, expected_outcome);
-            assert!(
-                bounded
-                    .record_metadata("mcp__other__read_resource", None)
-                    .is_none()
-            );
             let metadata = bounded.record_metadata(name, Some(10));
             assert_eq!(
                 metadata,
@@ -19249,13 +19262,13 @@ mod tree_tests {
     }
 
     #[test]
-    fn unmarked_reader_fields_are_recorded_as_application_data() {
+    fn extension_reader_fields_are_recorded_as_application_data() {
         use serde_json::json;
 
         let name = "mcp__docs__read_resource_05b6ccda";
         let data = json!({
             "contents":[{"uri":"mock://notes","text":"Notes"}],
-            "piRsResourceReader":name,
+            "piRsResourceReader":{"piRsMcpProjectionOrigin":name},
         });
         for details in [
             None,
@@ -19275,14 +19288,15 @@ mod tree_tests {
                 },
             };
             let limit = encoded_tool_output_bytes(&outcome).unwrap();
-            let bounded = BoundedToolReply::new(outcome.clone().into(), limit).unwrap();
+            let origin = ToolResultOrigin::Application;
+            let bounded = BoundedToolReply::new(outcome.clone().into(), limit, origin).unwrap();
             assert_eq!(bounded.reply.outcome, outcome);
             assert_eq!(
                 bounded.record_metadata(name, None),
                 Some(json!({"piRsResourceReader":false})),
             );
 
-            let bounded = BoundedToolReply::new(outcome.into(), limit - 1).unwrap();
+            let bounded = BoundedToolReply::new(outcome.into(), limit - 1, origin).unwrap();
             assert!(matches!(bounded.reply.outcome, Outcome::Truncated { .. }));
             assert!(bounded.record_metadata(name, None).is_none());
         }
@@ -19296,77 +19310,60 @@ mod tree_tests {
             id: "fixture".into(),
             media_type: "image/png".into(),
         }];
-        for (field, origin, data) in [
-            (
-                "piRsLinkSource",
-                json!(["fixture", "lookup"]),
-                json!({
-                    "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
-                    "structuredContent":{"piRsLinkSource":"application data"},
-                    "piRsResourceReader":{"piRsMcpProjectionOrigin":"mcp__application__read_resource"}
-                }),
-            ),
-            (
-                "piRsResourceReader",
-                json!("mcp__fixture__read_resource_12345678"),
-                json!({
-                    "contents":[{"uri":"mock://notes","text":"Notes"}],
-                    "piRsLinkSource":["application","lookup"]
-                }),
-            ),
-        ] {
-            let other_field = if field == "piRsLinkSource" {
-                "piRsResourceReader"
-            } else {
-                "piRsLinkSource"
-            };
-            let details = json!({"piRsMcpProjection":other_field,"status":null});
-            let mut recorded = data.clone();
-            recorded[field] = origin;
-            let legacy = Outcome::StructuredWithDetails {
-                data: recorded.clone(),
-                attachments: attachments.clone(),
-                details: details.clone(),
-            };
-            let patched = crate::ToolResultPatchV2 {
-                details: Some(details.clone()),
-                ..Default::default()
-            }
-            .apply(&Outcome::StructuredWithDetails {
-                data: recorded,
-                attachments: attachments.clone(),
-                details: json!({"piRsMcpProjection":field}),
-            })
-            .unwrap();
-            let legacy_size = serde_json::to_vec(&legacy).unwrap().len();
-            let patched_size = serde_json::to_vec(&patched).unwrap().len();
-            assert!(patched_size > legacy_size);
-            assert_eq!(
-                bound_tool_outcome(patched.clone(), patched_size).unwrap(),
-                patched
-            );
-
-            let expected = Outcome::StructuredWithDetails {
-                data,
-                attachments: attachments.clone(),
-                details: details.clone(),
-            };
-            let saved = bound_tool_outcome(patched.clone(), legacy_size).unwrap();
-            assert_eq!(saved, expected);
-            let bytes = serde_json::to_vec(&saved).unwrap();
-            let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(replay, expected);
-            assert_eq!(saved.mcp_projection_field(), None);
-            assert_eq!(replay.mcp_projection_field(), None);
-            let saved_size = bytes.len();
-            assert!(saved_size <= legacy_size);
-            assert_eq!(
-                bound_tool_outcome(patched, saved_size - 1).unwrap(),
-                Outcome::Truncated {
-                    original_bytes: patched_size,
-                }
-            );
+        let field = "piRsLinkSource";
+        let origin = json!(["fixture", "lookup"]);
+        let data = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "structuredContent":{"piRsLinkSource":"application data"},
+            "piRsResourceReader":{"piRsMcpProjectionOrigin":"mcp__application__read_resource"}
+        });
+        let other_field = "piRsResourceReader";
+        let details = json!({"piRsMcpProjection":other_field,"status":null});
+        let mut recorded = data.clone();
+        recorded[field] = origin;
+        let legacy = Outcome::StructuredWithDetails {
+            data: recorded.clone(),
+            attachments: attachments.clone(),
+            details: details.clone(),
+        };
+        let patched = crate::ToolResultPatchV2 {
+            details: Some(details.clone()),
+            ..Default::default()
         }
+        .apply(&Outcome::StructuredWithDetails {
+            data: recorded,
+            attachments: attachments.clone(),
+            details: json!({"piRsMcpProjection":field}),
+        })
+        .unwrap();
+        let legacy_size = serde_json::to_vec(&legacy).unwrap().len();
+        let patched_size = serde_json::to_vec(&patched).unwrap().len();
+        assert!(patched_size > legacy_size);
+        assert_eq!(
+            bound_tool_outcome(patched.clone(), patched_size).unwrap(),
+            patched
+        );
+
+        let expected = Outcome::StructuredWithDetails {
+            data,
+            attachments: attachments.clone(),
+            details: details.clone(),
+        };
+        let saved = bound_tool_outcome(patched.clone(), legacy_size).unwrap();
+        assert_eq!(saved, expected);
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(replay, expected);
+        assert_eq!(saved.mcp_projection_field(), None);
+        assert_eq!(replay.mcp_projection_field(), None);
+        let saved_size = bytes.len();
+        assert!(saved_size <= legacy_size);
+        assert_eq!(
+            bound_tool_outcome(patched, saved_size - 1).unwrap(),
+            Outcome::Truncated {
+                original_bytes: patched_size,
+            }
+        );
     }
 
     #[test]

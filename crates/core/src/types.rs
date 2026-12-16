@@ -1186,8 +1186,10 @@ pub enum ModelResourceReaderOrigin {
     Application,
 }
 
+/// Opaque MCP reader provenance for a model request and its replays.
+#[doc(hidden)]
 #[derive(Clone, Default)]
-pub(crate) struct ModelResourceReaderOrigins(std::sync::Arc<[RecordedResourceReaderOrigin]>);
+pub struct ModelResourceReaderOrigins(std::sync::Arc<[RecordedResourceReaderOrigin]>);
 
 struct RecordedResourceReaderOrigin {
     call_id: String,
@@ -1201,7 +1203,17 @@ tokio::task_local! {
 }
 
 impl ModelResourceReaderOrigins {
-    pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+    /// Capture the provenance of the request being observed for later replay.
+    #[doc(hidden)]
+    pub fn capture() -> Self {
+        MODEL_RESOURCE_READER_ORIGINS
+            .try_with(Clone::clone)
+            .unwrap_or_default()
+    }
+
+    /// Apply the captured provenance while preparing or sending a replay.
+    #[doc(hidden)]
+    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         MODEL_RESOURCE_READER_ORIGINS
             .scope(self.clone(), future)
             .await
@@ -1233,25 +1245,14 @@ impl ModelResourceReaderOrigins {
                     if *is_structured != Some(true) {
                         return None;
                     }
-                    let metadata = session
-                        .record_metadata(*source)
-                        .and_then(|fields| fields.get(MCP_RESOURCE_READER));
-                    let origin = match metadata {
+                    let origin = match session.resource_reader_origin(*source) {
                         Some(Value::Bool(false)) => ModelResourceReaderOrigin::Application,
                         Some(Value::String(name)) if is_mcp_reader_name(name) => {
                             ModelResourceReaderOrigin::Adapter(name.clone())
                         }
-                        _ => {
-                            let record = session.records().get(source.checked_sub(1)? as usize)?;
-                            let outcome = match &record.event {
-                                crate::Event::ToolFinished { outcome, .. }
-                                | crate::Event::ToolReconciled { outcome, .. } => outcome,
-                                _ => return None,
-                            };
-                            ModelResourceReaderOrigin::Adapter(
-                                outcome.wrapped_mcp_reader_name()?.to_owned(),
-                            )
-                        }
+                        // A marker inside a historical outcome can also be
+                        // application data. Only record metadata proves the origin.
+                        _ => return None,
                     };
                     Some(RecordedResourceReaderOrigin {
                         call_id: call_id.clone(),
@@ -1263,6 +1264,118 @@ impl ModelResourceReaderOrigins {
                 .collect(),
         )
     }
+
+    fn entry(&self, call_id: &str, occurrence: usize) -> Option<&RecordedResourceReaderOrigin> {
+        self.0
+            .iter()
+            .find(|entry| entry.call_id == call_id && entry.occurrence == occurrence)
+    }
+
+    pub(crate) fn after_context_hooks(self, before: &[Message], after: &[Message]) -> Self {
+        if self.0.is_empty() {
+            return self;
+        }
+
+        let mut origins = std::collections::BTreeMap::new();
+        let mut tracked_calls = std::collections::BTreeSet::new();
+        for (result, occurrence) in reader_results(before) {
+            let origin = self
+                .entry(result.call.0, occurrence)
+                .map(|entry| &entry.origin);
+            if origin.is_some() {
+                tracked_calls.insert((result.call.0, result.call.1));
+            }
+            // Two identical call/result pairs may have different owners. A
+            // hook can remove either one, so preserve the remaining payload.
+            origins
+                .entry(result)
+                .and_modify(|saved| {
+                    if *saved != origin {
+                        *saved = Some(&ModelResourceReaderOrigin::Application);
+                    }
+                })
+                .or_insert(origin);
+        }
+
+        Self(
+            reader_results(after)
+                .filter_map(|(result, occurrence)| {
+                    let origin = match origins.get(&result) {
+                        Some(origin) => (*origin)?,
+                        // A hook replaced the result. Do not infer a reader
+                        // from application fields in the replacement.
+                        None if tracked_calls.contains(&(result.call.0, result.call.1)) => {
+                            &ModelResourceReaderOrigin::Application
+                        }
+                        None => return None,
+                    };
+                    Some(RecordedResourceReaderOrigin {
+                        call_id: result.call.0.to_owned(),
+                        occurrence,
+                        content_hash: Sha256::digest(result.content.as_bytes()).into(),
+                        origin: origin.clone(),
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ReaderResult<'a> {
+    // Call ID, published name and canonical arguments.
+    call: (&'a str, &'a str, String),
+    content: &'a str,
+    is_error: bool,
+    is_structured: Option<bool>,
+}
+
+fn reader_results(messages: &[Message]) -> impl Iterator<Item = (ReaderResult<'_>, usize)> {
+    let mut calls = std::collections::BTreeMap::new();
+    let mut occurrences = std::collections::BTreeMap::new();
+    messages.iter().filter_map(move |message| match message {
+        Message::Assistant { calls: items, .. } => {
+            calls.clear();
+            calls.extend(items.iter().map(|call| (call.id.as_str(), call)));
+            None
+        }
+        Message::Tool {
+            call_id,
+            content,
+            is_error,
+            is_structured,
+        } => {
+            let call_id = call_id.as_str();
+            let next = occurrences.entry(call_id).or_insert(0);
+            let occurrence = *next;
+            *next += 1;
+            let call = calls.remove(call_id)?;
+            (*is_structured != Some(false) && call.name.starts_with("mcp__")).then(|| {
+                (
+                    ReaderResult {
+                        call: (
+                            call_id,
+                            &call.name,
+                            canonical_tool_arguments(&call.arguments),
+                        ),
+                        content,
+                        is_error: *is_error,
+                        is_structured: *is_structured,
+                    },
+                    occurrence,
+                )
+            })
+        }
+        _ => None,
+    })
+}
+
+fn canonical_tool_arguments(arguments: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(arguments) else {
+        return arguments.to_owned();
+    };
+    value.sort_all_objects();
+    value.to_string()
 }
 
 /// Opt in to journal provenance when projecting a model's tool result.
@@ -1275,10 +1388,7 @@ pub fn model_resource_reader_origin(
 ) -> Option<ModelResourceReaderOrigin> {
     MODEL_RESOURCE_READER_ORIGINS
         .try_with(|origins| {
-            let entry = origins
-                .0
-                .iter()
-                .find(|entry| entry.call_id == call_id && entry.occurrence == occurrence)?;
+            let entry = origins.entry(call_id, occurrence)?;
             let hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
             (entry.content_hash == hash).then(|| entry.origin.clone())
         })
@@ -1428,6 +1538,16 @@ pub trait Model: Send + Sync {
     /// Estimate a message in the form this adapter sends to its provider.
     fn estimate_message_tokens(&self, _request: &ModelRequest, message: &Message) -> u64 {
         crate::estimate_message_tokens(message)
+    }
+
+    /// Estimate selected messages by their indices in the complete request.
+    /// Adapters can project messages with their surrounding history before counting them.
+    #[doc(hidden)]
+    fn estimate_selected_message_tokens(&self, request: &ModelRequest, indices: &[usize]) -> u64 {
+        indices
+            .iter()
+            .map(|&index| self.estimate_message_tokens(request, &request.messages[index]))
+            .fold(0_u64, u64::saturating_add)
     }
 
     /// Estimate the complete request, including provider-specific message serialization.
@@ -1889,7 +2009,7 @@ pub struct AttachmentRef {
 const MCP_PROJECTION_MARKER: &str = "piRsMcpProjection";
 const MCP_PROJECTION_ORIGIN: &str = "piRsMcpProjectionOrigin";
 const MCP_LINK_SOURCE: &str = "piRsLinkSource";
-const MCP_RESOURCE_READER: &str = "piRsResourceReader";
+pub(crate) const MCP_RESOURCE_READER: &str = "piRsResourceReader";
 
 fn marked_mcp_projection_origin(value: &Value) -> Option<&Value> {
     let fields = value.as_object()?;
@@ -1931,40 +2051,8 @@ fn is_mcp_reader_name(name: &str) -> bool {
             }))
 }
 
-fn mcp_projection_payload_field(data: &Value) -> Option<&'static str> {
-    // A tool call and a resource read have disjoint projection fields. In
-    // particular, replacement details cannot mark the other field as origin.
-    if resource_links(data).next().is_some() {
-        Some(MCP_LINK_SOURCE)
-    } else if data.get("content").is_none()
-        && data
-            .get("contents")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items.iter().all(|item| {
-                    item["uri"].is_string()
-                        && (item["text"].is_string() || item["blob"].is_string())
-                })
-            })
-    {
-        Some(MCP_RESOURCE_READER)
-    } else {
-        None
-    }
-}
-
-fn valid_mcp_projection_origin(field: &str, value: &Value) -> bool {
-    match field {
-        MCP_LINK_SOURCE => value
-            .as_array()
-            .is_some_and(|origin| origin.len() == 2 && origin.iter().all(Value::is_string)),
-        MCP_RESOURCE_READER => value.as_str().is_some_and(is_mcp_reader_name),
-        _ => false,
-    }
-}
-
 impl Outcome {
-    /// Find the field marked by the MCP adapter in either journal representation.
+    /// Find the MCP adapter's resource-link field in either journal representation.
     #[doc(hidden)]
     pub fn mcp_projection_field(&self) -> Option<&'static str> {
         let (data, details) = match self {
@@ -1986,9 +2074,12 @@ impl Outcome {
     /// Validate a recorded origin against its MCP response shape.
     #[doc(hidden)]
     pub fn mcp_projection_origin_in(data: &Value) -> Option<(&'static str, &Value)> {
-        let field = mcp_projection_payload_field(data)?;
-        let origin = Self::mcp_projection_origin(data.get(field)?);
-        valid_mcp_projection_origin(field, origin).then_some((field, origin))
+        resource_links(data).next()?;
+        let origin = Self::mcp_projection_origin(data.get(MCP_LINK_SOURCE)?);
+        origin
+            .as_array()
+            .filter(|parts| parts.len() == 2 && parts.iter().all(Value::is_string))?;
+        Some((MCP_LINK_SOURCE, origin))
     }
 
     /// Read the origin in either journal representation.
@@ -2026,8 +2117,7 @@ impl Outcome {
         let same_origin = data.get(field).is_some_and(|value| {
             Self::mcp_projection_origin(value) == Self::mcp_projection_origin(origin)
         });
-        let same_payload = mcp_projection_payload_field(data) == Some(field)
-            && (field != MCP_LINK_SOURCE || resource_links(original).eq(resource_links(data)));
+        let same_payload = resource_links(original).eq(resource_links(data));
         // mcp_projection_field already validated the exact marker. A
         // wrapped origin leaves the hook's details entirely application-owned.
         let carries_original_details_marker = marked_mcp_projection_origin(origin).is_none();
@@ -2145,25 +2235,7 @@ impl Outcome {
         }
     }
 
-    fn wrapped_mcp_reader_name(&self) -> Option<&str> {
-        let data = match self {
-            Self::Structured { data, .. } | Self::StructuredWithDetails { data, .. } => data,
-            _ => return None,
-        };
-        let name = marked_mcp_projection_origin(data.get(MCP_RESOURCE_READER)?)?.as_str()?;
-        let (field, _) = Self::mcp_projection_origin_in(data)?;
-        (field == MCP_RESOURCE_READER).then_some(name)
-    }
-
-    pub(crate) fn conversation_tool_content(&self) -> String {
-        self.render_tool_content(self.wrapped_mcp_reader_name().is_some())
-    }
-
     pub fn tool_content(&self) -> String {
-        self.render_tool_content(false)
-    }
-
-    fn render_tool_content(&self, omit_reader_origin: bool) -> String {
         match self {
             Self::Succeeded(output) | Self::SucceededWithDetails { output, .. } => output.clone(),
             Self::Failed(reason) => format!("Tool failed: {reason}"),
@@ -2178,13 +2250,7 @@ impl Outcome {
             Self::Structured { data, attachments }
             | Self::StructuredWithDetails {
                 data, attachments, ..
-            } => {
-                let mut envelope = serde_json::json!({ "data": data, "attachments": attachments });
-                if omit_reader_origin && let Some(fields) = envelope["data"].as_object_mut() {
-                    fields.shift_remove(MCP_RESOURCE_READER);
-                }
-                envelope.to_string()
-            }
+            } => serde_json::json!({ "data": data, "attachments": attachments }).to_string(),
         }
     }
 }
