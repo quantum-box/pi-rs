@@ -2403,6 +2403,14 @@ struct TaskDocumentBinding {
     dirty: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OwnedChildReadError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Load(#[from] crate::task_store::Error),
+}
+
 /// Checked document operations at one invocation-wide immutable revision.
 /// Staged values are visible to later reads. A staged new document has version
 /// zero; existing staged documents retain their original version until commit.
@@ -4148,10 +4156,15 @@ impl<'a> TaskDocuments<'a> {
     /// that version. Repeated reads use the same snapshot. This does not read
     /// children staged for creation in the current uncommitted invocation.
     pub fn get_owned_child(&mut self, id: uuid::Uuid) -> Result<crate::task::Task, String> {
+        self.read_owned_child(id).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn read_owned_child(
+        &mut self,
+        id: uuid::Uuid,
+    ) -> Result<crate::task::Task, OwnedChildReadError> {
         if !self.child_reads.contains_key(&id) {
-            let child = crate::task_store::TaskStore::new(self.store)
-                .load(id)
-                .map_err(|e| e.to_string())?;
+            let child = crate::task_store::TaskStore::new(self.store).load(id)?;
             let expected = child
                 .as_ref()
                 .map_or(Expected::Missing, |child| Expected::Version(child.version));
@@ -4173,9 +4186,9 @@ impl<'a> TaskDocuments<'a> {
         }
         let child = self.child_reads[&id]
             .as_ref()
-            .ok_or("owned child missing")?;
+            .ok_or(OwnedChildReadError::Invalid("owned child missing"))?;
         if child.task.owner() != &crate::task::TaskOwner::Task(self.task.id()) {
-            return Err("task is not a direct child".into());
+            return Err(OwnedChildReadError::Invalid("task is not a direct child"));
         }
         Ok(child.task.clone())
     }
@@ -5191,6 +5204,26 @@ mod nested_entry_tests {
             Err(Error::Store(durable_store::Error::Conflict { .. }))
         ));
         assert!(Documents::new(&db).get(&address).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_child_record_is_a_lookup_failure() {
+        let db = Store::memory().unwrap();
+        let parent = task(1, TaskOwner::Conversation(Uuid::from_u128(9)));
+        let id = Uuid::from_u128(2);
+        db.commit(
+            &[],
+            &[Mutation::Put {
+                key: crate::task_store::key(id),
+                value: b"{".to_vec(),
+            }],
+        )
+        .unwrap();
+        let mut docs = TaskDocuments::new(&db, &parent).unwrap();
+        assert!(matches!(
+            docs.read_owned_child(id),
+            Err(OwnedChildReadError::Load(crate::task_store::Error::Json(_)))
+        ));
     }
 
     #[test]

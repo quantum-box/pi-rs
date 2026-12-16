@@ -1484,7 +1484,41 @@ fn parked_cancel_subject_arguments(
     let Some(execution) = intent.execution_evidence(store, task, entry.version)? else {
         return Ok(None);
     };
+    let Some(mut checks) = parked_subject_checks(store, task, park_attempt, &intent, &execution)?
+    else {
+        return Ok(None);
+    };
+    // A verified execution caught by abort takes priority over its park.
+    let aborted_key = aborted_subject_intent_key(task.id());
+    if store
+        .get(&aborted_key)
+        .map_err(task_store::Error::from)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    checks.extend([
+        durable_store::Check {
+            key: aborted_key,
+            expected: durable_store::Expected::Missing,
+        },
+        durable_store::Check {
+            key: arguments_key,
+            expected: durable_store::Expected::Version(entry.version),
+        },
+    ]);
+    Ok(Some((intent.arguments, checks)))
+}
+
+fn parked_subject_checks(
+    store: &durable_store::Store,
+    task: &Task,
+    park_attempt: Uuid,
+    intent: &CancelSubjectIntent,
+    execution: &CancelSubjectDispatch,
+) -> Result<Option<Vec<durable_store::Check>>, Error> {
     let mut checks = Vec::new();
+    let prior_park;
     let (park, wake_intent_commit) = if intent.attempt == park_attempt {
         (execution, None)
     } else {
@@ -1500,8 +1534,9 @@ fn parked_cancel_subject_arguments(
         let Some(park) = intent.dispatch_evidence(store, task, park_attempt)? else {
             return Ok(None);
         };
-        checks.extend(execution.checks);
-        (park, Some(execution.intent_commit))
+        prior_park = park;
+        checks.extend(execution.checks.iter().cloned());
+        (&prior_park, Some(execution.intent_commit))
     };
     let mut result_key = replay_safe_dispatch_key(task.id(), park_attempt);
     result_key.extend_from_slice(b"/result");
@@ -1536,31 +1571,12 @@ fn parked_cancel_subject_arguments(
     {
         return Ok(None);
     }
-    // A verified execution caught by abort takes priority over its park.
-    let aborted_key = aborted_subject_intent_key(task.id());
-    if store
-        .get(&aborted_key)
-        .map_err(task_store::Error::from)?
-        .is_some()
-    {
-        return Ok(None);
-    }
-    checks.extend(park.checks);
-    checks.extend([
-        durable_store::Check {
-            key: aborted_key,
-            expected: durable_store::Expected::Missing,
-        },
-        durable_store::Check {
-            key: arguments_key,
-            expected: durable_store::Expected::Version(entry.version),
-        },
-        durable_store::Check {
-            key: result_key,
-            expected: durable_store::Expected::Version(result.version),
-        },
-    ]);
-    Ok(Some((intent.arguments, checks)))
+    checks.extend(park.checks.iter().cloned());
+    checks.push(durable_store::Check {
+        key: result_key,
+        expected: durable_store::Expected::Version(result.version),
+    });
+    Ok(Some(checks))
 }
 
 struct NestedCutoffSubject {
@@ -14686,8 +14702,17 @@ impl Scheduler {
     }
 
     fn can_recover_interrupted_nested_subject(task: &Task) -> bool {
-        Self::is_initial_nested_execution(task)
-            && (!task.replay_safe() || task.restarts().checked_add(1) == Some(task.restart_limit()))
+        if !task.replay_safe() {
+            return Self::is_initial_unsafe_nested_execution(task);
+        }
+        task.state() == &TaskState::Running
+            && !task.abort_requested()
+            && task.is_task_tool()
+            && matches!(task.owner(), TaskOwner::Task(_))
+            && task.restarts().checked_add(1) == Some(task.restart_limit())
+            && (task.tracks_initial_subject_recovery()
+                || (task.checkpoint().phase == "replay-safe-async-wait"
+                    && task.waking_park_attempt().is_some()))
     }
 
     fn recover_interrupted_nested_subject(
@@ -14712,14 +14737,57 @@ impl Scheduler {
         let Ok(intent) = serde_json::from_slice::<CancelSubjectIntent>(&entry.value) else {
             return Ok(None);
         };
-        if task.attempt_id() != Some(intent.attempt) {
-            return Ok(None);
-        }
-        let Some([intent_check, dispatch_check]) =
-            intent.execution_checks(store, task, entry.version, false)?
-        else {
+        let Some(attempt) = task.attempt_id() else {
             return Ok(None);
         };
+        let Some(execution) = intent.execution_evidence(store, task, entry.version)? else {
+            return Ok(None);
+        };
+        let current_execution = intent.attempt == attempt;
+        if (current_execution && execution.task != *task)
+            || (!current_execution && !task.replay_safe())
+        {
+            return Ok(None);
+        }
+        let park_attempt = task.waking_park_attempt();
+        if !current_execution
+            && Some(intent.attempt) != park_attempt
+            && execution.task.restarts() >= task.restarts()
+        {
+            return Ok(None);
+        }
+        let mut evidence_checks = if let Some(park_attempt) = park_attempt {
+            let Some(checks) =
+                parked_subject_checks(store, task, park_attempt, &intent, &execution)?
+            else {
+                return Ok(None);
+            };
+            checks
+        } else {
+            if execution.task.checkpoint() != task.checkpoint()
+                || (!current_execution
+                    && task.recovered_initial_subject_arguments_version() != Some(entry.version))
+            {
+                return Ok(None);
+            }
+            Vec::from(execution.checks.clone())
+        };
+        if !current_execution {
+            // An intent may precede argument preparation. Only the dispatch
+            // marker proves that the final reservation reached execution.
+            let key = cancel_subject_dispatch_key(task.id(), attempt);
+            if store
+                .first_commit_for_key(&key)
+                .map_err(task_store::Error::from)?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            evidence_checks.push(durable_store::Check {
+                key,
+                expected: durable_store::Expected::MissingUnchangedSince(graph_version),
+            });
+        }
 
         let unsafe_checks = if task.replay_safe() {
             None
@@ -14728,7 +14796,8 @@ impl Scheduler {
             // admissible here. A receipt can restore metadata before settlement,
             // but the interrupted outcome still requires reconciliation.
             let prefix = format!("durable/unsafe-park-async/{}/", task.id()).into_bytes();
-            let mut receipt_key = intent_check.key.clone();
+            let intent_key = &execution.checks[0].key;
+            let mut receipt_key = intent_key.clone();
             receipt_key.extend_from_slice(b"/receipt");
             let keys = match store.prefix_keys_bounded(&prefix, 3, receipt_key.len()) {
                 Ok(keys) => keys,
@@ -14736,7 +14805,7 @@ impl Scheduler {
                 Err(error) => return Err(task_store::Error::from(error).into()),
             };
             let receipt_checks = match keys.as_slice() {
-                [key] if *key == intent_check.key => {
+                [key] if key == intent_key => {
                     if store
                         .first_commit_for_key(&receipt_key)
                         .map_err(task_store::Error::from)?
@@ -14746,7 +14815,7 @@ impl Scheduler {
                     }
                     None
                 }
-                [key, receipt] if *key == intent_check.key && *receipt == receipt_key => {
+                [key, receipt] if key == intent_key && *receipt == receipt_key => {
                     let Some(checks) =
                         intent.receipt_checks(store, task.id(), &entry, receipt_key)?
                     else {
@@ -14758,17 +14827,6 @@ impl Scheduler {
             };
             Some((prefix, receipt_checks))
         };
-        let Some(saved) = store
-            .get(&intent_check.key)
-            .map_err(task_store::Error::from)?
-        else {
-            return Ok(None);
-        };
-        if intent_check.expected != durable_store::Expected::Version(saved.version)
-            || serde_json::from_slice::<Task>(&saved.value).as_ref().ok() != Some(task)
-        {
-            return Ok(None);
-        }
         let selection_gate = harness.checkpointable_extension_gate();
         let _selection = selection_gate.lock().map_err(|_| Error::Poisoned)?;
         let Ok(reg) = self.registered(task) else {
@@ -14796,20 +14854,16 @@ impl Scheduler {
                 expected: durable_store::Expected::PrefixUnchangedSince(graph_version),
             });
         }
-        checks.extend([
-            intent_check,
-            dispatch_check,
-            durable_store::Check {
-                key: arguments_key,
-                expected: durable_store::Expected::Version(entry.version),
-            },
-        ]);
+        checks.extend(evidence_checks);
+        checks.push(durable_store::Check {
+            key: arguments_key,
+            expected: durable_store::Expected::Version(entry.version),
+        });
         // Persist the attempt before calling subject() so a crash cannot reset
         // the budget. The execution and its receipt keep their original versions.
         let budget_key = format!(
-            "durable/checkpointable-cancel-subject/{}/{}/recovery-attempts",
+            "durable/checkpointable-cancel-subject/{}/{attempt}/recovery-attempts",
             task.id(),
-            intent.attempt
         )
         .into_bytes();
         let (attempts, expected) = match store.get(&budget_key).map_err(task_store::Error::from)? {

@@ -4,6 +4,7 @@ use super::{
     DurableTaskHost, DurableTaskResult, DurableToolProgress, DurableToolResume, DurableToolStep,
     DurableWait, ToolIdentity,
 };
+use crate::document::OwnedChildReadError;
 use crate::task::{Checkpoint, Task, WaitFor, validate_registry_wait};
 use crate::task_scheduler::{AdmissionHandle, Handler, Scheduler, Step};
 use crate::task_tool::{NestedTaskResult, TaskTool};
@@ -2274,8 +2275,12 @@ impl Host<'_, '_> {
                 ));
             }
             if !started.contains(&id) {
-                docs.get_owned_child(id)
-                    .map_err(WaitValidationError::Host)?;
+                docs.read_owned_child(id).map_err(|error| match error {
+                    OwnedChildReadError::Invalid(reason) => WaitValidationError::Invalid(reason),
+                    OwnedChildReadError::Load(error) => {
+                        WaitValidationError::Host(error.to_string())
+                    }
+                })?;
             }
             ids.push(id);
         }

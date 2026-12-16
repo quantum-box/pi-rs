@@ -29,6 +29,7 @@ enum LiveChildrenControl {
     InitialRestore(Arc<std::sync::atomic::AtomicUsize>),
     RestartLimit {
         pause_subject: bool,
+        park_before_retry: bool,
     },
     HoldAfterUnsafeReceipt,
     HoldDuringReceiptRecovery,
@@ -97,7 +98,7 @@ impl Tool for LiveChildrenTool {
             return Ok(None);
         }
         assert_eq!(self.name, "leaf");
-        if let LiveChildrenControl::RestartLimit { pause_subject } = &self.control {
+        if let LiveChildrenControl::RestartLimit { pause_subject, .. } = &self.control {
             use std::io::Write;
             let value = arguments["value"].as_str().unwrap();
             let journal = self.journal.as_ref().unwrap();
@@ -165,6 +166,22 @@ impl DurableAsyncTool for LiveChildrenTool {
         host: &dyn DurableTaskHost,
     ) -> Result<DurableToolStep, String> {
         if self.name == "leaf" {
+            if matches!(
+                self.control,
+                LiveChildrenControl::RestartLimit {
+                    park_before_retry: true,
+                    ..
+                }
+            ) && resume.checkpoint.is_none()
+            {
+                return Ok(DurableToolStep::Park {
+                    checkpoint: json!("before interrupted wake"),
+                    wait: DurableWait::RegistryChange {
+                        observed: host.registry_epoch()?,
+                        until_millis: 0,
+                    },
+                });
+            }
             if matches!(self.control, LiveChildrenControl::ParkChildren { .. }) {
                 let parked_again = resume.checkpoint.is_some();
                 let until_millis = if parked_again {
@@ -967,6 +984,28 @@ async fn empty_nested_wait_runs_selected_after_with_invalid_park() {
 }
 
 #[tokio::test]
+async fn missing_nested_wait_target_runs_selected_after_with_invalid_park() {
+    exercise_failed_nested_child(
+        FailedChildStep::MissingWaitTarget,
+        "validated/target",
+        None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn foreign_nested_any_wait_target_runs_selected_after_with_invalid_park() {
+    exercise_failed_nested_child(
+        FailedChildStep::ForeignWaitTarget,
+        "validated/target",
+        None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn invalid_nested_registry_wait_runs_selected_after_and_keeps_subject_warning() {
     exercise_failed_nested_child(
         FailedChildStep::InvalidRegistryWait,
@@ -983,6 +1022,8 @@ const INVALID_PARK_EXTENSION: &str = "invalid-park-after";
 enum FailedChildStep {
     ExecutionError,
     EmptyWait,
+    MissingWaitTarget,
+    ForeignWaitTarget,
     InvalidRegistryWait,
 }
 
@@ -991,6 +1032,8 @@ impl FailedChildStep {
         match self {
             Self::ExecutionError => "fixture execution failed",
             Self::EmptyWait => "invalid wait size",
+            Self::MissingWaitTarget => "owned child missing",
+            Self::ForeignWaitTarget => "task is not a direct child",
             Self::InvalidRegistryWait => "invalid registry wait",
         }
     }
@@ -1087,12 +1130,16 @@ async fn exercise_failed_nested_child(
         }
     }
 
+    fn restore_call(parent: uuid::Uuid, task_id: uuid::Uuid) -> AsyncTaskCall {
+        serde_json::from_value(json!({"parent": parent, "task_id": task_id})).unwrap()
+    }
+
     #[async_trait]
     impl DurableAsyncTool for SubjectTool {
         async fn execute_durable(
             &self,
             mut args: Value,
-            _: ToolContext,
+            context: ToolContext,
             resume: DurableToolResume,
             host: &dyn DurableTaskHost,
         ) -> Result<DurableToolStep, String> {
@@ -1102,6 +1149,15 @@ async fn exercise_failed_nested_child(
                 let wait = match self.step {
                     FailedChildStep::ExecutionError => return Err(self.step.reason().into()),
                     FailedChildStep::EmptyWait => DurableWait::All(vec![]),
+                    FailedChildStep::MissingWaitTarget => DurableWait::All(vec![restore_call(
+                        context.operation_id,
+                        uuid::Uuid::new_v4(),
+                    )]),
+                    FailedChildStep::ForeignWaitTarget => {
+                        let target =
+                            serde_json::from_value(args["parent_task_id"].clone()).unwrap();
+                        DurableWait::Any(vec![restore_call(context.operation_id, target)])
+                    }
                     FailedChildStep::InvalidRegistryWait => {
                         if resume.checkpoint.is_none() {
                             return Ok(DurableToolStep::Park {
@@ -1162,8 +1218,12 @@ async fn exercise_failed_nested_child(
                     "left+right".into(),
                 )));
             }
+            let mut child_args = json!({"path":"requested"});
+            if matches!(self.step, FailedChildStep::ForeignWaitTarget) {
+                child_args["parent_task_id"] = json!(context.operation_id);
+            }
             let child = host
-                .start_child("failing-child", "leaf", json!({"path":"requested"}))
+                .start_child("failing-child", "leaf", child_args)
                 .await?;
             Ok(DurableToolStep::Park {
                 checkpoint: serde_json::to_value(&child).unwrap(),
@@ -2166,6 +2226,27 @@ async fn exercise_immediately_admitted_siblings(
     }
 }
 
+fn restart_limit_setup(
+    dir: &std::path::Path,
+    pause_subject: bool,
+    restore: Option<&str>,
+) -> (Options, Registry) {
+    let (mut options, registry) = live_children_setup(
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Some(dir.to_path_buf()),
+        false,
+        false,
+        LiveChildrenParent::Controlled(LiveChildrenControl::RestartLimit {
+            pause_subject,
+            park_before_retry: restore == Some("wake"),
+        }),
+        false,
+    );
+    options.restart_limit = if restore.is_some() { 2 } else { 1 };
+    (options, registry)
+}
+
 #[tokio::test]
 async fn replay_safe_child_restart_limit_worker() {
     let Some(dir) = std::env::var_os("PI_CHILD_RESTART_LIMIT_DIR") else {
@@ -2173,18 +2254,8 @@ async fn replay_safe_child_restart_limit_worker() {
     };
     let dir = std::path::PathBuf::from(dir);
     let stage = std::env::var("PI_CHILD_RESTART_LIMIT_STAGE").unwrap();
-    let (mut options, registry) = live_children_setup(
-        Arc::new(tokio::sync::Semaphore::new(0)),
-        Arc::new(tokio::sync::Semaphore::new(0)),
-        Some(dir.clone()),
-        false,
-        false,
-        LiveChildrenParent::Controlled(LiveChildrenControl::RestartLimit {
-            pause_subject: stage == "subject",
-        }),
-        false,
-    );
-    options.restart_limit = 1;
+    let restore = std::env::var("PI_CHILD_RESTART_LIMIT_RESTORE").ok();
+    let (options, registry) = restart_limit_setup(&dir, stage == "subject", restore.as_deref());
     let mut scheduler = Scheduler::open(dir.join("db"), options).unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
     let conversation_file = dir.join("conversation");
@@ -2290,6 +2361,164 @@ async fn replay_safe_child_at_restart_limit_uses_recorded_arguments_once() {
         );
         assert!(!dir.path().join("left").exists());
         assert!(!dir.path().join("subject-left").exists());
+    }
+}
+
+#[tokio::test]
+async fn replay_safe_child_at_restart_limit_after_an_undispatched_retry() {
+    use durable_store::{Check, Expected, Mutation};
+    use pi_rs_durable::{
+        runtime::Harness, task::TaskOwner, task_scheduler::TickReservation, task_store::TaskStore,
+    };
+
+    for (restore, tamper) in [
+        ("initial", None),
+        ("initial", Some("rewrite")),
+        ("initial", Some("forge")),
+        ("wake", None),
+        ("wake", Some("rewrite")),
+        ("wake", Some("park-result")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let spawn = |stage: &str| {
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "replay_safe_child_restart_limit_worker"])
+                .env("PI_CHILD_RESTART_LIMIT_DIR", dir.path())
+                .env("PI_CHILD_RESTART_LIMIT_STAGE", stage)
+                .env("PI_CHILD_RESTART_LIMIT_RESTORE", restore)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let mut worker = spawn("initial");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !["left-preparing", "right"].iter().all(|name| {
+                std::fs::metadata(dir.path().join(name)).is_ok_and(|file| file.len() > 0)
+            }) {
+                assert!(worker.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker did not reach the execution boundary");
+        worker.kill().await.unwrap();
+
+        let store = durable_store::Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        let (options, registry) = restart_limit_setup(dir.path(), false, Some(restore));
+        let mut harness = Harness::open_paused(&path, options).unwrap();
+        let mut scheduler = harness.attach_tasks(registry).unwrap();
+        let children: Vec<_> = tasks
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|row| matches!(row.task.owner(), TaskOwner::Task(_)))
+            .map(|row| {
+                let task = row.task;
+                assert_eq!(task.state(), &TaskState::Ready);
+                assert_eq!(task.restarts(), 1);
+                task
+            })
+            .collect();
+        assert_eq!(children.len(), 2);
+
+        let mut reservations = Vec::new();
+        for _ in &children {
+            let TickReservation::Invocation(reservation) = scheduler.reserve_tick(0).unwrap()
+            else {
+                panic!("expected an undispatched retry for a recovered child");
+            };
+            let id = reservation.task_id();
+            let prior = children.iter().find(|child| child.id() == id).unwrap();
+            let task = tasks.load(id).unwrap().unwrap().task;
+            assert_eq!(task.state(), &TaskState::Running);
+            assert_eq!(task.checkpoint(), prior.checkpoint());
+            let state = serde_json::to_value(&task).unwrap();
+            let attempt = state["attempt_id"].as_str().unwrap();
+            let dispatch = format!("durable/checkpointable-cancel-subject/{id}/{attempt}/dispatch");
+            assert!(store.get(dispatch.as_bytes()).unwrap().is_none());
+            let arguments_key =
+                format!("durable/checkpointable-cancel-subject/{id}/arguments").into_bytes();
+            let arguments = store.get(&arguments_key).unwrap();
+
+            if task.input()["value"] == "right" {
+                let arguments = arguments.unwrap();
+                let mut record: Value = serde_json::from_slice(&arguments.value).unwrap();
+                assert_ne!(record["attempt"], state["attempt_id"]);
+                assert_eq!(record["arguments"]["path"], "normalized/path");
+                let change = match tamper {
+                    Some("rewrite") => Some((arguments_key, arguments)),
+                    Some("forge") => {
+                        record["arguments"]["path"] = json!("forged");
+                        let mut forged = arguments;
+                        forged.value = serde_json::to_vec(&record).unwrap();
+                        Some((arguments_key, forged))
+                    }
+                    Some("park-result") => {
+                        let park = state["waking_park_attempt"].as_str().unwrap();
+                        let key = format!("durable/replay-safe-async/{id}/{park}/intent/result")
+                            .into_bytes();
+                        let result = store.get(&key).unwrap().unwrap();
+                        Some((key, result))
+                    }
+                    _ => None,
+                };
+                if let Some((key, entry)) = change {
+                    store
+                        .commit(
+                            &[Check {
+                                key: key.clone(),
+                                expected: Expected::Version(entry.version),
+                            }],
+                            &[Mutation::Put {
+                                key,
+                                value: entry.value,
+                            }],
+                        )
+                        .unwrap();
+                }
+            } else {
+                assert!(arguments.is_none());
+            }
+            reservations.push(reservation);
+        }
+        // Leave the persisted retry reservations running without executing them.
+        drop(reservations);
+        drop(scheduler);
+        drop(harness);
+
+        let mut worker = spawn("resume");
+        let status = tokio::time::timeout(Duration::from_secs(15), worker.wait())
+            .await
+            .expect("restart-limit settlement did not finish")
+            .unwrap();
+        assert!(status.success(), "{restore}, {tamper:?}");
+        for child in children {
+            let task = tasks.load(child.id()).unwrap().unwrap().task;
+            assert_eq!(task.state(), &TaskState::Failed("restart limit".into()));
+            let expected = if task.input()["value"] == "right" && tamper.is_none() {
+                json!({"Ok":{"path":"normalized/path"}})
+            } else {
+                Value::Null
+            };
+            assert_eq!(
+                serde_json::to_value(task).unwrap()["nested_tool_subject"],
+                expected,
+                "{restore}, {tamper:?}"
+            );
+        }
+        assert_eq!(std::fs::read(dir.path().join("right")).unwrap(), b"x");
+        assert!(!dir.path().join("left").exists());
+        assert!(!dir.path().join("subject-left").exists());
+        if tamper.is_none() {
+            assert_eq!(
+                std::fs::read(dir.path().join("subject-right")).unwrap(),
+                b"x"
+            );
+        } else {
+            assert!(!dir.path().join("subject-right").exists());
+        }
     }
 }
 

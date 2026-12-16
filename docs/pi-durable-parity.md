@@ -646,10 +646,14 @@ A replay-safe child that returns an execution error after input validation
 retains its subject with the failed task. A child also retains its subject if
 the executor rejects its park after execution. For a replay-safe conversation
 child with selected hooks, an invalid direct-child wait or registry wait
-commits an after checkpoint with an `invalid_park` error. Recovery can run the
-selected after chain from that checkpoint. The parent receives the rich error
-result with the subject derived from the validated execution arguments. pi-rs
-uses the task result to carry that error and cancels outstanding descendants.
+commits an after checkpoint with an `invalid_park` error. Both `All` and `Any`
+reject missing tasks and tasks owned elsewhere, matching the
+[upstream tool wait ownership check](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/durable/src/harness/tool.ts#L977-L983).
+Storage and task decoding errors take the host failure path. Recovery can run
+the selected after chain from the invalid park checkpoint. The parent receives
+the rich error result with the subject derived from the validated execution
+arguments. pi-rs uses the task result to carry that error and cancels
+outstanding descendants.
 An invalid park from a replay-unsafe child still requires outcome
 reconciliation.
 A successful script retains that metadata separately from its model-facing
@@ -726,10 +730,14 @@ under the fenced graph prefixes after receipt preparation require reconciliation
 Older executions without evidence of the final arguments have no subject
 on cancellation.
 At the restart limit, pi-rs gives a replay-safe conversation child one
-chance to save its subject from the interrupted initial execution's verified
-final arguments. A child cut off before recording those arguments has no
-subject. An interrupted subject callback consumes that chance. pi-rs
-conversation registrations keep restart-limit `afterTool` disabled.
+chance to save its subject from verified execution arguments. An undispatched
+retry can use the argument record that recovery verified before returning the
+initial execution to Ready. After wake, the saved park attempt must match the
+committed park result and its arguments, or the verified wake dispatch from that
+same park. A child interrupted before its first verified dispatch has no
+subject. An interrupted subject callback consumes the chance, and the Tool
+does not execute again at the limit. pi-rs conversation registrations keep
+restart-limit `afterTool` disabled.
 [Upstream runs `afterTool` and derives the subject at the limit](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L429-L456).
 A standalone nested tool also retains its subject at the restart limit
 when cleanup runs and a verified execution intent has matching validated
