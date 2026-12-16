@@ -2154,6 +2154,10 @@ the selected owner. Once an old name is visible, its path can include inherited
 properties such as `toString`, `call`, `bind`, or `apply`. A callable tool at the
 parent path keeps its function methods, and a joined member key can still
 select its child. The exact flat tool name calls the owner that published it.
+Awaiting, serializing, or coercing a namespace view does not call its tools.
+Use the exact flat tool name for members named `then` or `toJSON`, such as
+`tools["mcp__docs__v2__then"]({})`. Explicit `toString()` and `valueOf()`
+tool calls remain available on the namespace.
 Exact namespace names take precedence over aliases, including when the selected
 server's connection has already failed. Failed attempts participate in namespace
 lookup only when the server or one of its tools is configured for Code Mode or
