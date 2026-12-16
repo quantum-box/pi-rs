@@ -3941,7 +3941,7 @@ mod tests {
         let link = json!({
             "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
             "structuredContent":{"piRsLinkSource":"application data"},
-            "piRsResourceReader":"application reader",
+            "piRsResourceReader":"mcp__application__read_resource",
         });
         let read = json!({
             "contents":[{"uri":"mock://notes","text":"Notes"}],
@@ -4016,6 +4016,21 @@ mod tests {
                 ));
                 assert_eq!(
                     nested_tool_value(name, saved),
+                    json!({"ok":true,"value":expected}),
+                    "{name}",
+                );
+            }
+            // The core may omit only the embedded origin to fit its byte limit.
+            let bounded = Outcome::StructuredWithDetails {
+                data: expected.clone(),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":other_field}),
+            };
+            let replay: Outcome =
+                serde_json::from_value(serde_json::to_value(&bounded).unwrap()).unwrap();
+            for outcome in [bounded, replay] {
+                assert_eq!(
+                    nested_tool_value(name, outcome),
                     json!({"ok":true,"value":expected}),
                     "{name}",
                 );

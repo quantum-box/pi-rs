@@ -1773,6 +1773,7 @@ fn with_reader_origin(mut data: Value, name: &str, logical: &str) -> Value {
     // A shortened name can lose even the server/member separator. Keep
     // enough evidence to recognize a saved read if the server disappears.
     if let Some(fields) = data.as_object_mut() {
+        fields.shift_remove("piRsLinkSource");
         fields.shift_remove("piRsResourceReader");
         if name != logical || name.len() == MAX_MCP_TOOL_NAME_LENGTH {
             fields.insert("piRsResourceReader".to_owned(), json!(name));
@@ -4723,6 +4724,7 @@ for line in sys.stdin:
         let body = json!({"contents":[{"uri":"mock://notes","text":"notes"}]});
         let mut supplied = body.clone();
         supplied["piRsResourceReader"] = json!("other");
+        supplied["piRsLinkSource"] = json!(["wrong", "lookup"]);
         let recorded = with_reader_origin(
             supplied.clone(),
             &name,
@@ -4733,12 +4735,9 @@ for line in sys.stdin:
         assert_eq!(renamed["piRsResourceReader"], alias);
         assert_eq!(recorded["piRsResourceReader"], name);
         assert_eq!(recorded["contents"], body["contents"]);
+        assert!(recorded.get("piRsLinkSource").is_none());
         let reader = mcp_projection_outcome(recorded, "piRsResourceReader");
-        assert!(matches!(
-            reader,
-            Outcome::StructuredWithDetails { details, .. }
-                if details["piRsMcpProjection"] == "piRsResourceReader"
-        ));
+        assert_eq!(reader.mcp_projection_field(), Some("piRsResourceReader"));
         assert_eq!(
             with_reader_origin(
                 supplied.clone(),
@@ -4761,16 +4760,18 @@ for line in sys.stdin:
             json!({
                 "content":[block.clone()],
                 "piRsLinkSource":["docs__v2","lookup"],
+                "piRsResourceReader":{"piRsMcpProjectionOrigin":"mcp__docs__read_resource"},
                 "structuredContent":{"piRsLinkSource":"ordinary tool data"},
                 "_meta":{"server":"docs__v2"}
             }),
             "docs",
             "v2__lookup",
         );
-        let Outcome::StructuredWithDetails { data, details, .. } = result else {
+        assert_eq!(result.mcp_projection_field(), Some("piRsLinkSource"));
+        let Outcome::StructuredWithDetails { data, .. } = result else {
             unreachable!()
         };
-        assert_eq!(details["piRsMcpProjection"], "piRsLinkSource");
+        assert!(data.get("piRsResourceReader").is_none());
         assert_eq!(data["piRsLinkSource"], json!(["docs", "v2__lookup"]));
         assert_eq!(data["content"][0], block);
         assert_eq!(
