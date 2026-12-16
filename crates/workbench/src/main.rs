@@ -1301,14 +1301,17 @@ impl Cli {
         }
     }
 
-    fn configured_model_thinking(&self) -> Option<String> {
-        let saved = self.model_profiles.relay_override_source(
+    fn saved_relay_model(&self) -> Option<&str> {
+        self.model_profiles.relay_override_source(
             &self.provider,
             &self.model,
             self.model_endpoint_for(&self.provider, Some(&self.model)),
-        );
+        )
+    }
+
+    fn configured_model_thinking(&self) -> Option<String> {
         self.settings
-            .thinking_for_model(self.provider.id(), &self.model, saved)
+            .thinking_for_model(self.provider.id(), &self.model, self.saved_relay_model())
             .map(str::to_owned)
     }
 
@@ -1326,10 +1329,14 @@ impl Cli {
         (self.provider != Provider::Ollama).then(|| self.provider.id())
     }
 
+    fn recorded_model(&self) -> &str {
+        self.saved_relay_model().unwrap_or(&self.model)
+    }
+
     fn record_model_selection(&self, session: &mut Session) -> Result<()> {
         session.select_provider_model(
             self.recorded_provider(),
-            &self.model,
+            self.recorded_model(),
             self.thinking.as_deref(),
         )
     }
@@ -1340,11 +1347,25 @@ impl Cli {
         if !has_context {
             return self.record_model_selection(session);
         }
+        // Keep the historical ID when a routed reply would otherwise replace it.
+        if let Some(saved) = self.saved_relay_model()
+            && matches!(
+                session_import::branch_selection(session, |_, _| None),
+                session_import::BranchSelection::Selected { provider, model, .. }
+                    if provider == self.provider.id() && model == saved
+            )
+        {
+            return self.record_model_selection(session);
+        }
         if !self.model_explicit
             && self.thinking_explicit
             && let Some(thinking) = self.thinking.as_deref()
         {
-            return session.select_thinking_level(self.recorded_provider(), &self.model, thinking);
+            return session.select_thinking_level(
+                self.recorded_provider(),
+                self.recorded_model(),
+                thinking,
+            );
         }
         if !self.model_explicit
             && !self.thinking_explicit
@@ -1680,8 +1701,9 @@ impl Cli {
         mut model: String,
         thinking: Option<String>,
         provider: Option<&str>,
-    ) {
+    ) -> bool {
         let mut relay_model_override = None;
+        let mut restored_qwen_relay = false;
         let unavailable = self
             .model_profiles
             .provider(provider.unwrap_or("ollama"))
@@ -1705,13 +1727,15 @@ impl Cli {
                     if self.retired_model_is_missing(&provider, &model) {
                         return true;
                     }
-                    if !self.model_explicit
-                        && let Some(id) = self.advertised_retired_qwen_model(&provider, &model)
-                        && let Some(alias) = self.relay_model_override(&provider, &model, id)
-                        && alias.endpoint == self.endpoint_for(&provider)
-                    {
-                        model.clone_from(&alias.advertised);
-                        relay_model_override = Some(alias);
+                    if !self.model_explicit && self.is_retired_qwen_relay_model(&provider, &model) {
+                        restored_qwen_relay = true;
+                        if let Some(id) = self.advertised_retired_qwen_model(&provider, &model)
+                            && let Some(alias) = self.relay_model_override(&provider, &model, id)
+                            && alias.endpoint == self.endpoint_for(&provider)
+                        {
+                            model.clone_from(&alias.advertised);
+                            relay_model_override = Some(alias);
+                        }
                     }
                     return false;
                 }
@@ -1740,10 +1764,13 @@ impl Cli {
             });
         if unavailable || !self.restore_model_selection(model, thinking.clone(), provider, true) {
             self.restore_initial_selection(thinking);
-        } else if relay_model_override.is_some() {
+            return false;
+        }
+        if self.model_profiles.relay_model_override.is_some() || relay_model_override.is_some() {
             self.model_profiles.relay_model_override = relay_model_override;
             self.thinking_profile = None;
         }
+        restored_qwen_relay
     }
 
     fn saved_qwen_relay_provider(
@@ -1858,27 +1885,29 @@ impl Cli {
             BranchSelection::Selected { thinking, .. }
             | BranchSelection::Unresolved { thinking } => thinking.clone(),
         };
-        match selection {
+        let restored_qwen_relay = match selection {
             BranchSelection::Native => {
                 if let Some((model, thinking)) = native_model {
-                    self.restore_branch_selection(model, thinking, session.model_provider());
-                } else if !self.thinking_explicit {
-                    self.thinking = Some(self.default_branch_thinking());
+                    self.restore_branch_selection(model, thinking, session.model_provider())
+                } else {
+                    false
                 }
             }
             BranchSelection::Selected {
                 provider,
                 model,
                 thinking,
-            } => {
-                self.restore_branch_selection(model, thinking, Some(&provider));
-            }
+            } => self.restore_branch_selection(model, thinking, Some(&provider)),
             BranchSelection::Unresolved { thinking } => {
                 self.restore_initial_selection(thinking);
+                false
             }
-        }
+        };
         if !self.thinking_explicit {
             self.thinking = Some(branch_thinking.unwrap_or_else(|| {
+                if restored_qwen_relay {
+                    return self.default_branch_thinking();
+                }
                 self.settings
                     .string("defaultThinkingLevel")
                     .map(str::to_owned)

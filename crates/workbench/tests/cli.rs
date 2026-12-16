@@ -12186,12 +12186,17 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
 fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model() {
     let provider = "qwen-token-plan-individual";
     let saved = "qwen4-max-preview";
-    let advertised = "QWEN4-MAX-PREVIEW";
+    let advertised = ["QWEN4-MAX-PREVIEW", "QWEN4-MAX-PREVIEW", "Qwen4-Max-Preview"];
+    let current = "qwen4-max";
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
     std::fs::write(
         workspace.join("settings.json"),
-        json!({"defaultProvider":provider, "defaultModel":"qwen4-max"}).to_string(),
+        json!({
+            "defaultProvider":provider, "defaultModel":current, "defaultThinkingLevel":"off",
+            "modelThinkingLevels":{(format!("{provider}/{saved}")):"xhigh"},
+        })
+        .to_string(),
     )
     .unwrap();
     std::fs::write(
@@ -12203,7 +12208,7 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
     let mut session = Session::open(&workspace.join("history.jsonl")).unwrap();
     session.set_working_directory(&workspace).unwrap();
     session
-        .select_provider_model(Some(provider), saved, Some("high"))
+        .select_provider_model(Some(provider), saved, None)
         .unwrap();
     session
         .append_user_with_images("saved conversation".into(), vec![], None)
@@ -12216,7 +12221,8 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
         listener.local_addr().unwrap()
     );
     let server = std::thread::spawn(move || {
-        let mut listings = 0;
+        let mut listings = Vec::new();
+        let mut requests = Vec::new();
         handle_proxy_requests(listener, |mut socket, mut reader, first| {
             let mut length = 0;
             loop {
@@ -12232,8 +12238,9 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
                 }
             }
             if first.starts_with("GET /v1/models ") {
-                listings += 1;
-                let body = json!({"data":[{"id":advertised}]}).to_string();
+                let id = advertised[requests.len()];
+                listings.push(id);
+                let body = json!({"data":[{"id":id}]}).to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 return None;
             }
@@ -12254,40 +12261,55 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
                 "data: [DONE]\n\n",
             );
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-            Some((listings, serde_json::from_slice::<Value>(&body).unwrap()))
+            requests.push(serde_json::from_slice::<Value>(&body).unwrap());
+            (requests.len() == advertised.len() + 1)
+                .then(|| (std::mem::take(&mut listings), std::mem::take(&mut requests)))
         })
     });
-    let output = isolated_cli_command(&workspace)
-        .args([
-            "--offline",
-            "--no-trust",
-            "--no-mcp",
-            "--endpoint",
-            &endpoint,
-            "--api-key",
-            "fixture",
-            "--max-output-tokens",
-            "20000",
-            "--output-budget",
-            "20000",
-            "--print",
-            "--resume=history.jsonl",
-            "続けて",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
-    let (listings, body) = server.join().unwrap();
-    assert_eq!(listings, 1);
-    assert_eq!(body["model"], advertised, "{body}");
-    assert_eq!(body["max_tokens"], 8192, "{body}");
-    assert_eq!(body["enable_thinking"], true, "{body}");
+    for session_mode in std::iter::repeat_n("--resume=history.jsonl", advertised.len())
+        .chain(["--no-session"])
+    {
+        let output = isolated_cli_command(&workspace)
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--endpoint",
+                &endpoint,
+                "--api-key",
+                "fixture",
+                "--max-output-tokens",
+                "20000",
+                "--output-budget",
+                "20000",
+                "--print",
+                session_mode,
+                "続けて",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{session_mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
+    }
+
+    let (listings, requests) = server.join().unwrap();
+    assert_eq!(listings, advertised);
+    for (body, model) in requests.iter().zip(advertised) {
+        assert_eq!(body["model"], model, "{body}");
+        assert_eq!(body["max_tokens"], 8192, "{body}");
+        assert_eq!(body["enable_thinking"], true, "{body}");
+        assert_eq!(body["reasoning_effort"], "xhigh", "{body}");
+    }
+    let fresh = requests.last().unwrap();
+    assert_eq!(fresh["model"], current, "{fresh}");
+    assert_eq!(fresh["max_tokens"], 20_000, "{fresh}");
+    assert_eq!(fresh["enable_thinking"], false, "{fresh}");
+    assert!(fresh.get("reasoning_effort").is_none(), "{fresh}");
 }
 
 #[test]
@@ -12354,6 +12376,18 @@ fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
             json!({"id":"switch", "type":"switch_session", "sessionPath":path}),
             json!({"id":"restored", "type":"get_state"}),
         ]);
+        if default_model == saved {
+            let exact = create_history(&workspace, "exact.jsonl", advertised);
+            requests.extend([
+                json!({"id":"switch-exact", "type":"switch_session", "sessionPath":exact}),
+                json!({"id":"exact", "type":"get_state"}),
+            ]);
+        } else {
+            requests.extend([
+                json!({"id":"fresh", "type":"new_session"}),
+                json!({"id":"fresh-state", "type":"get_state"}),
+            ]);
+        }
         let events = qwen_relay_rpc_events(&launch, &endpoint, requests);
         let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
         let expected_start = if default_model == saved {
@@ -12385,6 +12419,17 @@ fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
         assert_eq!(state["model"]["id"], advertised, "{events:?}");
         assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
         assert_eq!(state["thinkingLevel"], "high", "{events:?}");
+        if default_model == saved {
+            assert_eq!(response("switch-exact")["data"]["cancelled"], false);
+            let state = &response("exact")["data"];
+            assert_eq!(state["model"]["id"], advertised, "{events:?}");
+            assert_eq!(state["model"]["maxTokens"], 393_216, "{events:?}");
+        } else {
+            assert_eq!(response("fresh")["data"]["cancelled"], false, "{events:?}");
+            let state = &response("fresh-state")["data"];
+            assert_eq!(state["model"]["id"], current, "{events:?}");
+            assert_eq!(state["model"]["maxTokens"], 262_144, "{events:?}");
+        }
         server.join().unwrap();
     }
 }

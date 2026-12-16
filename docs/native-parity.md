@@ -562,9 +562,13 @@ saved ID's model override and per-model thinking level on the same route.
 Restoring a session with conversation history in print, interactive, or RPC
 mode checks the relay catalog for a retired model saved in that history when
 the route has no complete catalog and endpoint probes are allowed. If the
-saved ID still matches, restoration uses the relay's advertised spelling.
-Explicit RPC selection uses the advertised ID's own settings. A scope that
-excludes the saved model can select another model. RPC `new_session` uses
+saved ID still matches, restoration sends the relay's advertised spelling
+and keeps the saved ID in the session selection. Later resumes can resolve
+the current relay spelling and reuse the saved ID's overrides. When the
+history has no recorded thinking level, restoration can use the saved
+model's configured level. Explicit RPC selection uses the advertised ID's
+own settings. A scope that excludes the saved model can select another model.
+RPC `new_session` uses
 the latest successful relay catalog discovered by `set_model` or
 `get_available_models` within the same workspace and route.
 If the relay confirms retirement, the first available scoped model takes
@@ -7692,9 +7696,11 @@ before sending the request. System One treats whole-number JSON forms such as
 bundled limit when a classifier configured for the Workers AI System One API
 omits it.
 A smaller configured value takes precedence, and a larger value is capped at
-the bundled limit. The catalog reports the effective limit. This applies under
-the `cloudflare-workers-ai` provider and to the official Workers AI endpoint
-under a custom provider name. At the pinned upstream revision, System One reads
+the bundled limit. The catalog reports the effective limit, including the
+local safety ceiling of 32 images for System One classifiers that accept
+images. The bundled limits apply under the `cloudflare-workers-ai` provider
+and to the official Workers AI endpoint under a custom provider name. At the
+pinned upstream revision, System One reads
 the limit directly from the supplied model metadata.
 [Upstream System One image limits](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/ai/src/api/system-one-shared.ts#L133-L145)
 The official endpoint uses an explicit account ID from stored credential metadata or

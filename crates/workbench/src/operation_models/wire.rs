@@ -6,6 +6,8 @@ use serde_json::{Map, Value, json};
 
 use super::{Api, Entry, ImageInput};
 
+pub(super) const MAX_LOCAL_INPUT_IMAGES: u64 = 32;
+
 fn classifier_envelope(entry: &Entry, mut body: Value) -> Value {
     if matches!(entry.api, Api::WorkersAiSystemOne) {
         body.as_object_mut()
@@ -48,7 +50,7 @@ pub(super) fn image_parts(
     let values = values
         .as_array()
         .ok_or_else(|| Error::Config("images must be an array".into()))?;
-    if values.len() > 32 {
+    if values.len() as u64 > MAX_LOCAL_INPUT_IMAGES {
         return Err(Error::Config("too many model input images".into()));
     }
     values

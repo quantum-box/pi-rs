@@ -270,7 +270,7 @@ pub(super) fn next_level(args: &mut Cli) -> Option<String> {
 
 fn persist(args: &mut Cli, level: &str) -> Result<()> {
     args.open_session()?
-        .select_thinking_level(args.recorded_provider(), &args.model, level)?;
+        .select_thinking_level(args.recorded_provider(), args.recorded_model(), level)?;
     select(args, level);
     Ok(())
 }

@@ -9582,7 +9582,7 @@ pub(super) async fn run(
                                                 .as_ref()
                                                 .filter(|pending| {
                                                     pending.session == args.session
-                                                        && pending.model == args.model
+                                                        && pending.model == args.recorded_model()
                                                         && pending.provider.as_deref()
                                                             == args.recorded_provider()
                                                 })
@@ -9599,7 +9599,7 @@ pub(super) async fn run(
                                                 provider: args
                                                     .recorded_provider()
                                                     .map(str::to_owned),
-                                                model: args.model.clone(),
+                                                model: args.recorded_model().to_owned(),
                                                 level: effective,
                                                 previous_level,
                                             });

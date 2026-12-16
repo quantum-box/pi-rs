@@ -466,6 +466,12 @@ struct Configured {
 }
 
 impl Configured {
+    fn accepts_images(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.iter().any(|kind| kind == "image"))
+    }
+
     fn normalize_image_request_limit(&mut self) {
         if let Some(Value::Number(limit)) = self
             .input_limits
@@ -713,12 +719,20 @@ impl Catalogue {
                 let (base, endpoint) = endpoint_for(base)?;
                 if matches!(api, Api::SystemOne | Api::WorkersAiSystemOne) {
                     configured.normalize_image_request_limit();
-                }
-                if matches!(api, Api::WorkersAiSystemOne)
-                    && let Some(&cap) = workers_ai_image_caps.get(&configured.id)
-                    && (cloudflare || official_cloudflare_endpoint(&endpoint))
-                {
-                    configured.apply_image_request_cap(cap);
+                    let bundled_cap = if matches!(api, Api::WorkersAiSystemOne)
+                        && (cloudflare || official_cloudflare_endpoint(&endpoint))
+                    {
+                        workers_ai_image_caps.get(&configured.id).copied()
+                    } else {
+                        None
+                    };
+                    if configured.accepts_images() || bundled_cap.is_some() {
+                        configured.apply_image_request_cap(
+                            bundled_cap.map_or(wire::MAX_LOCAL_INPUT_IMAGES, |cap| {
+                                cap.min(wire::MAX_LOCAL_INPUT_IMAGES)
+                            }),
+                        );
+                    }
                 }
                 let key_base = match &configured_binding {
                     Some(binding) => binding.as_deref(),
@@ -1180,10 +1194,7 @@ impl Entry {
     }
 
     fn accepts_images(&self) -> bool {
-        self.model
-            .input
-            .as_ref()
-            .is_some_and(|input| input.iter().any(|kind| kind == "image"))
+        self.model.accepts_images()
     }
 
     fn openrouter_compat(&self) -> bool {
@@ -4795,6 +4806,10 @@ mod tests {
                     "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":2e0}}},
                 {"type":"classifier","id":"jev","api":"typesafe-system-one",
                     "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":2.0}}},
+                {"type":"classifier","id":"above-local-limit","api":"typesafe-system-one",
+                    "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":40.0}}},
+                {"type":"classifier","id":"implicit-local-limit","api":"typesafe-system-one",
+                    "input":["text","image"]},
                 {"type":"image","id":"paint","api":"openrouter-images",
                     "inputLimits":{"images":{"maxPerRequest":2.0}}}
             ]}}"#,
@@ -4807,7 +4822,12 @@ mod tests {
             "questions": {"ok":{"type":"bool","instructions":"decide",
                 "criteria":{"true":"yes","false":"no"}}},
         });
-        for id in ["@cf/cloudflare/clef", "jev"] {
+        for (id, limit) in [
+            ("@cf/cloudflare/clef", 2),
+            ("jev", 2),
+            ("above-local-limit", 32),
+            ("implicit-local-limit", 32),
+        ] {
             let entry = catalogue
                 .0
                 .iter()
@@ -4815,15 +4835,18 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 entry.descriptor()["inputLimits"]["images"]["maxPerRequest"].as_u64(),
-                Some(2),
+                Some(limit),
                 "{id}"
             );
-            context["images"] = json!(vec![image.clone(); 2]);
+            context["images"] = json!(vec![image.clone(); limit as usize]);
             classifier_payload(entry, &context).unwrap();
 
-            context["images"] = json!(vec![image.clone(); 3]);
+            context["images"] = json!(vec![image.clone(); (limit + 1) as usize]);
             let error = classifier_payload(entry, &context).unwrap_err().to_string();
-            assert!(error.contains("accepts at most 2 images, got 3"), "{error}");
+            assert!(
+                error.contains(&format!("accepts at most {limit} images, got {}", limit + 1)),
+                "{error}"
+            );
         }
         let image_entry = catalogue
             .0
@@ -4883,8 +4906,9 @@ mod tests {
                 let error = classifier_payload(entry, &context).unwrap_err().to_string();
                 assert!(error.contains("accepts at most 4 images, got 5"), "{error}");
             } else {
-                assert!(
-                    entry.descriptor().get("inputLimits").is_none(),
+                assert_eq!(
+                    entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+                    wire::MAX_LOCAL_INPUT_IMAGES,
                     "{provider}/{id}"
                 );
                 classifier_payload(entry, &context).unwrap();
