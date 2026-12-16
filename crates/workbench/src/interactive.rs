@@ -4493,7 +4493,6 @@ impl View {
         let relay_model_override = selected.model_profiles.relay_model_override.take();
         selected.model_profiles.clone_from(&args.model_profiles);
         selected.model_profiles.relay_model_override = relay_model_override;
-        selected.openrouter_session_catalog = args.openrouter_session_catalog;
         selected
             .openrouter_session_catalog
             .clone_from(&args.openrouter_session_catalog);
