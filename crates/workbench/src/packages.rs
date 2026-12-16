@@ -728,7 +728,9 @@ fn collect_package_themes_with_home(
         }
         let source = literal_theme_path(root, candidate);
         let mut add = |path: PathBuf| {
-            if path.extension().is_some_and(|ext| ext == "json")
+            if path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().ends_with(b".json"))
                 && select_resource_with_includes(
                     &patterns,
                     |entry| entry == pattern,
@@ -757,7 +759,7 @@ fn collect_package_themes_with_home(
         .collect();
     for entry in walk_package_theme_tree(root, false).flatten() {
         if entry.file_type().is_some_and(|kind| kind.is_file())
-            && entry.file_name().to_string_lossy().ends_with(".json")
+            && entry.file_name().as_encoded_bytes().ends_with(b".json")
             && selects(
                 entry.path(),
                 &patterns,
@@ -776,15 +778,20 @@ fn collect_package_themes_with_home(
     Ok(themes)
 }
 
-fn walk_package_theme_tree(root: &Path, skip_hidden: bool) -> ignore::Walk {
+fn walk_package_theme_tree(root: &Path, explicit_directory: bool) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
-        .hidden(skip_hidden)
+        .hidden(explicit_directory)
+        // Ignore rules for an explicit directory start at the named root.
+        .parents(!explicit_directory)
         .git_ignore(false)
-        .filter_entry(|entry| {
-            !matches!(
-                entry.file_name().to_str(),
-                Some(".git" | "target" | "node_modules")
-            )
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name();
+            // Ignore negations can override the walker's hidden filter.
+            !(explicit_directory && name.as_encoded_bytes().starts_with(b"."))
+                && !matches!(name.to_str(), Some(".git" | "target" | "node_modules"))
         })
         .build()
 }
@@ -3501,6 +3508,7 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             "assets/a.json",
             "assets/brand[.json",
             "assets/brand].json",
+            "assets/brand]/.json",
             "assets/{one,two}/.draft.json",
             "assets/brand{.json",
             "assets/brand}.json",
@@ -3552,6 +3560,12 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             ("themes", &["assets/[ab].json"], &["assets/[ab].json"]),
             ("themes", &["assets/brand[.json"], &["assets/brand[.json"]),
             ("themes", &["assets/brand].json"], &["assets/brand].json"]),
+            ("themes", &["assets/brand]/.json"], &["assets/brand]/.json"]),
+            (
+                "themes",
+                &["assets/brand]/.json", "-assets/brand]/.json"],
+                &[],
+            ),
             ("themes", &["assets/{one,two}/.draft.json"], &["assets/{one,two}/.draft.json"]),
             ("themes", &["assets/brand{.json"], &["assets/brand{.json"]),
             ("themes", &["assets/brand}.json"], &["assets/brand}.json"]),
@@ -3608,6 +3622,42 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             assert_eq!(native, expected, "native {pi}");
             assert_eq!(sdk, expected, "SDK {pi}");
         }
+    }
+
+    #[test]
+    fn literal_theme_directory_skips_unignored_hidden_descendants() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("themes/.brand]");
+        std::fs::create_dir_all(source.join(".nested")).unwrap();
+        std::fs::write(source.join("named.json"), "{}").unwrap();
+        std::fs::write(source.join(".draft.json"), "{}").unwrap();
+        std::fs::write(source.join(".nested/nested.json"), "{}").unwrap();
+        std::fs::write(
+            root.join(".ignore"),
+            "/themes/.brand]/\n/themes/.brand]/named.json\n",
+        )
+        .unwrap();
+        let ignore = source.join(".ignore");
+        std::fs::write(&ignore, "!.draft.json\n!.nested/\n").unwrap();
+
+        let pi = json!({ "themes": ["themes/.brand]"] });
+        std::fs::write(
+            root.join("pi-package.json"),
+            json!({ "pi": pi }).to_string(),
+        )
+        .unwrap();
+        let native = collect_package_resources(root, &pi, Vec::new()).unwrap();
+        let sdk = pi_rs_workbench::package_resources::PackageResourcePaths::discover(&[
+            root.to_path_buf()
+        ])
+        .unwrap();
+        let expected = [source.join("named.json")];
+        assert_eq!(native.themes, expected);
+        assert_eq!(sdk.themes, expected);
+
+        std::fs::write(ignore, "named.json\n!.draft.json\n!.nested/\n").unwrap();
+        assert!(collect_package_themes(root, &pi).unwrap().is_empty());
     }
 
     #[test]
