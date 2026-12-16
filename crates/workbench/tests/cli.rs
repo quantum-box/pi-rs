@@ -5514,7 +5514,72 @@ else:
 #[cfg(unix)]
 #[test]
 fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
+    check_selection_usage_delivery(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_stdin_eof_forwards_selection_and_shutdown_usage() {
+    check_selection_usage_delivery(true);
+}
+
+#[cfg(unix)]
+fn write_selection_usage_extension(directory: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
+    let extension = directory.join("selection.py");
+    std::fs::write(&extension, r##"#!/usr/bin/env python3
+import json, os, socket, sys
+duplex = '--pi-rs-extension-v1' not in sys.argv
+frame = json.loads(sys.stdin.readline()) if duplex else None
+request = frame['request'] if duplex else json.load(sys.stdin)
+mixed_entries = os.environ.get('PI_RS_TEST_MIXED_TRANSITION_ENTRIES') == '1'
+
+def append_usage(note):
+    assert frame['has_usage_records']
+    usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
+             'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
+    record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
+    print(json.dumps({'type':'append_usage','record':record}),flush=True)
+    assert json.loads(sys.stdin.readline()) == {'Ok':None}
+
+if request['type'] == 'describe':
+    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[],
+              'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True,
+              'lifecycle_host_calls':True, 'session_transition_hook':True,
+              'transition_hook_host_calls':mixed_entries}
+elif request['type'] == 'before_session_transition':
+    event = request['event']
+    target_key = 'targetSessionFile' if duplex else 'target_session_file'
+    target = event[target_key] if event['type'] == 'session_before_switch' else None
+    result = target is not None and os.path.basename(target) == 'blocked-switch.jsonl'
+    if mixed_entries and not result:
+        assert frame['has_custom_entries']
+        print(json.dumps({'type':'append_entry','entry':{'customType':'before-switch','data':{'marker':1}}}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok':None}
+        append_usage('session_before_switch')
+elif request['type'] == 'lifecycle':
+    if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
+        with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
+            assert gate.recv(1) == b'R'
+    note = request['event']['type']
+    if note in ('thinking_level_select', 'model_select', 'session_shutdown'):
+        usage_note = note
+        if note == 'session_shutdown' and request['event']['reason'] == 'resume':
+            usage_note = 'session_shutdown:resume'
+        append_usage(usage_note)
+        with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
+            log.write(json.dumps(request['event']) + '\n')
+    result = None
+else:
+    result = None
+print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'version':1,'response':{'Ok':result}}))
+"##).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[cfg(unix)]
+fn check_selection_usage_delivery(stdin_eof: bool) {
     let directory = tempfile::tempdir().unwrap();
     let gate = TcpListener::bind("127.0.0.1:0").unwrap();
     gate.set_nonblocking(true).unwrap();
@@ -5527,34 +5592,7 @@ fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
         .to_string(),
     )
     .unwrap();
-    let extension = directory.path().join("selection.py");
-    std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, os, socket, sys
-duplex = '--pi-rs-extension-v1' not in sys.argv
-frame = json.loads(sys.stdin.readline()) if duplex else None
-request = frame['request'] if duplex else json.load(sys.stdin)
-if request['type'] == 'describe':
-    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True, 'lifecycle_host_calls':True}
-elif request['type'] == 'lifecycle':
-    if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
-        with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
-            assert gate.recv(1) == b'R'
-    note = request['event']['type']
-    if note in ('thinking_level_select', 'model_select', 'session_shutdown'):
-        assert frame['has_usage_records']
-        usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
-                 'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
-        record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
-        print(json.dumps({'type':'append_usage','record':record}),flush=True)
-        assert json.loads(sys.stdin.readline()) == {'Ok':None}
-        with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
-            log.write(json.dumps(request['event']) + '\n')
-    result = None
-else:
-    result = None
-print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'version':1,'response':{'Ok':result}}))
-"##).unwrap();
-    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let extension = write_selection_usage_extension(directory.path());
     let path = directory.path().join("session.jsonl");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
@@ -5587,14 +5625,20 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
     let output = child.stdout.take().unwrap();
     let (sender, receive) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
+        let mut delivery = Vec::new();
         for line in BufReader::new(output).lines().map_while(Result::ok) {
-            if sender
-                .send(serde_json::from_str::<Value>(&line).unwrap())
-                .is_err()
-            {
+            let event = serde_json::from_str::<Value>(&line).unwrap();
+            if event["type"] == "entry_appended" && event["entry"]["type"] == "usage" {
+                delivery.push(event["entry"]["note"].as_str().unwrap().to_owned());
+            } else if event["type"] == "response" && event["command"] == "shutdown" {
+                assert_eq!(event["success"], true, "{event}");
+                delivery.push("shutdown acknowledged".to_owned());
+            }
+            if sender.send(event).is_err() {
                 break;
             }
         }
+        delivery
     });
     let mut thinking_hook: Option<TcpStream> = None;
     for request in [
@@ -5659,10 +5703,12 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             });
         }
     }
-    writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    if !stdin_eof {
+        writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    }
     drop(input);
     let result = child.wait_with_output().unwrap();
-    reader.join().unwrap();
+    let delivery = reader.join().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -5710,6 +5756,11 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             "session_shutdown",
         ]
     );
+    let mut expected = notes;
+    if !stdin_eof {
+        expected.push("shutdown acknowledged");
+    }
+    assert_eq!(delivery, expected, "forward every committed usage in order");
 }
 
 #[cfg(unix)]
@@ -7065,6 +7116,9 @@ async fn headless_streams_delimit_retried_model_attempts() {
             kinds, expected,
             "{mode}, {rejects} rejects, abort={abort_retry}"
         );
+        if abort_retry && !shutdown_during_retry {
+            assert_eq!(events.last().unwrap()["aborted"], false, "{events:?}");
+        }
         let failed = &events[5];
         assert_eq!(failed["willRetry"], true);
         assert_eq!(failed["success"], false);
@@ -8175,6 +8229,148 @@ fn rpc_workspace_switch_defers_thinking_levels_and_orders_session_commands() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn rpc_switch_session_forwards_outgoing_entries_in_commit_order_before_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.jsonl");
+    let blocked = root.path().join("blocked-switch.jsonl");
+    let target = root.path().join("target.jsonl");
+    for path in [&blocked, &target] {
+        Session::open(path)
+            .unwrap()
+            .set_working_directory(root.path())
+            .unwrap();
+    }
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"ollama":{"models":[{"id":"alpha","reasoning":true}]}}}).to_string(),
+    )
+    .unwrap();
+    let extension = write_selection_usage_extension(root.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .env("PI_RS_TEST_MIXED_TRANSITION_ENTRIES", "1")
+        .arg("--session")
+        .arg(&source)
+        .args([
+            "--mode",
+            "rpc",
+            "--offline",
+            "--no-mcp",
+            "--no-trust",
+            "--provider",
+            "ollama",
+            "--model",
+            "alpha",
+            "--thinking",
+            "off",
+            "--extension",
+        ])
+        .arg(extension)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for request in [
+        json!({"id":"blocked","type":"switch_session","sessionPath":blocked}),
+        json!({"id":"after-veto","type":"get_state"}),
+        json!({"id":"switch","type":"switch_session","sessionPath":target}),
+        json!({"id":"entries","type":"get_entries"}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reply = |id: &str| {
+        events
+            .iter()
+            .enumerate()
+            .find(|(_, event)| event["type"] == "response" && event["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply to {id}: {events:?}"))
+    };
+    let (blocked_index, blocked_reply) = reply("blocked");
+    let (switch_index, switch_reply) = reply("switch");
+    assert_eq!(blocked_reply["success"], true, "{blocked_reply}");
+    assert_eq!(blocked_reply["data"]["cancelled"], true, "{blocked_reply}");
+    assert_eq!(switch_reply["success"], true, "{switch_reply}");
+    assert_eq!(switch_reply["data"]["cancelled"], false, "{switch_reply}");
+
+    let source_session = Session::open_existing(&source).unwrap();
+    let (state_index, state_reply) = reply("after-veto");
+    assert_eq!(state_reply["success"], true, "{state_reply}");
+    assert_eq!(
+        state_reply["data"]["sessionId"],
+        json!(source_session.external_session_id()),
+        "{state_reply}"
+    );
+    assert!(blocked_index < state_index && state_index < switch_index);
+
+    let source_entries = pi_rs::pi_session::entries::project_entries(&source_session)
+        .unwrap()
+        .0;
+    let is_transition_entry = |entry: &Value| {
+        (entry["type"] == "custom" && entry["customType"] == "before-switch")
+            || (entry["type"] == "usage"
+                && matches!(
+                    entry["note"].as_str(),
+                    Some("session_before_switch" | "session_shutdown:resume")
+                ))
+    };
+    let committed: Vec<_> = source_entries
+        .iter()
+        .filter(|entry| is_transition_entry(entry))
+        .collect();
+    assert_eq!(committed.len(), 3, "{source_entries:?}");
+    assert_eq!(committed[0]["customType"], "before-switch");
+    assert_eq!(committed[1]["note"], "session_before_switch");
+    assert_eq!(committed[2]["note"], "session_shutdown:resume");
+
+    let outgoing: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event["type"] == "entry_appended" && is_transition_entry(&event["entry"])
+        })
+        .map(|(index, event)| (index, &event["entry"]))
+        .collect();
+    assert_eq!(
+        outgoing.iter().map(|(_, entry)| *entry).collect::<Vec<_>>(),
+        committed,
+        "{events:?}"
+    );
+    assert!(
+        outgoing
+            .iter()
+            .all(|(index, _)| blocked_index < *index && *index < switch_index),
+        "{events:?}"
+    );
+
+    let (_, target_reply) = reply("entries");
+    assert_eq!(target_reply["success"], true, "{target_reply}");
+    assert!(
+        target_reply["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| !is_transition_entry(entry)),
+        "{target_reply}"
+    );
+}
+
 #[test]
 fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
     for control in ["abort", "shutdown"] {
@@ -8224,7 +8420,15 @@ fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
             );
             let _ = socket.write_all(body);
         });
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        let watch_usage = cfg!(unix) && control == "shutdown";
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        #[cfg(unix)]
+        if watch_usage {
+            command
+                .arg("--extension")
+                .arg(write_selection_usage_extension(root.path()));
+        }
+        let mut child = command
             .env("PI_RS_HOME", &home)
             .arg("--workspace")
             .arg(&launch)
@@ -8267,14 +8471,26 @@ fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
         .unwrap();
         writeln!(input, "{}", json!({"id":"control","type":control})).unwrap();
         let mut replies = Vec::new();
+        let mut shutdown_entries = 0;
         while replies.len() < 3 {
             let event = receive
                 .recv_timeout(Duration::from_secs(3))
                 .expect("control blocked by discovery");
+            if event["type"] == "entry_appended"
+                && event["entry"]["type"] == "usage"
+                && event["entry"]["note"] == "session_shutdown"
+            {
+                shutdown_entries += 1;
+            }
             if event.get("id").is_some() {
                 replies.push(event);
             }
         }
+        assert_eq!(
+            shutdown_entries,
+            usize::from(watch_usage),
+            "forward usage before acknowledging a shutdown that cancels a switch"
+        );
         assert_eq!(replies[0]["id"], "switch");
         assert_eq!(replies[0]["data"]["cancelled"], true);
         assert_eq!(replies[1]["id"], "prompt");
@@ -10274,6 +10490,180 @@ async fn rpc_get_entries_cursor_errors_match_while_idle_and_streaming() {
     fixture.join().unwrap();
     for (phase, actual, expected) in responses {
         assert_eq!(actual, expected, "{phase}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_shutdown_and_eof_reply_to_clears_accepted_during_session_start() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    for (close_stdin, release_startup) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let extension = root.path().join("startup.py");
+        let journal = root.path().join("session.jsonl");
+        let waiting = root.path().join("startup.waiting");
+        let release = root.path().join("startup.release");
+        pi_rs::AgentInput::from(pi_rs::QueuedInput {
+            id: uuid::Uuid::new_v4(),
+            kind: pi_rs::InputKind::FollowUp,
+            content: "queued before startup".into(),
+        })
+        .apply(&mut Session::open(&journal).unwrap(), &mut |_| {})
+        .unwrap();
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+result = None
+if request['type'] == 'describe':
+    result = {'id':'clear-startup-fixture', 'dependencies':[], 'commands':[], 'tools':[],
+              'lifecycle_hook':True, 'session_lifecycle_hook':True}
+elif request.get('event', {}).get('type') == 'session_start':
+    gate = pathlib.Path(os.environ['PI_TEST_CLEAR_STARTUP_GATE'])
+    # Outlast the five-second input grace when the test leaves the gate closed.
+    deadline = time.monotonic() + 12
+    gate.with_suffix('.waiting').touch()
+    while not gate.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+print(json.dumps({'version':1,'response':{'Ok':result}}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("PI_TEST_CLEAR_STARTUP_GATE", &release)
+            .arg("--session")
+            .arg(&journal)
+            .args([
+                "--mode",
+                "rpc",
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--extension",
+            ])
+            .arg(&extension)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut group = CliFixtureGroup::new(&child);
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        input
+            .write_all(b"{\"type\":\"clear_queue\",\"id\":\"shared\"}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !waiting.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session_start did not reach the gate");
+        input
+            .write_all(
+                concat!(
+                    "{\"type\":\"clear_queue\"}\n",
+                    "{\"type\":\"clear_queue\",\"id\":\"shared\"}\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        if close_stdin {
+            drop(input);
+            if release_startup {
+                std::fs::write(&release, "").unwrap();
+            }
+        } else {
+            input
+                .write_all(
+                    concat!(
+                        "{\"type\":\"shutdown\",\"id\":\"stop\"}\n",
+                        "{\"type\":\"get_state\",\"id\":\"after-shutdown\"}\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // The unreleased callback can hold startup for ten seconds.
+        // Verify that shutdown and EOF finish before that timeout.
+        let replies = tokio::time::timeout(Duration::from_secs(9), async {
+            let mut replies = Vec::new();
+            // Keep stdin open in the explicit shutdown cases.
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if event["type"] != "response" {
+                    continue;
+                }
+                if event["id"] == "after-shutdown" {
+                    assert_eq!(event["success"], false, "{event}");
+                    assert_eq!(event["error"], "worker is shutting down");
+                    if release_startup {
+                        std::fs::write(&release, "").unwrap();
+                    }
+                } else {
+                    replies.push(event);
+                }
+            }
+            assert!(child.wait().await.unwrap().success());
+            replies
+        })
+        .await
+        .expect("RPC did not finish draining clears after shutdown or EOF");
+        group.disarm();
+
+        assert_eq!(
+            replies.len(),
+            if close_stdin { 3 } else { 4 },
+            "{replies:?}"
+        );
+        for (reply, id) in replies[..3]
+            .iter()
+            .zip([Some("shared"), None, Some("shared")])
+        {
+            assert_eq!(reply["command"], "clear_queue", "{replies:?}");
+            assert_eq!(reply.get("id"), id.map(Value::from).as_ref(), "{reply}");
+            assert_eq!(reply["success"], release_startup, "{reply}");
+            if !release_startup {
+                assert!(
+                    reply["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty()),
+                    "{reply}"
+                );
+            }
+        }
+        if !close_stdin {
+            assert_eq!(
+                replies[3],
+                json!({"type":"response","command":"shutdown","id":"stop","success":true})
+            );
+        }
+        if release_startup {
+            assert_eq!(
+                replies[0]["data"]["followUp"],
+                json!(["queued before startup"])
+            );
+            assert_eq!(replies[1]["data"]["followUp"], json!([]));
+            assert_eq!(replies[2]["data"]["followUp"], json!([]));
+        }
+        assert_eq!(
+            Session::snapshot(&journal).unwrap().queued_inputs().len(),
+            usize::from(!release_startup)
+        );
     }
 }
 

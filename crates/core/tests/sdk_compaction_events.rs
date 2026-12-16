@@ -15,6 +15,7 @@ struct Fixture {
     summary_failure: Option<&'static str>,
     retryable_overflow: Option<std::ops::Range<usize>>,
     transient_failure_at: Option<usize>,
+    preparation_failures_left: AtomicUsize,
     length_limited_turn: Option<usize>,
     stream_partial_before_failure: bool,
     summary_settlement: Option<Arc<SummarySettlement>>,
@@ -36,6 +37,22 @@ struct SummarySettlement {
 
 #[async_trait::async_trait]
 impl Model for Fixture {
+    async fn prepare_context<'a>(
+        &'a self,
+        _: &ModelRequest,
+    ) -> pi_rs_core::Result<Option<Arc<dyn Model + 'a>>> {
+        if self
+            .preparation_failures_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(Error::RetryableModel("temporary preparation outage".into()));
+        }
+        Ok(None)
+    }
+
     async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
         let summary = request.messages.iter().any(|message| {
             matches!(message, pi_rs_core::Message::User { content }
@@ -358,6 +375,200 @@ async fn cancelling_retry_backoff_ends_compaction_without_retrying() {
         }
     ));
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[derive(Default)]
+struct RetrySettlementHook(Mutex<Vec<bool>>);
+
+#[async_trait::async_trait]
+impl pi_rs_core::Extension for RetrySettlementHook {
+    fn id(&self) -> &str {
+        "retry-settlement-hook"
+    }
+
+    fn handles_agent_before_settle(&self) -> bool {
+        true
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_session_lifecycle(&self) -> bool {
+        true
+    }
+
+    async fn lifecycle(
+        &self,
+        event: &pi_rs_core::LifecycleEvent,
+        _: Option<&pi_rs_core::ExtensionState>,
+    ) -> pi_rs_core::ExtensionResult<()> {
+        if let pi_rs_core::LifecycleEvent::AgentSettled { aborted } = event {
+            self.0.lock().unwrap().push(*aborted);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cancelling_sdk_backoff_runs_one_queued_follow_up_as_a_new_activity() {
+    check_sdk_queue_after_retry_wait(false).await;
+}
+
+#[tokio::test]
+async fn cancelling_sdk_backoff_does_not_resend_a_failed_queued_turn() {
+    check_sdk_queue_after_retry_wait(true).await;
+}
+
+async fn check_sdk_queue_after_retry_wait(fail_queued_turn: bool) {
+    use pi_rs_core::{Message, Notification, RetryEvent};
+
+    let initial_request = tokio::sync::Notify::new();
+    let release_initial = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(usize::from(fail_queued_turn)),
+        wait_for_turn: fail_queued_turn.then(|| (0, release_initial.clone())),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    let controls = session.controls();
+    controls
+        .set_retry_settings(RetrySettings {
+            base_delay_ms: 60_000,
+            max_agent_delay_ms: 60_000,
+            ..RESPONSE_RETRY
+        })
+        .unwrap();
+    let mut settlements = session.subscribe_run_settlement();
+    let waiting = tokio::sync::Notify::new();
+    let mut retries = Vec::new();
+    let mut observe = |notification: Notification<'_>| match notification {
+        Notification::Committed(record) if matches!(record.event, Event::ModelRequested { .. }) => {
+            initial_request.notify_one();
+        }
+        Notification::Retry(event) => {
+            if matches!(event, RetryEvent::Start { .. }) {
+                waiting.notify_one();
+            }
+            retries.push(event);
+        }
+        _ => {}
+    };
+    let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt_with_observer("first", &mut observe), async {
+            if fail_queued_turn {
+                initial_request.notified().await;
+                controls.follow_up("previous").await.unwrap();
+                release_initial.notify_one();
+            }
+            waiting.notified().await;
+            controls.follow_up("queued").await.unwrap();
+            controls.abort_retry().unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+    assert!(matches!(
+        retries.as_slice(),
+        [
+            RetryEvent::Start { .. },
+            RetryEvent::End { success: false, .. }
+        ]
+    ));
+    assert!(!settlements.try_recv().unwrap().aborted);
+    assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
+    let requests = model.turn_messages.lock().unwrap();
+    let expected = if fail_queued_turn {
+        &["first", "previous", "queued"][..]
+    } else {
+        &["first", "queued"][..]
+    };
+    assert_eq!(requests.len(), expected.len());
+    for (request, expected) in requests.iter().zip(expected) {
+        assert!(matches!(request.last(), Some(Message::User { content }) if content == *expected));
+    }
+    assert_eq!(
+        requests
+            .last()
+            .unwrap()
+            .iter()
+            .filter(|message| matches!(message, Message::User { content } if content == "queued"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancelling_only_backoff_and_aborting_the_run_settle_differently() {
+    for abort_run in [false, true] {
+        check_response_retry_settlement(abort_run).await;
+    }
+}
+
+async fn check_response_retry_settlement(abort_run: bool) {
+    use pi_rs_core::{Notification, RetryEvent};
+
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(0),
+        ..Fixture::default()
+    });
+    let hook = Arc::new(RetrySettlementHook::default());
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .extension(hook.clone())
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let controls = session.controls();
+    controls.set_retry_settings(RESPONSE_RETRY).unwrap();
+    let mut settlements = session.subscribe_run_settlement();
+    let result = session
+        .prompt_with_observer("cancel response retry", &mut |event| {
+            if matches!(event, Notification::Retry(RetryEvent::Start { .. })) {
+                if abort_run {
+                    controls.abort();
+                } else {
+                    controls.abort_retry().unwrap();
+                }
+            }
+        })
+        .await;
+
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(*hook.0.lock().unwrap(), [abort_run]);
+    assert_eq!(settlements.try_recv().unwrap().aborted, abort_run);
+    assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
+
+    let journal = session.journal().unwrap();
+    let records = journal.records();
+    let boundary = records.iter().position(|record| {
+        matches!(&record.event, Event::SourceEntry { format, .. }
+            if format == "pi-rs:before-settle-plan-v1")
+    });
+    if abort_run {
+        assert!(boundary.is_none());
+    } else {
+        let boundary = boundary.expect("the cancelled wait reached the boundary");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry-settlement.jsonl");
+        Session::from_records(records[..=boundary].to_vec())
+            .unwrap()
+            .export_jsonl(&path)
+            .unwrap();
+        drop(journal);
+
+        let mut restored = SessionBuilder::new(model.clone(), "fixture")
+            .open(&path)
+            .unwrap();
+        let mut restored_settlements = restored.subscribe_run_settlement();
+        assert!(matches!(restored.resume().await, Err(Error::Cancelled)));
+        assert!(!restored_settlements.try_recv().unwrap().aborted);
+        assert_eq!(restored_settlements.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]
@@ -990,6 +1201,466 @@ async fn resume_after_summary_backoff_preserves_steering_and_response_retry() {
         );
         assert!(journal.queued_inputs().is_empty(), "{format}");
     }
+}
+
+#[tokio::test]
+async fn resume_after_summary_abort_finishes_only_the_saved_steering_batch() {
+    use pi_rs_core::{
+        AgentInput, InputKind, Message, Notification, QueueMode, QueuedInput, RetryEvent,
+    };
+
+    let limits = physical_retry_limits(64);
+    let settings = RetrySettings {
+        base_delay_ms: 100,
+        max_agent_delay_ms: 100,
+        ..RESPONSE_RETRY
+    };
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(2),
+        summary_failure: Some("temporary summary outage"),
+        stream_partial_before_failure: true,
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .limits(limits.clone())
+        .in_memory()
+        .unwrap();
+    session
+        .set_queue_mode(InputKind::Steer, QueueMode::All)
+        .unwrap();
+    let control = session.controls();
+    control.set_auto_compaction_enabled(true).unwrap();
+    control.set_retry_settings(settings).unwrap();
+    control
+        .set_compaction_tokens(CompactionTokens {
+            reserve_tokens: Some(0),
+            keep_recent_tokens: None,
+        })
+        .unwrap();
+    session.prompt("first history").await.unwrap();
+    session.prompt("second history").await.unwrap();
+
+    let mut compaction = session.subscribe_compaction();
+    let mut observe = |event: Notification<'_>| {
+        if matches!(
+            event,
+            Notification::Retry(RetryEvent::Start { attempt: 1, .. })
+        ) {
+            control
+                .set_compaction_tokens(CompactionTokens {
+                    reserve_tokens: Some(16_384),
+                    keep_recent_tokens: Some(0),
+                })
+                .unwrap();
+        }
+    };
+    let (answer, batch_ids) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            session.prompt_with_observer("retry after compaction", &mut observe),
+            async {
+                assert!(matches!(
+                    &*compaction.recv().await.unwrap(),
+                    CompactionEvent::Started {
+                        reason: CompactionTrigger::Threshold
+                    }
+                ));
+                assert!(matches!(
+                    &*compaction.recv().await.unwrap(),
+                    CompactionEvent::RetryScheduled {
+                        reason: CompactionTrigger::Threshold,
+                        ..
+                    }
+                ));
+                let first = control.steer("steer first").await.unwrap();
+                let second = control.steer("steer second").await.unwrap();
+                control.abort_compaction();
+                [first, second]
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+
+    let steering = |model: &Fixture, start: usize| {
+        model.turn_messages.lock().unwrap()[start..]
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::User { content } if content.starts_with("steer ") => {
+                            Some(content.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(steering(&model, 3), [vec!["steer first", "steer second"]]);
+
+    let records = session.journal().unwrap().records().to_vec();
+    let abort = threshold_abort_index(&records);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, last_delivered) in [("partial", batch_ids[0]), ("complete", batch_ids[1])] {
+        let cutoff = records
+            .iter()
+            .position(|record| matches!(record.event, Event::User { input_id: Some(id), .. } if id == last_delivered))
+            .unwrap();
+        assert!(cutoff > abort);
+        let run_id = records[cutoff].run_id;
+        let mut snapshot = Session::from_records(records[..=cutoff].to_vec()).unwrap();
+
+        // Simulate a later input journaled before the replacement process
+        // prepares the resend. This input belongs to the next turn.
+        let late_id = uuid::Uuid::new_v4();
+        AgentInput::Message(
+            QueuedInput {
+                id: late_id,
+                kind: InputKind::Steer,
+                content: "steer late".into(),
+            }
+            .into(),
+        )
+        .apply(&mut snapshot, &mut |_| {})
+        .unwrap();
+        let path = dir.path().join(format!("{name}.jsonl"));
+        snapshot.export_jsonl(&path).unwrap();
+
+        let model = Arc::new(Fixture::default());
+        let mut resumed = SessionBuilder::new(model.clone(), "fixture")
+            .limits(limits.clone())
+            .open(&path)
+            .unwrap();
+        resumed.controls().set_retry_settings(settings).unwrap();
+        let mut events = resumed.subscribe();
+        assert_eq!(resumed.resume().await.unwrap(), "response");
+        assert_eq!(
+            steering(&model, 0),
+            [
+                vec!["steer first", "steer second"],
+                vec!["steer first", "steer second", "steer late"],
+            ],
+            "{name}",
+        );
+        assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 0);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(
+                event,
+                SessionEvent::Retry(RetryEvent::Start { attempt: 1, .. })
+            )
+        }));
+
+        let journal = resumed.journal().unwrap();
+        let deliveries: Vec<_> = journal.records()[abort + 1..]
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::User {
+                    input_id: Some(id), ..
+                } if batch_ids.contains(&id) || id == late_id => {
+                    assert_eq!(record.run_id, run_id);
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deliveries, [batch_ids[0], batch_ids[1], late_id]);
+        assert!(journal.queued_inputs().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_model_preparation_retry_preserves_its_selected_steering_batch() {
+    use pi_rs_core::{
+        AgentInput, InputKind, Message, Notification, QueueMode, QueuedInput, RetryEvent,
+    };
+
+    let model = Arc::new(Fixture {
+        preparation_failures_left: AtomicUsize::new(1),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    session
+        .set_queue_mode(InputKind::Steer, QueueMode::All)
+        .unwrap();
+    let control = session.controls();
+    control.set_auto_compaction_enabled(false).unwrap();
+    let settings = RetrySettings {
+        base_delay_ms: 100,
+        max_agent_delay_ms: 100,
+        ..RESPONSE_RETRY
+    };
+    control.set_retry_settings(settings).unwrap();
+    let backoff = tokio::sync::Notify::new();
+    let mut observe = |event: Notification<'_>| {
+        if matches!(
+            event,
+            Notification::Retry(RetryEvent::Start { attempt: 1, .. })
+        ) {
+            backoff.notify_one();
+        }
+    };
+    let (answer, (first, second)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                session.prompt_with_observer("question", &mut observe),
+                async {
+                    backoff.notified().await;
+                    let first = control.steer("first steer").await.unwrap();
+                    let second = control.steer("second steer").await.unwrap();
+                    (first, second)
+                }
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+    assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+
+    let records = session.journal().unwrap().records().to_vec();
+    let selected = records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+            if format == "pi-rs:retry-input-batch-v1")
+        })
+        .unwrap();
+    let delivery = |input_id| {
+        records
+            .iter()
+            .position(|record| {
+                matches!(record.event, Event::User { input_id: Some(id), .. }
+                if id == input_id)
+            })
+            .unwrap()
+    };
+    let partial = delivery(first);
+    let complete = delivery(second);
+    assert!(selected < partial && partial < complete);
+    assert!(
+        !records[..=complete]
+            .iter()
+            .any(|record| { matches!(record.event, Event::ModelRequested { .. }) })
+    );
+    let run_id = records[selected].run_id.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, cutoff, legacy) in [
+        ("selected", selected, false),
+        ("partial", partial, false),
+        ("complete", complete, false),
+        ("legacy-partial", partial, true),
+    ] {
+        let mut prefix = records[..=cutoff].to_vec();
+        if legacy {
+            for record in &mut prefix[..selected] {
+                if let Event::SourceEntry { format, .. } = &mut record.event
+                    && format == "pi-rs:preparation-retry-v1"
+                {
+                    // Keep record IDs and parent links while simulating the older writer.
+                    *format = "fixture:legacy-preparation".into();
+                }
+            }
+            let Event::SourceEntry { entry, .. } = &mut prefix[selected].event else {
+                unreachable!("retry batch checkpoint");
+            };
+            entry.as_object_mut().unwrap().remove("attempt").unwrap();
+        }
+        let mut snapshot = Session::from_records(prefix).unwrap();
+        let late = uuid::Uuid::new_v4();
+        AgentInput::Message(
+            QueuedInput {
+                id: late,
+                kind: InputKind::Steer,
+                content: "late steer".into(),
+            }
+            .into(),
+        )
+        .apply(&mut snapshot, &mut |_| {})
+        .unwrap();
+        let path = dir.path().join(format!("{name}.jsonl"));
+        snapshot.export_jsonl(&path).unwrap();
+
+        let model = Arc::new(Fixture::default());
+        let mut resumed = SessionBuilder::new(model.clone(), "fixture")
+            .open(&path)
+            .unwrap();
+        resumed
+            .controls()
+            .set_auto_compaction_enabled(false)
+            .unwrap();
+        resumed.controls().set_retry_settings(settings).unwrap();
+        let mut events = resumed.subscribe();
+        assert_eq!(resumed.resume().await.unwrap(), "response");
+
+        let requests = model.turn_messages.lock().unwrap();
+        let texts: Vec<Vec<&str>> = requests
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                vec!["question", "first steer", "second steer"],
+                vec!["question", "first steer", "second steer", "late steer"],
+            ],
+            "{name}",
+        );
+        drop(requests);
+        let retry_starts = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Retry(RetryEvent::Start { attempt: 1, .. })
+                )
+            })
+            .count();
+        assert_eq!(retry_starts, usize::from(!legacy), "{name}");
+
+        let journal = resumed.journal().unwrap();
+        let delivered: Vec<_> = journal
+            .records()
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::User {
+                    input_id: Some(id), ..
+                } if [first, second, late].contains(&id) => {
+                    assert_eq!(record.run_id, Some(run_id), "{name}");
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered, [first, second, late], "{name}");
+        assert!(journal.queued_inputs().is_empty(), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_during_second_preparation_backoff_selects_a_new_steering_batch() {
+    use pi_rs_core::{Message, Notification, RetryEvent};
+
+    let model = Arc::new(Fixture {
+        preparation_failures_left: AtomicUsize::new(2),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    let settings = RetrySettings {
+        max_retries: 2,
+        base_delay_ms: 100,
+        max_agent_delay_ms: 100,
+        ..RESPONSE_RETRY
+    };
+    let controls = session.controls();
+    controls.set_retry_settings(settings).unwrap();
+    controls.set_auto_compaction_enabled(false).unwrap();
+    let backoffs = [tokio::sync::Notify::new(), tokio::sync::Notify::new()];
+    let mut observe = |event: Notification<'_>| {
+        if let Notification::Retry(RetryEvent::Start { attempt, .. }) = event {
+            backoffs[(attempt - 1) as usize].notify_one();
+        }
+    };
+    let (answer, (first, second)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                session.prompt_with_observer("question", &mut observe),
+                async {
+                    backoffs[0].notified().await;
+                    let first = controls.steer("first steer").await.unwrap();
+                    backoffs[1].notified().await;
+                    let second = controls.steer("second steer").await.unwrap();
+                    (first, second)
+                }
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+
+    let journal = session.journal().unwrap();
+    let records = journal.records();
+    let cutoff = records
+        .iter()
+        .position(
+            |record| matches!(&record.event, Event::InputQueued { input } if input.id == second),
+        )
+        .unwrap();
+    let prefix = &records[..=cutoff];
+    assert!(prefix.iter().any(|record| {
+        matches!(record.event, Event::User { input_id: Some(id), .. } if id == first)
+    }));
+    assert!(!prefix.iter().any(|record| {
+        matches!(record.event, Event::ModelRequested { .. })
+            || matches!(&record.event, Event::SourceEntry { format, entry }
+                if format == "pi-rs:retry-input-batch-v1" && entry["attempt"] == 2)
+    }));
+    let run_id = records[cutoff].run_id.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("second-backoff.jsonl");
+    Session::from_records(prefix.to_vec())
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+
+    let resumed_model = Arc::new(Fixture::default());
+    let mut resumed = SessionBuilder::new(resumed_model.clone(), "fixture")
+        .open(&path)
+        .unwrap();
+    resumed.controls().set_retry_settings(settings).unwrap();
+    resumed
+        .controls()
+        .set_auto_compaction_enabled(false)
+        .unwrap();
+    let mut events = resumed.subscribe();
+    assert_eq!(resumed.resume().await.unwrap(), "response");
+    let requests = resumed_model.turn_messages.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let prompts: Vec<_> = requests[0]
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["question", "first steer", "second steer"]);
+    drop(requests);
+
+    let starts: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            SessionEvent::Retry(RetryEvent::Start { attempt, .. }) => Some(attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, [2]);
+    let journal = resumed.journal().unwrap();
+    let delivered: Vec<_> = journal
+        .records()
+        .iter()
+        .filter_map(|record| match record.event {
+            Event::User {
+                input_id: Some(id), ..
+            } if id == first || id == second => {
+                assert_eq!(record.run_id, Some(run_id));
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, [first, second]);
+    assert!(journal.queued_inputs().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

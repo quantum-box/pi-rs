@@ -613,8 +613,9 @@ impl Projection {
             message: custom, ..
         } = &record.event
         {
-            let content = if edited {
-                match message {
+            let mut value = wire::custom_message_value(custom, timestamp);
+            if edited {
+                value["content"] = match message {
                     Message::User { content } => json!(content),
                     Message::UserWithImages { content, images } => {
                         let mut blocks = Vec::new();
@@ -624,14 +625,8 @@ impl Projection {
                         blocks.extend(images.iter().map(|image| json!({"type":"image", "mimeType":image.mime_type, "data":image.data})));
                         json!(blocks)
                     }
-                    _ => json!(custom.content),
-                }
-            } else {
-                json!(custom.content)
-            };
-            let mut value = json!({"role":"custom", "customType":custom.custom_type, "content":content, "display":custom.display, "timestamp":timestamp});
-            if let Some(details) = &custom.details {
-                value["details"] = details.clone();
+                    _ => return value,
+                };
             }
             return value;
         }
