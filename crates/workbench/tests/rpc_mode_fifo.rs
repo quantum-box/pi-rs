@@ -2092,8 +2092,14 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         .records()
         .iter()
         .filter_map(|record| match record.event {
-            Event::Run { state: RunState::Completed, .. } => Some(RunState::Completed),
-            Event::Run { state: RunState::Cancelled, .. } => Some(RunState::Cancelled),
+            Event::Run {
+                state: RunState::Completed,
+                ..
+            } => Some(RunState::Completed),
+            Event::Run {
+                state: RunState::Cancelled,
+                ..
+            } => Some(RunState::Cancelled),
             _ => None,
         })
         .collect();
