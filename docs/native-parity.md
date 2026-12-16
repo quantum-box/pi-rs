@@ -3350,9 +3350,11 @@ It replaces any value supplied by the server and leaves `content` and
 `structuredContent` unchanged. The journal retains the resource-reader and
 link-source fields for model projection. For new calls and during replay,
 Codemode omits only the field identified by the MCP adapter's recorded
-`piRsMcpProjection` marker. Results without this marker retain their fields,
-including application fields from extensions registered in namespaces whose
-names begin with `mcp__`. The model sees a read command
+`piRsMcpProjection` marker. A result patch that replaces `details` stores the
+marker with the reserved field so the replacement details and resource
+origin both survive saving and replay. Results without a marker retain
+their fields, including application fields from extensions registered in
+namespaces whose names begin with `mcp__`. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting

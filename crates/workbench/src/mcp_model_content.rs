@@ -10,7 +10,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use pi_rs::{ImageContent, Message, ModelRequest};
+use pi_rs::{ImageContent, Message, ModelRequest, Outcome};
 use pi_rs_workbench::mcp::McpToolNameOwners;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -205,11 +205,13 @@ pub(super) fn project_tool_results<'a>(
                     .filter(|origin| {
                         *is_structured == Some(true)
                             && !origin.resource_read
-                            && response["piRsLinkSource"].as_array().is_some_and(|source| {
-                                source.len() == 2
-                                    && source[0] == origin.server
-                                    && source[1] == origin.member
-                            })
+                            && Outcome::mcp_projection_origin(&response["piRsLinkSource"])
+                                .as_array()
+                                .is_some_and(|source| {
+                                    source.len() == 2
+                                        && source[0] == origin.server
+                                        && source[1] == origin.member
+                                })
                     })
                     .and_then(|origin| readable.get(origin.server))
                     .copied();
@@ -237,7 +239,8 @@ fn split_alias(name: &str) -> Option<&str> {
 }
 
 fn historical_read_name(name: &str, response: &Value) -> bool {
-    is_legacy_resource_read(name) || response["piRsResourceReader"].as_str() == Some(name)
+    is_legacy_resource_read(name)
+        || Outcome::mcp_projection_origin(&response["piRsResourceReader"]).as_str() == Some(name)
 }
 
 fn recorded_tool_result(response: &Value) -> bool {
@@ -702,7 +705,20 @@ fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_rs::{ToolCall, ToolSpec};
+    use pi_rs::{ToolCall, ToolResultPatchV2, ToolSpec};
+
+    fn patch_mcp_details(data: Value, field: &str) -> Outcome {
+        ToolResultPatchV2 {
+            details: Some(json!(["review"])),
+            ..Default::default()
+        }
+        .apply(&Outcome::StructuredWithDetails {
+            data,
+            attachments: vec![],
+            details: json!({"piRsMcpProjection":field}),
+        })
+        .unwrap()
+    }
 
     fn tool_content(data: Value) -> String {
         json!({"data":data,"attachments":[]}).to_string()
@@ -844,7 +860,7 @@ mod tests {
             };
             let mut body: Value = serde_json::from_str(content).unwrap();
             body["data"]["piRsLinkSource"] = json!([server, member]);
-            *content = body.to_string();
+            *content = patch_mcp_details(body["data"].take(), "piRsLinkSource").tool_content();
             *is_structured = Some(true);
         };
         set_source(&mut original, "docs", "v2__lookup");
@@ -1053,7 +1069,7 @@ mod tests {
 
     #[test]
     fn mcp_model_content_restores_images_after_catalog_changes() {
-        use pi_rs::{Event, Invocation, Outcome, Record, Session};
+        use pi_rs::{Event, Invocation, Record, Session};
 
         let short = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
         for (name, embedded, reused, legacy) in [
@@ -1074,6 +1090,14 @@ mod tests {
                 json!({"contents":[image],"piRsResourceReader":name})
             } else {
                 json!({"contents":[image]})
+            };
+            let outcome = if name == short && !embedded {
+                patch_mcp_details(data, "piRsResourceReader")
+            } else {
+                Outcome::Structured {
+                    data,
+                    attachments: vec![],
+                }
             };
             let operation_id = uuid::Uuid::new_v4();
             let events = [
@@ -1103,10 +1127,7 @@ mod tests {
                 },
                 Event::ToolFinished {
                     operation_id,
-                    outcome: Outcome::Structured {
-                        data,
-                        attachments: vec![],
-                    },
+                    outcome,
                     states: Default::default(),
                 },
             ];
