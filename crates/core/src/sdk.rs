@@ -8091,7 +8091,7 @@ mod tests {
                     .into_iter()
                     .filter(|message| matches!(message, Message::Tool { .. }))
                     .collect();
-                assert_eq!(tools, [expected.clone()]);
+                assert_eq!(tools.as_slice(), std::slice::from_ref(&expected));
                 let journal = sdk.journal().unwrap();
                 let result = journal
                     .records()
