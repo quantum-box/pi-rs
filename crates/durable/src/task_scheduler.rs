@@ -1359,11 +1359,11 @@ impl CancelSubjectIntent {
         arguments_version: u64,
         joining: bool,
     ) -> Result<Option<[durable_store::Check; 2]>, Error> {
-        let Some(mut execution) = self.execution_evidence(store, task, arguments_version)? else {
+        let Some(execution) = self.execution_evidence(store, task, arguments_version)? else {
             return Ok(None);
         };
         if execution.task.checkpoint() != task.checkpoint()
-            || (joining && (execution.task.request_abort().is_err() || execution.task != *task))
+            || (joining && !task.matches_execution_abort(execution.task))
         {
             return Ok(None);
         }
@@ -1525,6 +1525,32 @@ struct NestedCutoffSubject {
     value: pi_rs_core::NestedToolSubject,
     conversation: Uuid,
     checks: Vec<durable_store::Check>,
+}
+
+struct CutoffSubjectAttempt {
+    definition: Arc<()>,
+    arguments: Value,
+    conversation: Uuid,
+    checks: Vec<durable_store::Check>,
+    value: Option<pi_rs_core::NestedToolSubject>,
+}
+
+impl CutoffSubjectAttempt {
+    fn matches_checks(&self, fresh: &[durable_store::Check]) -> bool {
+        use durable_store::Expected::{MissingUnchangedSince, PrefixUnchangedSince};
+
+        // Fresh reads can advance the global watermark without changing this
+        // task's evidence. The retry still commits against the older fences.
+        self.checks.len() == fresh.len()
+            && self.checks.iter().zip(fresh).all(|(old, new)| {
+                old.key == new.key
+                    && match (&old.expected, &new.expected) {
+                        (MissingUnchangedSince(old), MissingUnchangedSince(new))
+                        | (PrefixUnchangedSince(old), PrefixUnchangedSince(new)) => old <= new,
+                        (old, new) => old == new,
+                    }
+            })
+    }
 }
 
 fn stage_cancel_subject_report(
@@ -4014,6 +4040,8 @@ pub struct CompletedInvocation {
     receipt_capture: bool,
     abort_definition: Option<Arc<()>>,
     writer_busy: bool,
+    // A busy terminal write keeps the subject for this reservation only.
+    cutoff_subject: Option<Box<CutoffSubjectAttempt>>,
     // Pin the exact host registration until receipt persistence or abandonment.
     _identity_lease: Option<crate::nested_identity::IdentityLease>,
     nested_identity_leases: Vec<crate::nested_identity::IdentityLease>,
@@ -10447,6 +10475,7 @@ impl DetachedInvocation {
             _identity_lease: None,
             nested_identity_leases: self.nested_identity_leases,
             writer_busy: false,
+            cutoff_subject: None,
         })
     }
 
@@ -10946,6 +10975,7 @@ impl DetachedInvocation {
             _identity_lease: identity_lease,
             nested_identity_leases,
             writer_busy: false,
+            cutoff_subject: None,
         })
     }
 }
@@ -11043,7 +11073,7 @@ pub mod registry_wake_test_hook {
 }
 
 /// Opt-in synchronization for real-driver hook fence contention tests.
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub mod hook_fence_test_hook {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -11823,6 +11853,7 @@ impl Scheduler {
             _identity_lease: _,
             nested_identity_leases,
             writer_busy: _,
+            mut cutoff_subject,
         } = completed;
         let mut reported_handler_failure = false;
         let mut deferred = None;
@@ -12472,13 +12503,19 @@ impl Scheduler {
                             .map(|gate| gate.lock())
                             .transpose()
                             .map_err(|_| Error::Poisoned)?;
-                        let subject = self.nested_cutoff_subject(&running.task, None)?;
+                        let subject = self.nested_cutoff_subject_with_retry(
+                            &running.task,
+                            None,
+                            Some(&mut cutoff_subject),
+                        )?;
                         if subject.is_none() && !independent_abort {
                             self.ts().update(&running, |task| task.cancel())?;
                         } else {
                             let mut next = running.clone();
                             next.task.cancel().map_err(Error::Transition)?;
                             let batch = self.prepare_cutoff_settlement(&mut next, subject)?;
+                            #[cfg(test)]
+                            hook_fence_test_hook::run(running.task.id(), "cutoff-subject-commit");
                             commit_abort(&batch)?;
                         }
                     }
@@ -12636,11 +12673,13 @@ impl Scheduler {
                                     next.task.set_nested_cancel_subject(after.subject.clone());
                                 }
                                 let subject = if after.is_none() && _identity.is_some() {
-                                    self.nested_cutoff_subject(
+                                    self.nested_cutoff_subject_with_retry(
                                         &running.task,
                                         Some((&claim, boundary)),
+                                        Some(&mut cutoff_subject),
                                     )?
                                 } else {
+                                    cutoff_subject = None;
                                     None
                                 };
                                 let mut batch =
@@ -12908,7 +12947,11 @@ impl Scheduler {
                                 .map(|gate| gate.lock())
                                 .transpose()
                                 .map_err(|_| Error::Poisoned)?;
-                            let subject = self.nested_cutoff_subject(&running.task, None)?;
+                            let subject = self.nested_cutoff_subject_with_retry(
+                                &running.task,
+                                None,
+                                Some(&mut cutoff_subject),
+                            )?;
                             if subject.is_none() && !independent_abort {
                                 self.ts().update(&running, |task| task.fail(reason))?;
                             } else {
@@ -12948,6 +12991,7 @@ impl Scheduler {
                             _identity_lease: None,
                             nested_identity_leases,
                             writer_busy: false,
+                            cutoff_subject: None,
                         })),
                     });
                 }
@@ -12980,6 +13024,7 @@ impl Scheduler {
                             _identity_lease: None,
                             nested_identity_leases,
                             writer_busy: false,
+                            cutoff_subject: None,
                         }),
                     }
                 }
@@ -13020,7 +13065,7 @@ impl Scheduler {
             });
         }
         if result.as_ref().is_err_and(pre_transaction_busy) && backup.is_some() {
-            #[cfg(feature = "test-hooks")]
+            #[cfg(any(test, feature = "test-hooks"))]
             if let Some((running, InvocationResult::Abort(_))) = &backup {
                 hook_fence_test_hook::run(running.task.id(), "abort-busy");
             }
@@ -13036,6 +13081,7 @@ impl Scheduler {
                     _identity_lease: None,
                     nested_identity_leases,
                     writer_busy: true,
+                    cutoff_subject,
                 }),
             });
         }
@@ -13070,6 +13116,7 @@ impl Scheduler {
                         _identity_lease: None,
                         nested_identity_leases,
                         writer_busy: false,
+                        cutoff_subject: None,
                     }),
                 });
             }
@@ -13090,6 +13137,18 @@ impl Scheduler {
                 || cutoff_subject_abort
                 || conversation_cancel_abort
         }) {
+            // A conflict on cached evidence can invalidate the earlier
+            // history fences. Rebuild the subject from freshly verified
+            // evidence if settlement still qualifies.
+            if let Err(Error::Store(task_store::Error::Store(durable_store::Error::Conflict {
+                key,
+            }))) = &result
+                && cutoff_subject
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.checks.iter().any(|check| check.key == *key))
+            {
+                cutoff_subject = None;
+            }
             let (running, result) = backup.take().expect("checked above");
             drop(guard);
             return Err(SettlementError::Pending {
@@ -13102,6 +13161,7 @@ impl Scheduler {
                     _identity_lease: None,
                     nested_identity_leases,
                     writer_busy: false,
+                    cutoff_subject,
                 }),
             });
         }
@@ -13126,6 +13186,7 @@ impl Scheduler {
                     _identity_lease: None,
                     nested_identity_leases,
                     writer_busy: false,
+                    cutoff_subject: None,
                 })),
             });
         }
@@ -15345,11 +15406,43 @@ impl Scheduler {
         Ok(false)
     }
 
+    fn prepare_abort_recovery(
+        &self,
+        running: &task_store::StoredTask,
+    ) -> Result<task_store::OwnedBatch, Error> {
+        let mut subject = task_store::OwnedBatch {
+            checks: Vec::new(),
+            mutations: Vec::new(),
+        };
+        let mut next = running.clone();
+        if self.stage_aborted_subject_intent(&running.task, &mut subject)? {
+            // This also proves an ordinary reservation on older abort marks
+            // that predate the durable aborted_execution_attempt field.
+            next.task.yield_ready().map_err(Error::Transition)?;
+        } else {
+            next.task.recover().map_err(Error::Transition)?;
+        }
+        let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
+        batch.checks.extend(subject.checks);
+        batch.mutations.extend(subject.mutations);
+        Ok(batch)
+    }
+
     fn nested_cutoff_subject(
         &self,
         task: &Task,
         woken_claim: Option<(&WokenConversationCancelClaim, u64)>,
     ) -> Result<Option<NestedCutoffSubject>, Error> {
+        self.nested_cutoff_subject_with_retry(task, woken_claim, None)
+    }
+
+    fn nested_cutoff_subject_with_retry(
+        &self,
+        task: &Task,
+        woken_claim: Option<(&WokenConversationCancelClaim, u64)>,
+        mut retry: Option<&mut Option<Box<CutoffSubjectAttempt>>>,
+    ) -> Result<Option<NestedCutoffSubject>, Error> {
+        let previous = retry.as_mut().and_then(|slot| slot.take());
         let (Some(harness), Ok(reg)) = (self.validator.as_ref(), self.registered(task)) else {
             return Ok(None);
         };
@@ -15473,15 +15566,37 @@ impl Scheduler {
         if woken_claim.is_some_and(|(claim, _)| claim.conversation != conversation) {
             return Ok(None);
         }
-        if let Some(value) = reg.handler.nested_cutoff_subject(task, &arguments) {
-            checks.extend(binding);
-            return Ok(Some(NestedCutoffSubject {
-                value,
-                conversation,
-                checks,
-            }));
-        }
-        Ok(None)
+        checks.extend(binding);
+        let value = if let Some(previous) = previous.filter(|previous| {
+            Arc::ptr_eq(&previous.definition, &reg.identity)
+                && previous.arguments == arguments
+                && previous.conversation == conversation
+                && previous.matches_checks(&checks)
+        }) {
+            let value = previous.value.clone();
+            checks.clone_from(&previous.checks);
+            if let Some(retry) = retry {
+                *retry = Some(previous);
+            }
+            value
+        } else {
+            let value = reg.handler.nested_cutoff_subject(task, &arguments);
+            if let Some(retry) = retry {
+                *retry = Some(Box::new(CutoffSubjectAttempt {
+                    definition: reg.identity.clone(),
+                    arguments,
+                    conversation,
+                    checks: checks.clone(),
+                    value: value.clone(),
+                }));
+            }
+            value
+        };
+        Ok(value.map(|value| NestedCutoffSubject {
+            value,
+            conversation,
+            checks,
+        }))
     }
 
     fn prepare_cutoff_settlement(
@@ -16299,9 +16414,13 @@ impl Scheduler {
                     }));
                 }
             }
-            let mut interrupted_parents = HashSet::new();
+            let mut owned_tasks: HashMap<Uuid, Vec<&Task>> = HashMap::new();
+            let mut interrupted_parents = Vec::new();
             for record in &records {
                 let task = &record.task;
+                if let TaskOwner::Task(parent) = task.owner() {
+                    owned_tasks.entry(*parent).or_default().push(task);
+                }
                 if task.abort_requested() {
                     continue;
                 }
@@ -16315,28 +16434,35 @@ impl Scheduler {
                     && !task.replay_safe()
                     && !live.contains(&task.id())
                 {
-                    interrupted_parents.insert(task.id());
+                    interrupted_parents.push(task.id());
                 }
             }
-            // Recovering a child to Ready clears the attempt that authenticates
-            // its execution arguments, including those recorded after a wake.
-            // Let the interrupted parent's cascade mark the child while it is
-            // still Running; abort recovery checks the evidence before saving it.
-            pending_roots.extend(records.iter().filter_map(|record| {
-                let task = &record.task;
-                (matches!(task.owner(), TaskOwner::Task(parent) if interrupted_parents.contains(parent))
-                    && task.state() == &TaskState::Running
-                    && task.is_task_tool()
-                    && task.replay_safe()
-                    && !task.is_background()
-                    && !task.abort_requested()
-                    && !live.contains(&task.id())
-                    && matches!(
-                        task.checkpoint().phase.as_str(),
-                        "initial" | "replay-safe-async-prepared" | "replay-safe-async-wait"
-                    ))
-                .then_some(task.id())
-            }));
+            // The cascade must reach running descendants before recovery clears
+            // their dispatch IDs. Traverse parked intermediaries as well.
+            let mut visited = HashSet::new();
+            while let Some(id) = interrupted_parents.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                for child in owned_tasks.get(&id).into_iter().flatten() {
+                    if child.is_background() {
+                        continue;
+                    }
+                    interrupted_parents.push(child.id());
+                    if child.state() == &TaskState::Running
+                        && child.is_task_tool()
+                        && child.replay_safe()
+                        && !child.abort_requested()
+                        && !live.contains(&child.id())
+                        && matches!(
+                            child.checkpoint().phase.as_str(),
+                            "initial" | "replay-safe-async-prepared" | "replay-safe-async-wait"
+                        )
+                    {
+                        pending_roots.push(child.id());
+                    }
+                }
+            }
             let pending = !pending_roots.is_empty();
             if pending {
                 let graph = crate::ownership_edge::CleanupGraph::load(self.owner().store())
@@ -16355,11 +16481,13 @@ impl Scheduler {
                     if !task_ids.insert(id) {
                         continue;
                     }
-                    for record in &records {
-                        if record.task.owner() == &TaskOwner::Task(id) {
-                            pending_roots.push(record.task.id());
-                        }
-                    }
+                    pending_roots.extend(
+                        owned_tasks
+                            .get(&id)
+                            .into_iter()
+                            .flatten()
+                            .map(|child| child.id()),
+                    );
                     for edge in graph.task_edges(id) {
                         if edge.mode == crate::ownership_edge::Mode::Foreground
                             && conversations.insert(edge.child)
@@ -16482,6 +16610,9 @@ impl Scheduler {
                     if let Some(restart_failure) = update {
                         let batch = if restart_failure {
                             Some(self.prepare_restart_failure(&item)?)
+                        } else if item.task.abort_requested() && !item.task.holds_restart_cleanup()
+                        {
+                            Some(self.prepare_abort_recovery(&item)?)
                         } else {
                             self.prepare_restart_subject_recovery(&item)?
                         };
@@ -17397,16 +17528,10 @@ impl Scheduler {
                         }
                     }
                     // Defer even restart-limit failure until owned cleanup settles.
-                    let mut next = item.clone();
-                    next.task.recover().map_err(Error::Transition)?;
-                    let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
-                    if self.stage_aborted_subject_intent(&item.task, &mut batch)? {
-                        store
-                            .commit(&batch.checks, &batch.mutations)
-                            .map_err(task_store::Error::from)?;
-                    } else {
-                        self.ts().update(&item, |task| task.recover())?;
-                    }
+                    let batch = self.prepare_abort_recovery(&item)?;
+                    store
+                        .commit(&batch.checks, &batch.mutations)
+                        .map_err(task_store::Error::from)?;
                     continue;
                 }
                 // Standalone hosts install tools after opening the scheduler.
@@ -33305,13 +33430,27 @@ mod tests {
                 ("replay-safe-async-wait", true),
                 ("replay-safe-async-wait", false),
             ] {
-                check_interrupted_child_attempt(parent_id, child_id, phase, arguments_saved);
+                check_interrupted_child_attempt(parent_id, None, child_id, phase, arguments_saved);
             }
+        }
+    }
+
+    #[test]
+    fn interrupted_unsafe_task_tool_parent_preserves_running_grandchild_attempt() {
+        for (parent_id, child_id, grandchild_id) in [(1, 2, 3), (3, 2, 1)] {
+            check_interrupted_child_attempt(
+                parent_id,
+                Some(child_id),
+                grandchild_id,
+                "replay-safe-async-wait",
+                true,
+            );
         }
     }
 
     fn check_interrupted_child_attempt(
         parent_id: u128,
+        middle_id: Option<u128>,
         child_id: u128,
         phase: &str,
         arguments_saved: bool,
@@ -33324,14 +33463,24 @@ mod tests {
             TaskOwner::Conversation(Uuid::from_u128(9)),
             "parent",
             false,
-            4,
+            2,
         )
         .into_task_tool();
+        let middle = middle_id.map(|id| {
+            let mut middle =
+                task(id, TaskOwner::Task(parent.id()), "middle", true, 2).into_task_tool();
+            middle.start_attempt(Uuid::new_v4()).unwrap();
+            middle
+                .wait(WaitFor::Tasks(vec![Uuid::from_u128(child_id)]))
+                .unwrap();
+            middle
+        });
+        let owner = middle.as_ref().map_or(parent.id(), Task::id);
         let mut child = Task::new(
             Uuid::from_u128(child_id),
-            TaskOwner::Task(parent.id()),
+            TaskOwner::Task(owner),
             cp("initial"),
-            4,
+            2,
         )
         .unwrap()
         .registered("child".into(), true)
@@ -33383,9 +33532,11 @@ mod tests {
         };
         child.start_attempt(child_attempt).unwrap();
         let tasks = scheduler.ts();
-        tasks
-            .save(&[Save::Create(&parent), Save::Create(&child)])
-            .unwrap();
+        let mut saves = vec![Save::Create(&parent), Save::Create(&child)];
+        if let Some(middle) = middle.as_ref() {
+            saves.push(Save::Create(middle));
+        }
+        tasks.save(&saves).unwrap();
         let store = tasks.store();
         let save_execution_intent = |running: &Task| {
             store
@@ -33436,18 +33587,32 @@ mod tests {
             .into_iter()
             .map(|record| record.task.id())
             .collect();
-        assert_eq!(scan_order, [Uuid::from_u128(1), Uuid::from_u128(2)]);
+        let last_id = if middle_id.is_some() { 3 } else { 2 };
+        assert_eq!(
+            scan_order,
+            (1..=last_id).map(Uuid::from_u128).collect::<Vec<_>>()
+        );
         drop(scheduler);
 
         let mut registry = Registry::default();
         registry.register("parent", false, |_: &Task| panic!("parent replayed"));
         registry.register_with_abort(
+            "middle",
+            true,
+            |_: &Task| panic!("intermediate task replayed"),
+            |_: &Task| Ok(Step::Succeed(json!(null))),
+        );
+        registry.register_with_abort(
             "child",
             true,
             |_: &Task| panic!("child replayed"),
-            |_: &Task| Ok(Step::Succeed(json!(null))),
+            |task: &Task| {
+                assert_eq!(task.restarts(), 0);
+                assert!(!task.is_final_abort_attempt());
+                Ok(Step::Succeed(json!(null)))
+            },
         );
-        let mut scheduler = Scheduler::open(&path, registry).unwrap();
+        let mut scheduler = Scheduler::open(&path, registry.clone()).unwrap();
         assert!(matches!(
             scheduler.get(parent.id()).unwrap().unwrap().state(),
             TaskState::CompletingFailed(_)
@@ -33460,7 +33625,32 @@ mod tests {
         assert_eq!(marked.state(), &TaskState::Running);
         assert_eq!(marked.attempt_id(), Some(child_attempt));
 
-        for _ in 0..4 {
+        // Reopen with the graph marked but the original execution reservation
+        // still alive in storage. Its argument evidence and fresh budget survive.
+        drop(scheduler);
+        let mut scheduler = Scheduler::open(&path, registry).unwrap();
+        let tasks = scheduler.ts();
+        let recovered = tasks.load(child.id()).unwrap().unwrap();
+        assert_eq!(recovered.task.state(), &TaskState::Ready);
+        assert_eq!(recovered.task.attempt_id(), None);
+        assert_eq!(recovered.task.restarts(), 0);
+        let marker_key = aborted_subject_intent_key(child.id());
+        if let Some(expected) = &expected_marker {
+            let store = tasks.store();
+            let marker = store.get(&marker_key).unwrap().unwrap();
+            assert_eq!(&marker.value, expected);
+            let commit = store
+                .commit_for_version(&marker_key, marker.version)
+                .unwrap();
+            assert!(commit.is_some());
+            assert_eq!(
+                commit,
+                store
+                    .commit_for_version(&task_store::key(child.id()), recovered.version)
+                    .unwrap()
+            );
+        }
+        for _ in 0..8 {
             if scheduler.get(parent.id()).unwrap().unwrap().is_terminal() {
                 break;
             }
@@ -33473,6 +33663,7 @@ mod tests {
         let terminal = scheduler.get(child.id()).unwrap().unwrap();
         assert_eq!(terminal.state(), &TaskState::Cancelled);
         assert_eq!(terminal.attempt_id(), None);
+        assert_eq!(terminal.restarts(), 0);
         let marker = scheduler
             .ts()
             .store()

@@ -646,7 +646,7 @@ A replay-safe child that returns an execution error after input validation
 retains its subject with the failed task.
 A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
-JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/3bb36e890c0b1935567684a550ab48b83f1cba36/packages/durable/docs/spec.md#L4184-L4216).
+JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/docs/spec.md#L4184-L4216).
 An oversized subject or callback error produces a `subject_dropped` warning
 in the call details. When subject metadata is present, call rows that exceed
 the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
@@ -671,10 +671,13 @@ the subject of an owned child whose exact execution attempt recorded validated
 final arguments, including while its parent drains children after failure or
 cancels them on successful completion. If cancellation wins during the after
 phase, the saved tool outcome supplies the validated arguments. The terminal
-transaction checks the versions along the ownership chain. If the writer is
-busy when recording the final arguments, the child retries without holding
-the task gate between attempts. Cancellation can stop the retry before the
-tool runs.
+transaction checks the versions along the ownership chain. A busy terminal
+write reuses the subject from the same settling attempt after rechecking
+the execution and ownership evidence. This also applies to live woken
+cleanup when the subject comes from the confirmed wake intent.
+If the writer is busy when recording the final arguments, the child retries
+without holding the task gate between attempts. Cancellation can stop the
+retry before the tool runs.
 An owned replay-safe child cancelled while parked or after wake and before
 its next reservation retains its subject if the committed wait, execution
 arguments and park result belong to the same attempt. Waiting at an admission

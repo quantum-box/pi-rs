@@ -668,7 +668,11 @@ impl DurableAsyncTool for AsyncTool {
                 host.report_progress(tool_progress("parked progress"))
                     .await?;
             }
-            let child = host.start_child("key", child_name, json!({})).await?;
+            let child_arguments = arguments
+                .get("child_arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let child = host.start_child("key", child_name, child_arguments).await?;
             if self.early {
                 return Ok(DurableToolStep::Complete(Outcome::Succeeded(
                     self.name.into(),
@@ -732,6 +736,147 @@ impl DurableAsyncTool for ClaimFixtureTool {
             .await
     }
 }
+#[tokio::test]
+async fn ordinary_child_cancel_retries_busy_commit_without_recomputing_subject() {
+    use crate::task::{TaskOwner, WaitFor};
+    use crate::task_scheduler::hook_fence_test_hook;
+    use crate::task_store::TaskStore;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let entered = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::default();
+    let child = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(ClaimFixtureTool {
+            inner: AsyncTool {
+                name: "leaf",
+                child: None,
+                gate: Some(entered.clone()),
+                early: false,
+            },
+            changed: Arc::new(AtomicBool::new(false)),
+            drop_subject: false,
+            subject_calls: Some(calls.clone()),
+        }),
+        "leaf",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let parent = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(AsyncTool {
+            name: "root",
+            child: Some("leaf"),
+            gate: None,
+            early: false,
+        }),
+        "root",
+        1,
+        vec![child],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let mut scheduler = Scheduler::open(
+        &path,
+        Options {
+            model: Arc::new(ModelStub {
+                arguments: json!({"child_arguments": {"path": "from-intent"}}).to_string(),
+            }),
+            tools: vec![parent.register()],
+            restart_limit: 4,
+            max_turns: 4,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        },
+    )
+    .unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler.submit(conversation, None, "work".into()).unwrap();
+
+    let store = durable_store::Store::open(&path).unwrap();
+    let tasks = TaskStore::new(&store);
+    let child_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if entered.load(Ordering::SeqCst) {
+                let records = tasks.list().unwrap();
+                if let Some(parent) = records.iter().find(|record| {
+                    record.task.owner() == &TaskOwner::Conversation(conversation)
+                        && matches!(record.task.state(), TaskState::Waiting(WaitFor::Tasks(_)))
+                }) && let Some(child) = records.iter().find(|record| {
+                    record.task.owner() == &TaskOwner::Task(parent.task.id())
+                        && record.task.state() == &TaskState::Running
+                }) {
+                    break child.task.id();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent did not park with a running child");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let count = calls.clone();
+    let (writer_tx, writer_rx) = tokio::sync::oneshot::channel();
+    hook_fence_test_hook::install(child_id, "cutoff-subject-commit", move || {
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let writer = rusqlite::Connection::open(path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(writer_tx.send(writer).is_ok());
+    });
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    hook_fence_test_hook::install(child_id, "abort-busy", move || {
+        let _ = busy_tx.send(());
+    });
+    driver.request_abort(child_id).unwrap();
+    let writer = tokio::time::timeout(Duration::from_secs(10), writer_rx)
+        .await
+        .expect("child did not reach its terminal commit")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), busy_rx)
+        .await
+        .expect("terminal commit did not encounter the competing writer")
+        .unwrap();
+    assert_eq!(
+        tasks.load(child_id).unwrap().unwrap().task.state(),
+        &TaskState::Running
+    );
+    tokio::task::spawn_blocking(move || writer.execute_batch("ROLLBACK"))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let child = tokio::time::timeout(
+        Duration::from_secs(10),
+        driver.wait_for_task(child_id, &pi_rs_core::CancellationToken::new()),
+    )
+    .await
+    .expect("child did not settle after writer release")
+    .unwrap();
+    assert_eq!(child.state(), &TaskState::Cancelled);
+    assert_eq!(
+        child.nested_cutoff_subject(),
+        Some(&Ok(serde_json::Map::from_iter([(
+            "path".into(),
+            json!("from-intent"),
+        )])))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+}
+
 const BUSY_RECEIPT_ATTEMPTS: usize = 3;
 
 fn contend_for_cancel_receipt(

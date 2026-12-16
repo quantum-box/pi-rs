@@ -32,6 +32,7 @@ enum LiveChildrenControl {
     FailParent,
     FailParentDuringAfter,
     FinishParentWithCancellation,
+    ParkGrandchildren,
     ParkChildren {
         park_parent: bool,
     },
@@ -79,6 +80,9 @@ impl Tool for LiveChildrenTool {
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if self.name == "middle" {
+            return Ok(None);
+        }
         assert_eq!(self.name, "leaf");
         if matches!(self.control, LiveChildrenControl::HoldAfterUnsafeReceipt) {
             // The executor captures the unsafe receipt before computing the
@@ -170,6 +174,18 @@ impl DurableAsyncTool for LiveChildrenTool {
                 args["value"].as_str().unwrap().into(),
             )));
         }
+        if self.name == "middle" {
+            let left = host
+                .start_child("left", "leaf", json!({"value":"left"}))
+                .await?;
+            let right = host
+                .start_child("right", "leaf", json!({"value":"right"}))
+                .await?;
+            return Ok(DurableToolStep::Park {
+                checkpoint: json!({"waiting_on_children": true}),
+                wait: DurableWait::All(vec![left, right]),
+            });
+        }
         if let Some(dir) = &self.journal {
             use std::io::Write;
             std::fs::OpenOptions::new()
@@ -179,6 +195,10 @@ impl DurableAsyncTool for LiveChildrenTool {
                 .unwrap()
                 .write_all(b"x")
                 .unwrap();
+        }
+        if matches!(self.control, LiveChildrenControl::ParkGrandchildren) {
+            host.start_child_now("middle", "middle", json!({})).await?;
+            return std::future::pending().await;
         }
         if matches!(
             self.control,
@@ -353,6 +373,7 @@ impl Tool for CrashOrdinaryRoot {
 
 enum LiveChildrenParent {
     Checkpointable { unsafe_parent: bool },
+    UnsafeWithParkedChild,
     Ordinary { unsafe_parent: bool },
     Controlled(LiveChildrenControl),
     FailDuringAfter(extension::Snapshot),
@@ -390,10 +411,14 @@ fn live_children_setup(
     expect_uncertain_child: bool,
 ) -> (Options, Registry) {
     let ordinary_root = matches!(parent, LiveChildrenParent::Ordinary { .. });
+    let grandchildren = matches!(parent, LiveChildrenParent::UnsafeWithParkedChild);
     let (unsafe_parent, control, hooks) = match parent {
         LiveChildrenParent::Checkpointable { unsafe_parent }
         | LiveChildrenParent::Ordinary { unsafe_parent } => {
             (unsafe_parent, LiveChildrenControl::Normal, None)
+        }
+        LiveChildrenParent::UnsafeWithParkedChild => {
+            (true, LiveChildrenControl::ParkGrandchildren, None)
         }
         LiveChildrenParent::Controlled(control) => (false, control, None),
         LiveChildrenParent::FailDuringAfter(hooks) => (
@@ -405,7 +430,12 @@ fn live_children_setup(
     let mut registry = Registry::default();
     let mut adapters = Vec::new();
     let mut children = Vec::new();
-    for name in ["leaf", "root"] {
+    let names: &[&str] = if grandchildren {
+        &["leaf", "middle", "root"]
+    } else {
+        &["leaf", "root"]
+    };
+    for &name in names {
         let tool: Arc<dyn DurableAsyncTool> = if ordinary_root && name == "root" {
             pi_rs_durable::async_task_tool::checkpointable_tool(
                 Arc::new(CrashOrdinaryRoot {
@@ -468,7 +498,7 @@ fn live_children_setup(
                 arguments: "{}".into(),
             }),
             tools: adapters,
-            restart_limit: 4,
+            restart_limit: if unsafe_parent { 2 } else { 4 },
             max_turns: 4,
             uncertain_policy: UncertainPolicy::RequireReconciliation,
         },
@@ -1727,6 +1757,7 @@ async fn immediately_admitted_siblings_crash_worker() {
     let unsafe_children = std::env::var_os("PI_IMMEDIATE_CHILD_UNSAFE").is_some();
     let unsafe_parent = std::env::var_os("PI_IMMEDIATE_PARENT_UNSAFE").is_some();
     let ordinary_root = std::env::var_os("PI_IMMEDIATE_ORDINARY_PARENT").is_some();
+    let grandchildren = std::env::var_os("PI_IMMEDIATE_GRANDCHILDREN").is_some();
     let stop_after_receipt = std::env::var_os("PI_IMMEDIATE_CHILD_STOP_AFTER_RECEIPT").is_some();
     let receipt_recovery = std::env::var("PI_IMMEDIATE_CHILD_RECEIPT_RECOVERY").ok();
     let resume_receipt_recovery = receipt_recovery.as_deref() == Some("resume");
@@ -1746,6 +1777,8 @@ async fn immediately_admitted_siblings_crash_worker() {
             LiveChildrenParent::Controlled(LiveChildrenControl::HoldDuringReceiptRecovery)
         } else if stop_after_receipt {
             LiveChildrenParent::Controlled(LiveChildrenControl::HoldAfterUnsafeReceipt)
+        } else if grandchildren {
+            LiveChildrenParent::UnsafeWithParkedChild
         } else if ordinary_root {
             LiveChildrenParent::Ordinary { unsafe_parent }
         } else {
@@ -1798,22 +1831,23 @@ enum CrashEvidence {
 
 #[tokio::test]
 async fn immediately_admitted_siblings_reuse_results_after_process_loss() {
-    exercise_live_children_recovery(false, false, false, CrashEvidence::Original).await;
+    exercise_live_children_recovery(false, false, false, false, CrashEvidence::Original).await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_live_children_are_never_replayed() {
-    exercise_live_children_recovery(true, false, false, CrashEvidence::Original).await;
+    exercise_live_children_recovery(true, false, false, false, CrashEvidence::Original).await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_children_omit_subject_without_original_argument_evidence() {
-    exercise_live_children_recovery(true, false, false, CrashEvidence::ChangedArguments).await;
+    exercise_live_children_recovery(true, false, false, false, CrashEvidence::ChangedArguments)
+        .await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_children_keep_subjects_after_receipt_before_settlement() {
-    exercise_live_children_recovery(true, false, false, CrashEvidence::SavedReceipts).await;
+    exercise_live_children_recovery(true, false, false, false, CrashEvidence::SavedReceipts).await;
 }
 
 #[tokio::test]
@@ -1898,17 +1932,23 @@ async fn repeatedly_interrupted_unsafe_child_receipt_recovery_stops_calling_subj
 
 #[tokio::test]
 async fn interrupted_unsafe_children_omit_subjects_for_unproven_receipts() {
-    exercise_live_children_recovery(true, false, false, CrashEvidence::UnprovenReceipts).await;
+    exercise_live_children_recovery(true, false, false, false, CrashEvidence::UnprovenReceipts)
+        .await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_parent_does_not_restart_its_immediate_children() {
-    exercise_live_children_recovery(false, true, false, CrashEvidence::Original).await;
+    exercise_live_children_recovery(false, true, false, false, CrashEvidence::Original).await;
+}
+
+#[tokio::test]
+async fn interrupted_unsafe_parent_preserves_subjects_below_its_parked_child() {
+    exercise_live_children_recovery(false, true, false, true, CrashEvidence::Original).await;
 }
 
 #[tokio::test]
 async fn interrupted_unsafe_ordinary_parent_does_not_replay_children_or_parent() {
-    exercise_live_children_recovery(false, true, true, CrashEvidence::Original).await;
+    exercise_live_children_recovery(false, true, true, false, CrashEvidence::Original).await;
 }
 
 #[tokio::test]
@@ -1918,6 +1958,7 @@ async fn interrupted_unsafe_parents_do_not_restore_unverified_child_subjects() {
             false,
             true,
             ordinary_root,
+            false,
             CrashEvidence::ChangedArguments,
         )
         .await;
@@ -1926,13 +1967,14 @@ async fn interrupted_unsafe_parents_do_not_restore_unverified_child_subjects() {
 
 #[tokio::test]
 async fn keyed_ordinary_parent_reuses_child_results_after_process_loss() {
-    exercise_live_children_recovery(false, false, true, CrashEvidence::Original).await;
+    exercise_live_children_recovery(false, false, true, false, CrashEvidence::Original).await;
 }
 
 async fn exercise_live_children_recovery(
     unsafe_children: bool,
     unsafe_parent: bool,
     ordinary_root: bool,
+    grandchildren: bool,
     evidence: CrashEvidence,
 ) {
     use durable_store::{Check, Expected, Mutation};
@@ -1960,6 +2002,9 @@ async fn exercise_live_children_recovery(
     }
     if ordinary_root {
         command.env("PI_IMMEDIATE_ORDINARY_PARENT", "1");
+    }
+    if grandchildren {
+        command.env("PI_IMMEDIATE_GRANDCHILDREN", "1");
     }
     let stop_after_receipt = matches!(
         evidence,
@@ -2098,7 +2143,7 @@ async fn exercise_live_children_recovery(
         let records = pi_rs_durable::task_store::TaskStore::new(&store)
             .list()
             .unwrap();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), if grandchildren { 4 } else { 3 });
         let roots: Vec<_> = records
             .iter()
             .filter(|record| record.task.owner() == &TaskOwner::Conversation(conversation))
@@ -2108,9 +2153,19 @@ async fn exercise_live_children_recovery(
         assert!(!root.replay_safe());
         assert_eq!(root.state(), &TaskState::Running);
         let root_id = root.id();
+        let leaf_parent = if grandchildren {
+            let middle = records
+                .iter()
+                .find(|record| record.task.owner() == &TaskOwner::Task(root_id))
+                .expect("parked intermediate task");
+            assert!(matches!(middle.task.state(), TaskState::Waiting(_)));
+            middle.task.id()
+        } else {
+            root_id
+        };
         let children: Vec<_> = records
             .iter()
-            .filter(|record| record.task.owner() == &TaskOwner::Task(root_id))
+            .filter(|record| record.task.owner() == &TaskOwner::Task(leaf_parent))
             .collect();
         assert_eq!(children.len(), 2);
         let mut values: Vec<_> = children
@@ -2125,7 +2180,7 @@ async fn exercise_live_children_recovery(
         assert_eq!(values, ["left", "right"]);
         let mut child_ids: Vec<_> = children.iter().map(|record| record.task.id()).collect();
         child_ids.sort();
-        Some((root_id, child_ids))
+        Some((root_id, leaf_parent, child_ids))
     } else {
         None
     };
@@ -2137,6 +2192,8 @@ async fn exercise_live_children_recovery(
         unsafe_children,
         if stop_after_receipt {
             LiveChildrenParent::Controlled(LiveChildrenControl::ExpectUnsafeReceipt)
+        } else if grandchildren {
+            LiveChildrenParent::UnsafeWithParkedChild
         } else if ordinary_root {
             LiveChildrenParent::Ordinary { unsafe_parent }
         } else {
@@ -2158,8 +2215,8 @@ async fn exercise_live_children_recovery(
         let records = pi_rs_durable::task_store::TaskStore::new(&store)
             .list()
             .unwrap();
-        assert_eq!(records.len(), 3);
-        let (root_id, child_ids) = prior_ids.unwrap();
+        assert_eq!(records.len(), if grandchildren { 4 } else { 3 });
+        let (root_id, leaf_parent, child_ids) = prior_ids.unwrap();
         let root = records
             .iter()
             .find(|record| record.task.id() == root_id)
@@ -2172,17 +2229,23 @@ async fn exercise_live_children_recovery(
         assert!(
             matches!(root.task.state(), TaskState::Failed(reason) if reason.contains("requires reconciliation"))
         );
+        if grandchildren {
+            let middle = records
+                .iter()
+                .find(|record| record.task.id() == leaf_parent)
+                .unwrap();
+            assert_eq!(middle.task.state(), &TaskState::Cancelled);
+        }
         for id in child_ids {
             let child = records
                 .iter()
                 .find(|record| record.task.id() == id)
                 .unwrap();
-            assert_eq!(
-                child.task.owner(),
-                &pi_rs_durable::task::TaskOwner::Task(root_id)
-            );
+            assert_eq!(child.task.owner(), &TaskOwner::Task(leaf_parent));
             assert!(child.task.replay_safe());
             assert_eq!(child.task.state(), &TaskState::Cancelled);
+            assert_eq!(child.task.restart_limit(), 2);
+            assert_eq!(child.task.restarts(), 0);
             let stored = serde_json::to_value(&child.task).unwrap();
             let expected = match (evidence, child.task.input()["value"].as_str()) {
                 (CrashEvidence::ChangedArguments, _) => Value::Null,

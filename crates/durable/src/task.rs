@@ -56,6 +56,7 @@ impl Task {
             kind: None,
             replay_safe: false,
             abort_requested: false,
+            aborted_execution_attempt: None,
             background: false,
             task_tool: false,
             retain_task_children_on_success: false,
@@ -210,6 +211,7 @@ impl Task {
     pub(crate) fn is_fresh_admission(&self) -> bool {
         self.state == TaskState::Ready
             && !self.abort_requested
+            && self.aborted_execution_attempt.is_none()
             && !self.restart_cleanup
             && self.interrupted_dispatch_attempt.is_none()
             && self.woken_interrupted_attempt.is_none()
@@ -246,6 +248,9 @@ impl Task {
                 // reservation. Abort cleanup still has to verify that park.
                 self.aborted_park_attempt = self.retired_attempt_id;
             }
+            if self.state == TaskState::Running {
+                self.aborted_execution_attempt = self.attempt_id;
+            }
             self.abort_requested = true;
             self.retired_attempt_id = None;
             self.restarts = 0;
@@ -260,6 +265,18 @@ impl Task {
             self.state = TaskState::Ready;
         }
         Ok(())
+    }
+
+    pub(crate) fn matches_execution_abort(&self, mut execution: Task) -> bool {
+        if execution.request_abort().is_err() {
+            return false;
+        }
+        // Older marks lack the reservation field. The caller still checks the
+        // original dispatch and its durable argument record.
+        if self.aborted_execution_attempt.is_none() {
+            execution.aborted_execution_attempt = None;
+        }
+        execution == *self
     }
 
     pub(crate) fn aborted_park_attempt(&self) -> Option<Uuid> {
@@ -444,10 +461,15 @@ impl Task {
     /// Explicitly recover a persisted running task after the host establishes
     /// that its prior executor is gone. No effects are replayed by this method.
     pub fn recover(&mut self) -> Result<(), TransitionError> {
-        self.require_running()?;
-        self.restarts = self.restarts.saturating_add(1);
-        self.state = TaskState::Ready;
-        self.attempt_id = None;
+        // A mark starts a fresh abort budget. Do not charge the ordinary
+        // reservation that the mark caught.
+        let interrupted_execution = self.abort_requested
+            && self.aborted_execution_attempt.is_some()
+            && self.aborted_execution_attempt == self.attempt_id;
+        self.yield_ready()?;
+        if !interrupted_execution {
+            self.restarts = self.restarts.saturating_add(1);
+        }
         self.retired_attempt_id = None;
         Ok(())
     }
@@ -456,6 +478,7 @@ impl Task {
         self.require_running()?;
         self.state = TaskState::Ready;
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
         Ok(())
     }
 
@@ -570,6 +593,7 @@ impl Task {
         }
         self.state = TaskState::Waiting(condition);
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         Ok(())
@@ -594,6 +618,7 @@ impl Task {
         self.require_running()?;
         self.state = TaskState::Succeeded(result);
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
@@ -807,6 +832,7 @@ impl Task {
         self.nested_tool_subject = None;
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
@@ -860,6 +886,7 @@ impl Task {
         self.state = TaskState::Cancelled;
         self.attempt_id = None;
         self.retired_attempt_id = None;
+        self.aborted_execution_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
@@ -980,6 +1007,33 @@ mod tests {
         assert_eq!(t, before);
 
         t.cancel().unwrap();
+    }
+
+    #[test]
+    fn recovery_charges_only_interrupted_abort_reservations_to_the_abort_budget() {
+        let mut task = task(2);
+        task.start_attempt(Uuid::new_v4()).unwrap();
+        task.recover().unwrap();
+        assert_eq!(task.restarts(), 1);
+        task.start_attempt(Uuid::new_v4()).unwrap();
+        task.request_abort().unwrap();
+
+        let mut task: Task = serde_json::from_value(serde_json::to_value(task).unwrap()).unwrap();
+        task.recover().unwrap();
+        assert_eq!(task.restarts(), 0);
+        task.start_attempt(Uuid::new_v4()).unwrap();
+        assert!(!task.is_final_abort_attempt());
+
+        let mut task: Task = serde_json::from_value(serde_json::to_value(task).unwrap()).unwrap();
+        task.recover().unwrap();
+        assert_eq!(task.restarts(), 1);
+        task.start_attempt(Uuid::new_v4()).unwrap();
+        assert!(task.is_final_abort_attempt());
+        task.recover().unwrap();
+        assert_eq!(
+            task.start_attempt(Uuid::new_v4()),
+            Err(TransitionError::RestartLimit)
+        );
     }
 
     #[test]

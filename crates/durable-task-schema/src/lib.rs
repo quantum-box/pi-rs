@@ -209,6 +209,9 @@ macro_rules! declare_task_schema {
             /// Durable cancellation intent; retained on terminal records.
             #[serde(default)]
             abort_requested: bool,
+            /// An execution reservation still running when the first abort was marked.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            aborted_execution_attempt: Option<Uuid>,
             /// Conversation-owned background tasks form an ordinary abort boundary.
             #[serde(default)]
             background: bool,
