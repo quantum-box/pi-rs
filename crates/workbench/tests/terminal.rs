@@ -7979,7 +7979,10 @@ fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
                 let (socket, _) = match listener.accept() {
                     Ok(pair) => pair,
                     Err(error)
-                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) =>
                     {
                         return false;
                     }
@@ -8016,26 +8019,29 @@ fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
         );
         received.unwrap()
     };
-    let serve_catalog =
-        |master: &mut File, listener: &TcpListener, route: &str, key: &str, model: &str| {
-            let request = format!("GET /{route}/v1/models/user HTTP/1.1");
-            let (mut socket, request_body) = wait_for_request(master, listener, &request, key);
-            assert!(request_body.is_empty());
-            let body = json!({"data":[{"id":model}]}).to_string();
-            write!(
+    let serve_catalog = |master: &mut File,
+                         listener: &TcpListener,
+                         route: &str,
+                         key: &str,
+                         model: &str| {
+        let request = format!("GET /{route}/v1/models/user HTTP/1.1");
+        let (mut socket, request_body) = wait_for_request(master, listener, &request, key);
+        assert!(request_body.is_empty());
+        let body = json!({"data":[{"id":model}]}).to_string();
+        write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
-            drop(socket);
-            output_until(master, |_| {
-                std::fs::read(&cache_path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some_and(|cache| cache["models"] == json!({(model):{}}))
-            });
-        };
+        drop(socket);
+        output_until(master, |_| {
+            std::fs::read(&cache_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|cache| cache["models"] == json!({(model):{}}))
+        });
+    };
 
     write_profiles(&old_listener, "old", "fixture-old");
     let (mut master, _slave, _process) = spawn_child_pty(
@@ -8074,7 +8080,9 @@ fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
     });
 
     // Send on the current model before /model can reload the profiles itself.
-    master.write_all(b"Check the reloaded connection\r").unwrap();
+    master
+        .write_all(b"Check the reloaded connection\r")
+        .unwrap();
     let (mut socket, body) = wait_for_request(
         &mut master,
         &new_listener,
