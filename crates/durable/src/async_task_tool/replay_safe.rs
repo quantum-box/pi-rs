@@ -805,23 +805,58 @@ struct ReportedMetadata {
     )]
     details: Option<serde_json::Value>,
     diagnostics: Vec<crate::runtime::ToolDiagnostic>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    diagnostics_truncated: bool,
 }
+
+const MAX_REPORTED_DIAGNOSTICS: usize = 30;
 
 impl ReportedMetadata {
     fn is_empty(&self) -> bool {
-        self.details.is_none() && self.diagnostics.is_empty()
+        self.details.is_none() && self.diagnostics.is_empty() && !self.diagnostics_truncated
     }
 
-    fn with_report(&self, report: &DurableToolProgress) -> Self {
+    fn from_report(report: &DurableToolProgress) -> Self {
         Self {
-            details: report.details.as_ref().or(self.details.as_ref()).cloned(),
-            diagnostics: self
-                .diagnostics
-                .iter()
-                .chain(&report.diagnostics)
-                .cloned()
-                .collect(),
+            details: report.details.clone(),
+            diagnostics: report.diagnostics.clone(),
+            diagnostics_truncated: false,
         }
+    }
+
+    fn merge(&self, newer: Self) -> Result<Self, String> {
+        let mut diagnostics = if newer.diagnostics_truncated {
+            // An omitted diagnostic separates the newer suffix from older reports.
+            Vec::new()
+        } else {
+            self.diagnostics.clone()
+        };
+        diagnostics.extend(newer.diagnostics);
+        let mut merged = Self {
+            details: newer.details.or_else(|| self.details.clone()),
+            diagnostics,
+            diagnostics_truncated: self.diagnostics_truncated || newer.diagnostics_truncated,
+        };
+        let excess = merged
+            .diagnostics
+            .len()
+            .saturating_sub(MAX_REPORTED_DIAGNOSTICS);
+        if excess != 0 {
+            merged.diagnostics.drain(..excess);
+            merged.diagnostics_truncated = true;
+        }
+        // Keep the latest details and as much of the newest diagnostic suffix as fits.
+        while !merged.diagnostics.is_empty()
+            && serde_json::to_vec(&merged)
+                .map_err(|error| error.to_string())?
+                .len()
+                > super::MAX_CHECKPOINTABLE_PROGRESS_BYTES
+        {
+            merged.diagnostics.remove(0);
+            merged.diagnostics_truncated = true;
+        }
+        merged.validate()?;
+        Ok(merged)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -835,6 +870,115 @@ impl ReportedMetadata {
         }
         Ok(())
     }
+}
+
+/// Follow recorded wake intents back through legacy parks. Each hop names
+/// the exact earlier attempt and must have a park result committed by this task.
+fn legacy_park_metadata(
+    store: &durable_store::Store,
+    task: &Task,
+    wake_intent_key: &[u8],
+) -> Result<ReportedMetadata, String> {
+    use crate::task::TaskState;
+
+    let storage_error = |error: durable_store::Error| error.to_string();
+    let mut metadata = ReportedMetadata::default();
+    let Some(mut wake_commit) = store
+        .first_commit_for_key(wake_intent_key)
+        .map_err(storage_error)?
+    else {
+        return Ok(metadata);
+    };
+    let mut wake = task.clone();
+    while wake.checkpoint().phase == "replay-safe-async-wait" && parked_task_woke(&wake) {
+        let Ok(park) = serde_json::from_value::<ParkCheckpoint>(wake.checkpoint().data.clone())
+        else {
+            break;
+        };
+        if let Some(saved) = park.reported_metadata {
+            saved.validate()?;
+            return saved.merge(metadata);
+        }
+        let Some(attempt) = wake
+            .waking_park_attempt()
+            .or(park.park_attempt)
+            .filter(|id| !id.is_nil() && Some(*id) != wake.attempt_id())
+        else {
+            break;
+        };
+        if park
+            .park_attempt
+            .is_some_and(|recorded| recorded != attempt)
+        {
+            break;
+        }
+
+        let intent_key =
+            format!("durable/replay-safe-async/{}/{attempt}/intent", task.id()).into_bytes();
+        let mut result_key = intent_key.clone();
+        result_key.extend_from_slice(b"/result");
+        let (Some(intent_entry), Some(result)) = (
+            store.get(&intent_key).map_err(storage_error)?,
+            store.get(&result_key).map_err(storage_error)?,
+        ) else {
+            break;
+        };
+        let Ok(intent) = serde_json::from_slice::<Task>(&intent_entry.value) else {
+            break;
+        };
+        if intent.id() != task.id()
+            || intent.owner() != task.owner()
+            || intent.kind() != task.kind()
+            || intent.definition_version() != task.definition_version()
+            || intent.input() != task.input()
+            || !intent.is_task_tool()
+            || !intent.replay_safe()
+            || intent.state() != &TaskState::Running
+            || intent.abort_requested()
+            || intent.attempt_id() != Some(attempt)
+            || !park_subject_result_matches(&wake, attempt, &park.arguments, &result.value)
+        {
+            break;
+        }
+
+        let (Some(intent_commit), Some(result_commit)) = (
+            store
+                .commit_for_version(&intent_key, intent_entry.version)
+                .map_err(storage_error)?,
+            crate::task_scheduler::replay_safe_subject_result_commit(
+                store,
+                task.id(),
+                &result_key,
+                result.version,
+            )
+            .map_err(storage_error)?,
+        ) else {
+            break;
+        };
+        if !(intent_commit < result_commit && result_commit < wake_commit)
+            || store
+                .first_commit_for_key(&intent_key)
+                .map_err(storage_error)?
+                != Some(intent_commit)
+        {
+            break;
+        }
+
+        let progress_key = super::durable_progress_key(task.id(), attempt);
+        if let Some(report) = store.get(&progress_key).map_err(storage_error)?
+            && let Some(commit) = store
+                .commit_for_version(&progress_key, report.version)
+                .map_err(storage_error)?
+            && intent_commit < commit
+            && commit < result_commit
+        {
+            let report = decode_durable_progress(&report.value)?;
+            metadata = ReportedMetadata::from_report(&report).merge(metadata)?;
+        }
+        wake = intent;
+        wake_commit = intent_commit;
+    }
+    Ok(metadata)
 }
 
 fn deserialize_present_details<'de, D: serde::Deserializer<'de>>(
@@ -1174,7 +1318,7 @@ fn validate_content_result(result: &crate::extension::ToolBlockResult) -> Result
 }
 
 fn valid_reported_diagnostics(diagnostics: &[crate::runtime::ToolDiagnostic]) -> bool {
-    diagnostics.len() <= 30
+    diagnostics.len() <= MAX_REPORTED_DIAGNOSTICS
         && diagnostics.iter().all(|diagnostic| {
             diagnostic.message.len() <= 4096
                 && diagnostic
@@ -1816,10 +1960,6 @@ impl DurableTaskHost for Host<'_, '_> {
 
     async fn report_progress(&self, progress: DurableToolProgress) -> Result<(), String> {
         let mut current = self.progress.lock().map_err(|error| error.to_string())?;
-        // A report replaces this attempt's snapshot. Earlier parks contribute once.
-        if !self.parked_metadata.is_empty() {
-            self.parked_metadata.with_report(&progress).validate()?;
-        }
         self.commit_progress(&progress)?;
         *current = ReportedProgress {
             replacement: progress,
@@ -2933,6 +3073,13 @@ impl Executor {
                 extra.insert("details".into(), details);
             }
             diagnostics.extend(progress.diagnostics);
+            if progress.diagnostics_truncated {
+                diagnostics.push(crate::runtime::ToolDiagnostic {
+                    severity: crate::runtime::DiagnosticSeverity::Warn,
+                    code: Some("truncated".into()),
+                    message: "Earlier tool progress diagnostics were omitted".into(),
+                });
+            }
         }
         let required = if let Some(code) = &host_error {
             let Outcome::Failed(message) = &outcome else {
@@ -4884,12 +5031,9 @@ impl Handler for Executor {
                     if let Some(metadata) = stored.reported_metadata {
                         metadata.validate()?;
                         parked_metadata = metadata;
-                    } else if let Some(attempt) = task.waking_park_attempt().or(stored.park_attempt)
-                        && let Some(entry) = admission.read_checkpointable_progress(attempt)?
-                    {
-                        // Older park checkpoints have only the attempt-local report.
+                    } else {
                         parked_metadata =
-                            parked_metadata.with_report(&decode_durable_progress(&entry.value)?);
+                            legacy_park_metadata(admission.owner_store(), task, &intent)?;
                     }
                 }
                 (
@@ -5178,8 +5322,8 @@ impl Handler for Executor {
                     // Persist the bounded metadata with the park, even on a silent wake.
                     // Its budget is independent of the arguments and tool checkpoint.
                     let progress = host.progress.lock().map_err(|error| error.to_string())?;
-                    let metadata = host.parked_metadata.with_report(&progress.replacement);
-                    park.reported_metadata = (!metadata.is_empty()).then_some(metadata);
+                    let reported = ReportedMetadata::from_report(&progress.replacement);
+                    park.reported_metadata = Some(host.parked_metadata.merge(reported)?);
                 }
                 let data = serde_json::to_value(park).map_err(|e| e.to_string())?;
                 Ok(Step::Wait {
@@ -5211,7 +5355,10 @@ impl Handler for Executor {
                         args,
                         "invalid_park",
                         &reason,
-                        Some(host.parked_metadata.with_report(&progress)),
+                        Some(
+                            host.parked_metadata
+                                .merge(ReportedMetadata::from_report(&progress))?,
+                        ),
                     )?;
                     let Step::Continue(checkpoint) = &step else {
                         return Err("invalid after checkpoint step".into());
@@ -5261,6 +5408,206 @@ impl Handler for Executor {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+
+    #[test]
+    fn combined_progress_keeps_latest_details_and_clips_to_the_existing_byte_limit() {
+        use crate::runtime::{DiagnosticSeverity, ToolDiagnostic};
+
+        let diagnostic = |code: &str| ToolDiagnostic {
+            severity: DiagnosticSeverity::Warn,
+            code: Some(code.into()),
+            message: "x".repeat(4096),
+        };
+        let parked = DurableToolProgress {
+            diagnostics: vec![diagnostic("oldest"), diagnostic("recent_park")],
+            ..Default::default()
+        };
+        let woken = DurableToolProgress {
+            details: Some(serde_json::json!("y".repeat(23 * 1024))),
+            diagnostics: vec![diagnostic("wake")],
+            ..Default::default()
+        };
+        for report in [&parked, &woken] {
+            let encoded = serde_json::to_vec(report).unwrap();
+            validate_durable_progress(report, encoded.len()).unwrap();
+        }
+
+        let retained = ReportedMetadata::from_report(&parked)
+            .merge(ReportedMetadata::from_report(&woken))
+            .unwrap();
+        retained.validate().unwrap();
+        assert_eq!(retained.details, woken.details);
+        assert!(retained.diagnostics_truncated);
+        assert_eq!(
+            retained.diagnostics,
+            vec![diagnostic("recent_park"), diagnostic("wake")]
+        );
+    }
+
+    #[test]
+    fn legacy_silent_repark_recovers_only_progress_linked_by_retained_intents_and_results() {
+        use crate::async_task_tool::durable_progress_key;
+        use crate::runtime::{DiagnosticSeverity, ToolDiagnostic};
+        use crate::task::{RegistryWake, TaskOwner};
+        use crate::task_store::{TaskStore, key};
+        use durable_store::{Mutation, Store};
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks");
+        let store = Store::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        let observed = Uuid::new_v4();
+        let arguments = json!({"path": "fixture/file"});
+        let mut task = Task::new(
+            id,
+            TaskOwner::Task(Uuid::new_v4()),
+            Checkpoint {
+                phase: "replay-safe-async-prepared".into(),
+                data: json!({"version": 1, "arguments": arguments}),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("fixture".into(), true)
+        .into_task_tool();
+        let put = |key, value| Mutation::Put { key, value };
+        let report = DurableToolProgress {
+            details: Some(json!({"stage": "before first park"})),
+            diagnostics: vec![ToolDiagnostic {
+                severity: DiagnosticSeverity::Warn,
+                code: Some("earlier".into()),
+                message: "reported before the first park".into(),
+            }],
+            ..Default::default()
+        };
+        let mut silent_result_key = Vec::new();
+        for checkpoint in ["first park", "silent repark"] {
+            let attempt = Uuid::new_v4();
+            task.start_attempt(attempt).unwrap();
+            let running = task.clone();
+            let mut intent_key =
+                format!("durable/replay-safe-async/{id}/{attempt}/intent").into_bytes();
+            store
+                .commit(
+                    &[],
+                    &[put(
+                        intent_key.clone(),
+                        serde_json::to_vec(&running).unwrap(),
+                    )],
+                )
+                .unwrap();
+            if checkpoint == "first park" {
+                store
+                    .commit(
+                        &[],
+                        &[put(
+                            durable_progress_key(id, attempt),
+                            serde_json::to_vec(&report).unwrap(),
+                        )],
+                    )
+                    .unwrap();
+            } else {
+                // The latest row for this task can belong to an interrupted
+                // attempt. It is not the silent park's report.
+                let unrelated = DurableToolProgress {
+                    details: Some(json!("unrelated execution")),
+                    ..Default::default()
+                };
+                store
+                    .commit(
+                        &[],
+                        &[put(
+                            durable_progress_key(id, Uuid::new_v4()),
+                            serde_json::to_vec(&unrelated).unwrap(),
+                        )],
+                    )
+                    .unwrap();
+            }
+
+            let legacy = if checkpoint == "first park" {
+                json!({"version": 1, "arguments": arguments, "checkpoint": checkpoint})
+            } else {
+                json!({
+                    "version": 2,
+                    "arguments": arguments,
+                    "checkpoint": checkpoint,
+                    "park_attempt": attempt,
+                })
+            };
+            task.advance(Checkpoint {
+                phase: "replay-safe-async-wait".into(),
+                data: legacy,
+            })
+            .unwrap();
+            task.wait(WaitFor::RegistryChange {
+                observed,
+                until_millis: 100,
+            })
+            .unwrap();
+            task.record_completed_attempt(&running).unwrap();
+            let result = DurableToolStep::Park {
+                checkpoint: json!(checkpoint),
+                wait: DurableWait::RegistryChange {
+                    observed,
+                    until_millis: 100,
+                },
+            };
+            intent_key.extend_from_slice(b"/result");
+            store
+                .commit(
+                    &[],
+                    &[
+                        put(key(id), serde_json::to_vec(&task).unwrap()),
+                        put(intent_key.clone(), serde_json::to_vec(&result).unwrap()),
+                    ],
+                )
+                .unwrap();
+            if checkpoint == "first park" {
+                task.wake().unwrap();
+                task.set_registry_wake(RegistryWake::Published);
+            } else {
+                silent_result_key = intent_key;
+            }
+        }
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let mut task = TaskStore::new(&store).load(id).unwrap().unwrap().task;
+        task.wake().unwrap();
+        task.set_registry_wake(RegistryWake::Published);
+        let attempt = Uuid::new_v4();
+        task.start_attempt(attempt).unwrap();
+        let wake_key = format!("durable/replay-safe-async/{id}/{attempt}/intent").into_bytes();
+        store
+            .commit(
+                &[],
+                &[put(wake_key.clone(), serde_json::to_vec(&task).unwrap())],
+            )
+            .unwrap();
+
+        let recovered = legacy_park_metadata(&store, &task, &wake_key).unwrap();
+        assert_eq!(recovered.details, report.details);
+        assert_eq!(recovered.diagnostics, report.diagnostics);
+        assert!(!recovered.diagnostics_truncated);
+
+        // The earlier report still exists, but the silent repark now lacks
+        // evidence that its execution actually ended in the committed wait.
+        store
+            .commit(
+                &[],
+                &[Mutation::Delete {
+                    key: silent_result_key,
+                }],
+            )
+            .unwrap();
+        assert!(
+            legacy_park_metadata(&store, &task, &wake_key)
+                .unwrap()
+                .is_empty()
+        );
+    }
     #[test]
     fn park_cancel_rejects_persisted_registry_wake_after_abort() {
         use crate::task::{RegistryWake, TaskOwner};

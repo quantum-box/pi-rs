@@ -1094,6 +1094,17 @@ async fn empty_nested_wait_after_silent_repark_combines_progress_once() {
 }
 
 #[tokio::test]
+async fn empty_nested_wait_after_wake_accepts_progress_at_diagnostic_limit() {
+    exercise_failed_nested_child(
+        FailedChildStep::EmptyWaitAfterParkAtDiagnosticLimit,
+        "validated/target",
+        None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn missing_nested_wait_target_runs_selected_after_with_invalid_park() {
     exercise_failed_nested_child(
         FailedChildStep::MissingWaitTarget,
@@ -1475,6 +1486,7 @@ enum FailedChildStep {
     EmptyWait,
     EmptyWaitWithProgress,
     EmptyWaitAfterPark,
+    EmptyWaitAfterParkAtDiagnosticLimit,
     EmptyWaitAfterReparkWithProgress,
     MissingWaitTarget,
     ForeignWaitTarget,
@@ -1488,6 +1500,7 @@ impl FailedChildStep {
             Self::EmptyWait
             | Self::EmptyWaitWithProgress
             | Self::EmptyWaitAfterPark
+            | Self::EmptyWaitAfterParkAtDiagnosticLimit
             | Self::EmptyWaitAfterReparkWithProgress => "invalid wait size",
             Self::MissingWaitTarget => "owned child missing",
             Self::ForeignWaitTarget => "task is not a direct child",
@@ -1500,6 +1513,7 @@ impl FailedChildStep {
             self,
             Self::EmptyWaitWithProgress
                 | Self::EmptyWaitAfterPark
+                | Self::EmptyWaitAfterParkAtDiagnosticLimit
                 | Self::EmptyWaitAfterReparkWithProgress
         )
     }
@@ -1537,19 +1551,45 @@ async fn exercise_failed_nested_child(
         }
     }
 
+    fn initial_report(step: FailedChildStep) -> DurableToolProgress {
+        let mut progress = reported_progress();
+        if matches!(step, FailedChildStep::EmptyWaitAfterParkAtDiagnosticLimit) {
+            let diagnostic = progress.diagnostics[0].clone();
+            progress.diagnostics.extend((1..30).map(|index| {
+                pi_rs_durable::runtime::ToolDiagnostic {
+                    message: format!("warning before park {index}"),
+                    ..diagnostic.clone()
+                }
+            }));
+        }
+        progress
+    }
+
     fn assert_reported_metadata(result: &ToolBlockResult, step: FailedChildStep) {
         let DurableToolProgress {
             mut details,
             mut diagnostics,
             ..
-        } = reported_progress();
-        if matches!(step, FailedChildStep::EmptyWaitAfterReparkWithProgress) {
+        } = initial_report(step);
+        let at_limit = matches!(step, FailedChildStep::EmptyWaitAfterParkAtDiagnosticLimit);
+        if at_limit || matches!(step, FailedChildStep::EmptyWaitAfterReparkWithProgress) {
             let woken = woken_progress();
             details = woken.details;
             diagnostics.extend(woken.diagnostics);
         }
         assert_eq!(result.extra.get("details"), details.as_ref());
-        let (invalid_park, reported) = result.diagnostics.split_last().unwrap();
+        let (invalid_park, mut reported) = result.diagnostics.split_last().unwrap();
+        if at_limit {
+            diagnostics.remove(0);
+            let (truncation, retained) = reported.split_last().unwrap();
+            assert_eq!(truncation.code.as_deref(), Some("truncated"));
+            assert_eq!(
+                truncation.severity,
+                pi_rs_durable::runtime::DiagnosticSeverity::Warn
+            );
+            assert_eq!(result.diagnostics.len(), 32);
+            reported = retained;
+        }
         assert_eq!(reported, diagnostics.as_slice());
         assert_eq!(invalid_park.code.as_deref(), Some("invalid_park"));
     }
@@ -1664,12 +1704,13 @@ async fn exercise_failed_nested_child(
                         DurableWait::All(vec![])
                     }
                     FailedChildStep::EmptyWaitAfterPark
+                    | FailedChildStep::EmptyWaitAfterParkAtDiagnosticLimit
                     | FailedChildStep::EmptyWaitAfterReparkWithProgress => {
                         let repark =
                             matches!(self.step, FailedChildStep::EmptyWaitAfterReparkWithProgress);
                         let next_checkpoint = match resume.checkpoint.as_ref() {
                             None => {
-                                host.report_progress(reported_progress()).await?;
+                                host.report_progress(initial_report(self.step)).await?;
                                 Some("first park")
                             }
                             Some(checkpoint) if checkpoint == "first park" && repark => {
@@ -1684,6 +1725,12 @@ async fn exercise_failed_nested_child(
                             Some(checkpoint) => {
                                 assert!(!repark);
                                 assert_eq!(checkpoint, "first park");
+                                if matches!(
+                                    self.step,
+                                    FailedChildStep::EmptyWaitAfterParkAtDiagnosticLimit
+                                ) {
+                                    host.report_progress(woken_progress()).await?;
+                                }
                                 None
                             }
                         };
@@ -1854,7 +1901,9 @@ async fn exercise_failed_nested_child(
     )
     .await;
     let expected_executions = match step {
-        FailedChildStep::EmptyWaitAfterPark | FailedChildStep::InvalidRegistryWait => 2,
+        FailedChildStep::EmptyWaitAfterPark
+        | FailedChildStep::EmptyWaitAfterParkAtDiagnosticLimit
+        | FailedChildStep::InvalidRegistryWait => 2,
         FailedChildStep::EmptyWaitAfterReparkWithProgress => 3,
         _ => 1,
     };

@@ -652,10 +652,22 @@ reject missing tasks and tasks owned elsewhere, matching the
 Storage and task decoding errors take the host failure path. The invalid park
 checkpoint retains the latest reported details and diagnostics from committed
 parks and the rejected attempt. A wake starts with the parked metadata, and a
-silent repark preserves it. Diagnostics from each attempt's latest replacement
-snapshot appear once in attempt order, within the checkpointable metadata budget.
-The selected `afterTool` chain receives the details and diagnostics followed by
-`invalid_park`, including when it runs after recovery.
+silent repark preserves it. Each attempt's replacement report retains the
+existing 32 KiB and 30-diagnostic limits. When saving the combined metadata, the
+harness keeps the latest details and drops whole diagnostics from the oldest
+end until the snapshot fits those same limits. The remaining diagnostics keep
+their original order. The error result has room for a `truncated` warning and
+the required `invalid_park` error within the existing 32-diagnostic result cap.
+The selected `afterTool` chain receives that ordered result, including after
+recovery.
+
+For older parks without saved metadata, recovery follows the attempt IDs
+recorded in wake intents. Each step requires the same task's original park
+result, committed with the task before the next wake intent. A report must
+have committed between its own intent and park result. A silent repark can
+carry an earlier report across an upgrade while that chain is available.
+Recovery stops at a missing or mismatched link and keeps the metadata already
+verified.
 See [upstream wake initialization](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L752-L777)
 and [upstream result assembly](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L1152-L1173).
 The parent receives the rich result from the hooks with the subject derived
