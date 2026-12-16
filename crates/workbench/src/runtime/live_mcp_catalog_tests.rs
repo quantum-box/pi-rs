@@ -1269,7 +1269,7 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
         let config = config.clone();
         |_| async move {
             gate.await.unwrap();
-            mcp_config::connect(&args, "docs", &config).await
+            mcp_config::connect(&args, "docs", &config, &pi_rs::CancellationToken::new()).await
         }
     });
     let mut startups = McpStartups::default();
@@ -1436,7 +1436,7 @@ async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
         let args = args.clone();
         |_| async move {
             gate.await.unwrap();
-            mcp_config::connect(&args, "docs", &config).await
+            mcp_config::connect(&args, "docs", &config, &pi_rs::CancellationToken::new()).await
         }
     });
     let catalog = Arc::new(LiveMcpCatalog {
@@ -2162,7 +2162,7 @@ async fn check_shortened_resource_projection(allow_background: bool) {
                 .insert(server_name, attempt);
             assert!(!registry.has_tool(READ_TOOL));
             ready.await;
-            registry = catalog.publish_startups(&registry).await.unwrap().unwrap().registry;
+            registry = catalog.publish_startups(&registry, false).await.unwrap().unwrap().registry;
         } else {
             let server = Arc::new(connect.await.unwrap());
             registry.register(server.clone()).unwrap();
