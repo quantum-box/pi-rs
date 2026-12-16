@@ -9,8 +9,8 @@ use super::{
     PackageReadGrant, PackageSettingsScope, validate_directory_path,
 };
 use crate::package_install::{
-    InstalledPackage, PackageInstallPermissions, PackageSource, cli::restore_local_home_extensions,
-    install_or_reuse, validate_source,
+    InstalledPackage, PackageInstallPermissions, PackageSource,
+    cli::apply_local_home_extension_overrides, install_or_reuse, validate_source,
 };
 
 /// One prepared declaration in the configured package plan's precedence order.
@@ -57,12 +57,12 @@ pub async fn prepare_configured_packages(
 
 /// Prepare configured packages with an optional absolute home supplied by the host.
 ///
-/// After installed-resource read approval, exact manifest `+~/...` rules
-/// can restore declared executables within an installed local source. The
-/// result is stored in the prepared candidates for this call. The approval
-/// callback receives the original installation and its receipt candidates.
-/// Discovery uses the prepared candidates, and execution still requires
-/// separate host authorization.
+/// After installed-resource read approval, apply home-relative manifest overrides
+/// to the prepared candidates for each installed local declaration. Exact
+/// home-relative inclusions can restore explicitly declared executables inside
+/// the installed root. The approval callback receives the original installation
+/// and its receipt candidates. Discovery uses the prepared candidates, and
+/// execution still requires separate host authorization.
 pub async fn prepare_configured_packages_with_home(
     plan: &ConfiguredPackagePlan,
     cache: &Path,
@@ -115,7 +115,7 @@ pub async fn prepare_configured_packages_with_home(
         targets.push(target);
     }
 
-    let mut installed_sources: Vec<(&PackageSource, PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut installed_sources: Vec<InstalledPackage> = Vec::new();
     let mut slots = Vec::with_capacity(plan.slots.len());
     for (slot, target) in plan.slots.iter().zip(&targets) {
         let filter_root = match &slot.target {
@@ -127,7 +127,7 @@ pub async fn prepare_configured_packages_with_home(
             ConfiguredPackageTarget::Install(source) => {
                 let install_index = if let Some(index) = installed_sources
                     .iter()
-                    .position(|(prepared_source, _, _)| *prepared_source == source)
+                    .position(|installed| &installed.source == source)
                 {
                     index
                 } else {
@@ -145,24 +145,27 @@ pub async fn prepare_configured_packages_with_home(
                             slot.scope, slot.index
                         )));
                     }
-                    let mut candidates = installed.executable_candidates;
-                    if let Some(home) = home
-                        && matches!(source, PackageSource::Local(_))
-                    {
-                        restore_local_home_extensions(&installed.root, home, &mut candidates)
-                            .map_err(|error| {
-                                Error::Config(format!(
-                                    "{:?} package {} extension preparation failed: {error}",
-                                    slot.scope, slot.index
-                                ))
-                            })?;
-                    }
                     let index = installed_sources.len();
-                    installed_sources.push((source, installed.root, candidates));
+                    installed_sources.push(installed);
                     index
                 };
-                let (_, root, candidates) = &installed_sources[install_index];
-                (root.clone(), Some(candidates.clone()))
+                let installed = &installed_sources[install_index];
+                let mut candidates = installed.executable_candidates.clone();
+                if let (Some(home), Some(filter_root)) = (home, filter_root.as_deref()) {
+                    apply_local_home_extension_overrides(
+                        &installed.root,
+                        filter_root,
+                        home,
+                        &mut candidates,
+                    )
+                    .map_err(|error| {
+                        Error::Config(format!(
+                            "{:?} package {} extension preparation failed: {error}",
+                            slot.scope, slot.index
+                        ))
+                    })?;
+                }
+                (installed.root.clone(), Some(candidates))
             }
         };
         slots.push(PreparedPackageSlot {

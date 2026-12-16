@@ -328,9 +328,7 @@ impl<'a> ResourceMatcher<'a> {
             return None;
         }
         if candidate.split('/').any(|part| part.starts_with('.')) {
-            // Only filter matching opts in to hidden positive extglobs.
-            if self.directory_roots
-                || self.positive_extglob.is_none()
+            if self.positive_extglob.is_none()
                 || candidate.split('/').any(|part| matches!(part, "." | ".."))
             {
                 return None;
@@ -995,12 +993,14 @@ fn positive_extglob_filters_require_an_explicit_dot_per_hidden_component() {
         (".bin/.@(restored|other)", ".bin/.restored", true),
         ("*/.@(restored|other)", ".bin/.restored", false),
     ] {
-        let matcher = ResourceMatcher::new(pattern, false, false);
-        assert_eq!(
-            matcher.matches(&root.join(candidate), root),
-            expected,
-            "{pattern} against {candidate}"
-        );
+        for directory_roots in [false, true] {
+            let matcher = ResourceMatcher::new(pattern, false, directory_roots);
+            assert_eq!(
+                matcher.matches(&root.join(candidate), root),
+                expected,
+                "{pattern} against {candidate} with directory_roots={directory_roots}"
+            );
+        }
     }
 }
 

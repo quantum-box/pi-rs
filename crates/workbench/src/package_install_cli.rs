@@ -1,11 +1,13 @@
 //! Shared implementation used by the native host installer and the CLI adapter.
 use super::{PackageInstallPermissions, PackageTool, contained_file, open_package_directory};
-use crate::package_filter::resolve_filter_pattern;
+use crate::package_filter::{normalize_filter_home, normalize_filter_path, resolve_filter_pattern};
 use crate::package_manifest::{
     PackageManifest, extension_stem_matches, is_native_executable, local_startup_manifest_with,
     manifest_pi, read_optional_manifest, read_scoped_manifest, resource_patterns,
 };
-use crate::package_pattern::{ResourceMatcher, comparable_path, has_extglob, has_path_glob};
+use crate::package_pattern::{
+    ResourceMatcher, comparable_path, has_extglob, has_path_glob, relative_path,
+};
 use crate::process_cleanup::{Children, owns_kill_target};
 use cap_std::fs::Dir;
 use pi_rs::{Error, Result};
@@ -500,9 +502,10 @@ pub fn collect_executables(
     Ok(extensions)
 }
 
-/// Add only explicitly declared source files selected by an exact home override.
-pub(crate) fn restore_local_home_extensions(
+/// Apply explicit-home manifest overrides to a copy of the receipt candidates.
+pub(crate) fn apply_local_home_extension_overrides(
     root: &Path,
+    filter_root: &Path,
     home: &Path,
     candidates: &mut Vec<PathBuf>,
 ) -> Result<()> {
@@ -510,34 +513,85 @@ pub(crate) fn restore_local_home_extensions(
     let manifest =
         local_startup_manifest_with(root, |name| read_scoped_manifest(&scope, root, name))?;
     let patterns = resource_patterns(manifest_pi(&manifest.manifest)?, "extensions")?;
-    let includes: HashSet<PathBuf> = patterns
-        .iter()
-        .filter_map(|rule| rule.strip_prefix('+'))
-        .filter(|target| {
-            let target = target
+
+    let exact_overrides = |prefix| {
+        let mut home_paths = HashSet::new();
+        let mut other = Vec::new();
+        for target in patterns.iter().filter_map(|rule| rule.strip_prefix(prefix)) {
+            let unprefixed = target
                 .strip_prefix("./")
                 .or_else(|| target.strip_prefix(".\\"))
                 .unwrap_or(target);
-            target.starts_with("~/") || (cfg!(windows) && target.starts_with("~\\"))
-        })
+            if let Some(suffix) = home_filter_suffix(unprefixed) {
+                let path = normalize_filter_home(home, suffix);
+                home_paths.insert(comparable_path(&path).into_owned());
+            } else {
+                let (resolved, _) = resolve_filter_pattern(target, true, || None)
+                    .unwrap_or_else(|_| (target.to_owned(), false));
+                other.push((target, resolved));
+            }
+        }
+        (home_paths, other)
+    };
+    let (home_includes, other_includes) = exact_overrides('+');
+    let (home_force_excludes, other_force_excludes) = exact_overrides('-');
+    let exclusions = patterns
+        .iter()
+        .filter_map(|rule| rule.strip_prefix('!'))
+        .filter(|target| home_filter_suffix(target).is_some())
         .map(|target| {
-            resolve_filter_pattern(target, true, || Some(home.to_owned()))
-                .map(|(resolved, _)| PathBuf::from(resolved))
+            resolve_filter_pattern(target, false, || Some(home.to_owned()))
+                .map(|(resolved, _)| resolved)
         })
-        .collect::<Result<_>>()?;
-    if includes.is_empty() {
+        .collect::<Result<Vec<_>>>()?;
+    if home_includes.is_empty() && home_force_excludes.is_empty() && exclusions.is_empty() {
         return Ok(());
     }
-    let excludes: Vec<_> = patterns
+    let exclusions: Vec<_> = exclusions
         .iter()
-        .filter_map(|rule| rule.strip_prefix('-'))
-        .map(|target| {
-            let resolved = resolve_filter_pattern(target, true, || Some(home.to_owned()))
-                .map(|(resolved, _)| resolved)
-                .unwrap_or_else(|_| target.to_owned());
-            (target, resolved)
-        })
+        .map(|pattern| ResourceMatcher::new(pattern, false, false))
         .collect();
+
+    let comparison_root = comparable_path(root);
+    let selected = |path: &Path, in_receipt: bool| {
+        let comparison = comparable_path(path);
+        // The declared spelling is an alias for matching only. Follow the
+        // installed root for all manifest and executable reads.
+        let alias = relative_path(path, root, &comparison, &comparison_root)
+            .map(|relative| normalize_filter_path(&filter_root.join(relative)));
+        let matches_home = |paths: &HashSet<PathBuf>| {
+            paths.contains(comparison.as_ref())
+                || alias
+                    .as_deref()
+                    .is_some_and(|alias| paths.contains(comparable_path(alias).as_ref()))
+        };
+        let matches = |matcher: &ResourceMatcher<'_>| {
+            matcher.matches(path, root)
+                || alias
+                    .as_deref()
+                    .is_some_and(|alias| matcher.matches(alias, filter_root))
+        };
+        let matches_exact = |rules: &[(&str, String)]| {
+            rules.iter().any(|(target, resolved)| {
+                matches(&ResourceMatcher::new(resolved, true, true))
+                    || matches(&ResourceMatcher::new(target, true, true))
+                    || extension_stem_matches(path, target)
+            })
+        };
+        // The receipt has already applied the native manifest rules.
+        // Only exact home inclusions can add files to that baseline.
+        let home_included = matches_home(&home_includes);
+        let receipt_included =
+            in_receipt && (!exclusions.iter().any(&matches) || matches_exact(&other_includes));
+        (home_included || receipt_included)
+            && !matches_home(&home_force_excludes)
+            && (!home_included || !matches_exact(&other_force_excludes))
+    };
+    candidates.retain(|path| selected(path, true));
+    if home_includes.is_empty() {
+        return Ok(());
+    }
+
     let mut seen: HashSet<_> = candidates.iter().cloned().collect();
     for source in patterns
         .iter()
@@ -551,13 +605,8 @@ pub(crate) fn restore_local_home_extensions(
             continue;
         }
         let path = root.join(relative);
-        if includes.contains(comparable_path(&path).as_ref())
-            && !seen.contains(&path)
-            && !excludes.iter().any(|(target, resolved)| {
-                ResourceMatcher::new(resolved, true, true).matches(&path, root)
-                    || ResourceMatcher::new(target, true, true).matches(&path, root)
-                    || extension_stem_matches(&path, target)
-            })
+        if !seen.contains(&path)
+            && selected(&path, false)
             && scoped_executable_at(&scope, relative)?
         {
             seen.insert(path.clone());
@@ -565,6 +614,18 @@ pub(crate) fn restore_local_home_extensions(
         }
     }
     Ok(())
+}
+
+fn home_filter_suffix(target: &str) -> Option<&str> {
+    if target == "~" {
+        Some("")
+    } else {
+        #[cfg(windows)]
+        if let Some(suffix) = target.strip_prefix("~\\") {
+            return Some(suffix);
+        }
+        target.strip_prefix("~/")
+    }
 }
 
 fn is_literal_executable_source(name: &str) -> bool {

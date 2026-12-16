@@ -518,6 +518,200 @@ async fn explicit_home_restores_only_prepared_local_candidates() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn explicit_home_filters_receipt_candidates_per_approved_source_spelling() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use pi_rs_workbench::package_install::{
+        InstalledPackage, PackageInstallPermissions, PackageSource, install_or_reuse,
+    };
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
+        prepare_configured_packages, prepare_configured_packages_with_home,
+    };
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let fixture = fixture.path().canonicalize().unwrap();
+    let actual_home = fixture.join("actual-home");
+    let linked_home = fixture.join("linked-home");
+    let other_home = fixture.join("other-home");
+    let root = actual_home.join("package");
+    fs::create_dir_all(root.join("bin/hidden")).unwrap();
+    fs::create_dir_all(other_home.join("package/bin")).unwrap();
+    symlink(&actual_home, &linked_home).unwrap();
+
+    let no_include = [
+        "bin/kept",
+        "bin/another",
+        "bin/hidden/.kept",
+        "bin/drop-glob",
+        "bin/drop-exact",
+        "!~/package/bin/hidden/*",
+        "!~/package/bin/drop-g*",
+        "-~/package/bin/drop-exact",
+    ];
+    let conflict = [
+        "bin/.restored",
+        "bin/.blocked",
+        "bin/.relative-kept",
+        "bin/.relative-dropped",
+        "!bin/.restored",
+        "!bin/.blocked",
+        "!~/package/bin/.relative-*",
+        "+bin/.blocked",
+        "+bin/.relative-kept",
+        "-./~/package/bin/.blocked",
+        "+~/package/bin/.blocked",
+        "+./~/package/bin/.restored",
+    ];
+    for path in no_include[..5]
+        .iter()
+        .chain(&conflict[..4])
+        .map(|name| root.join(name))
+        .chain(std::iter::once(other_home.join("package/bin/.restored")))
+    {
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Two declarations share the installation but have different absolute
+    // spellings for filter matching.
+    let source = PackageSource::Local(root.clone());
+    let plan = ConfiguredPackagePlan {
+        slots: [
+            PackageSource::Local(linked_home.join("package")),
+            source.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, source)| ConfiguredPackageSlot {
+            scope: PackageSettingsScope::User,
+            index,
+            group: index,
+            target: ConfiguredPackageTarget::Install(source),
+            filters: PackageResourceFilters::default(),
+        })
+        .collect(),
+        excluded: Vec::new(),
+    };
+    let permissions = PackageInstallPermissions::default();
+    let names = |entries: &[&str]| {
+        entries
+            .iter()
+            .map(|name| root.join(name))
+            .collect::<Vec<_>>()
+    };
+    for (id, rules, original, linked) in [
+        (
+            "no-force-include",
+            &no_include[..],
+            names(&no_include[..5]),
+            names(&no_include[..3]),
+        ),
+        (
+            "force-exclude-wins",
+            &conflict[..],
+            names(&conflict[1..4]),
+            names(&["bin/.relative-kept", "bin/.restored"]),
+        ),
+    ] {
+        let cache = fixture.join(id);
+        fs::create_dir(&cache).unwrap();
+        fs::write(
+            root.join("pi-package.json"),
+            json!({"pi": {"extensions": rules}}).to_string(),
+        )
+        .unwrap();
+        let receipt = install_or_reuse(source.clone(), &cache, &permissions)
+            .await
+            .unwrap();
+        assert_eq!(receipt.executable_candidates, original, "{id}");
+        let approve = |installed: &InstalledPackage| {
+            assert_eq!(installed, &receipt, "{id}");
+            true
+        };
+        let legacy = prepare_configured_packages(&plan, &cache, &permissions, approve)
+            .await
+            .unwrap();
+        let mut approved = 0;
+        let mut prepared = prepare_configured_packages_with_home(
+            &plan,
+            &cache,
+            &permissions,
+            Some(&linked_home),
+            |installed| {
+                approved += 1;
+                approve(installed)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(approved, 1, "{id}");
+        assert_eq!(prepared.slots[0].grant.directory, root, "{id}");
+        assert_eq!(
+            prepared.slots[0].extension_candidates.as_deref(),
+            Some(linked.as_slice()),
+            "{id}"
+        );
+        assert_eq!(prepared.slots[1], legacy.slots[1], "{id}");
+        assert_eq!(
+            legacy.slots[0].extension_candidates.as_deref(),
+            Some(original.as_slice()),
+            "{id}"
+        );
+
+        let canonical = prepare_configured_packages_with_home(
+            &plan,
+            &cache,
+            &permissions,
+            Some(&actual_home),
+            approve,
+        )
+        .await
+        .unwrap();
+        for slot in canonical.slots {
+            assert_eq!(
+                slot.extension_candidates.as_deref(),
+                Some(linked.as_slice()),
+                "{id}"
+            );
+        }
+
+        let other = prepare_configured_packages_with_home(
+            &plan,
+            &cache,
+            &permissions,
+            Some(&other_home),
+            approve,
+        )
+        .await
+        .unwrap();
+        assert_eq!(other, legacy, "{id}");
+        assert_eq!(
+            install_or_reuse(source.clone(), &cache, &permissions)
+                .await
+                .unwrap(),
+            receipt,
+            "{id}"
+        );
+
+        prepared.slots.truncate(1);
+        let kept = linked.last().unwrap().clone();
+        prepared.slots[0].extension_candidates = Some(vec![kept.clone()]);
+        let (snapshot, _) = ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                &prepared,
+                Some(&other_home),
+            )
+            .unwrap();
+        assert_eq!(snapshot.extension_candidates, [kept], "{id}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
     use std::sync::Arc;
 
@@ -610,6 +804,7 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
         "!bin/.@(restored|other)",
         "+bin/.restored",
     ];
+    let hidden_extglob_excluded = ["bin/.hidden", "middle"];
     for (id, manifest, settings_patterns, expected) in [
         ("literals", &literals[..], None, &literals[..]),
         ("mixed", &mixed[..], None, &mixed_order[..]),
@@ -632,6 +827,24 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
             &hidden_reinclude[..],
             Some(&hidden_reinclude[..3]),
             &hidden_reinclude_filtered[..],
+        ),
+        (
+            "hidden-extglob-exclude-default",
+            &hidden_extglob_reinclude[..4],
+            None,
+            &hidden_extglob_excluded[..],
+        ),
+        (
+            "hidden-extglob-exclude-filtered",
+            &hidden_extglob_reinclude[..4],
+            Some(&hidden_extglob_reinclude[4..]),
+            &hidden_extglob_excluded[..],
+        ),
+        (
+            "hidden-extglob-settings-exclude",
+            &hidden_extglob_reinclude[..3],
+            Some(&hidden_extglob_reinclude[..4]),
+            &hidden_extglob_excluded[..],
         ),
         (
             "hidden-extglob-reinclude-default",
