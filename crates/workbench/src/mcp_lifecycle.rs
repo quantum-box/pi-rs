@@ -462,14 +462,24 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for HttpStartupClient<
             .delete_session(uri, session_id.clone(), auth_header, headers);
         let startup = &self.startup;
         if !startup.handed_off.load(Ordering::Relaxed) {
-            // The worker may reach its own DELETE as the startup deadline expires.
+            // Serialize the worker's DELETE with provisional cleanup. If it
+            // finishes first, neither record should schedule another DELETE.
             let mut session = startup.session.lock().await;
-            if session.as_ref() == Some(&session_id) {
-                session.take();
-            } else if startup.stop.is_cancelled() {
+            if startup.stop.is_cancelled() {
                 return Ok(());
             }
-            return delete.await;
+            let result = delete.await;
+            if session.as_ref() == Some(&session_id) {
+                session.take();
+            }
+            let mut early = startup
+                .early_session
+                .lock()
+                .expect("MCP initialize session");
+            if early.as_ref() == Some(&session_id) {
+                early.take();
+            }
+            return result;
         }
         delete.await
     }

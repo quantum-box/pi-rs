@@ -710,8 +710,10 @@ impl BackgroundDiscovery {
 
 impl Drop for BackgroundDiscovery {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
+        if self.task.is_some() {
+            // Let the startup task run its cleanup even when its observer is
+            // dropped. Explicit shutdown still joins it in close().
+            self.cancel.cancel();
         }
     }
 }

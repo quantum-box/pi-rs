@@ -86,6 +86,12 @@ fn mcp_shutdown_cancels_stalled_initialization_before_startup_timeout() {
     run_fixture("shutdown");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn mcp_shutdown_kills_a_stdio_helper_after_its_leader_exits_on_eof() {
+    run_fixture("connected-stdio-shutdown");
+}
+
 #[test]
 fn mcp_dispatch_deadline_preserves_other_advertised_tool_calls() {
     run_fixture("dispatch-deadline");

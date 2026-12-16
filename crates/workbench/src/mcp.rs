@@ -21,7 +21,8 @@ use rmcp::{
         ServiceError,
     },
     transport::{
-        StreamableHttpClientTransport, TokioChildProcess, Transport,
+        StreamableHttpClientTransport, Transport,
+        async_rw::AsyncRwTransport,
         streamable_http_client::{
             InsufficientScopeError, StreamableHttpClient, StreamableHttpClientTransportConfig,
             StreamableHttpError,
@@ -42,7 +43,7 @@ use crate::mcp_progress::{self, ProgressTransport, ToolProgress};
 use crate::mcp_provider_auth::ProviderClient;
 pub use crate::mcp_provider_auth::TokenResolver;
 use crate::mcp_resource_compat::ResourceCompatibility;
-use crate::process_cleanup::Children;
+use crate::process_cleanup::{Children, Process};
 
 mod server_summary;
 
@@ -179,6 +180,7 @@ impl ServerConfig {
 
 #[derive(Clone, Default)]
 struct NativeClient {
+    stdio_process: Option<Process>,
     server_name: Option<Arc<str>>,
     workspace_root: Option<WorkspaceRoot>,
     interaction: Arc<std::sync::Mutex<Option<Interaction>>>,
@@ -496,6 +498,9 @@ impl Connection {
             return Err(Error::Config("MCP connection is closed".into()));
         }
         if service.is_closed() || service.peer().is_transport_closed() {
+            if self.config.command.is_some() {
+                close_stdio_service(&mut service).await?;
+            }
             let replacement = McpExtension::connect_with_http_clients(
                 &self.name,
                 &self.config,
@@ -553,21 +558,13 @@ impl Connection {
     }
 
     async fn close_transport(&self) {
-        let _ = self
-            .service
-            .lock()
-            .await
-            .close_with_timeout(TRANSPORT_CLOSE_LIMIT)
-            .await;
-    }
-
-    async fn close_startup(&self) {
+        let mut service = self.service.lock().await;
         if self.config.command.is_some() {
-            // rmcp closes stdin and reaps the child in the service task.
-            // Keep that join until it finishes so a replacement can start safely.
-            let _ = self.service.lock().await.close().await;
+            if let Err(error) = close_stdio_service(&mut service).await {
+                eprintln!("MCP {} subprocess cleanup failed: {error}", self.name);
+            }
         } else {
-            self.close_transport().await;
+            let _ = service.close_with_timeout(TRANSPORT_CLOSE_LIMIT).await;
         }
     }
 }
@@ -619,6 +616,7 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
 pub struct McpStartupConnection {
     cancel: pi_rs::CancellationToken,
     initializing_http: AtomicBool,
+    processes: Children,
     connection: Mutex<Option<Arc<Connection>>>,
 }
 
@@ -627,6 +625,7 @@ impl McpStartupConnection {
         Self {
             cancel,
             initializing_http: AtomicBool::new(false),
+            processes: Children::default(),
             connection: Mutex::new(None),
         }
     }
@@ -643,7 +642,11 @@ impl McpStartupConnection {
             .expect("MCP startup connection")
             .take();
         if let Some(connection) = connection {
-            connection.close_startup().await;
+            connection.close_transport().await;
+        }
+        // A cancelled handshake may never have installed a RunningService.
+        if let Err(error) = self.processes.clone().finish().await {
+            eprintln!("MCP startup subprocess cleanup failed: {error}");
         }
     }
 }
@@ -912,6 +915,8 @@ impl McpExtension {
         let protocol = config.protocol(name)?;
         let mut identity = connection_identity(name, config, workspace)?;
         let mut oauth_generation = None;
+        let process_owner =
+            owned_stdio.or_else(|| startup.as_ref().map(|startup| &startup.processes));
         let service = if let Some(command) = &config.command {
             if config.url.is_some()
                 || config
@@ -933,7 +938,7 @@ impl McpExtension {
             }
             let mut environment = BTreeMap::new();
             for (key, value) in &config.env {
-                let value = resolve_value_with_cleanup(value, owned_stdio).await?;
+                let value = resolve_value_with_cleanup(value, process_owner).await?;
                 identity.update(json!([key, value]).to_string());
                 environment.insert(key, value);
             }
@@ -952,21 +957,19 @@ impl McpExtension {
                 wrap_process(process)
             };
             let native = NativeClient::for_server(name, workspace).await;
-            match owned_stdio {
-                Some(owner) => {
-                    start_stdio_service(native, protocol, timeout, || {
-                        let (transport, process) = owned_stdio_transport(spawn_command(), owner)?;
-                        Ok((transport, Some(process)))
-                    })
-                    .await?
-                }
-                None => {
-                    start_stdio_service(native, protocol, timeout, || {
-                        Ok((TokioChildProcess::new(spawn_command())?, None))
-                    })
-                    .await?
-                }
+            let local = Children::default();
+            let owner = process_owner.unwrap_or(&local);
+            let result = start_stdio_service(native, protocol, timeout, || {
+                let transport = OwnedStdio::spawn(spawn_command(), owner)?;
+                let process = transport.process.clone();
+                Ok((transport, Some(process)))
+            })
+            .await;
+            if result.is_err() && process_owner.is_none() {
+                // No startup coordinator will join a failed local handshake.
+                local.finish().await?;
             }
+            result?
         } else if let Some(url) = &config.url {
             if config
                 .transport
@@ -981,7 +984,7 @@ impl McpExtension {
                 let name: reqwest_mcp::header::HeaderName = name
                     .parse()
                     .map_err(|_| Error::Config("invalid MCP header name".into()))?;
-                let resolved = resolve_value_with_cleanup(value, owned_stdio).await?;
+                let resolved = resolve_value_with_cleanup(value, process_owner).await?;
                 identity.update(json!([name.as_str(), resolved]).to_string());
                 let value = resolved
                     .parse()
@@ -1155,14 +1158,18 @@ impl McpExtension {
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
-        if let Some(startup) = startup {
+        if let Some(startup) = &startup {
             *startup.connection.lock().expect("MCP startup connection") = Some(connection.clone());
             if startup.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
         }
         listen_for_tool_changes(&*connection.service.lock().await, config.command.is_some()).await;
-        Self::discover(connection, config.exposure.clone()).await
+        let result = Self::discover(connection.clone(), config.exposure.clone()).await;
+        if result.is_err() && startup.is_none() {
+            connection.close_transport().await;
+        }
+        result
     }
 
     /// Reload definitions while keeping the established transport and remote state.
@@ -1635,8 +1642,7 @@ impl McpExtension {
 
     #[doc(hidden)]
     pub async fn close_unpublished(&self) {
-        self.retire();
-        self.connection.close_startup().await;
+        self.close().await;
     }
     pub fn tool_count(&self) -> usize {
         self.tools.len()
@@ -1931,6 +1937,17 @@ fn transient_http_initialization(error: &ClientInitializeError) -> bool {
 
 type McpService = RunningService<RoleClient, NativeClient>;
 
+async fn close_stdio_service(service: &mut McpService) -> std::io::Result<()> {
+    // The transport bounds its graceful shutdown before killing and reaping.
+    let _ = service.close().await;
+    // Keep a process handle even if the task panicked or a previous close
+    // future was dropped after taking rmcp's join handle.
+    if let Some(process) = &service.service().stdio_process {
+        process.terminate().await?;
+    }
+    Ok(())
+}
+
 async fn discover_once<T: Transport<RoleClient> + 'static>(
     native: NativeClient,
     transport: T,
@@ -1954,18 +1971,20 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
     native: NativeClient,
     protocol: Protocol,
     timeout: Duration,
-    spawn: impl Fn() -> Result<(T, Option<crate::process_cleanup::Process>)>,
+    spawn: impl Fn() -> Result<(T, Option<Process>)>,
 ) -> Result<McpService> {
     let name = native.server_name.clone().unwrap_or_default();
     let failure = |error| Error::Config(format!("MCP {name} initialization failed: {error}"));
     let timed_out = || Error::Config(format!("MCP {name} initialization timed out"));
     let timeout = timeout.min(STARTUP_LIMIT);
-    let transport = |transport| {
+    let transport = |native: &NativeClient, transport| {
         let logging = crate::mcp_log::LoggingTransport::new(transport, native.server_name.clone());
         native.progress_transport(ResourceCompatibility(logging))
     };
     let (first, child) = spawn()?;
-    let first = transport(first);
+    let mut native = native;
+    native.stdio_process = child.clone();
+    let first = transport(&native, first);
     if protocol == Protocol::Stateless {
         return tokio::time::timeout(timeout, discover_once(native, first, false))
             .await
@@ -2029,8 +2048,9 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
         let _ = tokio::time::timeout(timeout, first.close()).await;
     }
     drop(first);
-    let (next, _) = spawn()?;
-    let next = transport(next);
+    let (next, child) = spawn()?;
+    native.stdio_process = child;
+    let next = transport(&native, next);
     match tokio::time::timeout(timeout, discover_once(native, next, false)).await {
         Ok(Ok(service)) => Ok(service),
         _ => Err(failure(initial_error)),
@@ -2879,32 +2899,58 @@ impl Tool for McpTool {
         }
     }
 }
-fn owned_stdio_transport(
-    mut command: process_wrap::tokio::CommandWrap,
-    owner: &Children,
-) -> Result<(
-    rmcp::transport::async_rw::AsyncRwTransport<
-        RoleClient,
-        tokio::process::ChildStdout,
-        tokio::process::ChildStdin,
-    >,
-    crate::process_cleanup::Process,
-)> {
-    use std::process::Stdio;
-    command
-        .command_mut()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let (process, (stdout, stdin)) = owner.spawn(command, |child| {
-        (
-            child.stdout().take().expect("piped MCP stdout"),
-            child.stdin().take().expect("piped MCP stdin"),
-        )
-    })?;
-    Ok((
-        rmcp::transport::async_rw::AsyncRwTransport::new(stdout, stdin),
-        process,
-    ))
+struct OwnedStdio {
+    pipe: AsyncRwTransport<RoleClient, tokio::process::ChildStdout, tokio::process::ChildStdin>,
+    process: Process,
+}
+
+impl OwnedStdio {
+    fn spawn(mut command: process_wrap::tokio::CommandWrap, owner: &Children) -> Result<Self> {
+        use std::process::Stdio;
+        command
+            .command_mut()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let (process, (stdout, stdin)) = owner.spawn(command, |child| {
+            (
+                child.stdout().take().expect("piped MCP stdout"),
+                child.stdin().take().expect("piped MCP stdin"),
+            )
+        })?;
+        Ok(Self {
+            pipe: AsyncRwTransport::new(stdout, stdin),
+            process,
+        })
+    }
+}
+
+impl Transport<RoleClient> for OwnedStdio {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        message: rmcp::transport::TxJsonRpcMessage<RoleClient>,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
+        self.pipe.send(message)
+    }
+
+    async fn receive(&mut self) -> Option<rmcp::transport::RxJsonRpcMessage<RoleClient>> {
+        self.pipe.receive().await
+    }
+
+    async fn close(&mut self) -> std::io::Result<()> {
+        // A blocked write can hold rmcp's stdin lock after its response drain.
+        match tokio::time::timeout(Duration::from_secs(1), self.pipe.close()).await {
+            Ok(Ok(())) => self.process.close_stdio().await,
+            _ => self.process.terminate().await,
+        }
+    }
+}
+
+impl Drop for OwnedStdio {
+    fn drop(&mut self) {
+        self.process.signal_on_drop();
+    }
 }
 
 fn wrap_process(process: tokio::process::Command) -> process_wrap::tokio::CommandWrap {
