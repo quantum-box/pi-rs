@@ -804,15 +804,20 @@ fn validate(ext: &Extension) -> Result<(), RegistryError> {
 
 const BLOCK_METADATA_CHANNELS: [&str; 2] = ["structuredOutput", "attachments"];
 
+pub(crate) type ToolResultFits<'a> =
+    &'a (dyn Fn(&ToolBlockResult, LeadingToolOutput) -> bool + Sync);
+
 #[derive(Clone, Copy)]
 enum ResultHookPolicy<'a> {
     Checked {
         nested: bool,
         strip_structured: bool,
         schema: Option<&'a Value>,
+        fits_mask: Option<ToolResultFits<'a>>,
     },
     Runtime {
         schema: Option<&'a Value>,
+        fits_mask: ToolResultFits<'a>,
     },
 }
 
@@ -824,6 +829,7 @@ pub(crate) struct OrderedToolResult {
     pub metadata_replaced: bool,
     pub derived: Vec<crate::runtime::ToolDiagnostic>,
     pub reports: Vec<Report>,
+    valid_mask: bool,
 }
 
 impl OrderedToolResult {
@@ -839,12 +845,46 @@ impl OrderedToolResult {
             metadata_replaced: false,
             derived: derived.to_vec(),
             reports: Vec::new(),
+            valid_mask: false,
         }
     }
 
-    fn accept(&mut self, next: ToolBlockResult, provenance: OutputProvenance) {
+    fn validated_candidate<T>(
+        &self,
+        validate: impl FnOnce() -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        match validate() {
+            Err(_) if self.valid_mask => Ok(None),
+            candidate => candidate.map(Some),
+        }
+    }
+
+    fn accept(
+        &mut self,
+        next: ToolBlockResult,
+        provenance: OutputProvenance,
+        blocks_changed: bool,
+        metadata_replaced: bool,
+        fits_mask: impl FnOnce(&ToolBlockResult, LeadingToolOutput, bool) -> bool,
+    ) {
         let previous = &self.result;
+        let mut leading = self.leading;
+        leading.apply_replacement(
+            leading_block_replaced(previous.output.first(), next.output.first(), provenance),
+            previous.extra.get("structuredOutput") != next.extra.get("structuredOutput")
+                || previous.attachment_values() != next.attachment_values(),
+        );
+        let blocks_changed = self.blocks_changed || blocks_changed;
         let replaced = output_replaced(&previous.output, &next.output, provenance);
+        if self.output_replaced || replaced {
+            let valid = fits_mask(&next, leading, blocks_changed);
+            // Let hooks repair an intermediate result until there is a
+            // publishable mask. From then on, keep it across an invalid edit.
+            if self.valid_mask && !valid {
+                return;
+            }
+            self.valid_mask = valid;
+        }
         if replaced {
             self.derived.clear();
         } else {
@@ -854,23 +894,28 @@ impl OrderedToolResult {
                 &self.derived,
             );
         }
-        self.leading.apply_replacement(
-            leading_block_replaced(previous.output.first(), next.output.first(), provenance),
-            previous.extra.get("structuredOutput") != next.extra.get("structuredOutput")
-                || previous.attachment_values() != next.attachment_values(),
-        );
+        self.leading = leading;
+        self.blocks_changed = blocks_changed;
+        self.metadata_replaced |= metadata_replaced;
         self.output_replaced |= replaced;
         self.result = next;
     }
 
     pub(crate) fn validate_runtime_block_content_limits(&self) -> Result<(), String> {
-        if self.blocks_changed
-            && (!runtime_diagnostics_within_limits(&self.result.diagnostics)
-                || serde_json::to_vec(&self.result.diagnostics)
+        Self::check_runtime_block_content_limits(&self.result, self.blocks_changed)
+    }
+
+    fn check_runtime_block_content_limits(
+        result: &ToolBlockResult,
+        blocks_changed: bool,
+    ) -> Result<(), String> {
+        if blocks_changed
+            && (!runtime_diagnostics_within_limits(&result.diagnostics)
+                || serde_json::to_vec(&result.diagnostics)
                     .map_err(|error| error.to_string())?
                     .len()
                     > 65_536
-                || serde_json::to_vec(&self.result.output)
+                || serde_json::to_vec(&result.output)
                     .map_err(|error| error.to_string())?
                     .len()
                     > 8 * 1024 * 1024)
@@ -1092,7 +1137,7 @@ mod legacy_block_bridge_tests {
                     .collect(),
             };
             let result = outer
-                .runtime_after_conversation_tool(&call, result, ctx, None, &[])
+                .runtime_after_conversation_tool(&call, result, ctx, None, &[], &|_, _| true)
                 .await
                 .unwrap();
             assert!(result.reports.is_empty());
@@ -2196,6 +2241,7 @@ impl Resolved {
         validate: G,
         strip_structured: bool,
         schema: Option<&Value>,
+        fits_mask: Option<ToolResultFits<'_>>,
     ) -> Result<(ToolBlockResult, LeadingToolOutput), String>
     where
         F: Fn(&ToolBlockResult) -> Result<(), String> + Sync,
@@ -2211,6 +2257,7 @@ impl Resolved {
                     nested,
                     strip_structured,
                     schema,
+                    fits_mask,
                 },
                 &[],
                 validate,
@@ -2226,6 +2273,7 @@ impl Resolved {
         ctx: &Context<'_>,
         schema: Option<&Value>,
         derived: &[crate::runtime::ToolDiagnostic],
+        fits_mask: ToolResultFits<'_>,
     ) -> Result<OrderedToolResult, String> {
         if !result.valid() {
             return Err("invalid tool output blocks".into());
@@ -2234,7 +2282,7 @@ impl Resolved {
             call,
             result,
             ctx,
-            ResultHookPolicy::Runtime { schema },
+            ResultHookPolicy::Runtime { schema, fits_mask },
             derived,
             |_| Ok(()),
         )
@@ -2252,13 +2300,27 @@ impl Resolved {
         validate: impl Fn(&ToolBlockResult) -> Result<(), String> + Sync,
     ) -> Result<OrderedToolResult, String> {
         let runtime = matches!(policy, ResultHookPolicy::Runtime { .. });
-        let (nested, strip_structured, schema) = match policy {
+        let (nested, strip_structured, schema, fits_mask) = match policy {
             ResultHookPolicy::Checked {
                 nested,
                 strip_structured,
                 schema,
-            } => (nested, strip_structured, schema),
-            ResultHookPolicy::Runtime { schema } => (false, false, schema),
+                fits_mask,
+            } => (nested, strip_structured, schema, fits_mask),
+            ResultHookPolicy::Runtime { schema, fits_mask } => {
+                (false, false, schema, Some(fits_mask))
+            }
+        };
+        let fits_mask = |candidate: &ToolBlockResult, leading, blocks_changed| {
+            fits_mask.is_some_and(|fits| {
+                (!runtime
+                    || OrderedToolResult::check_runtime_block_content_limits(
+                        candidate,
+                        blocks_changed,
+                    )
+                    .is_ok())
+                    && fits(candidate, leading)
+            })
         };
         let mut chain = OrderedToolResult::retained(result, derived);
         for extension in &self.extensions {
@@ -2276,33 +2338,35 @@ impl Resolved {
                         else {
                             return Ok(None);
                         };
-                        let changed = value != input;
-                        if runtime && output_replaced(&input.output, &value.output, provenance) {
-                            remove_cloned_derived_diagnostics(
-                                &input.diagnostics,
-                                &mut value.diagnostics,
-                                &chain.derived,
-                            );
-                        }
-                        let mut candidate =
-                            Self::durable_result_blocks(value, &input, &chain.result)?;
-                        if strip_structured {
-                            candidate.extra.remove("structuredOutput");
-                        }
-                        if runtime {
-                            if !runtime_diagnostics_within_limits(&candidate.diagnostics) {
-                                return Err("replacement diagnostics exceed limits".into());
+                        chain.validated_candidate(|| {
+                            let changed = value != input;
+                            if runtime && output_replaced(&input.output, &value.output, provenance)
+                            {
+                                remove_cloned_derived_diagnostics(
+                                    &input.diagnostics,
+                                    &mut value.diagnostics,
+                                    &chain.derived,
+                                );
                             }
-                        } else if changed {
-                            validate(&candidate)?;
-                        }
-                        Ok(Some((candidate, provenance)))
+                            let mut candidate =
+                                Self::durable_result_blocks(value, &input, &chain.result)?;
+                            if strip_structured {
+                                candidate.extra.remove("structuredOutput");
+                            }
+                            if runtime {
+                                if !runtime_diagnostics_within_limits(&candidate.diagnostics) {
+                                    return Err("replacement diagnostics exceed limits".into());
+                                }
+                            } else if changed {
+                                validate(&candidate)?;
+                            }
+                            Ok((candidate, provenance))
+                        })
                     })
                     .await;
                     match replacement {
                         Ok(Some((candidate, provenance))) => {
-                            chain.metadata_replaced = true;
-                            chain.accept(candidate, provenance);
+                            chain.accept(candidate, provenance, false, true, fits_mask);
                         }
                         Ok(None) => (),
                         Err(error) => {
@@ -2348,57 +2412,64 @@ impl Resolved {
                     else {
                         return Ok(None);
                     };
-                    if runtime {
-                        if !candidate.valid() {
-                            return Err("invalid tool output blocks".into());
-                        }
-                        check_runtime_block_metadata(
-                            visible,
-                            &candidate,
-                            hook.supports_runtime_tool_block_metadata(),
-                        )?;
-                        if output_replaced(&current.output, &candidate.output, provenance) {
-                            remove_cloned_derived_diagnostics(
-                                &current.diagnostics,
-                                &mut candidate.diagnostics,
-                                &chain.derived,
-                            );
-                        }
-                        if (candidate.diagnostics != current.diagnostics
-                            || BLOCK_METADATA_CHANNELS
-                                .iter()
-                                .any(|key| candidate.extra.get(*key) != visible.extra.get(*key)))
-                            && !runtime_diagnostics_within_limits(&candidate.diagnostics)
-                        {
-                            return Err("replacement diagnostics exceed limits".into());
-                        }
-                    }
-                    if hidden.is_some() {
-                        for key in BLOCK_METADATA_CHANNELS {
-                            if candidate.extra.get(key) == visible.extra.get(key)
-                                && let Some(value) = current.extra.get(key)
+                    chain.validated_candidate(|| {
+                        if runtime {
+                            if !candidate.valid() {
+                                return Err("invalid tool output blocks".into());
+                            }
+                            check_runtime_block_metadata(
+                                visible,
+                                &candidate,
+                                hook.supports_runtime_tool_block_metadata(),
+                            )?;
+                            if output_replaced(&current.output, &candidate.output, provenance) {
+                                remove_cloned_derived_diagnostics(
+                                    &current.diagnostics,
+                                    &mut candidate.diagnostics,
+                                    &chain.derived,
+                                );
+                            }
+                            if (candidate.diagnostics != current.diagnostics
+                                || BLOCK_METADATA_CHANNELS.iter().any(|key| {
+                                    candidate.extra.get(*key) != visible.extra.get(*key)
+                                }))
+                                && !runtime_diagnostics_within_limits(&candidate.diagnostics)
                             {
-                                candidate.extra.insert(key.into(), value.clone());
+                                return Err("replacement diagnostics exceed limits".into());
                             }
                         }
-                    }
-                    if strip_structured {
-                        candidate.extra.remove("structuredOutput");
-                    }
-                    if !runtime {
-                        validate(&candidate)?;
-                    }
-                    let metadata_changed = BLOCK_METADATA_CHANNELS
-                        .iter()
-                        .any(|key| candidate.extra.get(*key) != current.extra.get(*key));
-                    Ok(Some((candidate, provenance, metadata_changed)))
+                        if hidden.is_some() {
+                            for key in BLOCK_METADATA_CHANNELS {
+                                if candidate.extra.get(key) == visible.extra.get(key)
+                                    && let Some(value) = current.extra.get(key)
+                                {
+                                    candidate.extra.insert(key.into(), value.clone());
+                                }
+                            }
+                        }
+                        if strip_structured {
+                            candidate.extra.remove("structuredOutput");
+                        }
+                        if !runtime {
+                            validate(&candidate)?;
+                        }
+                        let metadata_changed = BLOCK_METADATA_CHANNELS
+                            .iter()
+                            .any(|key| candidate.extra.get(*key) != current.extra.get(*key));
+                        Ok((candidate, provenance, metadata_changed))
+                    })
                 })
                 .await;
                 match replacement {
                     Ok(Some((candidate, provenance, metadata_changed))) => {
-                        chain.blocks_changed |= candidate != chain.result;
-                        chain.metadata_replaced |= metadata_changed;
-                        chain.accept(candidate, provenance);
+                        let blocks_changed = candidate != chain.result;
+                        chain.accept(
+                            candidate,
+                            provenance,
+                            blocks_changed,
+                            metadata_changed,
+                            fits_mask,
+                        );
                     }
                     Ok(None) => (),
                     Err(error) => {

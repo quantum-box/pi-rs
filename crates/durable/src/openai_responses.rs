@@ -615,3 +615,121 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::images::ModelImageProfile;
+    use crate::tool_projection::{expand_bound_tool_images, wrap_plain};
+    use crate::transcript::MessageContentBlocks;
+    use pi_rs_core::Outcome;
+
+    const PLAIN_JSON: &str = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
+
+    fn image_read_envelope() -> String {
+        // Minimal Base64 data is enough for URI serialization.
+        Outcome::Structured {
+            data: json!({"content":[
+                {"type":"text","text":"Read image file [image/png]"},
+                {"type":"image","mimeType":"image/png","data":"aGk="}
+            ]}),
+            attachments: vec![],
+        }
+        .tool_content()
+    }
+
+    fn read_request(content: &str, is_structured: Option<bool>) -> ProviderResultRequest {
+        let mut saved = json!([
+            {"role":"assistant","content":"","calls":[
+                {"id":"call_read","name":"read","arguments":"{}"}
+            ]},
+            {"role":"tool","call_id":"call_read","content":content,"is_structured":is_structured}
+        ]);
+        if is_structured.is_none() {
+            saved[1].as_object_mut().unwrap().remove("is_structured");
+        }
+        wrap_plain(&crate::model::model_request(
+            "fixture",
+            serde_json::from_value(saved).unwrap(),
+            vec![],
+            100,
+        ))
+    }
+
+    fn read_output(request: &ProviderResultRequest, profile: Option<ModelImageProfile>) -> Value {
+        let body = result_payload(request, profile).unwrap();
+        assert_eq!(body["input"][1]["type"], "function_call_output");
+        assert_eq!(body["input"][1]["call_id"], "call_read");
+        body["input"][1]["output"].clone()
+    }
+
+    #[test]
+    fn structured_read_round_trips_through_bound_tool_results() {
+        let envelope = image_read_envelope();
+        let wrapped = vec![
+            json!({"type":"text","text":format!("{envelope}\r\nmetadata note")}),
+            json!({"type":"text","text":"following block"}),
+        ];
+        let native = vec![
+            json!({"type":"text","text":"Read image file [image/png]"}),
+            json!({"type":"image","mimeType":"image/png","data":"aGk="}),
+            json!({"type":"text","text":"metadata note"}),
+            json!({"type":"text","text":"following block"}),
+        ];
+        let mut expanded = wrapped.clone();
+        expand_bound_tool_images(&mut expanded, Some(true));
+        assert_eq!(expanded, native);
+
+        let mut request = read_request("", Some(true));
+        request.tool_errors.insert(1, false);
+        let message_id = uuid::Uuid::new_v4();
+        for blocks in [wrapped, expanded] {
+            let binding = MessageContentBlocks { message_id, blocks };
+            let saved = serde_json::to_vec(&binding).unwrap();
+            request
+                .request
+                .tool_blocks
+                .insert(1, serde_json::from_slice(&saved).unwrap());
+            assert_eq!(
+                read_output(&request, None),
+                json!([
+                    {"type":"input_text","text":"Read image file [image/png]\nmetadata note\nfollowing block"},
+                    {"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}
+                ])
+            );
+            let text_only = ModelImageProfile {
+                supports_images: false,
+                limits: Default::default(),
+            };
+            assert_eq!(
+                read_output(&request, Some(text_only)),
+                "Read image file [image/png]\n(tool image omitted: model does not support images)\nmetadata note\nfollowing block"
+            );
+            assert_eq!(request.request.tool_blocks[&1], binding);
+        }
+    }
+
+    #[test]
+    fn inline_legacy_read_recovers_an_image_from_the_outcome_envelope() {
+        let envelope = image_read_envelope();
+        let image = read_request(&envelope, None);
+        assert_eq!(
+            read_output(&image, None),
+            json!([
+                {"type":"input_text","text":"Read image file [image/png]"},
+                {"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}
+            ])
+        );
+
+        let text_only = ModelImageProfile {
+            supports_images: false,
+            limits: Default::default(),
+        };
+        for profile in [None, Some(text_only)] {
+            let plain = read_request(PLAIN_JSON, None);
+            assert_eq!(read_output(&plain, profile), PLAIN_JSON);
+            let explicit = read_request(&envelope, Some(false));
+            assert_eq!(read_output(&explicit, profile), envelope);
+        }
+    }
+}

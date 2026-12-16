@@ -2600,29 +2600,8 @@ fn foreground_line(text: &str, color: &'static str) -> TranscriptLine {
     }
 }
 
-fn foreground_tool_image_blocks(
-    content: &str,
-    require_envelope: bool,
-) -> Option<(Vec<Value>, &str)> {
-    let content = content.trim_start();
-    if !content.starts_with('{') {
-        return None;
-    }
-    // The runtime can append diagnostics after the structured outcome.
-    let mut stream = serde_json::Deserializer::from_str(content).into_iter::<Value>();
-    let mut outcome = stream.next()?.ok()?;
-    if require_envelope
-        && !(outcome.as_object().is_some_and(|object| object.len() == 2)
-            && outcome["attachments"].is_array())
-    {
-        return None;
-    }
-    let suffix = &content[stream.byte_offset()..];
-    let note = match pi_rs::tool_output_note(suffix) {
-        Some(note) => note,
-        None if suffix.trim().is_empty() => suffix,
-        None => return None,
-    };
+fn foreground_tool_image_blocks(content: &str) -> Option<(Vec<Value>, &str)> {
+    let (mut outcome, note) = pi_rs::tool_output_envelope(content)?;
     let blocks = outcome.pointer_mut("/data/content")?.take();
     let Value::Array(blocks) = blocks else {
         return None;
@@ -2711,9 +2690,9 @@ fn foreground_content_lines(
         None if color == "toolOutput" && message["is_structured"] != false => Some(content),
         _ => None,
     };
-    if let Some((images_and_text, diagnostics)) = structured_text.and_then(|text| {
-        foreground_tool_image_blocks(text, blocks.is_some() && message["is_structured"] != true)
-    }) {
+    if let Some((images_and_text, diagnostics)) =
+        structured_text.and_then(foreground_tool_image_blocks)
+    {
         foreground_block_lines(&images_and_text, color, previous_images, images, &mut lines);
         foreground_text_lines(diagnostics, color, &mut lines);
         if let Some(blocks) = blocks {
@@ -7349,6 +7328,26 @@ for line in sys.stdin:
                 }
             }
         }
+    }
+
+    #[test]
+    fn foreground_legacy_inline_json_read_stays_literal() {
+        let png = foreground_test_png();
+        let content = json!({
+            "data":{"content":[{"type":"image","data":png,"mimeType":"image/png"}]},
+            "status":"pending"
+        })
+        .to_string();
+        let mut images = Vec::new();
+        let lines = foreground_transcript(
+            &json!({"messages":[{"role":"tool","content":content}]}),
+            &mut images,
+        );
+        assert!(images.is_empty());
+        assert!(matches!(
+            lines.as_slice(),
+            [TranscriptLine::Text { .. }, TranscriptLine::Text { text, .. }] if text == &content
+        ));
     }
 
     #[test]

@@ -2403,6 +2403,48 @@ impl Executor {
             .map_err(|e| e.to_string())?;
         let selected_conversation = matches!(&self.hook, Some(ExecutorHook::Selected(_)))
             && matches!(task.owner(), crate::task::TaskOwner::Conversation(_));
+        let rejects_schema = |result: &crate::extension::ToolBlockResult| {
+            selected_conversation
+                && host_error.is_none()
+                && schema.is_some_and(|schema| {
+                    crate::runtime::tool_output_schema_rejects(
+                        schema,
+                        result.extra.get("structuredOutput"),
+                        result.extra["isError"] == true,
+                    )
+                })
+        };
+        let encode_receipt = |mut result: crate::extension::ToolBlockResult,
+                              leading_output: crate::extension::LeadingToolOutput|
+         -> Result<Option<serde_json::Value>, String> {
+            let schema_rejected_output = rejects_schema(&result);
+            if schema_rejected_output {
+                result.extra.remove("structuredOutput");
+                result.extra.remove("attachments");
+            }
+            validate_content_hook_replacement(&result, required.as_ref())?;
+            let mut value = serde_json::to_value(DurableTaskResult::Rich {
+                task_content_v1: result,
+            })
+            .map_err(|e| e.to_string())?;
+            // Keep the host's schema diagnostic reproducible on publication,
+            // including when a failed tool supplied invalid structured data.
+            if schema_rejected_output {
+                value[super::SCHEMA_REJECTED_OUTPUT_FIELD] = serde_json::Value::Bool(true);
+            }
+            if host_error.is_none()
+                && leading_output != crate::extension::LeadingToolOutput::Retained
+            {
+                value[super::LEADING_TOOL_OUTPUT_FIELD] =
+                    serde_json::to_value(leading_output).map_err(|e| e.to_string())?;
+            }
+            let size = serde_json::to_vec(&value).map_err(|e| e.to_string())?.len();
+            Ok((size <= 60 * 1024).then_some(value))
+        };
+        let fits_mask = |result: &crate::extension::ToolBlockResult, leading| {
+            !rejects_schema(result)
+                && encode_receipt(result.clone(), leading).is_ok_and(|receipt| receipt.is_some())
+        };
         let result = runtime.block_on(async {
             let call = crate::extension::ToolCall {
                 name: self.identity.spec.name.clone(),
@@ -2418,7 +2460,14 @@ impl Executor {
                     && selected_conversation
                 {
                     return hooks
-                        .checked_after_tool_blocks(&call, &initial, nested, &ctx, schema, false)
+                        .checked_after_tool_blocks(
+                            &call,
+                            &initial,
+                            nested,
+                            &ctx,
+                            schema,
+                            Some(&fits_mask),
+                        )
                         .await;
                 }
                 let (value, reports) = self
@@ -2452,41 +2501,6 @@ impl Executor {
         memo.stage_signal_check(docs)?;
         let (result, leading_output) = result?;
         admission.replay_safe_durable_check(cancel)?;
-        let encode_receipt = |mut result: crate::extension::ToolBlockResult,
-                              leading_output: crate::extension::LeadingToolOutput|
-         -> Result<Option<serde_json::Value>, String> {
-            let schema_rejected_output = selected_conversation
-                && host_error.is_none()
-                && schema.is_some_and(|schema| {
-                    crate::runtime::tool_output_schema_rejects(
-                        schema,
-                        result.extra.get("structuredOutput"),
-                        result.extra["isError"] == true,
-                    )
-                });
-            if schema_rejected_output {
-                result.extra.remove("structuredOutput");
-                result.extra.remove("attachments");
-            }
-            validate_content_hook_replacement(&result, required.as_ref())?;
-            let mut value = serde_json::to_value(DurableTaskResult::Rich {
-                task_content_v1: result,
-            })
-            .map_err(|e| e.to_string())?;
-            // Keep the host's schema diagnostic reproducible on publication,
-            // including when a failed tool supplied invalid structured data.
-            if schema_rejected_output {
-                value[super::SCHEMA_REJECTED_OUTPUT_FIELD] = serde_json::Value::Bool(true);
-            }
-            if host_error.is_none()
-                && leading_output != crate::extension::LeadingToolOutput::Retained
-            {
-                value[super::LEADING_TOOL_OUTPUT_FIELD] =
-                    serde_json::to_value(leading_output).map_err(|e| e.to_string())?;
-            }
-            let size = serde_json::to_vec(&value).map_err(|e| e.to_string())?.len();
-            Ok((size <= 60 * 1024).then_some(value))
-        };
         let value = match encode_receipt(result, leading_output)? {
             None if selected_conversation => {
                 encode_receipt(initial, crate::extension::LeadingToolOutput::Retained)?

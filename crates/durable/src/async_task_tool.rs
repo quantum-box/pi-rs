@@ -2847,7 +2847,7 @@ impl crate::extension::Hook for SelectedBeforeHooks {
         context: &crate::extension::Context<'_>,
     ) -> Result<Option<crate::extension::ToolBlockResult>, String> {
         let (value, _) = self
-            .checked_after_tool_blocks(call, result, nested, context, None, true)
+            .checked_after_tool_blocks(call, result, nested, context, None, None)
             .await?;
         Ok((value != *result).then_some(value))
     }
@@ -2861,7 +2861,7 @@ impl SelectedBeforeHooks {
         nested: bool,
         context: &crate::extension::Context<'_>,
         schema: Option<&serde_json::Value>,
-        limit_replacements: bool,
+        fits_mask: Option<crate::extension::ToolResultFits<'_>>,
     ) -> Result<
         (
             crate::extension::ToolBlockResult,
@@ -2891,7 +2891,7 @@ impl SelectedBeforeHooks {
                 context,
                 |candidate| replay_safe::validate_content_hook_result(candidate, required, true),
                 |candidate| {
-                    if limit_replacements {
+                    if fits_mask.is_none() {
                         replay_safe::validate_content_hook_result(candidate, required, false)
                     } else {
                         replay_safe::validate_content_hook_replacement(candidate, required)
@@ -2904,6 +2904,7 @@ impl SelectedBeforeHooks {
                     )
                 }),
                 schema,
+                fits_mask,
             )
             .await
     }
@@ -3309,7 +3310,7 @@ impl crate::task_scheduler::Handler for SealedExecutor {
                 _=cancellation.cancelled()=>Err("interrupted cleanup cancelled".to_string()),
                 result=selected.after_tool_blocks_checked(&call,initial,true,&ctx,
                     |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),true),
-                    |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),false), true, None)=>result,
+                    |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),false), true, None, None)=>result,
             }
         })?;
         if memo.0.load(std::sync::atomic::Ordering::Acquire) {
