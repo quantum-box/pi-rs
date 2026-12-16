@@ -174,12 +174,17 @@ struct RawTerminalMode {
     original: u32,
 }
 
+#[cfg(windows)]
+fn console_input_mode() -> std::io::Result<crossterm_winapi::ConsoleMode> {
+    Ok(crossterm_winapi::ConsoleMode::from(
+        crossterm_winapi::Handle::current_in_handle()?,
+    ))
+}
+
 impl RawTerminalMode {
     fn enter() -> std::io::Result<Self> {
         #[cfg(windows)]
-        let original =
-            crossterm_winapi::ConsoleMode::from(crossterm_winapi::Handle::current_in_handle()?)
-                .mode()?;
+        let original = console_input_mode()?.mode()?;
         terminal::enable_raw_mode()?;
         Ok(Self {
             active: true,
@@ -201,8 +206,7 @@ impl RawTerminalMode {
             Ok(())
         };
         #[cfg(windows)]
-        crossterm_winapi::ConsoleMode::from(crossterm_winapi::Handle::current_in_handle()?)
-            .set_mode(self.original)?;
+        console_input_mode()?.set_mode(self.original)?;
         #[cfg(not(windows))]
         terminal::disable_raw_mode()?;
         self.active = false;
@@ -14496,12 +14500,26 @@ struct RunningExternalEditor {
     file: ExternalEditorFile,
     target: ExternalEditorTarget,
     cancelled: bool,
+    #[cfg(windows)]
+    _input_mode: EditorInputMode,
     #[cfg(unix)]
     terminal_state: Option<EditorTerminalState>,
     #[cfg(unix)]
     pty: Option<editor_pty::EditorPty>,
     #[cfg(unix)]
     drain_deadline: Option<Instant>,
+}
+
+// The child shares the console input mode. Restore it before Terminal::enter
+// can save any changes left behind by an editor that exits without cleanup.
+#[cfg(windows)]
+struct EditorInputMode(u32);
+
+#[cfg(windows)]
+impl Drop for EditorInputMode {
+    fn drop(&mut self) {
+        let _ = console_input_mode().and_then(|mode| mode.set_mode(self.0));
+    }
 }
 
 // The editor shares Pi's foreground process group. Capture terminal settings
@@ -14631,6 +14649,8 @@ impl RunningExternalEditor {
             None
         };
         #[cfg(windows)]
+        let input_mode = EditorInputMode(console_input_mode()?.mode()?);
+        #[cfg(windows)]
         let child = {
             let mut wrapped = process_wrap::std::CommandWrap::from(process);
             wrapped.wrap(process_wrap::std::JobObject);
@@ -14645,6 +14665,8 @@ impl RunningExternalEditor {
             file,
             target,
             cancelled: false,
+            #[cfg(windows)]
+            _input_mode: input_mode,
             #[cfg(unix)]
             terminal_state,
             #[cfg(unix)]
@@ -14817,10 +14839,11 @@ fn open_external_editor(
         .and_then(|terminal| terminal.raw_mode.take());
     drop(terminal.take());
     let replay = if let Some(mode) = replay_mode {
-        // Flushing the terminal at the end of replay cannot remove input that
-        // the reader already decoded alongside the shortcut.
+        // The terminal flush cannot reach decoded events or keys held while
+        // an extension applied a completion.
         #[cfg(any(unix, windows))]
         input.discard_buffered_input();
+        view.dynamic_autocomplete.discard_buffered_input();
         let result = mode.run_editor_replay(|| view.replay_transcript(args, theme, true));
         if super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(None);
@@ -18443,6 +18466,65 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\nprintf corrupted > \"$1\"\nexit 1\n").unwrap();
         assert!(super::run_external_editor(program.to_str().unwrap(), &mut editor).is_err());
         assert_eq!(editor.text, "edited\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_external_editor_restores_windows_console_input_mode() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::{
+            Console::{
+                ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_WINDOW_INPUT,
+            },
+            Threading::CREATE_NEW_CONSOLE,
+        };
+
+        const CHILD: &str = "PI_RS_TEST_EDITOR_CONSOLE_MODE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::tests::failed_external_editor_restores_windows_console_input_mode",
+                ])
+                .env(CHILD, "1")
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Open the isolated console's input buffer, even with redirected stdio.
+        let input_mode = super::console_input_mode().unwrap();
+        let cooked = ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT;
+        input_mode
+            .set_mode(input_mode.mode().unwrap() | cooked | ENABLE_WINDOW_INPUT)
+            .unwrap();
+        let original = input_mode.mode().unwrap();
+
+        let mut editor = super::RunningExternalEditor::start(
+            "cmd.exe /d /c exit /b 1 & rem",
+            "draft",
+            super::ExternalEditorTarget::Main,
+        )
+        .unwrap();
+        let status = editor.child.inner_mut().wait().unwrap();
+        assert_eq!(status.code(), Some(1));
+        // Simulate the raw mode left in the shared input buffer by a failed editor.
+        crossterm::terminal::enable_raw_mode().unwrap();
+        assert_eq!(input_mode.mode().unwrap() & cooked, 0);
+        drop(editor);
+
+        assert_eq!(input_mode.mode().unwrap(), original);
+        // The resumed TUI must also return the same settings to the shell.
+        drop(super::RawTerminalMode::enter().unwrap());
+        assert_eq!(input_mode.mode().unwrap(), original);
     }
 
     #[cfg(windows)]

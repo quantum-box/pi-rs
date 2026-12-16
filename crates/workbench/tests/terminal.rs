@@ -16612,6 +16612,7 @@ exit 1
             .current_dir(root.path())
             .env("PI_RS_HOME", &home)
             .env("VISUAL", &editor)
+            .env_remove("NO_COLOR")
             .env("TERM", "xterm-256color")
             .args([
                 "--no-trust",
