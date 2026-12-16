@@ -12555,8 +12555,7 @@ impl Harness {
         };
         let summary = match summary {
             Some(summary)
-                if !summary.summary.trim().is_empty()
-                    && summary.summary.len() <= 256 * 1024 =>
+                if !summary.summary.trim().is_empty() && summary.summary.len() <= 256 * 1024 =>
             {
                 extension_depth
                     .or(generated_depth)

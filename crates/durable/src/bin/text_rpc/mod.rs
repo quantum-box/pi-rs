@@ -2619,7 +2619,12 @@ mod occurrence_tests {
             })
             .unwrap();
         harness
-            .submit_and_run(id, None, "Recorded prompt".into(), &CancellationToken::new())
+            .submit_and_run(
+                id,
+                None,
+                "Recorded prompt".into(),
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         let tree = harness
@@ -2840,7 +2845,8 @@ mod occurrence_tests {
         let summaries = &history["entries"].as_array().unwrap()[recorded.entries.len()..];
         assert_eq!(summaries.len(), cases.len());
         let roots = tree["tree"].as_array().unwrap();
-        for (index, (summary, (_, total, from_provider))) in summaries.iter().zip(cases).enumerate() {
+        for (index, (summary, (_, total, from_provider))) in summaries.iter().zip(cases).enumerate()
+        {
             assert_eq!(summary["fromId"], json!(source));
             assert!(summary.get("fromHook").is_none());
             let cost = &summary["usage"]["cost"];
