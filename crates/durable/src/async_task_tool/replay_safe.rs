@@ -2361,24 +2361,16 @@ impl Executor {
             }
         }
         let snapshot = admission.checkpointable_hook_snapshot()?;
-        // A conversation schema governs structured output, not an implicit text
-        // copy of it. Avoid creating that copy when it is already invalid, so a
-        // hook cannot accidentally retain fragments of the rejected projection.
         let schema = snapshot
             .get("tool_filters")
             .and_then(|v| v.get("output_schemas"))
             .and_then(|v| v.get(&self.identity.spec.name));
-        let suppress_projection = match (&outcome, schema) {
-            (
-                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. },
-                Some(schema),
-            ) if matches!(task.owner(), crate::task::TaskOwner::Conversation(_)) => {
-                !crate::runtime::local_schema_references(schema)
-                    || jsonschema::validator_for(schema)
-                        .map_or(true, |validator| !validator.is_valid(data))
-            }
-            _ => false,
-        };
+        // Conversation hooks get the structured channel explicitly. Keep
+        // schema-governed data out of the implicit text projection in both
+        // execution paths, even when it satisfies the schema.
+        let suppress_projection = matches!(task.owner(), crate::task::TaskOwner::Conversation(_))
+            && schema.is_some()
+            && outcome.is_structured();
         let initial = crate::extension::ToolBlockResult {
             output: vec![
                 serde_json::json!({"type":"text", "text":if suppress_projection { String::new() } else { outcome.tool_content() }}),
@@ -2411,7 +2403,7 @@ impl Executor {
                     && matches!(task.owner(), crate::task::TaskOwner::Conversation(_))
                 {
                     return hooks
-                        .checked_after_tool_blocks(&call, &initial, nested, &ctx)
+                        .checked_after_tool_blocks(&call, &initial, nested, &ctx, schema)
                         .await;
                 }
                 let (value, reports) = self
