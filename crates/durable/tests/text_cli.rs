@@ -2210,7 +2210,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     let provider = thread::spawn(move || {
-        for index in 0..9 {
+        for index in 0..10 {
             let (mut socket, request) = read_fixture_request(&listener, Duration::from_secs(30));
             assert_eq!(request["model"], "fixture", "{request}");
             let mut names = request["tools"]
@@ -2294,7 +2294,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                     );
                     json!({"type":"function_call","id":"fc_reopened_read","call_id":"call_reopened_read","name":"read","arguments":"{\"path\":\"block.txt\"}"})
                 }
-                _ => {
+                8 => {
                     assert!(
                         request["input"].as_array().unwrap().iter().any(|item| {
                             item["type"] == "function_call_output"
@@ -2302,6 +2302,30 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                                 && item["output"] == "saved block output"
                         }),
                         "{request}"
+                    );
+                    json!({"type":"function_call","id":"fc_reopened_png","call_id":"call_reopened_png","name":"read","arguments":"{\"path\":\"sample.png\"}"})
+                }
+                _ => {
+                    let output = request["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| {
+                            item["type"] == "function_call_output"
+                                && item["call_id"] == "call_reopened_png"
+                        })
+                        .unwrap_or_else(|| panic!("missing reopened image read: {request}"));
+                    assert!(
+                        output["output"]
+                            .as_array()
+                            .is_some_and(|blocks| blocks.iter().any(|block| {
+                                block["type"] == "input_image"
+                                    && block["image_url"]
+                                        .as_str()
+                                        .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                                        .is_some_and(|data| !data.is_empty() && data != "AA==")
+                            })),
+                        "a PNG read on the resumed child must reach the model as image input: {output}"
                     );
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"reopened child answer"}]})
                 }
@@ -2618,6 +2642,21 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     assert_eq!(saved_blocks.len(), 1, "{messages:?}");
     assert_eq!(saved_blocks[0]["role"], "tool");
     assert_eq!(saved_blocks[0]["content"], "");
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "tool"
+                && message["contentBlocks"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        block["type"] == "image"
+                            && block["mimeType"] == "image/png"
+                            && block["data"]
+                                .as_str()
+                                .is_some_and(|data| !data.is_empty() && data != "AA==")
+                    })
+                })
+        }),
+        "resumed PNG must persist in the child view: {messages:?}"
+    );
 }
 
 #[test]

@@ -217,6 +217,29 @@ pub fn tool_output_note(suffix: &str) -> Option<&str> {
     (note.len() < suffix.len()).then_some(note)
 }
 
+/// Parse the envelope written by `Outcome::tool_content` and any following line note.
+pub fn tool_output_envelope(content: &str) -> Option<(Value, &str)> {
+    let content = content.trim_start();
+    if !content.starts_with('{') {
+        return None;
+    }
+    let mut stream = serde_json::Deserializer::from_str(content).into_iter::<Value>();
+    let outcome = stream.next()?.ok()?;
+    if outcome.as_object()?.len() != 2
+        || outcome.get("data").is_none()
+        || !outcome["attachments"].is_array()
+    {
+        return None;
+    }
+    let suffix = &content[stream.byte_offset()..];
+    let note = if suffix.trim().is_empty() {
+        ""
+    } else {
+        tool_output_note(suffix)?
+    };
+    Some((outcome, note))
+}
+
 /// Resolve provenance for tool messages written before the structured flag existed.
 /// Unknown legacy messages retain the historical structured-envelope detection.
 pub fn tool_content_is_structured(content: &str, is_structured: Option<bool>) -> bool {
