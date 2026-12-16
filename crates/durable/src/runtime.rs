@@ -13701,7 +13701,7 @@ impl Harness {
         let source = self
             .session_observation_transcript(cut.source, cut.source_observation)?
             .ok_or(INVALID)?;
-        let occurrences = self.resolved_occurrences(cut.source, source)?;
+        let occurrences = self.resolved_occurrences(cut.source, source.clone())?;
         let prefix = occurrences.get(..seed.len()).ok_or(INVALID)?;
         if prefix
             .last()
