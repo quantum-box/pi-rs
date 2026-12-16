@@ -850,10 +850,14 @@ pub struct CodeModeStart {
     /// Discovery behavior selected at admission, independently of the VM fingerprint.
     #[serde(default)]
     pub registered_discovery: bool,
-    /// Registered MCP names mapped to their unshortened search names. A missing
-    /// field selects the original search and result handling for saved scripts.
+    /// Registered MCP names mapped to their search names. Older snapshots
+    /// without this field keep their original search behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_search_names: Option<BTreeMap<String, String>>,
+    /// Namespaces of the actual callable tools, including direct children.
+    /// Older snapshots only recorded the namespace catalogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_tool_namespaces: Option<BTreeMap<String, String>>,
     pub started_at_millis: i64,
     pub random_seed: u32,
     pub timeout_millis: Option<u64>,

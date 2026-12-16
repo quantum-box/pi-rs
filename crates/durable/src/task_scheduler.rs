@@ -8931,7 +8931,10 @@ impl AdmissionHandle<'_> {
         self.admit_child(tool, ChildAdmission::Ordinary, key, input)
     }
 
-    pub(crate) fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, Error> {
+    pub(crate) fn code_mode_tool_discovery(
+        &self,
+    ) -> Result<crate::async_task_tool::CodeModeToolDiscovery, Error> {
+        use pi_rs_core::Tool as _;
         let definitions = self.definitions.read().map_err(|_| Error::Poisoned)?;
         let parent = definitions
             .registry
@@ -8943,10 +8946,22 @@ impl AdmissionHandle<'_> {
                     && entry.version == self.running.task.definition_version()
             })
             .ok_or(Error::Registration)?;
-        let mut namespaces: Vec<_> = parent
-            .child_namespaces
-            .iter()
-            .map(|(name, namespace)| pi_rs_core::CodeModeNamespace {
+        let mut registrations: Vec<_> = parent.child_namespaces.iter().collect();
+        registrations.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let mut discovery = crate::async_task_tool::CodeModeToolDiscovery::default();
+        for (name, namespace) in registrations {
+            for tool in &namespace.tools {
+                let published = &tool.spec_ref().name;
+                discovery
+                    .tool_namespaces
+                    .insert(published.clone(), name.clone());
+                if let Some(original) = tool.script_tool_original_name() {
+                    discovery.original_names.insert(published.clone(), original);
+                } else {
+                    discovery.original_names.remove(published);
+                }
+            }
+            discovery.namespaces.push(pi_rs_core::CodeModeNamespace {
                 name: name.clone(),
                 pending: namespace.pending,
                 tools: namespace
@@ -8954,10 +8969,9 @@ impl AdmissionHandle<'_> {
                     .iter()
                     .map(|tool| tool.spec_ref().clone())
                     .collect(),
-            })
-            .collect();
-        namespaces.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-        Ok(namespaces)
+            });
+        }
+        Ok(discovery)
     }
 
     pub(crate) fn resolve_namespaced_child(

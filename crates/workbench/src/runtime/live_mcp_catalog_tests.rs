@@ -368,11 +368,18 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
 #[tokio::test]
 async fn live_mcp_catalog_waits_for_session_close_before_reregistering() {
     for allow_background in [true, false] {
-        check_reregister_waits_for_close(allow_background).await;
+        check_reregister_waits_for_close(allow_background, false).await;
     }
 }
 
-async fn check_reregister_waits_for_close(allow_background: bool) {
+#[tokio::test]
+async fn live_mcp_catalog_waits_for_withdrawn_namespace_under_its_new_spelling() {
+    for allow_background in [true, false] {
+        check_reregister_waits_for_close(allow_background, true).await;
+    }
+}
+
+async fn check_reregister_waits_for_close(allow_background: bool, rename: bool) {
     struct Owner;
     impl pi_rs::Extension for Owner {
         fn id(&self) -> &str {
@@ -407,12 +414,12 @@ async fn check_reregister_waits_for_close(allow_background: bool) {
         refresh: tokio::sync::Mutex::new(()),
         closing: Default::default(),
     };
-    let register = |registry: &mut Registry, timeout: u64| {
+    let register = |registry: &mut Registry, name: &str, timeout: u64| {
         registry
             .register_mcp_server(
                 "fixture-owner",
                 pi_rs::McpServerDeclaration {
-                    name: "sample".into(),
+                    name: name.into(),
                     config: json!({
                         "url":url,"oauth":false,"exposure":"direct","timeout":timeout
                     }),
@@ -425,16 +432,25 @@ async fn check_reregister_waits_for_close(allow_background: bool) {
     let scenario = async {
         let mut registry = Registry::default();
         registry.register(Arc::new(Owner)).unwrap();
-        register(&mut registry, 3);
+        register(&mut registry, "sample-old", 3);
         registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         if allow_background {
             catalog.next_startup().await;
             registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         }
-        assert!(registry.has_tool("mcp__sample__exclusive"));
+        let old_tool = "mcp__sample_old__exclusive";
+        assert!(registry.has_tool(old_tool));
         let old = catalog.servers()[0].clone();
 
-        register(&mut registry, 4);
+        let replacement_name = if rename {
+            assert!(registry.unregister_mcp_server("fixture-owner", "sample-old"));
+            registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+            assert!(!registry.has_tool(old_tool));
+            "sample_old"
+        } else {
+            "sample-old"
+        };
+        register(&mut registry, replacement_name, 4);
         let (update, ()) = tokio::join!(catalog.refresh(&registry), async {
             session.deleting.cancelled().await;
             assert!(old.is_retired());
@@ -451,13 +467,114 @@ async fn check_reregister_waits_for_close(allow_background: bool) {
         });
         registry = update.unwrap().unwrap().registry;
         if allow_background {
-            assert!(!registry.has_tool("mcp__sample__exclusive"));
+            assert!(!registry.has_tool(old_tool));
             catalog.next_startup().await;
             registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         }
-        assert!(registry.has_tool("mcp__sample__exclusive"));
-        assert!(!old.shares_connection(&catalog.servers()[0]));
+        let connected = catalog.servers();
+        assert_eq!(connected.len(), 1);
+        let replacement = &connected[0];
+        assert_eq!(replacement.server_name, replacement_name);
+        assert!(!old.shares_connection(replacement));
+        let (name, _, _) = replacement
+            .model_content_tools()
+            .find(|(_, member, _)| *member == "exclusive")
+            .unwrap();
+        assert!(registry.has_tool(name));
+        assert_eq!(registry.has_tool(old_tool), !rename);
         assert_eq!(*initialized.lock().unwrap(), ["/exclusive", "/exclusive"]);
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn manager_reconnect_publishes_the_updated_registration() {
+    struct Owner;
+    impl pi_rs::Extension for Owner {
+        fn id(&self) -> &str {
+            "fixture-owner"
+        }
+    }
+    use pi_rs::RegistryRefresher as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        configured_namespaces: Default::default(),
+        resources: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: vec![],
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let name = format!("manager_{}", uuid::Uuid::new_v4().simple());
+    let register = |registry: &mut Registry, path: &str| {
+        let config = json!({"url":format!("{url}/{path}"),"oauth":false,"exposure":"direct"});
+        registry
+            .register_mcp_server(
+                "fixture-owner",
+                pi_rs::McpServerDeclaration {
+                    name: name.clone(),
+                    config: config.clone(),
+                },
+            )
+            .unwrap();
+        serde_json::from_value(config).unwrap()
+    };
+
+    let scenario = async {
+        let mut registry = Registry::default();
+        registry.register(Arc::new(Owner)).unwrap();
+        let _: pi_rs_workbench::mcp::ServerConfig = register(&mut registry, "old");
+        catalog.wait_for_first_model(Duration::from_secs(5)).await;
+        registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        let old_tool = format!("mcp__{name}__old");
+        assert!(registry.has_tool(&old_tool));
+
+        let config = register(&mut registry, "new");
+        // The manager sees the new declaration before the next model refresh.
+        assert!(catalog.publish_startups(&registry).await.unwrap().is_none());
+        catalog.queue_manager_reconnect(
+            &catalog.args,
+            &name,
+            &config,
+            &registry.registered_mcp_servers(),
+        );
+        let update = match catalog.publish_startups(&registry).await.unwrap() {
+            Some(update) => update,
+            None => {
+                assert_eq!(
+                    catalog.startups.lock().unwrap().status(&name),
+                    Some("connecting")
+                );
+                catalog.next_startup().await;
+                catalog.publish_startups(&registry).await.unwrap().unwrap()
+            }
+        };
+        assert!(!update.registry.has_tool(&old_tool));
+        assert!(update.registry.has_tool(&format!("mcp__{name}__new")));
+        assert!(
+            catalog
+                .publish_startups(&update.registry)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(catalog.current_servers(&update.registry).len(), 1);
         catalog.close().await;
     };
     let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
@@ -560,18 +677,25 @@ async fn check_live_mcp_tool_name_owners(allow_background: bool) {
         registry
             .register_mcp_server("fixture-owner", docs())
             .unwrap();
-        if allow_background {
-            // Publish the first owner before declaring the late server.
-            registry = refresh_ready(&catalog, &registry).await;
-            assert!(registry.has_tool(PLAIN));
-            assert!(!registry.has_tool(ALIAS));
-        }
+        // Publish the first owner before declaring the late server.
+        registry = refresh_ready(&catalog, &registry).await;
+        assert!(registry.has_tool(PLAIN));
+        assert!(registry.has_tool(&published_hash));
+        assert!(!registry.has_tool(ALIAS));
+        let first_snapshot = catalog.servers()[0].clone();
         registry
             .register_mcp_server("fixture-owner", docs_v2())
             .unwrap();
         let in_flight = registry.clone();
         let registry = refresh_ready(&catalog, &registry).await;
         if allow_background {
+            let current = catalog
+                .servers()
+                .into_iter()
+                .find(|server| server.server_name == "docs")
+                .unwrap();
+            assert!(first_snapshot.shares_connection(&current));
+            assert!(!Arc::ptr_eq(&first_snapshot, &current));
             let dispatch = catalog
                 .refresh_for_dispatch(&in_flight)
                 .await
@@ -580,6 +704,7 @@ async fn check_live_mcp_tool_name_owners(allow_background: bool) {
                 .registry;
             assert!(dispatch.has_tool(&published_hash));
             assert!(!dispatch.has_tool(&late_alias));
+            assert!(!dispatch.has_tool(SIBLING));
         }
         for (name, owner) in [
             (&published_hash, "mcp-docs"),
@@ -616,6 +741,7 @@ async fn check_live_mcp_tool_name_owners(allow_background: bool) {
             (PLAIN, ALIAS),
             (ALIAS, PLAIN),
             (EXTENSION_TOOL, SHARED_ALIAS),
+            (published_hash.as_str(), late_alias.as_str()),
         ] {
             let mut args = catalog.args.clone();
             args.tools = Some(format!("codemode,{allow}"));
@@ -2207,7 +2333,7 @@ async fn check_shortened_resource_projection(allow_background: bool) {
             registry.register(server.clone()).unwrap();
             let mut names = McpToolNameOwners::default();
             names.remember(&server);
-            catalog.set_tool_name_owners(names);
+            catalog.record_publication(names);
             let mut state = catalog.state.lock().unwrap();
             state.installed_ids.insert(server.id().to_owned());
             state.servers.push(server);
@@ -2333,7 +2459,7 @@ async fn shortened_mcp_tools_respect_exclusions_at_startup_and_catalog_refresh()
                 refresh: tokio::sync::Mutex::new(()),
                 closing: Default::default(),
             };
-            catalog.set_tool_name_owners(names);
+            catalog.record_publication(names);
             let check_registry = |registry: &Registry| {
                 let callable = registry.callable_tool_names();
                 assert!(!callable.iter().any(|name| name == READ_TOOL), "{pattern}");
@@ -2618,7 +2744,7 @@ async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
         refresh: tokio::sync::Mutex::new(()),
         closing: Default::default(),
     };
-    catalog.set_tool_name_owners(names);
+    catalog.record_publication(names);
     let mut registry = registry;
     catalog
         .select_mcp_tools(&mut registry, &catalog.servers(), None)
@@ -2721,7 +2847,7 @@ async fn legacy_mcp_exclusions_survive_startup_and_late_registration() {
         refresh: tokio::sync::Mutex::new(()),
         closing: Default::default(),
     };
-    catalog.set_tool_name_owners(names);
+    catalog.record_publication(names);
     let check = |registry: &Registry, servers: &[Arc<McpExtension>]| {
         let (_, documents, _) = tool_discovery(&catalog.args, registry, servers, &[]).unwrap();
         for (published, member, _) in servers[0].model_content_tools() {
@@ -2896,9 +3022,61 @@ async fn startup_mcp_short_names_outrank_hashes_and_live_owners_keep_their_names
             "mcp-docs"
         );
 
-        for server in servers {
-            server.close().await;
+        let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+        args.workspace = workspace.path().into();
+        let catalog = LiveMcpCatalog {
+            args,
+            builtin_tool_search: false,
+            configured_namespaces: Default::default(),
+            resources: Default::default(),
+            state: std::sync::Mutex::new(McpCatalogState {
+                servers: vec![],
+                declarations: Default::default(),
+                installed_ids: Default::default(),
+            }),
+            startups: Default::default(),
+            allow_background: true,
+            refresh: tokio::sync::Mutex::new(()),
+            closing: Default::default(),
+        };
+        let mut ready = Vec::new();
+        for server in &servers {
+            let name = server.server_name.clone();
+            let server = server.as_ref().clone();
+            let attempt = mcp_config::BackgroundDiscovery::spawn(
+                serde_json::from_value(json!({"url":url,"oauth":false})).unwrap(),
+                false,
+                |_| async move { Ok(server) },
+            );
+            ready.push(attempt.readiness());
+            catalog
+                .startups
+                .lock()
+                .unwrap()
+                .pending
+                .insert(name, attempt);
         }
+        futures_util::future::join_all(ready).await;
+        let registry = catalog
+            .publish_startups(&Registry::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .registry;
+        assert_eq!(
+            registry.registered_tool(&shared).unwrap().extension_id,
+            "mcp-docs__v2"
+        );
+        assert_eq!(
+            registry.registered_tool(&long_alias).unwrap().extension_id,
+            "mcp-docs"
+        );
+        let mut args = catalog.args.clone();
+        args.exclude_tools = Some(shared.clone());
+        let (selection, _, _) = tool_discovery(&args, &registry, &catalog.servers(), &[]).unwrap();
+        assert!(!selection.callable(&shared));
+        assert!(selection.callable(&long_alias));
+        catalog.close().await;
     };
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
     peer.abort();

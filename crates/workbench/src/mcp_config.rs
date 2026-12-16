@@ -585,6 +585,8 @@ pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Er
 pub(super) struct BackgroundDiscovery {
     pub namespace: pi_rs::PendingToolNamespace,
     pub config: ServerConfig,
+    // A declared server can be replaced while this attempt is still running.
+    pub(super) declaration: Option<Value>,
     pub(super) reconnecting: bool,
     exposure_override: Option<String>,
     outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
@@ -657,6 +659,7 @@ impl BackgroundDiscovery {
         Self {
             namespace,
             config,
+            declaration: None,
             reconnecting,
             exposure_override: None,
             outcome,
@@ -993,6 +996,7 @@ where
             }
             continue;
         }
+        let declaration = (declared && allow_background).then(|| value.clone());
         let config = match serde_json::from_value::<ServerConfig>(value) {
             Ok(config) => config,
             Err(error) => {
@@ -1021,13 +1025,14 @@ where
                 continue;
             }
             if !foreground_extensions.contains(id.as_str()) {
-                let attempt = BackgroundDiscovery::start(
+                let mut attempt = BackgroundDiscovery::start(
                     args.clone(),
                     name.clone(),
                     config,
                     interactive,
                     wait_for_close,
                 );
+                attempt.declaration = declaration;
                 discovery.background.insert(name, attempt);
                 continue;
             }

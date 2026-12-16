@@ -2951,7 +2951,7 @@ impl McpToolNameOwners {
         self.reserved.insert(name, owner);
     }
 
-    /// Reserve literal names before assigning aliases in the unpublished startup catalog.
+    /// Reserve literal names before assigning aliases within an unpublished batch.
     /// The first server wins when two owners have the same literal name.
     #[doc(hidden)]
     pub fn reserve_startup_short_names<'a>(
@@ -2968,7 +2968,9 @@ impl McpToolNameOwners {
                     && !self.reserved.contains_key(&literal)
                 {
                     let owner = McpToolOwner::new(&server.server_name, tool);
-                    self.assign(owner, literal);
+                    if !self.names.contains_key(&owner) {
+                        self.assign(owner, literal);
+                    }
                 }
             }
         }

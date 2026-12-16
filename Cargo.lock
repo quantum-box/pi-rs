@@ -3056,6 +3056,7 @@ dependencies = [
  "image",
  "jsonschema",
  "pi-rs-core",
+ "pi-rs-extensions",
  "pi-rs-workbench",
  "regex",
  "reqwest 0.12.28",

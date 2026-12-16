@@ -1831,9 +1831,9 @@ MCP tool names that exceed 64 characters after sanitization use Pi's
 eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
 the allowed ASCII characters with one underscore. For short names that
 normalize to the same spelling, pi-rs retains its original tool-only hash to
-keep existing scripts working. Across servers discovered synchronously during
-startup, literal short names take priority over generated aliases. If two
-servers produce the same literal name, the first in startup registration order
+keep existing scripts working. When catalogs are published together, literal
+short names take priority over generated aliases for newly registered tools.
+If two new tools produce the same literal name, the first in registration order
 keeps it. Conflicting tools use the server and tool hash, retrying with a counter
 if necessary. Once published, each name stays bound to its server and remote
 tool for the life of the runtime, including across catalog updates, withdrawal
@@ -2969,9 +2969,12 @@ before UTF-16 normalization and their earlier collision suffixes.
 additional search terms, including the shared spelling of colliding tools. Exact
 MCP name queries use Pi's UTF-16 normalization and return the registered name
 for the next model call. Codemode uses the same normalization for registered
-MCP tools in new runs. Durable runs save their MCP search names at admission
-and reuse them on replay. Startup snapshots from earlier versions retain their
-original search behavior.
+MCP tools in new runs. Durable Codemode saves the registered namespaces and
+search names at admission and reuses them on replay. Checkpointable
+registrations forward the original name supplied by the underlying tool.
+When a tool or external host provides only the published name, Codemode
+searches by that name and the other catalog text. Startup snapshots from
+earlier versions retain their original search behavior.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
@@ -3349,10 +3352,11 @@ link-source fields for model projection and records which field the MCP adapter
 added. New Codemode runs use that evidence to omit the internal field from
 script responses. Untagged responses need a registered MCP namespace and a
 matching result shape before Codemode removes those fields. This preserves
-application fields from local extensions that use MCP-like tool names. When a
-durable startup snapshot predates the MCP search-name field, Codemode reuses
-the original tool-prefix and array-field checks, including for tools saved
-outside a namespace. The model sees a read command
+application fields from local extensions that use MCP-like tool names.
+During replay, Codemode uses the marker on the saved result or the saved
+namespace and matching result shape. For example, an untagged extension
+result saved outside an MCP namespace retains its response fields even when
+the tool name begins with `mcp__`. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting
@@ -7426,7 +7430,10 @@ order. An executable negotiates this access through
 have their own snapshot of the active MCP registrations.
 Workbench reconciles these declarations at its next catalog refresh, before
 preparing the next model request. Workbench waits for the previous connection's
-cleanup before starting a replacement for a changed definition. It
+cleanup before starting a replacement for a changed definition. This also
+applies after withdrawal and re-registration with a spelling that shares the
+same normalized namespace, such as `docs-v2` and `docs_v2`. A manager reconnect
+uses the current declaration while the previous connection closes. Workbench
 retires the connections and tools for removed declarations. A model reply keeps
 the tool identities advertised to its request. A retired endpoint cannot
 receive a queued call, and its replacement appears on the next request.

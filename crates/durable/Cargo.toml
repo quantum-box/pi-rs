@@ -50,6 +50,7 @@ unicode-normalization = "0.1"
 unicode-segmentation = "1.12"
 
 [dev-dependencies]
+pi-rs-extensions = { path = "../extensions" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 async-trait = "0.1"
 tempfile = "3"
