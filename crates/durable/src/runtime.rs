@@ -1032,17 +1032,21 @@ struct DeferredWithdrawalInput {
 
 #[cfg(feature = "experimental-compaction-deferred")]
 impl DeferredWithdrawalInput {
-    fn from_ordinary(submission: &Submission, mode: InputMode) -> Self {
-        let content = submission.input_blocks.as_ref().map_or_else(
-            || vec![serde_json::json!({"type":"text", "text":submission.content})],
-            |value| value.blocks.clone(),
-        );
+    fn from_submission(submission: &Submission, mode: InputMode) -> Self {
         Self {
             submission_id: submission.id,
             follow_up: mode == InputMode::FollowUp,
-            content,
+            content: submission_content_blocks(submission),
         }
     }
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn submission_content_blocks(submission: &Submission) -> Vec<serde_json::Value> {
+    submission.input_blocks.as_ref().map_or_else(
+        || vec![serde_json::json!({"type":"text", "text":submission.content})],
+        |value| value.blocks.clone(),
+    )
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -3319,6 +3323,34 @@ impl Conversation {
                 && !self.held_inputs.contains(&s.id)
                 && (self.has_selective_run() || !s.kind.is_deferred_compaction_input())
         })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn active_deferred_compaction_operation(&self) -> Option<Uuid> {
+        self.selective_run.as_ref().map(|scope| scope.operation)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn parked_deferred_operation(&self, input: &Submission) -> Option<Uuid> {
+        let SubmissionKind::DeferredCompactionInputV1 { run, operation } = input.kind else {
+            return None;
+        };
+        (input.status == Status::Queued
+            && self.held_inputs.contains(&input.id)
+            && self
+                .selective_run
+                .as_ref()
+                .is_none_or(|scope| scope.run != run))
+        .then_some(operation)
+    }
+
+    /// The newest activated batch with unplaced input held after its run stopped.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn parked_deferred_compaction_operation(&self) -> Option<Uuid> {
+        self.submissions
+            .iter()
+            .rev()
+            .find_map(|input| self.parked_deferred_operation(input))
     }
 
     /// Ordinary prompts still waiting for delivery, including held prompts.
@@ -21515,6 +21547,121 @@ impl Harness {
         })
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn prepare_parked_compaction_withdrawal(
+        &self,
+        state: &mut Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+        ordinary: &[WithdrawnInput],
+    ) -> Result<
+        (
+            Option<DeferredWithdrawalDraft>,
+            Option<crate::task_store::OwnedBatch>,
+        ),
+        Error,
+    > {
+        if !self.owns_compaction_authority(authority)
+            || state.id != authority.conversation
+            || state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        let Some(operation) = operation.or_else(|| state.parked_deferred_compaction_operation())
+        else {
+            return Ok((None, None));
+        };
+        if !state
+            .submissions
+            .iter()
+            .any(|input| state.parked_deferred_operation(input) == Some(operation))
+        {
+            return Ok((None, None));
+        }
+        if !state.manual_compactions.iter().any(|record| {
+            record.id == operation
+                && record.status.has_deferred_fence()
+                && *record.status.outcome() == ManualCompactionStatus::Applied
+        }) {
+            return Err(Error::Invalid(
+                "parked input has no applied compaction".into(),
+            ));
+        }
+        self.owner.store().with_read_snapshot(|snapshot| {
+            let key = deferred_withdrawal_draft_key(state.id);
+            if snapshot.key_version(&key)?.is_some() {
+                return Err(Error::Invalid(
+                    "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more inputs.".into(),
+                ));
+            }
+            let mut draft = DeferredWithdrawalDraft {
+                conversation_id: state.id,
+                operation_id: operation,
+                withdrawal_id,
+                inputs: Vec::new(),
+                ordinary_submission_ids: ordinary.iter().map(|input| input.submission.id).collect(),
+            };
+            let mut bytes = serde_json::to_vec(&draft)?.len();
+            let mut checks = vec![Check { key: key.clone(), expected: Expected::Missing }];
+            for index in 0..state.submissions.len() {
+                if state.parked_deferred_operation(&state.submissions[index]) != Some(operation) {
+                    continue;
+                }
+                let input = &mut state.submissions[index];
+                let mode = state.input_modes.get(&input.id).copied().unwrap_or(InputMode::FollowUp);
+                let receipt_key = deferred_compaction_key(input.id);
+                let entry = snapshot
+                    .get_bounded(&receipt_key, MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("parked deferred receipt missing".into()))?;
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
+                let receipt = record.receipt();
+                if receipt.id != input.id
+                    || receipt.conversation != state.id
+                    || receipt.operation != operation
+                    || receipt.mode != mode
+                    || receipt.model != authority.model
+                    || receipt.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+                    || receipt.host_route != FOREGROUND_COMPACTION_ROUTE
+                {
+                    return Err(Error::Invalid("parked deferred receipt mismatch".into()));
+                }
+                let content = match record.into_original_payload()? {
+                    DetachedCompactionPayload::Text(text) => {
+                        vec![serde_json::json!({"type":"text", "text":text})]
+                    }
+                    DetachedCompactionPayload::Blocks(blocks) => blocks,
+                    DetachedCompactionPayload::OriginalUnavailable => {
+                        submission_content_blocks(input)
+                    }
+                };
+                let saved = DeferredWithdrawalInput {
+                    submission_id: input.id,
+                    follow_up: mode == InputMode::FollowUp,
+                    content,
+                };
+                bytes += serde_json::to_vec(&saved)?.len() + usize::from(!draft.inputs.is_empty());
+                if bytes > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
+                    break;
+                }
+                checks.push(Check { key: receipt_key, expected: Expected::Version(entry.version) });
+                state.held_inputs.remove(&input.id);
+                input.status = Status::Unanswered { reason: "aborted".into() };
+                draft.inputs.push(saved);
+            }
+            if draft.inputs.is_empty() {
+                return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+            }
+            let value = serde_json::to_vec(&draft)?;
+            let batch = crate::task_store::OwnedBatch {
+                checks,
+                mutations: vec![Mutation::Put { key, value }],
+            };
+            Ok((Some(draft), Some(batch)))
+        })
+    }
+
     // The exact seal, the optional selected queue and Applied are committed
     // in one transaction. Without a live foreground grant the receipts remain detached.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -22114,7 +22261,7 @@ impl Harness {
                         .get(&submission.id)
                         .copied()
                         .unwrap_or(InputMode::FollowUp);
-                    ordinary.push(DeferredWithdrawalInput::from_ordinary(submission, mode));
+                    ordinary.push(DeferredWithdrawalInput::from_submission(submission, mode));
                 }
                 if !ids.is_empty() {
                     return Err(Error::Invalid("ordinary withdrawal input is missing".into()));
@@ -23199,21 +23346,20 @@ impl Harness {
     /// Withdraw all queued inputs in one commit and return them in admission order.
     /// Inputs that have already entered a run remain part of that run.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
-        self.clear_input_queue_with(id, true, |_, _, _| Ok((Vec::new(), None)))
+        self.clear_input_queue_with(id, true, |_, _, _| Ok(((), None)))
             .map(|(ordinary, _)| ordinary)
     }
 
-    fn clear_input_queue_with(
+    fn clear_input_queue_with<T>(
         &mut self,
         id: Uuid,
         include_activated_deferred: bool,
         prepare_deferred: impl Fn(
             &Self,
-            &Conversation,
+            &mut Conversation,
             &[WithdrawnInput],
-        )
-            -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error>,
-    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        ) -> Result<(T, Option<crate::task_store::OwnedBatch>), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, T), Error> {
         self.load(id)?;
         let gate = self.owner.conversation_controls().get(id).callback_start;
         let _start_lease = gate.try_enter().ok_or(Error::TaskPublicationBusy)?;
@@ -23240,9 +23386,9 @@ impl Harness {
                     };
                 }
             }
-            let (deferred_ids, deferred_batch) = prepare_deferred(self, &state, &withdrawn)?;
+            let (deferred, deferred_batch) = prepare_deferred(self, &mut state, &withdrawn)?;
             if withdrawn.is_empty() && deferred_batch.is_none() {
-                return Ok((withdrawn, deferred_ids));
+                return Ok((withdrawn, deferred));
             }
             #[cfg(feature = "experimental-compaction-deferred")]
             clear_exhausted_selective_run(&mut state);
@@ -23258,7 +23404,7 @@ impl Harness {
             );
             self.merge_admissions = merge;
             match result {
-                Ok(()) => return Ok((withdrawn, deferred_ids)),
+                Ok(()) => return Ok((withdrawn, deferred)),
                 Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
                 Err(error) => return Err(error),
             }
@@ -33018,8 +33164,35 @@ impl Scheduler {
     /// Withdraw ordinary queued inputs while preserving activated compaction inputs.
     pub fn clear_ordinary_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
         self.harness
-            .clear_input_queue_with(id, false, |_, _, _| Ok((Vec::new(), None)))
+            .clear_input_queue_with(id, false, |_, _, _| Ok(((), None)))
             .map(|(ordinary, _)| ordinary)
+    }
+
+    /// Withdraw ordinary inputs and one batch parked by an ended selective run.
+    /// A scoped abort supplies its operation so it cannot take older parked work.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_parked_compaction_recovery(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+    ) -> Result<(Vec<WithdrawnInput>, Option<DeferredWithdrawalDraft>), Error> {
+        if withdrawal_id.is_nil() {
+            return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
+        }
+        self.harness.clear_input_queue_with(
+            authority.conversation,
+            false,
+            |harness, state, ordinary| {
+                harness.prepare_parked_compaction_withdrawal(
+                    state,
+                    authority,
+                    operation,
+                    withdrawal_id,
+                    ordinary,
+                )
+            },
+        )
     }
 
     /// Clear ordinary queued inputs and selectively withdraw pending compaction

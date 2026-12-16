@@ -469,7 +469,21 @@ adapter. For a combined dequeue, pass `deferredCompaction` with the
 from the active operation and current foreground grant. Only the grant that
 first registered an input can withdraw it. Replaying its submission ID does
 not transfer ownership. Receipts from other grants, earlier hosts and legacy
-indexes remain available for recovery. Activated inputs cannot be withdrawn.
+indexes remain available for recovery. This scope only withdraws receipts before
+activation.
+
+When the companion advertises `durableDeferredCompactionInputs.parkedRecovery: 1`,
+an opted-in client can send `recoverParkedDeferred: 1` and a non-nil UUID request
+ID on `abort` with `restoreQueue: true`, or on `clear_queue` with
+`includeContent: true`. Abort can restore only the stopped selective run's
+still-queued inputs. A separate dequeue can restore the newest parked batch in
+the current conversation. Inputs already placed in the transcript and inputs
+eligible for delivery on a live selective run are excluded. The original text
+and images are restored when available. Older receipts can use their saved
+prepared blocks. The companion commits the withdrawal and its recovery draft
+together. A reply with `parkedWithdrawal` identifies the draft for
+acknowledgement. If the reply is lost, `/recover-withdrawn` opens the saved
+draft after reconnecting. Restored inputs require an explicit send.
 `durable_compaction_end` can also carry `deferredInputs`. It precedes the
 start of the deferred turn. A failure of that turn does not change an
 applied compaction into a failed one.
