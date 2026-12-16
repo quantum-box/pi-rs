@@ -110,6 +110,8 @@ struct Cli {
     #[arg(skip)]
     cli_selection: Option<InitialSelection>,
     #[arg(skip)]
+    cli_qwen_relay_model: Option<String>,
+    #[arg(skip)]
     cli_thinking: Option<String>,
     #[arg(skip)]
     selection_workspace: Option<PathBuf>,
@@ -1649,12 +1651,12 @@ impl Cli {
 
     // Refine a bundled ID only when the provider-wide list confirms one
     // spelling on its own URL and authorization.
-    fn qwen_relay_spelling<'a>(
+    fn explicit_qwen_relay_override(
         &self,
         provider: &Provider,
         model: &str,
-        advertised: &'a [String],
-    ) -> Option<&'a str> {
+        advertised: &[String],
+    ) -> Option<model_profiles::RelayModelOverride> {
         if self
             .model_profiles
             .configured_model_ids(provider)
@@ -1663,7 +1665,8 @@ impl Cli {
         {
             return None;
         }
-        self.unique_qwen_relay_spelling(provider, model, advertised)
+        let spelling = self.unique_qwen_relay_spelling(provider, model, advertised)?;
+        self.relay_model_override(provider, model, spelling)
     }
 
     fn unique_qwen_relay_spelling<'a>(
@@ -1803,9 +1806,8 @@ impl Cli {
                 model = folded(&matched)?;
             }
             if let Some(model) = model {
-                let relay_override = self
-                    .qwen_relay_spelling(provider, &model, advertised)
-                    .and_then(|spelling| self.relay_model_override(provider, &model, spelling));
+                let relay_override =
+                    self.explicit_qwen_relay_override(provider, &model, advertised);
                 let model = relay_override
                     .as_ref()
                     .map_or(model, |alias| alias.advertised.clone());
@@ -2527,10 +2529,47 @@ impl Cli {
             .model_explicit
             .then(|| self.initial_selection.clone())
             .flatten();
+        self.cli_qwen_relay_model = self.cli_selection.as_ref().and_then(|selection| {
+            let provider = &selection.provider;
+            let model = &selection.model;
+            self.saved_relay_model().map(str::to_owned).or_else(|| {
+                (self.saved_qwen_model_uses_catalog(provider, model)
+                    && !self.model_profiles.has_model_override(provider, model))
+                .then(|| model.clone())
+            })
+        });
         self.cli_thinking = self
             .thinking_explicit
             .then(|| self.thinking.clone())
             .flatten();
+    }
+
+    fn refresh_explicit_qwen_relay_selection(&mut self) {
+        let (Some(mut selection), Some(model)) = (
+            self.cli_selection.clone(),
+            self.cli_qwen_relay_model.as_deref(),
+        ) else {
+            return;
+        };
+        let provider = &selection.provider;
+        if self.model_scope_patterns.is_empty()
+            || !model_selection::keeps_relay_catalog(self, provider)
+            || self.endpoint_for(provider) != selection.endpoint
+            || self.initial_model_endpoint.as_deref() != Some(selection.endpoint.as_str())
+        {
+            return;
+        }
+
+        // The CLI reference already resolved to an ID at startup. Only refresh its relay spelling.
+        selection.relay_model_override = self
+            .advertised_models(provider)
+            .and_then(|advertised| self.explicit_qwen_relay_override(provider, model, advertised));
+        selection.model = selection
+            .relay_model_override
+            .as_ref()
+            .map_or(model, |alias| alias.advertised.as_str())
+            .to_owned();
+        self.cli_selection = Some(selection);
     }
 
     /// Recreate the new-session defaults from the current workspace while
@@ -3084,6 +3123,7 @@ impl Cli {
             endpoint,
             relay_model_override,
         });
+        self.refresh_explicit_qwen_relay_selection();
         self.activate_initial_selection();
         if self.thinking_explicit {
             self.thinking = self.cli_thinking.clone();

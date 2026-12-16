@@ -6876,6 +6876,147 @@ mod tests {
     }
 
     #[test]
+    fn qwen_explicit_scoped_model_refreshes_only_a_unique_alias_on_its_route() {
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const ORIGINAL: &str = "qwen3.6-flash";
+        const OLD: &str = "QWEN3.6-FLASH";
+        const NEW: &str = "Qwen3.6-Flash";
+        const OTHER: &str = "QWEN3.6-Flash";
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let profiles = |key, models: Value, overrides: Value| {
+            crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {
+                    "baseUrl": "https://relay.example/v1",
+                    "apiKey": key,
+                    "models": models,
+                    "modelOverrides": overrides
+                }}
+            }))
+            .unwrap()
+        };
+        let remember = |args: &mut Cli, ids: &[&str]| {
+            args.remember_advertised_models(CompleteCatalog {
+                provider: args.provider.clone(),
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(ids.iter().map(|id| (*id).to_owned()).collect()),
+                generation: next_model_generation(args),
+            });
+        };
+
+        for (launch, initial_overrides, ids, models, overrides, expected) in [
+            (OLD, json!({}), vec![NEW], json!([]), json!({}), NEW),
+            (ORIGINAL, json!({}), vec![NEW], json!([]), json!({}), NEW),
+            (
+                OLD,
+                json!({}),
+                vec![NEW, ORIGINAL],
+                json!([]),
+                json!({}),
+                ORIGINAL,
+            ),
+            (
+                OLD,
+                json!({}),
+                vec![NEW, OTHER],
+                json!([]),
+                json!({}),
+                ORIGINAL,
+            ),
+            (
+                OLD,
+                json!({}),
+                vec![NEW],
+                json!([{"id": NEW, "baseUrl": "https://other.example/v1"}]),
+                json!({}),
+                ORIGINAL,
+            ),
+            (
+                OLD,
+                json!({}),
+                vec![NEW],
+                json!([]),
+                json!({(NEW): {"headers": {"Authorization": "Bearer other-account"}}}),
+                ORIGINAL,
+            ),
+            (
+                ORIGINAL,
+                json!({(ORIGINAL): {"headers": {"Authorization": "Bearer dedicated-account"}}}),
+                vec![NEW],
+                json!([]),
+                json!({}),
+                ORIGINAL,
+            ),
+        ] {
+            let mut args = Cli::try_parse_from([
+                "pi",
+                "--offline",
+                "--provider",
+                PROVIDER,
+                "--model",
+                ORIGINAL,
+                "--models",
+                ORIGINAL,
+            ])
+            .unwrap();
+            args.workspace = workspace.clone();
+            args.session_dir = Some(workspace.join("sessions"));
+            args.model_profiles = profiles("old-key", json!([]), initial_overrides);
+            args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+            args.connection_explicit = true;
+            args.model_explicit = true;
+            args.model_is_literal = true;
+            remember(&mut args, &[launch]);
+            let (choice, relay_override) = args
+                .explicit_qwen_relay_choice(
+                    ORIGINAL,
+                    args.advertised_models(&args.provider).unwrap(),
+                )
+                .unwrap();
+            args.model = choice.model;
+            args.model_profiles.relay_model_override = relay_override;
+            args.bind_initial_model_endpoint();
+            args.remember_initial_selection();
+            assert_eq!(args.model, launch);
+            assert_eq!(args.recorded_model(), ORIGINAL);
+
+            args.apply_model_profiles(profiles("new-key", models, overrides))
+                .unwrap();
+            assert!(args.advertised_models(&args.provider).is_none());
+            assert_eq!(args.model, ORIGINAL);
+            remember(&mut args, &ids);
+
+            let response = command(&json!({"type":"new_session"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(response["cancelled"], false);
+            assert_eq!(args.model, expected, "advertised: {ids:?}");
+            assert_eq!(args.recorded_model(), ORIGINAL);
+            assert_eq!(
+                args.model_endpoint_for(&args.provider, Some(&args.model)),
+                "https://relay.example/v1/chat/completions"
+            );
+            assert_eq!(
+                model_value(&args, &args.provider, &args.model)["maxTokens"],
+                65_536
+            );
+            assert_eq!(
+                Session::snapshot(&args.session)
+                    .unwrap()
+                    .model_selection()
+                    .unwrap()
+                    .0,
+                ORIGINAL
+            );
+        }
+    }
+
+    #[test]
     fn workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route() {
         use std::io::BufReader;
         use std::net::TcpListener;

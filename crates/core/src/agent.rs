@@ -837,6 +837,26 @@ tokio::task_local! {
     static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(AgentRunActivity) + Send + Sync>;
     static BEFORE_SETTLE_ERROR_CALLBACK: Box<dyn Fn(&Error) + Send + Sync>;
     static USER_IMAGE_PREPARER: Arc<ImagePreparer>;
+    static ADMITTED_QUEUE_IMAGE_PREPARER: Arc<ImagePreparer>;
+}
+
+/// Let a host recheck images it already admitted when the delivery model can change.
+/// This leaves the preparation of raw extension images and persisted metadata alone.
+#[doc(hidden)]
+pub async fn with_admitted_queue_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>) -> P + Send + Sync + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
+{
+    ADMITTED_QUEUE_IMAGE_PREPARER
+        .scope(
+            Arc::new(move |text, images, _| Box::pin(prepare(text, images))),
+            operation,
+        )
+        .await
 }
 
 /// Prepare marked Workbench queue attachments before user message hooks and journaling.
@@ -2004,7 +2024,12 @@ impl<'agent> Agent<'agent> {
                 break;
             }
             let (event, prepare_images) = event?;
-            let event = match (event, USER_IMAGE_PREPARER.try_with(Arc::clone)) {
+            let prepare = if prepare_images {
+                USER_IMAGE_PREPARER.try_with(Arc::clone)
+            } else {
+                ADMITTED_QUEUE_IMAGE_PREPARER.try_with(Arc::clone)
+            };
+            let event = match (event, prepare) {
                 (
                     Event::UserWithImages {
                         content,
@@ -2012,7 +2037,7 @@ impl<'agent> Agent<'agent> {
                         input_id,
                     },
                     Ok(prepare),
-                ) if prepare_images => {
+                ) => {
                     let (content, images) = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,

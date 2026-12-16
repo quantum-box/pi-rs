@@ -519,6 +519,13 @@ struct ActiveModelRun {
 }
 
 impl ControlState {
+    fn queued_image_profile(&self) -> Option<ImageResizeProfile> {
+        match self.live_model.as_ref().filter(|run| run.latest.is_some()) {
+            Some(run) => run.args.model_image_resize(),
+            None => self.input_image_profile,
+        }
+    }
+
     fn rpc_model_run(&self, generation: u64) -> Option<&ActiveModelRun> {
         self.model_run
             .as_ref()
@@ -2938,8 +2945,26 @@ async fn run_worker(
             }
             Ok::<(), Error>(())
         });
-        let image_control = active.clone();
         let auto_resize = args.settings.resize_model_images();
+        let admitted_control = active.clone();
+        let operation = pi_rs::with_admitted_queue_image_preparer(
+            move |mut text, mut images| {
+                let profile = admitted_control
+                    .lock()
+                    .expect("worker control")
+                    .queued_image_profile();
+                async move {
+                    // RPC and terminal attachments already passed the admission
+                    // checks. A model switch or input hook can change their fit.
+                    if profile.is_some() {
+                        resize_extension_images(&mut text, &mut images, profile, auto_resize).await?;
+                    }
+                    Ok((text, images))
+                }
+            },
+            operation,
+        );
+        let image_control = active.clone();
         let operation = pi_rs::with_user_image_preparer(
             move |mut text, mut images, delivery| {
                 let profile = match delivery {
@@ -2948,11 +2973,7 @@ async fn run_worker(
                         image_control.lock().expect("worker control").input_image_profile
                     }
                     pi_rs::UserImagePreparation::Queued => {
-                        let state = image_control.lock().expect("worker control");
-                        match state.live_model.as_ref().filter(|run| run.latest.is_some()) {
-                            Some(run) => run.args.model_image_resize(),
-                            None => state.input_image_profile,
-                        }
+                        image_control.lock().expect("worker control").queued_image_profile()
                     }
                 };
                 async move {
