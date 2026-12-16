@@ -1888,7 +1888,13 @@ fn install_globals(
             })),
         )?;
     } else {
-        install_replay_discovery(ctx, documents, output_schemas, registered_discovery, search_names)?;
+        install_replay_discovery(
+            ctx,
+            documents,
+            output_schemas,
+            registered_discovery,
+            search_names,
+        )?;
     }
     if let Some(queue) = model_queue {
         let install_model_call =
