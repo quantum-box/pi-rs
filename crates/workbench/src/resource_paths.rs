@@ -650,17 +650,19 @@ fn canonicalize_extensions(
     let mut spellings = paths
         .iter()
         .map(|path| {
+            let load_path = path.canonicalize()?;
             let spelling = spelling_roots
                 .as_ref()
                 .and_then(|(load_root, spelling_root)| {
                     path.strip_prefix(load_root)
                         .ok()
                         .map(|suffix| spelling_root.join(suffix))
-                });
-            Ok((
-                path.canonicalize()?,
-                normalize_resource_path(dunce::simplified(spelling.as_deref().unwrap_or(path))),
-            ))
+                })
+                // Resolve dot segments before checking the target, as package declarations do.
+                .map(|spelling| normalize_resource_path(dunce::simplified(&spelling)))
+                .filter(|spelling| spelling.canonicalize().is_ok_and(|target| target == load_path))
+                .unwrap_or_else(|| normalize_resource_path(dunce::simplified(path)));
+            Ok((load_path, spelling))
         })
         .collect::<std::io::Result<Vec<_>>>()?;
     // Keep the previous canonical sort order used for filtering and loading.

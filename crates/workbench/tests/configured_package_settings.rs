@@ -644,7 +644,7 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
 
     // Using the symlink as the settings directory must preserve the spelling
     // shared by relative package and extension entries.
-    let real_agent = root.join("agent-real");
+    let real_agent = workspace.join("agent-real");
     let linked_agent = root.join("agent-link");
     let linked_workspace = root.join("linked-agent-workspace");
     fs::create_dir_all(real_agent.join("extensions")).unwrap();
@@ -722,6 +722,48 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         .unwrap();
         let mut rpc = Rpc::start(&linked_workspace, &linked_agent, cli);
         assert_rpc_commands(rpc.request("get_commands", id).await, expected);
+        rpc.finish().await;
+    }
+
+    // Normalizing ".." from the two settings bases selects different parents.
+    // The loaded spelling uses workspace/current, which is also the SDK package.
+    let alternate = root.join("current");
+    let alternate_info = json!({
+        "path": second_executable, "source": "local", "scope": "user", "origin": "top-level",
+    });
+    for (id, entry, target, expected) in [
+        (
+            "linked-parent-missing",
+            "../current/extensions/native-addon",
+            None,
+            &second_info,
+        ),
+        (
+            "linked-parent-different-target",
+            "../current/extensions/native-*",
+            Some(&first),
+            &second_info,
+        ),
+        (
+            "linked-parent-same-target",
+            "../current/extensions/native-addon",
+            Some(&second),
+            &alternate_info,
+        ),
+    ] {
+        if let Some(target) = target {
+            if alternate.is_symlink() {
+                fs::remove_file(&alternate).unwrap();
+            }
+            symlink(target, &alternate).unwrap();
+        }
+        fs::write(
+            linked_agent.join("settings.json"),
+            json!({"packages": [user_source], "extensions": [entry]}).to_string(),
+        )
+        .unwrap();
+        let mut rpc = Rpc::start(&linked_workspace, &linked_agent, &[]);
+        assert_rpc_commands(rpc.request("get_commands", id).await, [&other_info, expected]);
         rpc.finish().await;
     }
 
