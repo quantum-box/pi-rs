@@ -1967,6 +1967,13 @@ nested tool authorization and dispatch. Missing members and failed connections
 reject the call. Each wait is bound to the connection attempt
 captured at script startup. Cancellation stops a wait. Reconnect, reload, and
 shutdown discard superseded attempts.
+
+Live Code Mode scripts can wait for an MCP server that was connecting when
+the script started. Durable scripts use the catalog and namespace records
+saved at admission. Replay keeps the original JavaScript bootstrap and its
+fingerprint, so a later live connection or an updated list of tools cannot
+change a recorded script's discovery results.
+
 After initial discovery settles, the terminal
 reports sign-in requirements from the initial attempts once and points to
 `/mcp`. The MCP manager reports sign-in requirements from reconnects. The
