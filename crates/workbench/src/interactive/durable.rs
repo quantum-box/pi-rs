@@ -604,13 +604,13 @@ impl Conversation {
                 }
                 // The initial state may already reflect a reopened operation's settlement.
                 Some("durable_compaction_end")
-                    if !self.startup_compaction_identified
-                        && !self.compaction_busy()
-                        && let Some(id) = entry_id(&event["operationId"]) =>
+                    if !self.startup_compaction_identified && !self.compaction_busy() =>
                 {
-                    self.startup_compaction_ends.insert(id);
-                    self.pending_events.push(PendingHistoryEvent::Rpc(event));
-                    return;
+                    if let Some(id) = entry_id(&event["operationId"]) {
+                        self.startup_compaction_ends.insert(id);
+                        self.pending_events.push(PendingHistoryEvent::Rpc(event));
+                        return;
+                    }
                 }
                 _ => {}
             }
