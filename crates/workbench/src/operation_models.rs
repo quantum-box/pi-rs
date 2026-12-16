@@ -1137,6 +1137,8 @@ impl Catalogue {
                 let key = (
                     model.provider.as_str(),
                     model.endpoint.as_str(),
+                    // Models at the same endpoint can differ in provider key inheritance.
+                    model.api_key.is_some(),
                     allows_keyless,
                     model.llama_root.is_some(),
                 );
@@ -7158,6 +7160,45 @@ mod tests {
         assert_eq!(entry.endpoint.as_str(), "https://last.example/v1/decision");
         assert!(entry.api_key.is_none());
         assert!(entry.configured_headers(&entry.endpoint).is_empty());
+    }
+
+    #[tokio::test]
+    async fn available_classifiers_at_the_same_endpoint_respect_provider_key_inheritance() {
+        let initial = json!({
+            "type": "classifier", "id": "judge", "api": "pi-classifier",
+            "baseUrl": "https://relay.invalid/v1/"
+        });
+        let replacement = json!({
+            "type": "classifier", "id": "judge", "api": "pi-decision",
+            "baseUrl": "https://relay.invalid/v1"
+        });
+        let sibling = json!({
+            "type": "classifier", "id": "other", "api": "pi-decision",
+            "baseUrl": "https://relay.invalid/v1"
+        });
+        let keys = Keys::default();
+        for (models, first_id) in [
+            ([&initial, &replacement, &sibling], "judge"),
+            ([&sibling, &initial, &replacement], "other"),
+        ] {
+            let config = json!({"relay": {
+                "api": "pi-decision",
+                "apiKey": "fixture-key",
+                "models": models
+            }});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let all = catalogue
+                .list(Kind::Classifier, Some("relay"), None, false, &keys)
+                .await;
+            assert_eq!(all.len(), 2);
+            assert_eq!(all[0]["id"], first_id);
+
+            let available = catalogue
+                .list(Kind::Classifier, Some("relay"), None, true, &keys)
+                .await;
+            assert_eq!(available.len(), 1, "first model: {first_id}");
+            assert_eq!(available[0]["id"], "other");
+        }
     }
 
     #[test]

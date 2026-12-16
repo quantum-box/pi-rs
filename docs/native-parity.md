@@ -3083,7 +3083,8 @@ common configured base. A model inherits those credentials only if all
 declarations of its type and ID use the same operation API and resolve to
 the same request endpoint. Different base URLs can share credentials if all
 configured routes for the provider use the same operation API and resolve
-to the same request endpoint.
+to the same request endpoint. The available-model list checks credential
+inheritance per model, including for models that share an endpoint.
 Overrides merge partial cost rates and nested input
 limits, and support image `output` or classifier `contextWindow` and `compat`.
 Model override headers take precedence at the configured endpoint. Pi-only
