@@ -327,6 +327,43 @@ mod tests {
     }
 
     #[test]
+    fn package_theme_unc_filters_keep_verbatim_suffixes_relative_to_the_share() {
+        let theme = Path::new(r"\\?\UNC\server\share\work\shared.\theme.json");
+        for root in [
+            r"\\?\UNC\SERVER\Share\Work\package",
+            r"//SERVER/SHARE/Work/package",
+        ] {
+            let root = Path::new(root);
+            let matches = |pattern, exact| {
+                matches_package_theme(theme, root, pattern, exact, false, || None).unwrap()
+            };
+            assert!(matches("../shared./theme.json", true));
+            assert!(matches("../shared./*.json", false));
+            assert!(!matches("../shared/theme.json", true));
+        }
+
+        let share = Path::new(r"\\?\UNC\SERVER\Share");
+        assert!(
+            matches_package_theme(theme, share, "work/shared./theme.json", true, false, || {
+                None
+            })
+            .unwrap()
+        );
+        let different_share = Path::new(r"\\?\UNC\SERVER\Other\Work\package");
+        assert!(
+            !matches_package_theme(
+                theme,
+                different_share,
+                "../shared./theme.json",
+                true,
+                false,
+                || None
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn exact_overrides_accept_plain_and_verbatim_unc_paths() {
         let root = Path::new(r"\\?\UNC\server\share");
         let path = root.join(r"prompts\review.md");

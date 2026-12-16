@@ -708,6 +708,8 @@ fn collect_package_themes_with_home(
     let mut themes = Vec::new();
     let mut named_directories = BTreeMap::new();
     let package_root = normalize_filter_path(root);
+    #[cfg(windows)]
+    let canonical_root = std::cell::OnceCell::new();
     // Resolve named sources before applying manifest overrides. Enumerating a
     // literal directory from its own spelling preserves filesystem lookup rules.
     for pattern in &patterns {
@@ -751,6 +753,22 @@ fn collect_package_themes_with_home(
                     }
                 }
             } else {
+                #[cfg(windows)]
+                let source = {
+                    // Bind the entry to the directory that filesystem lookup opened.
+                    // Keep the package walk's spelling and ignore rules.
+                    let on_disk = source.canonicalize().ok().and_then(|resolved| {
+                        let canonical_root = canonical_root
+                            .get_or_init(|| package_root.canonicalize().ok())
+                            .as_deref()?;
+                        let relative = resolved.strip_prefix(canonical_root).ok()?;
+                        let on_disk = package_root.join(relative);
+                        // Do not redirect a name to a different symlink target.
+                        let suffix = strip_theme_prefix(&on_disk, &source)?;
+                        suffix.as_os_str().is_empty().then_some(on_disk)
+                    });
+                    on_disk.unwrap_or(source)
+                };
                 named_directories.insert(pattern.as_str(), source);
             }
         }
@@ -776,7 +794,7 @@ fn collect_package_themes_with_home(
         }
         let path = entry.path();
         let visible_below = |base: &Path| {
-            strip_theme_prefix(path, base).is_some_and(|relative| {
+            path.strip_prefix(base).is_ok_and(|relative| {
                 relative
                     .components()
                     .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
@@ -799,11 +817,13 @@ fn collect_package_themes_with_home(
                 if let Some(glob) = globs.get(pattern) {
                     return visible && glob.as_deref().is_some_and(|glob| matches(glob, false));
                 }
-                // Use the resolved directory to select its visible children.
+                let named_directory = named_directories.get(pattern);
+                #[cfg(windows)]
+                if let Some(source) = named_directory {
+                    return visible_below(source);
+                }
                 // Ordinary manifest names also retain native basename matching.
-                named_directories
-                    .get(pattern)
-                    .is_some_and(|source| visible_below(source))
+                named_directory.is_some_and(|source| visible_below(source))
                     || (!pattern.starts_with("file://")
                         && !is_literal_theme_source(pattern)
                         && matches(pattern, false)
@@ -835,8 +855,8 @@ fn walk_package_theme_tree(root: &Path, explicit_directory: bool) -> ignore::Wal
             }
             let name = entry.file_name();
             // Ignore negations can override the walker's hidden filter.
-            !(explicit_directory && name.as_encoded_bytes().starts_with(b"."))
-                && !matches!(name.to_str(), Some(".git" | "target" | "node_modules"))
+            !(matches!(name.to_str(), Some(".git" | "target" | "node_modules"))
+                || explicit_directory && name.as_encoded_bytes().starts_with(b"."))
         })
         .build()
 }
@@ -1953,12 +1973,10 @@ fn normalize_package_theme_glob(root: &Path, pattern: &str) -> Option<String> {
         {
             return None;
         }
-        return Some(
-            pi_rs_file_url::to_file_path(pattern)
-                .ok()?
-                .to_str()?
-                .replace('\\', "/"),
-        );
+        let path = pi_rs_file_url::to_file_path(pattern).ok()?;
+        let spelling = path.to_str()?.replace('\\', "/");
+        pi_rs_workbench::package_manifest::resource_glob(&spelling, false).ok()?;
+        return Some(spelling);
     }
     #[cfg(windows)]
     let windows_pattern = pi_rs_workbench::windows_shell_path(pattern);
@@ -3749,8 +3767,8 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             json!({"themes": ["!themes/missing.json"]}),
         ] {
             assert_eq!(
-                collect_package_themes(root, &pi).unwrap(),
-                [visible.clone()],
+                collect_package_themes(root, &pi).unwrap().as_slice(),
+                std::slice::from_ref(&visible),
                 "{pi}"
             );
         }
@@ -4556,6 +4574,75 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             "themes": [format!("{url}%5Bab%5D/%2e%2E/.review%5B1%5D.json?query=[*/..#?")]
         });
         assert_eq!(collect_package_themes(&root, &manifest).unwrap(), [literal]);
+    }
+
+    #[test]
+    fn unusable_file_url_theme_globs_leave_other_manifest_sources_available() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
+        let fallback = root.join("fallback.json");
+        for file in [
+            &fallback,
+            &root.join("review-a.json"),
+            &root.join("review[a.json"),
+        ] {
+            std::fs::write(file, "{}").unwrap();
+        }
+
+        let url = reqwest::Url::from_directory_path(&root).unwrap();
+        for suffix in [
+            "%5B/%2e%2e/review*.json",
+            "%5Bab%5D/%2e%2e/review*.json",
+            "review%5B*.json",
+        ] {
+            let pi = json!({"themes": [format!("{url}{suffix}"), "fallback.json"]});
+            std::fs::write(root.join("package.json"), json!({"pi": pi}).to_string()).unwrap();
+            let (manifest, _) = local_startup_manifest(&root).unwrap();
+            assert_eq!(
+                collect_package_themes(&root, manifest_pi(&manifest).unwrap()).unwrap(),
+                std::slice::from_ref(&fallback),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_theme_directories_select_only_the_directory_opened_on_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let named = root.join("review.json");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&named).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(named.join("selected.json"), "{}").unwrap();
+        std::fs::write(elsewhere.join("review.json"), "{}").unwrap();
+        let pi = json!({"themes": ["review.json"]});
+        assert_eq!(
+            collect_package_themes(root, &pi).unwrap(),
+            [named.join("selected.json")]
+        );
+
+        let hidden = root.join("themes/.dark");
+        std::fs::create_dir_all(&hidden).unwrap();
+        for name in ["selected.json", "excluded.json", ".draft.json"] {
+            std::fs::write(hidden.join(name), "{}").unwrap();
+        }
+        let sibling = root.join("themes/.Dark");
+        let source = match std::fs::create_dir(&sibling) {
+            Ok(()) => {
+                // Case-sensitive directories can have a distinct case variant.
+                std::fs::write(sibling.join("other.json"), "{}").unwrap();
+                "themes/.dark"
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => "themes/.Dark",
+            Err(error) => panic!("could not create case-variant directory: {error}"),
+        };
+        let pi = json!({"themes": [source, "-themes/.dark/excluded.json"]});
+        assert_eq!(
+            collect_package_themes(root, &pi).unwrap(),
+            [hidden.join("selected.json")]
+        );
     }
 
     #[cfg(windows)]

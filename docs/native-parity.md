@@ -2682,7 +2682,9 @@ components and repeated separators. On Windows, a path rooted without its own
 volume uses the package's drive or share. Theme matching expands home-relative
 paths and file URLs. For file URLs, glob detection and the parent check use the
 decoded path segments before URL normalization. The query and fragment do not
-participate in matching. A positive theme glob starting with `~/` uses a
+participate in matching. An unusable positive file-URL glob is skipped on its
+own. Native filesystem-pattern validation still applies to other entries.
+A positive theme glob starting with `~/` uses a
 literal `~` directory at the package root when present and expands against
 the home directory otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
 Cygwin, and WSL drive spellings before detecting volume-relative paths.
@@ -2703,11 +2705,13 @@ Explicit theme file paths resolve dot components against the package root before
 file lookup and override matching, without resolving symlink targets during
 normalization. Named theme directories also resolve dot components before
 discovery. Explicit directories with literal glob punctuation are enumerated
-using filesystem lookup, including case-insensitive Windows lookup.
+using filesystem lookup. On Windows, a named directory selects only the
+directory resolved by filesystem lookup, including on case-sensitive volumes.
 Manifest overrides and package settings filters can match an explicitly listed
 external theme by its package-relative path on the same filesystem root. On
-Windows, the common ancestor is compared without case. Across drives or shares,
-use an absolute path for a path-specific filter.
+Windows, the common ancestor is compared without case. UNC share comparison
+accepts both ordinary and verbatim prefixes and preserves the relative suffix.
+Across drives or shares, use an absolute path for a path-specific filter.
 Prompt path globs retain bounded traversal, and a parent after an unresolved
 glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination

@@ -99,55 +99,70 @@ pub fn strip_theme_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use std::path::{Component, Prefix};
-        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
-        let comparison = comparable_path(path);
-        let comparison_root = comparable_path(root);
-        let mut components = comparison.components();
-        for expected in comparison_root.components() {
+        let mut components = path.components();
+        let mut root_components = root.components();
+        while let Some(expected) = root_components.next() {
             let actual = components.next()?;
-            if actual == expected {
-                continue;
-            }
-            if !matches!(
-                (actual, expected),
-                (Component::Normal(_), Component::Normal(_))
-                    | (Component::Prefix(_), Component::Prefix(_))
-            ) {
+            let equal = match (actual, expected) {
+                (Component::Prefix(left), Component::Prefix(right)) => {
+                    match (left.kind(), right.kind()) {
+                        (
+                            Prefix::UNC(left_server, left_share)
+                            | Prefix::VerbatimUNC(left_server, left_share),
+                            Prefix::UNC(right_server, right_share)
+                            | Prefix::VerbatimUNC(right_server, right_share),
+                        ) => {
+                            // A bare verbatim UNC share can omit the root separator.
+                            if components.clone().next() == Some(Component::RootDir) {
+                                components.next();
+                            }
+                            if root_components.clone().next() == Some(Component::RootDir) {
+                                root_components.next();
+                            }
+                            windows_path_component_eq(left_server, right_server)
+                                && windows_path_component_eq(left_share, right_share)
+                        }
+                        (
+                            Prefix::Disk(left) | Prefix::VerbatimDisk(left),
+                            Prefix::Disk(right) | Prefix::VerbatimDisk(right),
+                        ) => left.eq_ignore_ascii_case(&right),
+                        _ => actual == expected,
+                    }
+                }
+                (Component::Normal(left), Component::Normal(right)) => {
+                    windows_path_component_eq(left, right)
+                }
+                _ => actual == expected,
+            };
+            if !equal {
                 return None;
             }
-            let left: Vec<_> = actual.as_os_str().encode_wide().collect();
-            let right: Vec<_> = expected.as_os_str().encode_wide().collect();
-            let left_len = i32::try_from(left.len()).ok()?;
-            let right_len = i32::try_from(right.len()).ok()?;
-            // SAFETY: Each pointer is valid for its specified number of UTF-16 units.
-            if unsafe {
-                CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1)
-            } != CSTR_EQUAL
-            {
-                return None;
-            }
         }
-        if matches!(
-            comparison_root.components().next_back(),
-            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..))
-        ) && components.clone().next() == Some(Component::RootDir)
-        {
-            components.next();
-        }
-        // The comparison spelling can simplify the Windows namespace prefix.
-        // Return the unchanged path suffix for the caller.
-        let mut original = path.components();
-        let prefix_len = original.clone().count().checked_sub(components.count())?;
-        for _ in 0..prefix_len {
-            original.next();
-        }
-        Some(original.as_path())
+        Some(components.as_path())
     }
     #[cfg(not(windows))]
     None
+}
+
+#[cfg(windows)]
+fn windows_path_component_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    if left == right {
+        return true;
+    }
+    let left: Vec<_> = left.encode_wide().collect();
+    let right: Vec<_> = right.encode_wide().collect();
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    // SAFETY: Each pointer is valid for its specified number of UTF-16 units.
+    (unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) })
+        == CSTR_EQUAL
 }
 
 // An external file has a relative spelling only if both paths share a
@@ -230,8 +245,7 @@ impl<'a> ResourceMatcher<'a> {
         let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
         let inside = relative_path(path, root, &comparison, &comparison_root).or_else(|| {
             if allow_external_relative && cfg!(windows) {
-                strip_theme_prefix(&comparison, &comparison_root)
-                    .or_else(|| strip_theme_prefix(path, root))
+                strip_theme_prefix(path, root)
             } else {
                 None
             }
@@ -240,15 +254,7 @@ impl<'a> ResourceMatcher<'a> {
             if !allow_external_relative {
                 return None;
             }
-            external_relative_path(&comparison, &comparison_root)
-                .or_else(|| {
-                    if cfg!(windows) {
-                        external_relative_path(path, root)
-                    } else {
-                        None
-                    }
-                })
-                .map(Cow::Owned)
+            external_relative_path(path, root).map(Cow::Owned)
         });
         let mut candidates = vec![
             comparison.as_ref(),
