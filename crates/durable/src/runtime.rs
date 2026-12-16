@@ -47203,7 +47203,25 @@ mod scheduler_tests {
                         .unwrap()
                         .entries;
                     assert_eq!(entries.as_slice(), std::slice::from_ref(prompt));
-                    if legacy {
+                    if legacy && prompt_image {
+                        // The positioned view rejects block-bearing records.
+                        assert!(matches!(
+                            h.view_positioned(fork, limit),
+                            Err(Error::Transcript(
+                                crate::transcript::Error::UnsupportedContentBlocks
+                            ))
+                        ));
+                        let occurrences = h
+                            .resolved_occurrences(fork, state.transcript.unwrap())
+                            .unwrap();
+                        assert_eq!(
+                            occurrences.as_slice(),
+                            &[
+                                (expected_messages[0].clone(), None),
+                                (prompt.message.clone(), Some(prompt.history.clone())),
+                            ]
+                        );
+                    } else if legacy {
                         let view = h.view_positioned(fork, limit).unwrap();
                         assert_eq!(view.entries[0].history.as_ref(), Some(&prompt.history));
                         assert!(view.entries[1].history.is_none());
