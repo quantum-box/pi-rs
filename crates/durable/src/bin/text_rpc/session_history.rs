@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 
 use chrono::{DateTime, SecondsFormat};
-use pi_rs_core::Message;
+use pi_rs_core::{Message, UsageCostBreakdown};
 use pi_rs_durable::runtime::{
     Scheduler, SessionEntry, SessionMessageEntry, SessionTree, SessionTreeEntry,
 };
@@ -132,13 +132,20 @@ fn project(
                     value["details"] = details.clone();
                 }
                 if let Some(usage) = summary.usage {
-                    value["usage"] = pi_rs_workbench::native_pi_messages::usage_value(
-                        usage,
-                        summary
-                            .usage_metadata
+                    let default_metadata = Default::default();
+                    let metadata = summary.usage_metadata.as_ref().unwrap_or(&default_metadata);
+                    let mut usage =
+                        pi_rs_workbench::native_pi_messages::usage_value(usage, metadata);
+                    if metadata.cost_usd.is_none()
+                        && let Some(total) = metadata
+                            .cost_breakdown
                             .as_ref()
-                            .unwrap_or(&Default::default()),
-                    );
+                            .and_then(UsageCostBreakdown::total)
+                    {
+                        usage["cost"]["total"] = json!(total);
+                        usage["cost"]["totalFromProvider"] = json!(false);
+                    }
+                    value["usage"] = usage;
                 }
                 value
             } else if let Some(compaction) = &entry.compaction

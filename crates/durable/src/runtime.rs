@@ -7,6 +7,7 @@ pub use crate::state::{AdmissionError, AdmissionOptions, InputMode, OnAbort};
 /// They must change whenever dispatch or request-ID settlement semantics change.
 pub use crate::summary_store::ProviderIdentity as SummaryProviderIdentity;
 use crate::{
+    extension::BranchSummaryDecision,
     model::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
@@ -3594,7 +3595,7 @@ pub struct SessionBranchSummary {
     pub details: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<pi_rs_core::Usage>,
-    /// Accounting fields for provider-generated summaries. Older records only have totals.
+    /// Cache, reasoning, and cost fields when reported for this summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_metadata: Option<pi_rs_core::ModelMetadata>,
 }
@@ -3647,14 +3648,27 @@ impl SessionBranchSummaryPlan {
         &self.config
     }
 
+    /// Evaluate the selected hooks and return their tree decision.
     pub async fn before_summary(
         &self,
         instructions: Option<&str>,
         replace_instructions: bool,
         cancel: &CancellationToken,
     ) -> Result<pi_rs_core::TreeDecision, String> {
+        self.before_summary_with_accounting(instructions, replace_instructions, cancel)
+            .await
+            .map(|result| result.decision)
+    }
+
+    /// Evaluate the selected hooks and retain the winning summary's accounting.
+    pub async fn before_summary_with_accounting(
+        &self,
+        instructions: Option<&str>,
+        replace_instructions: bool,
+        cancel: &CancellationToken,
+    ) -> Result<BranchSummaryDecision, String> {
         let Some(extensions) = &self.extensions else {
-            return Ok(pi_rs_core::TreeDecision::default());
+            return Ok(BranchSummaryDecision::default());
         };
         if cancel.is_cancelled() {
             return Err("Branch summary cancelled".into());
@@ -12479,9 +12493,23 @@ impl Harness {
     pub fn finish_session_branch_summary_with_generation(
         &mut self,
         plan: SessionBranchSummaryPlan,
-        mut generated: Option<GeneratedBranchSummary>,
-        mut decision: pi_rs_core::TreeDecision,
+        generated: Option<GeneratedBranchSummary>,
+        decision: pi_rs_core::TreeDecision,
     ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.finish_session_branch_summary_with_accounting(plan, generated, decision.into())
+    }
+
+    /// Commit navigation and the accounting for the selected summary.
+    pub fn finish_session_branch_summary_with_accounting(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        mut generated: Option<GeneratedBranchSummary>,
+        extension: BranchSummaryDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let BranchSummaryDecision {
+            mut decision,
+            usage_metadata,
+        } = extension;
         // SDK callers can pass summaries directly. Dispose of over-deep details safely
         // even if cancellation, a stale plan, or summary precedence discards them.
         let extension_depth = decision
@@ -12518,19 +12546,23 @@ impl Harness {
         if !from_extension && generated.is_some() != needs_model {
             return Err(Error::Invalid("Invalid branch summary".into()));
         }
-        let (generated, metadata) = generated
-            .map(|generation| (Some(generation.summary), generation.model_metadata))
-            .unwrap_or_default();
-        let summary = match decision.summary.or(generated) {
-            Some(generated)
-                if !generated.summary.trim().is_empty()
-                    && generated.summary.len() <= 256 * 1024 =>
+        let (summary, metadata) = if let Some(summary) = decision.summary {
+            (Some(summary), usage_metadata.unwrap_or_default())
+        } else {
+            generated
+                .map(|generation| (Some(generation.summary), generation.model_metadata))
+                .unwrap_or_default()
+        };
+        let summary = match summary {
+            Some(summary)
+                if !summary.summary.trim().is_empty()
+                    && summary.summary.len() <= 256 * 1024 =>
             {
                 extension_depth
                     .or(generated_depth)
                     .transpose()
                     .map_err(|error| Error::Invalid(error.into()))?;
-                if serde_json::to_vec(&generated.details)?.len() > 256 * 1024 {
+                if serde_json::to_vec(&summary.details)?.len() > 256 * 1024 {
                     return Err(Error::Invalid(
                         "Branch summary details are too large".into(),
                     ));
@@ -12551,12 +12583,11 @@ impl Harness {
                         SessionBranchSummarySource::Root,
                         SessionBranchSummarySource::Entry,
                     ),
-                    summary: generated.summary,
+                    summary: summary.summary,
                     from_extension,
-                    details: generated.details,
-                    usage: generated.usage,
-                    usage_metadata: (!from_extension
-                        && generated.usage.is_some()
+                    details: summary.details,
+                    usage: summary.usage,
+                    usage_metadata: (summary.usage.is_some()
                         && usage_metadata != Default::default())
                     .then_some(usage_metadata),
                 })
@@ -29779,6 +29810,17 @@ impl Scheduler {
     ) -> Result<Option<SessionMessageEntry>, Error> {
         self.harness
             .finish_session_branch_summary_with_generation(plan, generated, decision)
+    }
+
+    /// Commit navigation and the accounting for the selected summary.
+    pub fn finish_session_branch_summary_with_accounting(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        extension: BranchSummaryDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_accounting(plan, generated, extension)
     }
 
     pub fn active_branch_summaries(

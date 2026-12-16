@@ -461,6 +461,26 @@ pub struct BranchSummaryRequest<'a> {
     pub replace_instructions: bool,
 }
 
+/// A tree decision with optional accounting for its extension-supplied summary.
+#[derive(Default)]
+pub struct BranchSummaryDecision {
+    pub decision: pi_rs_core::TreeDecision,
+    /// Cache counts are included in the summary's input token total and
+    /// reasoning is included in its output token total. Set `cost_usd` and
+    /// `cost_from_provider` for a provider-reported total. If only
+    /// `cost_breakdown` is present, RPC derives the total from its components.
+    pub usage_metadata: Option<pi_rs_core::ModelMetadata>,
+}
+
+impl From<pi_rs_core::TreeDecision> for BranchSummaryDecision {
+    fn from(decision: pi_rs_core::TreeDecision) -> Self {
+        Self {
+            decision,
+            usage_metadata: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Hook: Send + Sync {
     /// Supply a summary or adjust its instructions and bookmark before navigation.
@@ -470,6 +490,17 @@ pub trait Hook: Send + Sync {
         _cancel: &pi_rs_core::CancellationToken,
     ) -> Result<Option<pi_rs_core::TreeDecision>, String> {
         Ok(None)
+    }
+
+    /// Supply a branch summary with cache counts and cost information.
+    async fn before_branch_summary_with_accounting(
+        &self,
+        request: &BranchSummaryRequest<'_>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<Option<BranchSummaryDecision>, String> {
+        self.before_branch_summary(request, cancel)
+            .await
+            .map(|decision| decision.map(BranchSummaryDecision::from))
     }
 
     /// Opt in only when `before_compact` handles ordered block bindings and
@@ -1554,26 +1585,29 @@ impl Resolved {
         request: &BranchSummaryRequest<'_>,
         cancel: &pi_rs_core::CancellationToken,
         mut report: impl FnMut(Report) -> Result<(), String> + Send,
-    ) -> Result<pi_rs_core::TreeDecision, String> {
+    ) -> Result<BranchSummaryDecision, String> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut decision = Ok(pi_rs_core::TreeDecision::default());
+        let mut decision = Ok(BranchSummaryDecision::default());
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 let result = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("Branch summary cancelled".into()),
                     result = tokio::time::timeout_at(
-                        deadline, protect(async { hook.before_branch_summary(request, cancel).await })
+                        deadline, protect(async {
+                            hook.before_branch_summary_with_accounting(request, cancel).await
+                        })
                     ) => result,
                 };
                 match result {
                     Ok(Ok(Some(mut next))) => {
                         let depth = next
+                            .decision
                             .summary
                             .as_mut()
                             .map(check_branch_summary_details_depth)
                             .transpose();
-                        if next.cancel {
+                        if next.decision.cancel {
                             return Err("Branch summary cancelled".into());
                         }
                         decision = depth.map(|_| next).map_err(str::to_owned);

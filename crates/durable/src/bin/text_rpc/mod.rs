@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
+use pi_rs_durable::extension::BranchSummaryDecision;
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
 use pi_rs_durable::retry_policy::ModelRetryBackoff;
@@ -586,8 +587,8 @@ pub(super) async fn run(
             result = async { (&mut summary.as_mut().unwrap().task).await }, if summary.is_some() => {
                 let pending = summary.take().unwrap();
                 let result = result.map_err(|error| error.to_string()).and_then(|(plan, result)| {
-                    let (decision, generated) = result?;
-                    let draft = scheduler.finish_session_branch_summary_with_generation(plan, generated, decision)
+                    let (extension, generated) = result?;
+                    let draft = scheduler.finish_session_branch_summary_with_accounting(plan, generated, extension)
                         .map_err(|error| error.to_string())?
                         .as_ref().map(session_history::editor_draft);
                     let state = scheduler.conversation(id).map_err(|error| error.to_string())?;
@@ -657,7 +658,7 @@ struct SessionSwitch {
 
 type SummaryResult = (
     SessionBranchSummaryPlan,
-    Result<(pi_rs_core::TreeDecision, Option<GeneratedBranchSummary>), String>,
+    Result<(BranchSummaryDecision, Option<GeneratedBranchSummary>), String>,
 );
 
 struct PendingSummary {
@@ -698,13 +699,14 @@ fn start_summary(
     let task_cancellation = cancellation.clone();
     let task = tokio::spawn(async move {
         let result = async {
-            let decision = plan
-                .before_summary(
+            let extension = plan
+                .before_summary_with_accounting(
                     instructions.as_deref(),
                     replace_instructions,
                     &task_cancellation,
                 )
                 .await?;
+            let decision = &extension.decision;
             let generated = if decision.summary.is_some() {
                 None
             } else {
@@ -724,7 +726,7 @@ fn start_summary(
                 )
                 .await?
             };
-            Ok((decision, generated))
+            Ok((extension, generated))
         }
         .await;
         (plan, result)
@@ -2572,31 +2574,64 @@ mod compaction_publication_tests {
 #[cfg(test)]
 mod occurrence_tests {
     use super::*;
+    use pi_rs_core::{ModelMetadata, TreeSummary, Usage, UsageCostBreakdown};
+    use pi_rs_durable::runtime::{Harness, Options, SessionTree};
+
+    struct BranchSummaryFixtureModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs_core::Model for BranchSummaryFixtureModel {
+        async fn stream(
+            &self,
+            _: pi_rs_core::ModelRequest,
+        ) -> pi_rs_core::Result<pi_rs_core::ModelStream> {
+            use futures_util::{StreamExt, stream};
+            use pi_rs_core::ModelEvent;
+
+            Ok(stream::iter([
+                Ok(ModelEvent::Text("Recorded answer".into())),
+                Ok(ModelEvent::Complete {
+                    calls: Vec::new(),
+                    usage: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    fn branch_summary_options() -> Options {
+        Options {
+            model: Arc::new(BranchSummaryFixtureModel),
+            tools: Vec::new(),
+            restart_limit: 3,
+            max_turns: 5,
+            uncertain_policy: pi_rs_durable::recovery::UncertainPolicy::RequireReconciliation,
+        }
+    }
+
+    async fn recorded_branch(db: &std::path::Path) -> (Harness, Uuid, SessionTree) {
+        let mut harness = Harness::open_paused(db, branch_summary_options()).unwrap();
+        let id = harness
+            .create_conversation(pi_rs_durable::runtime::Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        harness
+            .submit_and_run(id, None, "Recorded prompt".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        let tree = harness
+            .session_tree(&harness.session_entries_start(id).unwrap())
+            .unwrap();
+        (harness, id, tree)
+    }
 
     #[tokio::test]
     async fn extension_summary_from_empty_root_reopens_in_rpc_history_and_messages() {
-        use futures_util::{StreamExt, stream};
-        use pi_rs_core::{Model, ModelEvent, ModelRequest, ModelStream, TreeDecision, TreeSummary};
-        use pi_rs_durable::{
-            extension::{BranchSummaryRequest, Extension, Hook},
-            recovery::UncertainPolicy,
-            runtime::{Config, Harness, Options},
-        };
-
-        struct FixtureModel;
-        #[async_trait::async_trait]
-        impl Model for FixtureModel {
-            async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
-                Ok(stream::iter([
-                    Ok(ModelEvent::Text("Recorded answer".into())),
-                    Ok(ModelEvent::Complete {
-                        calls: Vec::new(),
-                        usage: None,
-                    }),
-                ])
-                .boxed())
-            }
-        }
+        use pi_rs_core::TreeDecision;
+        use pi_rs_durable::extension::{BranchSummaryRequest, Extension, Hook};
 
         struct FailingHook;
         #[async_trait::async_trait]
@@ -2613,53 +2648,43 @@ mod occurrence_tests {
         struct Summarizer;
         #[async_trait::async_trait]
         impl Hook for Summarizer {
-            async fn before_branch_summary(
+            async fn before_branch_summary_with_accounting(
                 &self,
                 request: &BranchSummaryRequest<'_>,
                 _: &CancellationToken,
-            ) -> Result<Option<TreeDecision>, String> {
+            ) -> Result<Option<BranchSummaryDecision>, String> {
                 assert_eq!(request.old_leaf, None);
                 assert_eq!(request.common_ancestor, None);
                 assert!(request.messages.is_empty());
-                Ok(Some(TreeDecision {
-                    summary: Some(TreeSummary {
-                        summary: "Summary from the empty root".into(),
-                        details: None,
-                        usage: None,
+                Ok(Some(BranchSummaryDecision {
+                    decision: TreeDecision {
+                        summary: Some(TreeSummary {
+                            summary: "Summary from the empty root".into(),
+                            details: None,
+                            usage: Some(Usage {
+                                input_tokens: 80,
+                                output_tokens: 20,
+                            }),
+                        }),
+                        ..Default::default()
+                    },
+                    usage_metadata: Some(ModelMetadata {
+                        cached_input_tokens: Some(30),
+                        cache_creation_input_tokens: Some(40),
+                        cache_write_1h_tokens: Some(4),
+                        reasoning_output_tokens: Some(5),
+                        cost_breakdown: UsageCostBreakdown::new(0.1, 0.2, 0.3, 0.4),
+                        cost_usd: serde_json::Number::from_f64(1.0),
+                        cost_from_provider: Some(true),
+                        ..Default::default()
                     }),
-                    ..Default::default()
                 }))
             }
         }
 
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db");
-        let options = || Options {
-            model: Arc::new(FixtureModel),
-            tools: Vec::new(),
-            restart_limit: 3,
-            max_turns: 5,
-            uncertain_policy: UncertainPolicy::RequireReconciliation,
-        };
-        let mut harness = Harness::open_paused(&db, options()).unwrap();
-        let id = harness
-            .create_conversation(Config {
-                model: "fixture".into(),
-                system_prompt: String::new(),
-                max_output_tokens: 32,
-            })
-            .unwrap();
-        let cancel = CancellationToken::new();
-        harness
-            .submit_and_run(id, None, "Recorded prompt".into(), &cancel)
-            .await
-            .unwrap();
-        let tree = |harness: &Harness| {
-            harness
-                .session_tree(&harness.session_entries_start(id).unwrap())
-                .unwrap()
-        };
-        let recorded = tree(&harness);
+        let (mut harness, id, recorded) = recorded_branch(&db).await;
         let [prompt, answer] = recorded.entries.as_slice() else {
             panic!("expected a recorded prompt and answer");
         };
@@ -2669,35 +2694,55 @@ mod occurrence_tests {
             .unwrap()
             .unwrap();
         assert_eq!(draft.history.id, prompt.entry.id());
-        assert_eq!(tree(&harness).leaf_id, None);
-        harness
+        drop(harness);
+
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        assert_eq!(
+            scheduler
+                .session_tree(&scheduler.session_entries_start(id).unwrap())
+                .unwrap()
+                .leaf_id,
+            None
+        );
+        scheduler
             .install_extension(Extension {
                 name: "failing-hook".into(),
                 hooks: vec![Arc::new(FailingHook)],
                 ..Default::default()
             })
             .unwrap();
-        harness
+        scheduler
             .install_extension(Extension {
                 name: "root-summarizer".into(),
                 hooks: vec![Arc::new(Summarizer)],
                 ..Default::default()
             })
             .unwrap();
-        harness
+        scheduler
             .select_extensions(id, vec!["failing-hook".into(), "root-summarizer".into()])
             .unwrap();
-        let plan = harness.plan_session_branch_summary(id, target).unwrap();
-        let decision = plan.before_summary(None, false, &cancel).await.unwrap();
+        let model = RoutedModel {
+            client: Arc::new(BranchSummaryFixtureModel),
+            suffix: String::new(),
+            has_coding_tools: false,
+            has_image_adapter: false,
+            #[cfg(feature = "experimental-compaction-deferred")]
+            resume_deferred_compaction_inputs: false,
+        };
+        let request = json!({"type":"navigate_entry","entryId":target,"summarize":true});
+        let mut pending = start_summary(&scheduler, &model, id, false, &request).unwrap();
+        let (plan, result) = (&mut pending.task).await.unwrap();
+        let (decision, generated) = result.unwrap();
+        assert!(generated.is_none());
         assert!(
-            harness
-                .finish_session_branch_summary_with_decision(plan, None, decision)
+            scheduler
+                .finish_session_branch_summary_with_accounting(plan, generated, decision)
                 .unwrap()
                 .is_none()
         );
-        drop(harness);
+        scheduler.shutdown().await.unwrap();
 
-        let scheduler = Scheduler::open_paused(&db, options()).unwrap();
+        let scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
         let subscription = scheduler.subscribe_extension_reports().unwrap();
         let batches = subscription.read(0, 10).unwrap();
         assert_eq!(batches.len(), 1);
@@ -2712,10 +2757,9 @@ mod occurrence_tests {
                 error: "summary source unavailable".into(),
             }]
         );
-        let history = session_history::snapshot(&scheduler, id)
-            .unwrap()
-            .entries_after(None)
-            .unwrap();
+        let snapshot = session_history::snapshot(&scheduler, id).unwrap();
+        let tree: Value = serde_json::from_str(snapshot.nested().unwrap().get()).unwrap();
+        let history = snapshot.entries_after(None).unwrap();
         let entries = history["entries"].as_array().unwrap();
         let summary = entries.last().unwrap();
         assert_eq!(entries.len(), recorded.entries.len() + 1);
@@ -2724,6 +2768,21 @@ mod occurrence_tests {
         assert_eq!(summary["type"], "branch_summary");
         assert_eq!(summary["fromId"], "root");
         assert_eq!(summary["fromHook"], true);
+        assert_eq!(
+            summary["usage"],
+            json!({
+                "input":10, "output":20, "cacheRead":30, "cacheWrite":40,
+                "cacheWrite1h":4, "reasoning":5, "totalTokens":100,
+                "cost":{
+                    "input":0.1, "output":0.2, "cacheRead":0.3, "cacheWrite":0.4,
+                    "total":1.0, "totalFromProvider":true
+                }
+            })
+        );
+        assert_eq!(
+            tree["tree"][0]["children"][0]["children"][0]["entry"],
+            *summary
+        );
 
         let state = scheduler.conversation(id).unwrap();
         let messages = displayed_messages(&scheduler, &state).unwrap();
@@ -2733,6 +2792,64 @@ mod occurrence_tests {
         assert_eq!(messages[2]["fromId"], "root");
         assert_eq!(messages[2]["content"][0]["text"], summary["summary"]);
         assert_eq!(summary["summary"], "Summary from the empty root");
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generated_summary_uses_breakdown_total_and_preserves_reported_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (mut harness, id, recorded) = recorded_branch(&db).await;
+        let prompt = recorded.entries[0].entry.id();
+        let source = recorded.leaf_id.unwrap();
+        let cost_breakdown = UsageCostBreakdown::new(0.002, 0.008, 0.0, 0.0);
+        let cases = [(None, 0.01, false), (Some(0.03), 0.03, true)];
+        for (reported_total, _, _) in cases {
+            harness.checkout_session_entry(id, source).unwrap();
+            let plan = harness.plan_session_branch_summary(id, prompt).unwrap();
+            let generated = GeneratedBranchSummary {
+                summary: TreeSummary {
+                    summary: "Generated summary".into(),
+                    details: None,
+                    usage: Some(Usage {
+                        input_tokens: 17,
+                        output_tokens: 3,
+                    }),
+                },
+                model_metadata: ModelMetadata {
+                    cost_breakdown: cost_breakdown.clone(),
+                    cost_usd: reported_total.and_then(serde_json::Number::from_f64),
+                    cost_from_provider: reported_total.map(|_| true),
+                    ..Default::default()
+                },
+            };
+            harness
+                .finish_session_branch_summary_with_generation(
+                    plan,
+                    Some(generated),
+                    Default::default(),
+                )
+                .unwrap();
+        }
+        drop(harness);
+
+        let scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let snapshot = session_history::snapshot(&scheduler, id).unwrap();
+        let tree: Value = serde_json::from_str(snapshot.nested().unwrap().get()).unwrap();
+        let history = snapshot.entries_after(None).unwrap();
+        let summaries = &history["entries"].as_array().unwrap()[recorded.entries.len()..];
+        assert_eq!(summaries.len(), cases.len());
+        let roots = tree["tree"].as_array().unwrap();
+        for (index, (summary, (_, total, from_provider))) in summaries.iter().zip(cases).enumerate() {
+            assert_eq!(summary["fromId"], json!(source));
+            assert!(summary.get("fromHook").is_none());
+            let cost = &summary["usage"]["cost"];
+            assert_eq!(cost["input"], 0.002);
+            assert_eq!(cost["output"], 0.008);
+            assert!((cost["total"].as_f64().unwrap() - total).abs() < 1e-12);
+            assert_eq!(cost["totalFromProvider"], from_provider);
+            assert_eq!(roots[index + 1]["entry"], *summary);
+        }
         scheduler.shutdown().await.unwrap();
     }
 
