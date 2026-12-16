@@ -1035,6 +1035,11 @@ Native needs the edited text earlier to avoid persisting the original in the
 recovery journal. Preflight and recovery use this edited prompt with its original
 attachments. A run interrupted before its first model request can resume from
 this checkpoint even without a saved preflight plan or compaction record.
+With `--no-extensions` and no explicit extension, an RPC connection that only
+sends `get_messages` leaves the pending preflight dormant. Like Pi,
+`get_messages` reads the conversation without starting generation. The saved
+text and images appear in history once the user message commits. A `prompt`
+starts the worker, which resumes the checkpoint before processing the new input.
 Resuming the checkpoint skips the completed edit. RPC acknowledges
 a prepared image prompt before the `agent_start` hook and emits the initial
 message after the `agent_start` notification. The edited image prompt stays in
@@ -2135,7 +2140,11 @@ server, even when the flattened name could also belong to `search_`. For a
 server selected explicitly, discovery and dotted calls match an exact member
 name from before registration renaming ahead of a loose match to a published
 name. This rule applies while discovering the server and in later scripts
-after its catalog is registered.
+after its catalog is registered. For a server whose name contains `__`, select
+the exact server key first. Both `tools["mcp__docs__v2__items"]["_lookup__item__status"]`
+and `tools["mcp__docs__v2__items"]._lookup.item.status` resolve the same old
+member before and after registration. The exact flat tool name still calls
+the owner that published it.
 Exact namespace names take precedence over aliases, including when the selected
 server's connection has already failed. Failed attempts participate in namespace
 lookup only when the server or one of its tools is configured for Code Mode or

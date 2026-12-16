@@ -59,6 +59,8 @@ def stdio(root, mode):
         "long-name-second": [LONG_MCP_MEMBER],
         "registration-alias": ["_lookup", "look_up"],
         "registration-owner": ["lookup"],
+        "nested-registration-alias": ["_lookup__item__status"],
+        "nested-registration-owner": ["lookup__item__status"],
     }.get(mode, ["hello"])
     gate = {
         "ready": None,
@@ -70,6 +72,8 @@ def stdio(root, mode):
         "long-name-second": "tools/list",
         "registration-alias": "tools/list",
         "registration-owner": None,
+        "nested-registration-alias": "tools/list",
+        "nested-registration-owner": None,
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
         "reconnect-success": "tools/list",
@@ -874,6 +878,75 @@ if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error(
                 )
             assert (root / "called").read_text().splitlines() == ["_lookup"] * 4
             assert (other / "called").read_text().splitlines() == ["lookup"] * 2
+
+
+def check_codemode_nested_registration_alias(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        server = "docs__v2__items"
+        other = server + "_"
+        owner = f"mcp__{server}"
+        member = "_lookup__item__status"
+        original = f"{owner}__{member}"
+        published = shortened_mcp_name(server, member)
+        configure(
+            root, mode="nested-registration-alias", server_name=server,
+            extra_servers=[(other, "nested-registration-owner"), ("docs", "ready")],
+        )
+        config_path = root / "mcp.json"
+        config = json.loads(config_path.read_text())
+        for name in [other, "docs"]:
+            config["mcpServers"][name]["exposure"] = "direct"
+        config_path.write_text(json.dumps(config))
+        check = f"""
+const scope = tools[{json.dumps(owner)}];
+const published = {json.dumps(published)};
+const original = {json.dumps(original)};
+const declaration = await api({json.dumps(owner + "._lookup.item.status")});
+if (!declaration.includes("tools." + published + "(") ||
+    declaration.includes("tools." + original + "(")) throw Error(declaration);
+for (const call of [
+    scope[{json.dumps(member)}], scope._lookup.item.status,
+    scope["_lookup__item"].status, tools[published], tools[original],
+]) {{
+    if ((await call({{}})).content[0].text !== "late MCP greeting") throw Error("wrong result");
+}}
+if (("_lookup" in scope) || Object.keys(scope).includes({json.dumps(member)})) {{
+    throw Error("a lookup alias became an exported member");
+}}
+let ambiguity;
+try {{ await tools.mcp[original.slice("mcp__".length)]({{}}); }} catch (error) {{ ambiguity = error; }}
+if (!String(ambiguity).includes("Ambiguous namespace")) throw Error(String(ambiguity));
+return "nested alias kept its owner";
+"""
+        first = [(original, {}), ("codemode", {"code": f"""
+if (ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("already connected");
+await tools.write({{path: "release", content: "publish nested alias"}});
+{check}
+"""})]
+        follow_up = [(original, {}), ("codemode", {"code": f"""
+if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("missing registered tool");
+{check}
+"""})]
+        with model_fixture(root, first, stdio_gates=[root / "gated"], follow_up_calls=follow_up) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + ["--no-session", "-p", "Check the nested MCP alias"]
+            process = subprocess.run(
+                args, cwd=root, env=subprocess_env(), capture_output=True, text=True, timeout=15,
+            )
+            assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                process.stdout, process.stderr,
+            )
+            assert len(requests) == 3, requests
+            for index in range(2):
+                assert original in offered(requests[index][1]), requests[index][1]
+                direct, script = new_tool_results(requests[index + 1][1], index * 2, 2)
+                assert "late MCP greeting" in direct, direct
+                assert json.loads(script)["data"]["isError"] is False, (script, process.stderr)
+                assert "nested alias kept its owner" in script, script
+            assert (root / "called").read_text().splitlines() == [member] * 8
+            assert (root / other / "called").read_text().splitlines() == ["lookup__item__status"] * 4
+            assert not (root / "docs" / "called").exists()
 
 
 def check_foreground_deadline(cli):
@@ -2832,6 +2905,8 @@ if __name__ == "__main__":
             check_codemode_withdraws_model_call(cli, audit=True)
         elif scenario == "codemode-registration-alias":
             check_codemode_registration_alias(cli)
+        elif scenario == "codemode-nested-registration-alias":
+            check_codemode_nested_registration_alias(cli)
         elif scenario.startswith("codemode-late-name-collision"):
             check_codemode_late_name_collision(
                 cli,

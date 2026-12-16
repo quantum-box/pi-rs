@@ -5632,6 +5632,175 @@ fn rpc_prestart_migration_failure_settles_the_admitted_image_without_abort() {
 
 #[cfg(unix)]
 #[test]
+fn rpc_history_leaves_finalized_image_preflight_pending_until_prompt() {
+    use pi_rs::{Event, InputKind, QueueMode, Record, RunState, Session};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("pending-image.jsonl");
+    let listener = loopback_model_with_input(root, &["text", "image"]);
+    let run_id = uuid::Uuid::new_v4();
+    let saved_text = "saved image prompt";
+    let next_text = "new text prompt";
+
+    let mut session = Session::open(&journal).unwrap();
+    session.set_working_directory(root).unwrap();
+    for kind in [InputKind::Steer, InputKind::FollowUp] {
+        session.set_queue_mode(kind, QueueMode::OneAtATime).unwrap();
+    }
+    let last = session.records().last().unwrap();
+    let mut checkpoint = Record {
+        id: last.id + 1,
+        parent: Some(last.id),
+        version: last.version,
+        timestamp: None,
+        run_id: Some(run_id),
+        event: Event::SourceEntry {
+            format: "pi-rs:initial-images-v2".into(),
+            entry: json!([{"mimeType":"image/png","data":PNG}]),
+        },
+    };
+    drop(session);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    checkpoint.parent = Some(checkpoint.id);
+    checkpoint.id += 1;
+    checkpoint.event = Event::Run {
+        state: RunState::Running,
+        initial: Some(saved_text.into()),
+    };
+    writeln!(file, "{}", serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    drop(file);
+    assert_eq!(
+        Session::snapshot(&journal)
+            .unwrap()
+            .pending_before_agent_start_run(),
+        Some(run_id)
+    );
+
+    let args = [
+        "--offline",
+        "--no-extensions",
+        "--no-tools",
+        "--provider",
+        "fixture",
+        "--model",
+        "fixture-model",
+        "--session",
+        journal.to_str().unwrap(),
+    ];
+    let read_history = || {
+        let before = std::fs::read(&journal).unwrap();
+        let mut rpc = Rpc::start_inner(root, false, &args);
+        rpc.send(json!({"type":"get_messages","id":"history","includeNative":true}));
+        let response = rpc.next();
+        assert_eq!(response["id"], "history", "{response}");
+        assert_eq!(response["success"], true, "{response}");
+        // Inspect the controller while stdin is open, before EOF can stop a worker.
+        let child_pid = rpc_child_pid(&rpc);
+        assert_eq!(child_pid, None, "get_messages started a child process");
+        drop(rpc.input.take());
+        assert!(rpc.child.wait().unwrap().success());
+        assert_eq!(
+            rpc.events.recv_timeout(Duration::from_secs(5)).unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        response["data"].clone()
+    };
+
+    let history = read_history();
+    assert_eq!(history["messages"], json!([]));
+    assert_eq!(history["nativeMessages"], json!([]));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let server = std::thread::spawn(move || {
+        for contains_new_prompt in [false, true] {
+            let (socket, request) = read_loopback_request(&listener);
+            let messages = request["messages"].to_string();
+            assert_eq!(messages.matches(saved_text).count(), 1, "{request}");
+            assert_eq!(messages.matches(PNG).count(), 1, "{request}");
+            assert_eq!(
+                messages.contains(next_text),
+                contains_new_prompt,
+                "{request}"
+            );
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            );
+        }
+    });
+
+    let mut rpc = Rpc::start_inner(root, false, &args);
+    rpc.send(json!({"type":"prompt","id":"next","message":next_text}));
+    let mut settled = 0;
+    let mut acknowledged = false;
+    while settled < 2 || !acknowledged {
+        let event = rpc.next();
+        if event["id"] == "next" {
+            assert_eq!(event["data"]["disposition"], "started", "{event}");
+            acknowledged = true;
+        } else if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], false, "{event}");
+            settled += 1;
+        }
+    }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+
+    let session = Session::snapshot(&journal).unwrap();
+    assert_eq!(session.pending_before_agent_start_run(), None);
+    assert_eq!(
+        session
+            .records()
+            .iter()
+            .filter(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(record.event, Event::ModelRequested { .. })
+            })
+            .count(),
+        1
+    );
+    let history = read_history();
+    let users: Vec<_> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| &message["content"])
+        .collect();
+    assert_eq!(
+        users,
+        [
+            &json!([
+                {"type":"text","text":saved_text},
+                {"type":"image","mimeType":"image/png","data":PNG},
+            ]),
+            &json!([{"type":"text","text":next_text}]),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_aborts_resumed_preflight_with_ordered_supplements() {
     use pi_rs::{AgentInput, CustomMessage, CustomMessageDelivery, Event, QueuedCustomMessage};
     use std::os::unix::fs::PermissionsExt;
@@ -6894,21 +7063,57 @@ impl Drop for PausedWorker {
     }
 }
 
-#[cfg(unix)]
-fn pause_rpc_worker(rpc: &Rpc) -> PausedWorker {
+#[cfg(target_os = "macos")]
+fn rpc_child_pid(rpc: &Rpc) -> Option<i32> {
+    let parent = rpc.child.id().try_into().unwrap();
+    let mut child: libc::pid_t = 0;
+    let buffer_size = std::mem::size_of_val(&child) as libc::c_int;
+    // A one-PID buffer suffices. libproc returns zero on both error and no match.
+    let count = unsafe {
+        *libc::__error() = 0;
+        libc::proc_listchildpids(parent, std::ptr::from_mut(&mut child).cast(), buffer_size)
+    };
+    match count {
+        1 => Some(child),
+        0 if std::io::Error::last_os_error().raw_os_error() == Some(0) => None,
+        _ => panic!(
+            "could not list RPC children: {}",
+            std::io::Error::last_os_error()
+        ),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn rpc_child_pid(rpc: &Rpc) -> Option<i32> {
+    let parent_pid = rpc.child.id();
     let children = Command::new("pgrep")
         .arg("-P")
-        .arg(rpc.child.id().to_string())
+        .arg(parent_pid.to_string())
         .output()
-        .unwrap();
-    assert!(children.status.success());
-    let pid: i32 = std::str::from_utf8(&children.stdout)
+        .expect("run pgrep to find RPC child processes");
+    if children.status.code() == Some(1) && children.stdout.is_empty() && children.stderr.is_empty()
+    {
+        return None;
+    }
+    assert!(
+        children.status.success(),
+        "pgrep -P {parent_pid} failed ({}): {}",
+        children.status,
+        String::from_utf8_lossy(&children.stderr)
+    );
+    let pid = std::str::from_utf8(&children.stdout)
         .unwrap()
         .lines()
         .next()
-        .unwrap()
+        .expect("pgrep reported a match without a PID")
         .parse()
         .unwrap();
+    Some(pid)
+}
+
+#[cfg(unix)]
+fn pause_rpc_worker(rpc: &Rpc) -> PausedWorker {
+    let pid = rpc_child_pid(rpc).expect("RPC worker process");
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     PausedWorker(pid)
 }

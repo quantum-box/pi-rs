@@ -237,6 +237,8 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
     )
     os.close(slave)
 
+    pending_output = bytearray()
+
     def wait_for_server(event, timeout):
         # Drain redraws while the UI makes progress on a bounded PTY.
         deadline = time.monotonic() + timeout
@@ -245,12 +247,16 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
             if remaining <= 0:
                 return event.is_set()
             if select.select([master], [], [], min(.05, remaining))[0]:
-                if not os.read(master, 65536):
+                chunk = os.read(master, 65536)
+                if not chunk:
                     break
+                pending_output.extend(chunk)
         return event.is_set()
 
     def expect(*patterns, timeout=12, absent=False):
-        data = b""
+        # Preserve early output, including states a negative assertion must reject.
+        data = bytes(pending_output)
+        pending_output.clear()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if select.select([master], [], [], .15)[0]:
