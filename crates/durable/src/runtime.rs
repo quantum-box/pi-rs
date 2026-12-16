@@ -7202,18 +7202,37 @@ impl Harness {
             output_type_known = evidence.is_some();
             if let Some(crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome)) =
                 evidence
-                && let Outcome::Structured { data, .. }
-                | Outcome::StructuredWithDetails { data, .. } = &outcome
             {
-                let projection = outcome.tool_content();
-                if schema.is_some_and(|schema| {
-                    !local_schema_references(schema)
-                        || jsonschema::validator_for(schema)
-                            .map_or(true, |validator| !validator.is_valid(data))
-                }) {
-                    strip_structured_projection(&mut result.output, &projection);
-                } else {
-                    structured_projection = Some(projection);
+                match &outcome {
+                    Outcome::Structured { data, .. }
+                    | Outcome::StructuredWithDetails { data, .. } => {
+                        let projection = outcome.tool_content();
+                        if schema.is_some_and(|schema| {
+                            !local_schema_references(schema)
+                                || jsonschema::validator_for(schema)
+                                    .map_or(true, |validator| !validator.is_valid(data))
+                        }) {
+                            strip_structured_projection(&mut result.output, &projection);
+                        } else {
+                            structured_projection = Some(projection);
+                        }
+                    }
+                    Outcome::Succeeded(output) | Outcome::SucceededWithDetails { output, .. } => {
+                        if let Some(data) = &metadata.structured_output {
+                            let projection = serde_json::json!({
+                                "data": data,
+                                "attachments": metadata.attachments,
+                            })
+                            .to_string();
+                            // The hooks added structured data. The final output must also
+                            // introduce its matching envelope, so a metadata-only edit or
+                            // a note on an envelope-shaped string keeps the original type.
+                            if !output.starts_with(&projection) {
+                                structured_projection = Some(projection);
+                            }
+                        }
+                    }
+                    _ => (),
                 }
             }
         }
