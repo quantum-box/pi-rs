@@ -2573,6 +2573,136 @@ mod compaction_publication_tests {
 mod occurrence_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn extension_summary_from_empty_root_reopens_in_rpc_history_and_messages() {
+        use futures_util::{StreamExt, stream};
+        use pi_rs_core::{Model, ModelEvent, ModelRequest, ModelStream, TreeDecision, TreeSummary};
+        use pi_rs_durable::{
+            extension::{BranchSummaryRequest, Extension, Hook},
+            recovery::UncertainPolicy,
+            runtime::{Config, Harness, Options},
+        };
+
+        struct FixtureModel;
+        #[async_trait::async_trait]
+        impl Model for FixtureModel {
+            async fn stream(&self, _: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                Ok(stream::iter([
+                    Ok(ModelEvent::Text("Recorded answer".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: Vec::new(),
+                        usage: None,
+                    }),
+                ])
+                .boxed())
+            }
+        }
+
+        struct Summarizer;
+        #[async_trait::async_trait]
+        impl Hook for Summarizer {
+            async fn before_branch_summary(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<Option<TreeDecision>, String> {
+                assert_eq!(request.old_leaf, None);
+                assert_eq!(request.common_ancestor, None);
+                assert!(request.messages.is_empty());
+                Ok(Some(TreeDecision {
+                    summary: Some(TreeSummary {
+                        summary: "Summary from the empty root".into(),
+                        details: None,
+                        usage: None,
+                    }),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let options = || Options {
+            model: Arc::new(FixtureModel),
+            tools: Vec::new(),
+            restart_limit: 3,
+            max_turns: 5,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        };
+        let mut harness = Harness::open_paused(&db, options()).unwrap();
+        let id = harness
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        let cancel = CancellationToken::new();
+        harness
+            .submit_and_run(id, None, "Recorded prompt".into(), &cancel)
+            .await
+            .unwrap();
+        let tree = |harness: &Harness| {
+            harness
+                .session_tree(&harness.session_entries_start(id).unwrap())
+                .unwrap()
+        };
+        let recorded = tree(&harness);
+        let [prompt, answer] = recorded.entries.as_slice() else {
+            panic!("expected a recorded prompt and answer");
+        };
+        let target = answer.entry.id();
+        let draft = harness
+            .navigate_session_entry(id, prompt.entry.id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft.history.id, prompt.entry.id());
+        assert_eq!(tree(&harness).leaf_id, None);
+        harness
+            .install_extension(Extension {
+                name: "root-summarizer".into(),
+                hooks: vec![Arc::new(Summarizer)],
+                ..Default::default()
+            })
+            .unwrap();
+        harness
+            .select_extensions(id, vec!["root-summarizer".into()])
+            .unwrap();
+        let plan = harness.plan_session_branch_summary(id, target).unwrap();
+        let decision = plan.before_summary(None, false, &cancel).await.unwrap();
+        assert!(
+            harness
+                .finish_session_branch_summary_with_decision(plan, None, decision)
+                .unwrap()
+                .is_none()
+        );
+        drop(harness);
+
+        let scheduler = Scheduler::open_paused(&db, options()).unwrap();
+        let history = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        let summary = entries.last().unwrap();
+        assert_eq!(entries.len(), recorded.entries.len() + 1);
+        assert_eq!(summary["id"], history["leafId"]);
+        assert_eq!(summary["parentId"], json!(target));
+        assert_eq!(summary["type"], "branch_summary");
+        assert_eq!(summary["fromId"], "root");
+        assert_eq!(summary["fromHook"], true);
+
+        let state = scheduler.conversation(id).unwrap();
+        let messages = displayed_messages(&scheduler, &state).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["role"], "branchSummary");
+        assert_eq!(messages[2]["fromId"], "root");
+        assert_eq!(messages[2]["content"][0]["text"], summary["summary"]);
+        assert_eq!(summary["summary"], "Summary from the empty root");
+        scheduler.shutdown().await.unwrap();
+    }
+
     // The public CLI currently does not expose custom keyed tools.
     #[tokio::test]
     async fn answer_occurrence_resolves_terminating_and_normal_tool_rounds() {

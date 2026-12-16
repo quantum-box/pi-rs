@@ -1497,6 +1497,42 @@ fn session_navigation_reedits_user_input_and_keeps_the_original_path() {
     );
 }
 
+#[test]
+fn branch_summary_source_round_trips_legacy_uuid_and_root_strings() {
+    use serde_json::json;
+
+    let entry = Uuid::new_v4();
+    for (stored, source) in [
+        (json!(entry), SessionBranchSummarySource::Entry(entry)),
+        (
+            json!(Uuid::nil()),
+            SessionBranchSummarySource::Entry(Uuid::nil()),
+        ),
+        (json!("root"), SessionBranchSummarySource::Root),
+    ] {
+        let summary_record = json!({
+            "id": Uuid::new_v4(),
+            "from_id": stored,
+            "summary": "Saved summary",
+        });
+        let summary: SessionBranchSummary = serde_json::from_value(summary_record.clone()).unwrap();
+        assert_eq!(summary.from_id, source);
+        assert_eq!(serde_json::to_value(summary).unwrap(), summary_record);
+    }
+
+    for invalid in [
+        json!("ROOT"),
+        json!(" root"),
+        json!("not-a-uuid"),
+        json!({"Entry": entry}),
+        json!([entry]),
+        json!(0),
+        serde_json::Value::Null,
+    ] {
+        assert!(serde_json::from_value::<SessionBranchSummarySource>(invalid).is_err());
+    }
+}
+
 #[tokio::test]
 async fn extension_branch_summary_fences_replacement_and_persists_label() {
     use crate::extension::{BranchSummaryRequest, Extension, Hook};
@@ -1636,7 +1672,14 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
         panic!("expected the label to point to the summary message");
     };
     let summary = entry.branch_summary.as_deref().unwrap();
-    assert_eq!(summary.from_id, original);
+    assert_eq!(summary.from_id, SessionBranchSummarySource::Entry(original));
+    let record = h
+        .session_observation(entry.history.origin, entry.history.commit)
+        .unwrap();
+    assert_eq!(
+        record.value["session_branch_summary"]["from_id"],
+        serde_json::json!(original)
+    );
     assert!(summary.from_extension);
     assert_eq!(summary.summary, "Extension chose this summary");
     assert_eq!(

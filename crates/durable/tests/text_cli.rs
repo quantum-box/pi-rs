@@ -1250,6 +1250,7 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     ));
     let summary = &saved[0]["data"]["messages"][0];
     assert_eq!(summary["role"], "branchSummary");
+    assert_eq!(summary["fromId"], *original_leaf);
     assert_eq!(
         summary["content"][0]["text"],
         "The fixture was read.\n\n<read-files>\nfixture.txt\nmissing.txt\n</read-files>"

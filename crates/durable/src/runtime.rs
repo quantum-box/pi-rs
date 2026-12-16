@@ -3546,10 +3546,38 @@ pub struct SessionMessageEntry {
     pub branch_summary: Option<Box<SessionBranchSummary>>,
 }
 
+/// The previous leaf of a branch summary, or the empty session root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionBranchSummarySource {
+    Entry(Uuid),
+    Root,
+}
+
+impl Serialize for SessionBranchSummarySource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Entry(id) => serializer.collect_str(&id.hyphenated()),
+            Self::Root => serializer.serialize_str("root"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionBranchSummarySource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let source = String::deserialize(deserializer)?;
+        if source == "root" {
+            return Ok(Self::Root);
+        }
+        Uuid::parse_str(&source)
+            .map(Self::Entry)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBranchSummary {
     pub id: Uuid,
-    pub from_id: Uuid,
+    pub from_id: SessionBranchSummarySource,
     pub summary: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_extension: bool,
@@ -12423,8 +12451,8 @@ impl Harness {
         if !from_extension && generated.is_some() != needs_model {
             return Err(Error::Invalid("Invalid branch summary".into()));
         }
-        let summary = match (plan.leaf, decision.summary.or(generated)) {
-            (Some(from_id), Some(generated))
+        let summary = match decision.summary.or(generated) {
+            Some(generated)
                 if !generated.summary.trim().is_empty()
                     && generated.summary.len() <= 256 * 1024 =>
             {
@@ -12435,15 +12463,18 @@ impl Harness {
                 }
                 Some(SessionBranchSummary {
                     id: Uuid::new_v4(),
-                    from_id,
+                    from_id: plan.leaf.map_or(
+                        SessionBranchSummarySource::Root,
+                        SessionBranchSummarySource::Entry,
+                    ),
                     summary: generated.summary,
                     from_extension,
                     details: generated.details,
                     usage: generated.usage,
                 })
             }
-            (_, None) => None,
-            _ => return Err(Error::Invalid("Invalid branch summary".into())),
+            None => None,
+            Some(_) => return Err(Error::Invalid("Invalid branch summary".into())),
         };
         let label = decision.label.filter(|value| !value.is_empty());
         if label.as_ref().is_some_and(|label| label.len() > 4096) {

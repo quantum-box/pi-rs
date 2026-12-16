@@ -261,7 +261,7 @@ impl SummaryFiles {
 mod tests {
     use super::*;
     use pi_rs_core::ToolCall;
-    use pi_rs_durable::runtime::SessionBranchSummary;
+    use pi_rs_durable::runtime::{SessionBranchSummary, SessionBranchSummarySource};
     use serde_json::json;
     use uuid::Uuid;
 
@@ -269,7 +269,7 @@ mod tests {
     fn generated_summary_tracks_paths_without_consuming_extension_details() {
         let previous = |from_extension, details| SessionBranchSummary {
             id: Uuid::new_v4(),
-            from_id: Uuid::new_v4(),
+            from_id: SessionBranchSummarySource::Entry(Uuid::new_v4()),
             summary: "earlier summary".into(),
             from_extension,
             details: Some(details),
@@ -354,7 +354,7 @@ mod tests {
         files
             .inherit(&SessionBranchSummary {
                 id: Uuid::new_v4(),
-                from_id: Uuid::new_v4(),
+                from_id: SessionBranchSummarySource::Entry(Uuid::new_v4()),
                 summary: "archived".into(),
                 from_extension: false,
                 details: Some(json!({"modifiedFiles":["inherited"]})),
