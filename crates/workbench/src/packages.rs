@@ -732,15 +732,23 @@ fn collect_package_themes_with_home(
         if pattern.starts_with(['!', '-']) || candidate.contains(['*', '?']) {
             continue;
         }
-        let path = root.join(candidate.replace('\\', "/"));
+        // Resolve dot components before checking the file or applying overrides.
+        let path = normalize_filter_path(&root.join(candidate.replace('\\', "/")));
         if path.is_file()
             && path.extension().is_some_and(|ext| ext == "json")
             && select_resource_with_includes(
                 &patterns,
                 |entry| entry == pattern,
                 |filter, exact| {
-                    package_filter::matches_resource(&path, root, filter, exact, true, &home)
-                        .unwrap_or(false)
+                    let matches = |candidate: &Path, base: &Path| {
+                        package_filter::matches_resource(candidate, base, filter, exact, true, &home)
+                            .unwrap_or(false)
+                    };
+                    matches(&path, root)
+                        || (exact
+                            && !path.starts_with(root)
+                            && external_theme_relative_path(&path, root)
+                                .is_some_and(|relative| matches(&relative, Path::new(""))))
                 },
             )
         {
@@ -781,6 +789,17 @@ fn collect_package_themes_with_home(
     let mut seen = std::collections::HashSet::new();
     themes.retain(|path| seen.insert(dunce::simplified(path).to_path_buf()));
     Ok(themes)
+}
+
+// Exact overrides can also name external files relative to the package root.
+fn external_theme_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
+    root.ancestors()
+        .enumerate()
+        .find_map(|(levels, ancestor)| {
+            let suffix = path.strip_prefix(ancestor).ok()?;
+            let parents: PathBuf = std::iter::repeat_n("..", levels).collect();
+            Some(parents.join(suffix))
+        })
 }
 
 struct ResourceFilter {
@@ -3710,6 +3729,48 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         assert!(collect_package_themes(root, &excluded).unwrap().is_empty());
     }
 
+    #[test]
+    fn explicitly_named_themes_resolve_parent_components_before_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let assets = root.join("assets");
+        std::fs::create_dir_all(assets.join("sub")).unwrap();
+        let theme = assets.join(".theme@(dark).json");
+        std::fs::write(&theme, "{}").unwrap();
+
+        let select = |patterns: &[&str]| {
+            collect_package_themes(root, &json!({"themes": patterns})).unwrap()
+        };
+        let entry = "assets/sub/../.theme@(dark).json";
+        let exclude = "!assets/.theme*.json";
+        let force_include = "+assets/.theme@(dark).json";
+        let force_exclude = "-assets/.theme@(dark).json";
+        assert_eq!(select(&[entry]), std::slice::from_ref(&theme));
+        assert!(select(&[entry, force_exclude]).is_empty());
+        assert!(select(&[entry, exclude]).is_empty());
+        assert_eq!(
+            select(&[entry, exclude, force_include]),
+            std::slice::from_ref(&theme)
+        );
+        assert!(select(&[entry, exclude, force_include, force_exclude]).is_empty());
+    }
+
+    #[test]
+    fn explicitly_named_external_themes_can_be_excluded_by_relative_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("package");
+        std::fs::create_dir(&root).unwrap();
+        let theme = directory.path().join(".theme@(dark).json");
+        std::fs::write(&theme, "{}").unwrap();
+
+        let entry = "../.theme@(dark).json";
+        let manifest = json!({"themes": [entry]});
+        assert_eq!(collect_package_themes(&root, &manifest).unwrap(), [theme]);
+
+        let manifest = json!({"themes": [entry, "-../.theme@(dark).json"]});
+        assert!(collect_package_themes(&root, &manifest).unwrap().is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn explicitly_named_theme_files_follow_file_and_directory_symlinks() {
@@ -3726,6 +3787,13 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         )
         .unwrap();
         symlink(&external, root.join("assets/dir-link")).unwrap();
+
+        let theme = root.join("assets/.theme@(dark).json");
+        std::fs::write(&theme, "{}").unwrap();
+        std::fs::write(directory.path().join(".theme@(dark).json"), "{}").unwrap();
+        let manifest = json!({"themes": ["assets/dir-link/../.theme@(dark).json"]});
+        assert_eq!(collect_package_themes(&root, &manifest).unwrap(), [theme]);
+
         let files = vec![
             root.join("assets/file-link.json"),
             root.join("assets/dir-link/theme.json"),
@@ -3891,8 +3959,8 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             std::fs::write(&path, "{}").unwrap();
             assert_eq!(select(&[literal]), [path]);
             assert!(select(&[literal, &format!("-{literal}")]).is_empty());
-            assert!(select(&["*.json"]).is_empty());
         }
+        assert_eq!(select(&["*.json"]), std::slice::from_ref(&visible));
 
         let file = "./~/assets/.draft.json";
         let dir = "./~/assets/.drafts";
