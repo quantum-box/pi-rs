@@ -1668,7 +1668,7 @@ async fn legacy_mcp_exclusions_survive_startup_and_late_registration() {
         servers: vec![],
     };
     let late = catalog
-        .prepare_refresh(&Registry::default(), &empty, vec![], &mut [server.clone()])
+        .prepare_refresh(&Registry::default(), &empty, vec![], std::slice::from_ref(&server))
         .unwrap();
     check(&late.update.registry, &late.servers);
     server.close().await;
