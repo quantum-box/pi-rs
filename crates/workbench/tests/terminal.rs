@@ -8616,6 +8616,44 @@ fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes
     }
 }
 
+fn editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) =
+            start_gated_autocomplete_fixture(root.path(), mode, "model-refresh", "success");
+
+        master.write_all(b"\x1b[200~/model fres\x1b[201~h").unwrap();
+        let _first_lookup = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        master
+            .write_all(b"\x03\x1b[200~new draft\x1b[201~")
+            .unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("new draft") && !text.contains("/model fresh")
+        });
+
+        for cancel in [b"\x03", b"\x1b"] {
+            master
+                .write_all(b"\x15\x1b[200~/model f\x1b[201~i")
+                .unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model fi") && text.contains("› Model fixture choice")
+            });
+            master.write_all(b"x").unwrap();
+            let mut refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            master.write_all(cancel).unwrap();
+            // The callback is blocked until the terminal cancels its request.
+            assert_eq!(refresh.read(&mut [0]).unwrap(), 0, "{mode}: {cancel:?}");
+            master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model fix!") && !text.contains("Autocomplete")
+            });
+        }
+    }
+}
+
 fn slash_path_refresh_blocks_quit_in_both_modes() {
     for (scenario, path, custom_confirm) in [
         ("slash-file-refresh", "/quit", false),
@@ -17224,6 +17262,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes,
         native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
         native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
+        editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes,
         forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes,
         slash_path_refresh_blocks_quit_in_both_modes,
         nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes,

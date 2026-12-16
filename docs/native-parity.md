@@ -3716,10 +3716,12 @@ its ID is still available. A credential-only reload preserves the session
 scope resolved from an explicit --models flag, which Pi uses for argument
 completion and exact matching. Confirmations during an extension's
 catalog refresh leave the request and the selected ID in place. Escape and
-Ctrl+C cancel the pending menu refresh and keep the draft and any running
-response. If the refresh returns no candidates, the next confirmation
-leaves the draft in place. Pasting a full command leaves it ready to
-submit as written.
+Ctrl+C cancel a pending refresh of an open model argument menu, including
+after editing the argument, and keep the draft and any running response.
+During the first lookup, before a menu has opened, the keys use their
+normal editor bindings. If the catalog refresh returns no candidates, the
+next confirmation leaves the draft in place. Pasting a full command
+leaves it ready to submit as written.
 Native model suggestions are also available when an extension delegates to
 the combined autocomplete provider.
 [Pi model argument completion](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L885-L905)

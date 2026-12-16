@@ -27,6 +27,7 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
             "range" => range_autocomplete_fixture_reply(&request),
             "rewrite" => rewrite_autocomplete_fixture_reply(&request),
             "file-refresh" => file_refresh_fixture_reply(&request),
+            "model-refresh" => model_refresh_fixture_reply(&request),
             "slash-file-refresh" | "slash-catalog-refresh" => {
                 slash_file_refresh_fixture_reply(&request, scenario == "slash-catalog-refresh")
             }
@@ -53,6 +54,7 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
                     "range" => &["alias"],
                     "rewrite" => &["alias"],
                     "file-refresh"
+                    | "model-refresh"
                     | "slash-file-refresh"
                     | "slash-catalog-refresh"
                     | "file-provenance" => &["inner"],
@@ -237,6 +239,27 @@ fn file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value 
         return Value::Null;
     }
     json!({"type":"next"})
+}
+
+fn model_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    let call = &request["call"];
+    if call["method"] != "getSuggestions" {
+        return Value::Null;
+    }
+    match call["draft"]["text"].as_str() {
+        Some("/model fi") => {}
+        Some("/model fix" | "/model fresh") if wait_for_release() => {}
+        _ => return Value::Null,
+    }
+    let prefix = call["draft"]["text"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("/model ");
+    json!({"type":"suggestions","prefix":prefix,"items":[
+        {"value":"ollama/fixture","label":"Model fixture choice"}
+    ]})
 }
 
 fn slash_file_refresh_fixture_reply(

@@ -3114,7 +3114,7 @@ impl View {
             || self.dialog().is_some()
             || self.share_blocks_input()
             || self.remote_task.is_some()
-            || (keys.matches("tui.select.cancel", key) && self.model_argument_refresh_waiting())
+            || (keys.matches("tui.select.cancel", key) && self.model_argument_menu_owns_cancel())
         {
             return false;
         }
@@ -9758,7 +9758,7 @@ async fn run_terminal(
                 }
                 let refreshing_file_menu = view.dynamic_autocomplete.has_file_selection();
                 let refresh_extension_completion = if picker_key {
-                    false
+                    None
                 } else {
                     let action = View::draft_key_action(
                         &keys,
@@ -9766,16 +9766,18 @@ async fn run_terminal(
                         view.editor.text.is_empty() && view.draft_images.is_empty(),
                         key,
                     );
-                    let suggesting = view.dynamic_autocomplete.is_suggesting()
-                        || view.picker.as_ref().is_some_and(Picker::is_completion);
+                    let refresh = if action.is_empty()
+                        || action.starts_with("tui.editor.delete")
+                        || matches!(
+                            action,
+                            "tui.editor.undo" | "tui.editor.yank" | "tui.editor.yankPop"
+                        ) {
+                        view.completion_refresh_for_edit()
+                    } else {
+                        None
+                    };
                     view.close_completion_menu();
-                    suggesting
-                        && (action.is_empty()
-                            || action.starts_with("tui.editor.delete")
-                            || matches!(
-                                action,
-                                "tui.editor.undo" | "tui.editor.yank" | "tui.editor.yankPop"
-                            ))
+                    refresh
                 };
                 if keys.matches("tui.select.cancel", key) {
                     view.model_argument_confirmation = None;
@@ -10322,12 +10324,15 @@ async fn run_terminal(
                 {
                     let resume_file_completion = action.starts_with("tui.editor.delete")
                         && view.editor.removed_file_trigger().is_some();
-                    if (refresh_extension_completion || resume_file_completion)
+                    if (refresh_extension_completion.is_some() || resume_file_completion)
                         && !view.request_dynamic_suggestions(
                             &args,
                             worker.as_mut(),
                             false,
-                            true,
+                            Some(
+                                refresh_extension_completion
+                                    .unwrap_or(autocomplete::CompletionRefresh::Menu),
+                            ),
                             refreshing_file_menu,
                         )
                     {
@@ -10477,7 +10482,7 @@ async fn run_terminal(
                             &args,
                             worker.as_mut(),
                             true,
-                            false,
+                            None,
                             refreshing_file_menu,
                         ) {
                             complete_input(&args, &mut view);

@@ -148,6 +148,11 @@ pub(super) struct ModelArgumentConfirmation {
     selected: String,
 }
 
+pub(super) enum CompletionRefresh {
+    Menu,
+    ModelArgument,
+}
+
 enum ModelArgumentSource {
     Scoped(Vec<ScopedChoice>),
     Available(Vec<String>),
@@ -698,6 +703,7 @@ struct Pending {
     slash: SlashCompletion,
     file_completion: FileCompletion,
     refreshing_file_menu: bool,
+    refreshing_model_menu: bool,
     submit: Option<KeyEvent>,
 }
 
@@ -835,6 +841,7 @@ impl DynamicAutocomplete {
             slash,
             file_completion,
             refreshing_file_menu: false,
+            refreshing_model_menu: false,
             submit: None,
         });
         true
@@ -872,41 +879,29 @@ impl View {
                 _ => None,
             });
         let explicit = self.picker.is_none() && pending_force == Some(true);
-        if let Some(picker) = &self.picker {
-            let Some(Selection::Completion {
-                text,
-                range: selection_range,
-                ..
-            }) = picker.selected()
-            else {
+        let refresh = if self.picker.is_some() {
+            let Some(selected) = self.selected_model_argument(&range) else {
                 return false;
             };
-            let is_model_argument = if picker.is_extension_completion() {
-                self.dynamic_autocomplete.menu.as_ref().is_some_and(|menu| {
-                    menu.draft == draft
-                        && literal_prefix_range(&draft, &menu.prefix).as_ref() == Some(&range)
-                })
-            } else {
-                selection_range == range
-            };
-            if !is_model_argument {
-                return false;
-            }
             self.model_argument_confirmation = Some(ModelArgumentConfirmation {
                 draft: draft.clone(),
-                selected: text,
+                selected,
             });
-        } else if pending_force.is_none()
-            && !self
-                .model_argument_confirmation
-                .as_ref()
-                .is_some_and(|previous| previous.draft == draft)
-        {
-            return false;
-        }
+            CompletionRefresh::ModelArgument
+        } else {
+            if pending_force.is_none()
+                && !self
+                    .model_argument_confirmation
+                    .as_ref()
+                    .is_some_and(|previous| previous.draft == draft)
+            {
+                return false;
+            }
+            CompletionRefresh::Menu
+        };
 
         self.picker = None;
-        if self.request_dynamic_suggestions(args, worker, explicit, true, false) {
+        if self.request_dynamic_suggestions(args, worker, explicit, Some(refresh), false) {
             return true;
         }
         self.dynamic_autocomplete.invalidate();
@@ -933,6 +928,44 @@ impl View {
         true
     }
 
+    fn selected_model_argument(&self, range: &Range<usize>) -> Option<String> {
+        let picker = self.picker.as_ref()?;
+        let Selection::Completion {
+            text,
+            range: selection_range,
+            ..
+        } = picker.selected()?
+        else {
+            return None;
+        };
+        let is_model_argument = if picker.is_extension_completion() {
+            self.dynamic_autocomplete.menu.as_ref().is_some_and(|menu| {
+                self.autocomplete_current(&menu.draft)
+                    && literal_prefix_range(&menu.draft, &menu.prefix).as_ref() == Some(range)
+            })
+        } else {
+            &selection_range == range
+        };
+        is_model_argument.then_some(text)
+    }
+
+    pub(super) fn completion_refresh_for_edit(&self) -> Option<CompletionRefresh> {
+        if self.model_argument_menu_owns_cancel()
+            || (self.picker.as_ref().is_some_and(Picker::is_completion)
+                && model_argument_range(&self.editor, true)
+                    .and_then(|range| self.selected_model_argument(&range))
+                    .is_some())
+        {
+            Some(CompletionRefresh::ModelArgument)
+        } else if self.dynamic_autocomplete.is_suggesting()
+            || self.picker.as_ref().is_some_and(Picker::is_completion)
+        {
+            Some(CompletionRefresh::Menu)
+        } else {
+            None
+        }
+    }
+
     fn restore_model_argument_focus(&mut self, picker: &mut Picker) {
         if let Some(previous) = self.model_argument_confirmation.take()
             && self.autocomplete_current(&previous.draft)
@@ -950,8 +983,19 @@ impl View {
                 .is_some_and(|previous| self.autocomplete_current(&previous.draft))
     }
 
+    pub(super) fn model_argument_menu_owns_cancel(&self) -> bool {
+        self.picker.is_none()
+            && self
+                .dynamic_autocomplete
+                .pending
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.refreshing_model_menu && self.autocomplete_current(pending.call.draft())
+                })
+    }
+
     pub(super) fn cancel_model_argument_refresh(&mut self, keys: &Keys, key: KeyEvent) -> bool {
-        if !keys.matches("tui.select.cancel", key) || !self.model_argument_refresh_waiting() {
+        if !keys.matches("tui.select.cancel", key) || !self.model_argument_menu_owns_cancel() {
             return false;
         }
         self.close_completion_menu();
@@ -1174,7 +1218,7 @@ impl View {
         args: &Cli,
         worker: Option<&mut Worker>,
         explicit: bool,
-        refresh: bool,
+        refresh: Option<CompletionRefresh>,
         refreshing_file_menu: bool,
     ) -> bool {
         let Some(worker) = worker else { return false };
@@ -1182,7 +1226,7 @@ impl View {
             return false;
         }
         let slash = native_slash_name(&self.editor);
-        if !explicit && !refresh && !self.has_autocomplete_trigger() {
+        if !explicit && refresh.is_none() && !self.has_autocomplete_trigger() {
             return false;
         }
         let force = explicit && !slash;
@@ -1194,8 +1238,19 @@ impl View {
             .suggestion_fallback(args, &self.editor, &draft.text, force, false)
             .map_or(
                 (None, SlashCompletion::None, FileCompletion::None),
-                |fallback| (Some(fallback.reply), fallback.slash, fallback.file_completion),
+                |fallback| {
+                    (
+                        Some(fallback.reply),
+                        fallback.slash,
+                        fallback.file_completion,
+                    )
+                },
             );
+        // Carry an open model menu across replacement requests, including a
+        // catalog update that restarts an in-flight edit.
+        let refreshing_model_menu = (matches!(&refresh, Some(CompletionRefresh::ModelArgument))
+            || self.model_argument_menu_owns_cancel())
+            && model_argument_range(&self.editor, true).is_some();
         let call = AutocompleteCall::GetSuggestions { draft, force };
         // A wrapper can delegate to current-line commands even when the editor
         // has no native slash menu for this line.
@@ -1218,7 +1273,8 @@ impl View {
             delegated_commands,
         );
         if let Some(pending) = &mut self.dynamic_autocomplete.pending {
-            pending.refreshing_file_menu = (refresh || explicit) && refreshing_file_menu;
+            pending.refreshing_file_menu = (refresh.is_some() || explicit) && refreshing_file_menu;
+            pending.refreshing_model_menu = refreshing_model_menu;
         }
         sent
     }
@@ -1811,6 +1867,10 @@ mod tests {
         assert!(!view.refresh_model_argument_completion(&args, None));
         assert!(view.dynamic_autocomplete.menu.is_some());
         assert!(matches!(
+            view.completion_refresh_for_edit(),
+            Some(CompletionRefresh::Menu)
+        ));
+        assert!(matches!(
             view.picker.as_ref().and_then(Picker::selected),
             Some(Selection::Completion { text, .. }) if text == "#extension"
         ));
@@ -1893,6 +1953,7 @@ mod tests {
             slash: SlashCompletion::None,
             file_completion: FileCompletion::None,
             refreshing_file_menu: false,
+            refreshing_model_menu: false,
             submit: None,
         });
         id
@@ -1955,14 +2016,11 @@ mod tests {
         let keys = Keys::default();
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(keys.action(ctrl_c, false), Some("app.clear"));
         for key in [escape, ctrl_c] {
             let mut view = View::default();
             view.editor.replace("/model refresh98".into());
             let draft = view.autocomplete_draft();
-            view.model_argument_confirmation = Some(ModelArgumentConfirmation {
-                draft: draft.clone(),
-                selected: "ollama/refresh98".into(),
-            });
             let id = set_pending(
                 &mut view,
                 AutocompleteCall::GetSuggestions {
@@ -1971,10 +2029,22 @@ mod tests {
                 },
             );
 
+            // A first lookup has not displayed a menu and leaves both keys to the draft.
+            assert!(view.draft_receives_interrupt(&args, &keys, escape));
+            assert!(!view.cancel_model_argument_refresh(&keys, key));
+            view.dynamic_autocomplete
+                .pending
+                .as_mut()
+                .unwrap()
+                .refreshing_model_menu = true;
+
+            // The edited menu still owns cancellation after its selection was discarded.
+            assert!(!view.model_argument_refresh_waiting());
             assert!(!view.draft_receives_interrupt(&args, &keys, escape));
             assert!(view.cancel_model_argument_refresh(&keys, key));
             assert!(view.autocomplete_current(&draft));
             assert!(view.draft_receives_interrupt(&args, &keys, escape));
+            assert!(!view.cancel_model_argument_refresh(&keys, key));
             assert_eq!(
                 view.take_autocomplete_cancellation(),
                 Some(json!({"type":"cancel_autocomplete", "id":id})),
