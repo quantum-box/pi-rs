@@ -12186,7 +12186,11 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
 fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model() {
     let provider = "qwen-token-plan-individual";
     let saved = "qwen4-max-preview";
-    let advertised = ["QWEN4-MAX-PREVIEW", "QWEN4-MAX-PREVIEW", "Qwen4-Max-Preview"];
+    let advertised = [
+        "QWEN4-MAX-PREVIEW",
+        "QWEN4-MAX-PREVIEW",
+        "Qwen4-Max-Preview",
+    ];
     let current = "qwen4-max";
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
@@ -12266,8 +12270,8 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
                 .then(|| (std::mem::take(&mut listings), std::mem::take(&mut requests)))
         })
     });
-    for session_mode in std::iter::repeat_n("--resume=history.jsonl", advertised.len())
-        .chain(["--no-session"])
+    for session_mode in
+        std::iter::repeat_n("--resume=history.jsonl", advertised.len()).chain(["--no-session"])
     {
         let output = isolated_cli_command(&workspace)
             .args([
