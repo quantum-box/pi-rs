@@ -173,6 +173,8 @@
         // An exact tool at that path keeps its normal function properties.
         const selectedOwner = flat ? undefined : owner;
         if (boundOwner !== undefined || publishedOwner(name, flat, selectedOwner) !== undefined) return false;
+        // Unresolved server prefixes can expose names inherited from Object.prototype.
+        if (flat && pending.has(name) && embeddedNamespaces.has(name) && key in Object.prototype) return true;
         const child = name + "__" + key;
         if (flat || !embeddedNamespaces.has(owner)) return hasPublishedChild(child, selectedOwner);
         const parent = embeddedMember(owner, name);
@@ -184,11 +186,13 @@
         const owner = publishedOwner(name, flat, selectedOwner);
         return owner === undefined ? undefined : routedTool(name, owner, flat, owner);
     };
-    const toolPath = (name, owner, flat = false) => {
+    const toolPath = (name, owner, flat = false, exactNamespaceKey = false) => {
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
         // An explicit embedded namespace already fixed the server boundary.
-        if (flat || !embeddedNamespaces.has(owner)) checkMemberPath("", name, "tools." + name, owner);
+        if (embeddedServers.size && (flat || !embeddedNamespaces.has(owner))) {
+            checkEmbeddedNamespace(name.split("__"), "tools." + name, owner, exactNamespaceKey);
+        }
         return routedTool(name, owner, flat);
     };
     const scopedAlias = (name, owner) => {
@@ -263,14 +267,15 @@
         }
         return matches.values().next().value;
     };
-    const checkEmbeddedNamespace = (parts, label, flatOwner) => {
+    const checkEmbeddedNamespace = (parts, label, flatOwner, exactNamespaceKey = false) => {
         if (!embeddedServers.size || parts.length < 3) return;
         const path = parts.map(comparable).join("__");
         const selected = flatOwner === undefined ? undefined : comparablePath(flatOwner);
         const literal = parts.join("__");
         const terminal = parts.at(-1);
-        const readablePrefix = !(terminal in Object.prototype) && (pending.has(literal) ||
-            [...pending].some(name => registered.has(name) && comparablePath(name) === path));
+        // A complete top-level namespace key does not read an inherited property.
+        const readablePrefix = (exactNamespaceKey || !(terminal in Object.prototype)) &&
+            (pending.has(literal) || [...pending].some(name => registered.has(name) && comparablePath(name) === path));
         for (const server of embeddedServers) {
             const owner = comparablePath(server);
             if (selected === owner || selected?.startsWith(owner + "__")) continue;
@@ -322,14 +327,15 @@
                     if (original) return original;
                     if (prefix === "") {
                         const owner = pendingOwner(name);
+                        const exactNamespaceKey = embeddedNamespaces.has(name);
                         // A pending server key can also be a flat prefix of a shorter
                         // pending owner. Keep it unresolved until a call, unless the
                         // startup catalog declares a server at or below this boundary.
-                        if (embeddedNamespaces.has(name) && (!owner || !pending.has(name) ||
+                        if (exactNamespaceKey && (!owner || !pending.has(name) ||
                             [...startupOwners].some(candidate => atOrBelow(candidate, name)))) {
                             return namespaceView(name, name, embeddedNamespaces.get(name), embeddedGroups);
                         }
-                        if (owner) return toolPath(name, owner, true);
+                        if (owner) return toolPath(name, owner, true, exactNamespaceKey);
                     }
                 }
                 // A namespace with no startup members can still receive a tool with an inherited name.

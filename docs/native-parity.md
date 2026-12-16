@@ -2156,9 +2156,14 @@ startup catalog had no server declaration at or below that key. For example,
 `tools.mcp__docs__v2.update()` compares both pending owners when `docs` and
 `docs__v2` overlap and the tool key has yet to be published to the script.
 Members appended to a flat prefix keep using flat lookup across embedded
-boundaries. To disambiguate, use `describeNamespace("docs__v2")` and call the
-exact tool key it returns. Members of a selected namespace stay within its
-owner. A visible old member path can include inherited properties such as
+boundaries. If a server key ends in a segment that matches a property of
+`Object.prototype`, use the complete top-level key, as in
+`tools["mcp__docs__constructor"].lookup()`. To disambiguate, use
+`describeNamespace("docs__v2")` and call the exact tool key it returns.
+Members of a selected namespace stay within its owner. An unresolved flat
+prefix for a pending server can call members named `valueOf` or `toString`
+by their explicit names.
+A visible old member path can include inherited properties such as
 `toString`, `call`, `bind`, or `apply`. A callable tool at the parent path keeps
 its function methods, and a joined member key can still select its child.
 The exact flat tool name calls the owner that published it.

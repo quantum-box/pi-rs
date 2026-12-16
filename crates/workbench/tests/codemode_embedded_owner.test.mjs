@@ -37,9 +37,10 @@ const own = [
 
 function fixture(state, {
     ancestorConnecting = false, local = own, other = foreign, pendingAncestor = [],
+    namespace = owner,
 } = {}) {
     const startup = ancestorConnecting ? other : [...other, ancestor];
-    const pending = state === "registered" ? [] : [owner];
+    const pending = state === "registered" ? [] : [namespace];
     if (ancestorConnecting) pending.push(parent);
     const catalog = state === "connecting" ? startup : [
         ...startup,
@@ -61,15 +62,18 @@ function fixture(state, {
             let tool;
             if (selected === null) {
                 tool = catalog.find(item => item.name === name && !item.arrived);
-            } else if (selected === owner && !flat) {
+            } else if (selected === namespace && !flat) {
                 await ready.promise;
                 tool = local.find(item => item.name === name);
                 if (!tool && !exact) tool = local.find(item => item.preRegistrationName === name);
             } else if (flat && pendingAncestor.length > 0) {
                 await ready.promise;
-                const matches = [...local, ...pendingAncestor].filter(item => item.name === name);
-                assert.equal(matches.length, 1, name);
-                [tool] = matches;
+                const candidates = [...local, ...pendingAncestor];
+                const matches = candidates.filter(item => item.name === name || item.preRegistrationName === name);
+                if (new Set(matches.map(item => item.namespace)).size > 1) {
+                    return JSON.stringify({ ok: false, error: "ambiguous tool " + name });
+                }
+                tool = matches.find(item => item.name === name);
             }
             assert.ok(tool, JSON.stringify(calls.at(-1)));
             return JSON.stringify({ ok: true, value: { owner: tool.namespace, name: tool.name, args: JSON.parse(args) } });
@@ -77,12 +81,12 @@ function fixture(state, {
         async __discover(operation, args) {
             discoveries.push({ operation, args: JSON.parse(args) });
             assert.equal(operation, "namespace");
-            assert.deepEqual(JSON.parse(args), [owner]);
+            assert.deepEqual(JSON.parse(args), [namespace]);
             await ready.promise;
             const arrivals = state === "registered" ? [] : local;
             return JSON.stringify({
                 ok: true,
-                value: { name: owner, tools: local.map(({ name }) => ({ name })) },
+                value: { name: namespace, tools: local.map(({ name }) => ({ name })) },
                 publishedOwners: Object.fromEntries(arrivals.map(tool => [tool.name, tool.namespace])),
                 publishedOriginalNames: Object.fromEntries(arrivals
                     .filter(tool => tool.preRegistrationName)
@@ -184,6 +188,93 @@ test("unlisted overlapping pending servers keep both flat path spellings unresol
     }
     const expected = { name: shorter.name, args: {}, selected: owner, flat: true, exact: false };
     assert.deepEqual(calls, [expected, expected]);
+});
+
+for (const terminal of ["constructor", "toString"]) {
+    test("an exact top-level namespace key can end in " + terminal, async () => {
+        const namespace = owner + "__" + terminal;
+        const shorterMember = "v2__items__" + terminal;
+        const lookup = declaration(namespace, "lookup");
+        const shared = declaration(namespace, "shared");
+        const shortOnly = declaration(parent, shorterMember + "__short_only");
+        const { run, calls, discoveries, release } = fixture("connecting", {
+            ancestorConnecting: true,
+            namespace,
+            local: [lookup, shared],
+            other: [],
+            pendingAncestor: [
+                declaration(parent, shorterMember),
+                shortOnly,
+                declaration(parent, shorterMember + "__shared_abcd1234", shorterMember + "__shared"),
+            ],
+        });
+
+        run(`const scope = tools["${namespace}"]; const shared = scope.shared;`);
+        for (const path of [
+            `tools["${parent}__v2"]["items__${terminal}"]`,
+            `tools.mcp.docs["${shorterMember}"]`,
+        ]) {
+            assert.throws(() => run(path + ".lookup"), /Ambiguous namespace/);
+        }
+        assert.deepEqual(calls, []);
+        assert.deepEqual(discoveries, []);
+
+        release();
+        result(await run("scope({})"), parent, namespace);
+        result(await run("scope.lookup({})"), namespace, lookup.name);
+        result(await run("scope.short_only({})"), parent, shortOnly.name);
+        await assert.rejects(run("shared({})"), /ambiguous tool/);
+        assert.deepEqual(calls, [
+            { name: namespace, args: {}, selected: parent, flat: true, exact: false },
+            { name: lookup.name, args: {}, selected: namespace, flat: true, exact: false },
+            { name: shortOnly.name, args: {}, selected: namespace, flat: true, exact: false },
+            { name: shared.name, args: {}, selected: namespace, flat: true, exact: false },
+        ]);
+
+        await run(`describeNamespace("${namespace}")`);
+        result(await run("shared({})"), namespace, shared.name);
+        assert.deepEqual(calls.at(-1), {
+            name: shared.name, args: {}, selected: namespace, flat: false, exact: true,
+        });
+    });
+}
+
+test("an unresolved embedded prefix exposes inherited tool names without calling probes", async () => {
+    const namespace = parent + "__v2";
+    const inherited = ["valueOf", "toString", "hasOwnProperty", "constructor"];
+    const shorter = declaration(parent, "v2");
+    const local = [...inherited, "lookup", "then", "toJSON"].map(member => declaration(namespace, member));
+    const { run, calls, discoveries, release } = fixture("connecting", {
+        ancestorConnecting: true,
+        namespace,
+        local,
+        other: [],
+        pendingAncestor: [shorter],
+    });
+    run(`const scope = tools["${namespace}"];`);
+    assert.equal(await run(`(async () => {
+        return (await scope) === scope && scope.then === undefined && scope.toJSON === undefined &&
+            JSON.stringify({scope}) === "{}" && String(scope).startsWith("function ");
+    })()`), true);
+    for (const method of methods) {
+        assert.equal(run(`scope.${method} === Function.prototype.${method}`), true);
+    }
+    assert.equal(run("scope.lookup.valueOf === Object.prototype.valueOf"), true);
+    assert.equal(run("scope.valueOf === Object.prototype.valueOf"), false);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(discoveries, []);
+
+    release();
+    for (const member of inherited) {
+        result(await run(`scope["${member}"]({})`), namespace, namespace + "__" + member);
+    }
+    for (const member of ["then", "toJSON"]) {
+        result(await run(`tools["${namespace}__${member}"]({})`), namespace, namespace + "__" + member);
+    }
+    for (const call of ["scope.call(undefined, {})", "scope.bind(undefined, {})()", "scope.apply(undefined, [{}])"]) {
+        result(await run(call), parent, shorter.name);
+    }
+    assert.deepEqual(calls.map(({ flat, exact }) => [flat, exact]), Array(9).fill([true, false]));
 });
 
 test("a partial flat path cannot enter a registered embedded server", async () => {
