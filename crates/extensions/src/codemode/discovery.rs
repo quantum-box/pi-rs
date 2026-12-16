@@ -7,8 +7,7 @@ use super::{
 };
 use futures_util::future::join_all;
 use pi_rs_core::{
-    CancellationToken, ExtensionResult, PendingToolNamespace, ToolHost,
-    resolve_script_tool_member,
+    CancellationToken, ExtensionResult, PendingToolNamespace, ToolHost, resolve_script_tool_member,
 };
 use std::sync::{Arc, Mutex};
 
@@ -1639,8 +1638,16 @@ mod tests {
         assert_eq!(
             *host.calls.lock().unwrap(),
             [
-                ("mcp__docs".into(), "v2__up_date".into(), json!({"source":0})),
-                ("mcp__docs".into(), "v2__up_date".into(), json!({"source":1})),
+                (
+                    "mcp__docs".into(),
+                    "v2__up_date".into(),
+                    json!({"source":0})
+                ),
+                (
+                    "mcp__docs".into(),
+                    "v2__up_date".into(),
+                    json!({"source":1})
+                ),
                 ("mcp__docs__v2".into(), "update".into(), json!({"source":2})),
             ]
         );
