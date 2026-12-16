@@ -18706,6 +18706,173 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn turn_end_entries_are_durable_ordered_and_excluded_from_model_context() {
+        use crate::{CustomEntry, Event, LifecycleEvent, ToolHost};
+
+        struct Hook {
+            id: &'static str,
+            journal: PathBuf,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                self.id
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                if self.id == "first" {
+                    vec![Arc::new(LifecycleMessageTool)]
+                } else {
+                    vec![]
+                }
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle_with_host(
+                &self,
+                event: &LifecycleEvent,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> crate::ExtensionResult<()> {
+                if !matches!(event, LifecycleEvent::TurnEnd { .. }) {
+                    assert!(!host.supports_custom_entries());
+                    return Ok(());
+                }
+                assert!(host.supports_custom_entries());
+                assert!(!host.supports_custom_entry_read());
+                let LifecycleEvent::TurnEnd { turn_index: 0, .. } = event else {
+                    return Ok(());
+                };
+                if self.id == "first" {
+                    let usage = serde_json::from_value(serde_json::json!({
+                        "kind":"delegate","provider":"fixture","model":"child",
+                        "usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":1,
+                                 "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+                    }))
+                    .unwrap();
+                    host.append_usage(usage).await?;
+                }
+                let data = Some(serde_json::json!({"private_plan_state": self.id}));
+                host.append_entry(CustomEntry {
+                    custom_type: "plan-mode".into(),
+                    data: data.clone(),
+                })
+                .await?;
+
+                // The host has already acknowledged the write while this hook is live.
+                let snapshot = Session::snapshot(&self.journal).unwrap();
+                assert!(matches!(
+                    &snapshot.records().last().unwrap().event,
+                    Event::CustomEntry { entry } if entry.custom_type == "plan-mode" && entry.data == data
+                ));
+                Ok(())
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let model = Arc::new(MessageDeliveryModel(requests.clone()));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("turn-end.jsonl");
+        let mut builder = SessionBuilder::new(model.clone(), "fixture");
+        for id in ["first", "second"] {
+            builder = builder
+                .extension(Arc::new(Hook {
+                    id,
+                    journal: path.clone(),
+                }))
+                .unwrap();
+        }
+        let mut session = builder.open(&path).unwrap();
+        let mut events = session.subscribe();
+        platform_time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("first prompt"),
+        )
+        .await
+        .expect("turn-end host acknowledgement timed out")
+        .unwrap();
+
+        let mut order = Vec::new();
+        let mut entry_ids = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(SessionEvent::Record(record)) => match &record.event {
+                    Event::ToolFinished { .. } => order.push("tool"),
+                    Event::UsageRecorded { .. } => order.push("usage"),
+                    Event::CustomEntry { entry } => {
+                        assert_eq!(entry.custom_type, "plan-mode");
+                        let id = entry.data.as_ref().unwrap()["private_plan_state"].as_str();
+                        order.push(match id {
+                            Some("first") => "first",
+                            Some("second") => "second",
+                            other => panic!("unexpected plan state {other:?}"),
+                        });
+                        entry_ids.push(record.id);
+                    }
+                    Event::TurnEndCallbacksCompleted { .. } => order.push("completed"),
+                    _ => {}
+                },
+                Ok(SessionEvent::ExtensionLifecycleError { message, .. }) => panic!("{message}"),
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(
+            order,
+            ["tool", "usage", "first", "second", "completed", "completed"]
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        session.close().await.unwrap();
+        drop(session);
+
+        let mut reopened = SessionBuilder::new(model, "fixture").open(&path).unwrap();
+        {
+            let journal = reopened.journal().unwrap();
+            let branch = journal.branch();
+            let entries: Vec<_> = branch
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::CustomEntry { entry } => Some((record.id, &entry.data)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    (
+                        entry_ids[0],
+                        &Some(serde_json::json!({"private_plan_state": "first"}))
+                    ),
+                    (
+                        entry_ids[1],
+                        &Some(serde_json::json!({"private_plan_state": "second"}))
+                    ),
+                ],
+            );
+        }
+        reopened.prompt("second prompt").await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            assert!(
+                request
+                    .iter()
+                    .any(|message| matches!(message, Message::Tool { .. }))
+            );
+            assert!(
+                !serde_json::to_string(request)
+                    .unwrap()
+                    .contains("private_plan_state")
+            );
+        }
+    }
+
     struct RequestMessageHook(AtomicUsize);
     #[async_trait::async_trait]
     impl Extension for RequestMessageHook {

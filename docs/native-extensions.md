@@ -45,6 +45,16 @@ it streams startup entries before acknowledging the transition. A duplex
 callback receives the original reason (including `new` or `fork`), even
 without `session_transition_reasons`. The legacy translation to `resume`
 applies only to detached v1 callbacks.
+
+During an active turn, the observing `turn_end` callback can call
+`ToolHost::append_entry` after the assistant and tool results are saved.
+Executable extensions opt in with `lifecycle_host_calls` and receive
+`has_custom_entries` for this callback. The entry is saved on the active
+branch without adding model context. Each successful write emits one
+`SessionEvent::Record` to SDK subscribers before acknowledgement. The write
+must be admitted while the callback is live. A later callback error or
+cancellation leaves admitted, committed entries intact.
+
 Other callback and tool paths do not yet all expose these operations. See
 the [native parity details](native-parity.md#active-run-native-custom-messages).
 
