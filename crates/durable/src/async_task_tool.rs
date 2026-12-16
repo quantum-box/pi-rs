@@ -626,6 +626,9 @@ pub enum DurableTaskResult {
     Outcome(Outcome),
 }
 
+pub(crate) const LEADING_TOOL_OUTPUT_FIELD: &str = "leading_tool_output";
+pub(crate) const SCHEMA_REJECTED_OUTPUT_FIELD: &str = "schema_rejected_output";
+
 /// Read the finalized abort after-hook receipt after the task is cancelled.
 /// Absence means no usable abort hook result was committed.
 pub fn read_aborted_after_result(
@@ -2893,6 +2896,7 @@ impl StandaloneBeforeHookHost {
 }
 
 struct SelectedBeforeHooks(crate::extension::Resolved);
+
 #[async_trait::async_trait]
 impl crate::extension::Hook for SelectedBeforeHooks {
     async fn before_tool(
@@ -2924,6 +2928,29 @@ impl crate::extension::Hook for SelectedBeforeHooks {
         nested: bool,
         context: &crate::extension::Context<'_>,
     ) -> Result<Option<crate::extension::ToolBlockResult>, String> {
+        let (value, _) = self
+            .checked_after_tool_blocks(call, result, nested, context, None, None)
+            .await?;
+        Ok((value != *result).then_some(value))
+    }
+}
+
+impl SelectedBeforeHooks {
+    async fn checked_after_tool_blocks(
+        &self,
+        call: &crate::extension::ToolCall,
+        result: &crate::extension::ToolBlockResult,
+        nested: bool,
+        context: &crate::extension::Context<'_>,
+        schema: Option<&serde_json::Value>,
+        fits_mask: Option<crate::extension::ToolResultFits<'_>>,
+    ) -> Result<
+        (
+            crate::extension::ToolBlockResult,
+            crate::extension::LeadingToolOutput,
+        ),
+        String,
+    > {
         let required = result.diagnostics.iter().find(|diagnostic| {
             matches!(
                 diagnostic.code.as_deref(),
@@ -2938,24 +2965,30 @@ impl crate::extension::Hook for SelectedBeforeHooks {
                 )
             )
         });
-        let value = self
-            .0
+        self.0
             .after_tool_blocks_checked(
                 call,
                 result.clone(),
                 nested,
                 context,
                 |candidate| replay_safe::validate_content_hook_result(candidate, required, true),
-                |candidate| replay_safe::validate_content_hook_result(candidate, required, false),
+                |candidate| {
+                    if fits_mask.is_none() {
+                        replay_safe::validate_content_hook_result(candidate, required, false)
+                    } else {
+                        replay_safe::validate_content_hook_replacement(candidate, required)
+                    }
+                },
                 required.is_some_and(|d| {
                     matches!(
                         d.code.as_deref(),
                         Some("aborted" | "restart_limit" | "tool_unavailable" | "interrupted")
                     )
                 }),
+                schema,
+                fits_mask,
             )
-            .await?;
-        Ok((value != *result).then_some(value))
+            .await
     }
 }
 
@@ -3336,7 +3369,7 @@ impl crate::task_scheduler::Handler for SealedExecutor {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let result = rt.block_on(async {
+        let (result, _) = rt.block_on(async {
             let call = crate::extension::ToolCall {
                 name: self.identity.spec.name.clone(),
                 arguments: args,
@@ -3359,7 +3392,7 @@ impl crate::task_scheduler::Handler for SealedExecutor {
                 _=cancellation.cancelled()=>Err("interrupted cleanup cancelled".to_string()),
                 result=selected.after_tool_blocks_checked(&call,initial,true,&ctx,
                     |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),true),
-                    |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),false), true)=>result,
+                    |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),false), true, None, None)=>result,
             }
         })?;
         if memo.0.load(std::sync::atomic::Ordering::Acquire) {

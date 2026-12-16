@@ -741,7 +741,22 @@ pub fn project_nonvision_request(
     for binding in blocks.values_mut() {
         project_blocks(&mut binding.blocks, USER_IMAGE_OMITTED);
     }
-    for binding in tool_blocks.values_mut() {
+    for (&index, binding) in tool_blocks {
+        if let Some(pi_rs_core::Message::Tool { is_structured, .. }) =
+            request.messages.get_mut(index)
+        {
+            if *is_structured == Some(true)
+                && let Some(projected) =
+                    pi_rs_core::project_bound_tool_output_images(&binding.blocks, *is_structured)
+            {
+                binding.blocks.splice(..1, projected.blocks);
+            }
+            if binding.blocks.iter().any(|block| block["type"] == "image") {
+                // Omission turns a block binding into display text. Keep any
+                // envelope-shaped captions literal when the adapter reads it.
+                *is_structured = Some(false);
+            }
+        }
         project_blocks(&mut binding.blocks, TOOL_IMAGE_OMITTED);
     }
     for message in &mut request.messages {
@@ -754,43 +769,22 @@ pub fn project_nonvision_request(
                 };
                 *message = pi_rs_core::Message::User { content };
             }
-            pi_rs_core::Message::Tool { content, .. } => {
-                // Legacy tools can embed images in data.content, which core adapters extract.
-                // Replace only images core would otherwise extract; keep the JSON envelope.
-                if let Ok(mut value) = serde_json::from_str::<Value>(content)
-                    && let Some(items) = value
-                        .get_mut("data")
-                        .and_then(|v| v.get_mut("content"))
-                        .and_then(Value::as_array_mut)
+            pi_rs_core::Message::Tool {
+                content,
+                is_structured,
+                ..
+            } => {
+                if let Some(mut projected) =
+                    pi_rs_core::project_tool_output_images(content, *is_structured)
                 {
-                    let mut previous = false;
-                    let mut changed = false;
-                    let mut out = Vec::with_capacity(items.len());
-                    for block in std::mem::take(items) {
-                        let extracted = block["type"] == "image"
-                            && block["data"]
-                                .as_str()
-                                .is_some_and(|s| s.len() <= 8 * 1024 * 1024)
-                            && matches!(
-                                block["mimeType"].as_str(),
-                                Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
-                            );
-                        if extracted {
-                            changed = true;
-                            if !previous {
-                                out.push(json!({"type":"text", "text": TOOL_IMAGE_OMITTED}));
-                            }
-                            previous = true;
-                        } else {
-                            previous =
-                                block["type"] == "text" && block["text"] == TOOL_IMAGE_OMITTED;
-                            out.push(block);
-                        }
-                    }
-                    *items = out;
-                    if changed {
-                        *content = value.to_string();
-                    }
+                    project_blocks(&mut projected.blocks, TOOL_IMAGE_OMITTED);
+                    *content = projected
+                        .blocks
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    *is_structured = Some(false);
                 }
             }
             _ => {}
@@ -819,6 +813,22 @@ mod model_profile_tests {
                     is_error: false,
                     is_structured: None,
                     call_id: "1".into(),
+                    content: pi_rs_core::Outcome::Structured {
+                        data: json!({"content":[image.clone()]}),
+                        attachments: vec![],
+                    }
+                    .tool_content(),
+                },
+                Message::Tool {
+                    is_error: false,
+                    is_structured: Some(false),
+                    call_id: "2".into(),
+                    content: json!({"data":{"content":[image.clone()]}}).to_string(),
+                },
+                Message::Tool {
+                    is_error: false,
+                    is_structured: None,
+                    call_id: "3".into(),
                     content: json!({"data":{"content":[image.clone()]}}).to_string(),
                 },
             ],
@@ -839,6 +849,8 @@ mod model_profile_tests {
         assert!(
             matches!(&request.messages[1], Message::Tool { content, .. } if content.contains(TOOL_IMAGE_OMITTED) && !content.contains("aGk="))
         );
+        assert_eq!(request.messages[2], original.messages[2]);
+        assert_eq!(request.messages[3], original.messages[3]);
         assert_eq!(blocks[&0].blocks.len(), 1);
         assert_eq!(binding.blocks.len(), 2);
         assert!(matches!(

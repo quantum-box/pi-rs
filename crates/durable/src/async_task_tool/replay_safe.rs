@@ -320,7 +320,7 @@ fn register_with_policy(
         implementation: implementation.into(),
         version,
         children: names,
-        hook: hook.map(|(_, hook)| hook),
+        hook: hook.map(|(_, hook)| ExecutorHook::Single(hook)),
         replay_safe,
         block_results,
         unavailable,
@@ -357,7 +357,7 @@ pub(super) fn register_conversation_candidate(
     selected: Option<(
         crate::extension::StableExtensionSelection,
         crate::extension::RegistrationEvidence,
-        Arc<dyn crate::extension::Hook>,
+        Arc<super::SelectedBeforeHooks>,
     )>,
     replay_safe: bool,
     conversation_cancel: Option<(String, Arc<dyn DurableParkCancel>, bool, bool)>,
@@ -500,7 +500,7 @@ pub(super) fn register_conversation_candidate(
         implementation: implementation.into(),
         version,
         children: names,
-        hook,
+        hook: hook.map(ExecutorHook::Selected),
         replay_safe,
         block_results: has_hook,
         unavailable: false,
@@ -797,10 +797,7 @@ impl crate::extension::Memo for HookMemo<'_, '_> {
     }
 }
 
-fn validate_content_result_with_limit(
-    result: &crate::extension::ToolBlockResult,
-    limit: usize,
-) -> Result<(), String> {
+fn validate_content_result_shape(result: &crate::extension::ToolBlockResult) -> Result<(), String> {
     if crate::content::UserContent::from_yield(
         serde_json::Value::Array(result.output.clone()),
         false,
@@ -846,6 +843,13 @@ fn validate_content_result_with_limit(
     {
         return Err("invalid rich result metadata".into());
     }
+    Ok(())
+}
+
+fn check_content_result_size(
+    result: &crate::extension::ToolBlockResult,
+    limit: usize,
+) -> Result<(), String> {
     if serde_json::to_vec(result).map_err(|e| e.to_string())?.len() > limit {
         return Err("rich result exceeds size limit".into());
     }
@@ -853,7 +857,8 @@ fn validate_content_result_with_limit(
 }
 
 fn validate_content_result(result: &crate::extension::ToolBlockResult) -> Result<(), String> {
-    validate_content_result_with_limit(result, 60 * 1024)
+    validate_content_result_shape(result)?;
+    check_content_result_size(result, 60 * 1024)
 }
 
 fn valid_reported_diagnostics(diagnostics: &[crate::runtime::ToolDiagnostic]) -> bool {
@@ -1032,10 +1037,10 @@ pub(crate) fn validate_content_hook_result(
     required: Option<&crate::runtime::ToolDiagnostic>,
     initial: bool,
 ) -> Result<(), String> {
+    validate_content_hook_replacement(result, required)?;
     // The trusted initial projection may duplicate and JSON-escape a bounded raw
-    // checkpoint. Allow it to reach the first hook; replacements remain subject
-    // to the final result bound before any later hook can observe them.
-    validate_content_result_with_limit(result, if initial { 4 * 65536 } else { 60 * 1024 })?;
+    // checkpoint. Receipts use the smaller limit, including their envelope.
+    check_content_result_size(result, if initial { 4 * 65536 } else { 60 * 1024 })?;
     if !initial
         && serde_json::to_vec(&DurableTaskResult::Rich {
             task_content_v1: result.clone(),
@@ -1046,6 +1051,14 @@ pub(crate) fn validate_content_hook_result(
     {
         return Err("rich result exceeds size limit".into());
     }
+    Ok(())
+}
+
+pub(crate) fn validate_content_hook_replacement(
+    result: &crate::extension::ToolBlockResult,
+    required: Option<&crate::runtime::ToolDiagnostic>,
+) -> Result<(), String> {
+    validate_content_result_shape(result)?;
     if let Some(gate) = required
         && (result.extra.get("isError") != Some(&serde_json::Value::Bool(true))
             || !result.diagnostics.contains(gate)
@@ -1149,6 +1162,11 @@ impl crate::extension::Memo for ConversationAbortMemo<'_, '_> {
     }
 }
 
+enum ExecutorHook {
+    Single(Arc<dyn crate::extension::Hook>),
+    Selected(Arc<super::SelectedBeforeHooks>),
+}
+
 struct Executor {
     stateful: Option<Arc<super::CheckpointableTool>>,
     tool: Arc<dyn DurableAsyncTool>,
@@ -1156,7 +1174,7 @@ struct Executor {
     implementation: String,
     version: u32,
     children: HashMap<String, Arc<TaskTool>>,
-    hook: Option<Arc<dyn crate::extension::Hook>>,
+    hook: Option<ExecutorHook>,
     replay_safe: bool,
     block_results: bool,
     unavailable: bool,
@@ -2219,11 +2237,16 @@ impl Executor {
         }))
     }
     fn hook_registry(&self) -> Result<crate::extension::Resolved, String> {
+        let hook: Arc<dyn crate::extension::Hook> =
+            match self.hook.as_ref().ok_or("missing hook")? {
+                ExecutorHook::Single(hook) => hook.clone(),
+                ExecutorHook::Selected(hook) => hook.clone(),
+            };
         let mut registry = crate::extension::Registry::default();
         registry
             .install(crate::extension::Extension {
                 name: "durable-hook".into(),
-                hooks: vec![self.hook.as_ref().ok_or("missing hook")?.clone()],
+                hooks: vec![hook],
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
@@ -2521,24 +2544,16 @@ impl Executor {
             }
         }
         let snapshot = admission.checkpointable_hook_snapshot()?;
-        // A conversation schema governs structured output, not an implicit text
-        // copy of it. Avoid creating that copy when it is already invalid, so a
-        // hook cannot accidentally retain fragments of the rejected projection.
         let schema = snapshot
             .get("tool_filters")
             .and_then(|v| v.get("output_schemas"))
             .and_then(|v| v.get(&self.identity.spec.name));
-        let suppress_projection = match (&outcome, schema) {
-            (
-                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. },
-                Some(schema),
-            ) if matches!(task.owner(), crate::task::TaskOwner::Conversation(_)) => {
-                !crate::runtime::local_schema_references(schema)
-                    || jsonschema::validator_for(schema)
-                        .map_or(true, |validator| !validator.is_valid(data))
-            }
-            _ => false,
-        };
+        // Conversation hooks get the structured channel explicitly. Keep
+        // schema-governed data out of the implicit text projection in both
+        // execution paths, even when it satisfies the schema.
+        let suppress_projection = matches!(task.owner(), crate::task::TaskOwner::Conversation(_))
+            && schema.is_some()
+            && outcome.is_structured();
         let initial = crate::extension::ToolBlockResult {
             output: vec![
                 serde_json::json!({"type":"text", "text":if suppress_projection { String::new() } else { outcome.tool_content() }}),
@@ -2556,6 +2571,50 @@ impl Executor {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let selected_conversation = matches!(&self.hook, Some(ExecutorHook::Selected(_)))
+            && matches!(task.owner(), crate::task::TaskOwner::Conversation(_));
+        let rejects_schema = |result: &crate::extension::ToolBlockResult| {
+            selected_conversation
+                && host_error.is_none()
+                && schema.is_some_and(|schema| {
+                    crate::runtime::tool_output_schema_rejects(
+                        schema,
+                        result.extra.get("structuredOutput"),
+                        result.extra["isError"] == true,
+                    )
+                })
+        };
+        let encode_receipt = |mut result: crate::extension::ToolBlockResult,
+                              leading_output: crate::extension::LeadingToolOutput|
+         -> Result<Option<serde_json::Value>, String> {
+            let schema_rejected_output = rejects_schema(&result);
+            if schema_rejected_output {
+                result.extra.remove("structuredOutput");
+                result.extra.remove("attachments");
+            }
+            validate_content_hook_replacement(&result, required.as_ref())?;
+            let mut value = serde_json::to_value(DurableTaskResult::Rich {
+                task_content_v1: result,
+            })
+            .map_err(|e| e.to_string())?;
+            // Keep the host's schema diagnostic reproducible on publication,
+            // including when a failed tool supplied invalid structured data.
+            if schema_rejected_output {
+                value[super::SCHEMA_REJECTED_OUTPUT_FIELD] = serde_json::Value::Bool(true);
+            }
+            if host_error.is_none()
+                && leading_output != crate::extension::LeadingToolOutput::Retained
+            {
+                value[super::LEADING_TOOL_OUTPUT_FIELD] =
+                    serde_json::to_value(leading_output).map_err(|e| e.to_string())?;
+            }
+            let size = serde_json::to_vec(&value).map_err(|e| e.to_string())?.len();
+            Ok((size <= 60 * 1024).then_some(value))
+        };
+        let fits_mask = |result: &crate::extension::ToolBlockResult, leading| {
+            !rejects_schema(result)
+                && encode_receipt(result.clone(), leading).is_ok_and(|receipt| receipt.is_some())
+        };
         let result = runtime.block_on(async {
             let call = crate::extension::ToolCall {
                 name: self.identity.spec.name.clone(),
@@ -2565,15 +2624,34 @@ impl Executor {
                 snapshot: &snapshot,
                 memo: &memo,
             };
-            let selected = self.hook_registry()?;
             let nested = matches!(task.owner(), crate::task::TaskOwner::Task(_));
+            let operation = async {
+                if let Some(ExecutorHook::Selected(hooks)) = &self.hook
+                    && selected_conversation
+                {
+                    return hooks
+                        .checked_after_tool_blocks(
+                            &call,
+                            &initial,
+                            nested,
+                            &ctx,
+                            schema,
+                            Some(&fits_mask),
+                        )
+                        .await;
+                }
+                let (value, reports) = self
+                    .hook_registry()?
+                    .after_tool_blocks(&call, initial.clone(), nested, &ctx)
+                    .await?;
+                if !reports.is_empty() {
+                    return Err("block hook failed".into());
+                }
+                Ok((value, crate::extension::LeadingToolOutput::Retained))
+            };
             tokio::select! { biased;
                 _ = cancel.cancelled() => Err("after hook cancelled".to_string()),
-                result = selected.after_tool_blocks(&call, initial, nested, &ctx) => {
-                    let (value, reports) = result?;
-                    if !reports.is_empty() { return Err("block hook failed".into()); }
-                    Ok(value)
-                }
+                result = operation => result,
             }
         });
         if cancel.is_cancelled() {
@@ -2591,16 +2669,15 @@ impl Executor {
             );
         }
         memo.stage_signal_check(docs)?;
-        let result = result?;
+        let (result, leading_output) = result?;
         admission.replay_safe_durable_check(cancel)?;
-        validate_content_hook_result(&result, required.as_ref(), false)?;
-        let value = serde_json::to_value(DurableTaskResult::Rich {
-            task_content_v1: result,
-        })
-        .map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 60 * 1024 {
-            return Err("rich result exceeds size limit".into());
+        let value = match encode_receipt(result, leading_output)? {
+            None if selected_conversation => {
+                encode_receipt(initial, crate::extension::LeadingToolOutput::Retained)?
+            }
+            value => value,
         }
+        .ok_or("rich result exceeds size limit")?;
         if host_error.is_none() {
             self.stage_nested_subject(task, docs, &args, admission, cancel);
         }

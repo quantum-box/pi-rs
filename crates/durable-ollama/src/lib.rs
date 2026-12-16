@@ -453,8 +453,11 @@ fn encode_message(message: Message) -> Vec<Value> {
             vec![json!({"role":"user","content":blocks})]
         }
         Message::Tool {
-            call_id, content, ..
-        } => encode_tool_result(&call_id, content),
+            call_id,
+            content,
+            is_structured,
+            ..
+        } => encode_tool_result(&call_id, &content, is_structured),
         Message::Assistant { content, calls, .. } => {
             let mut message = json!({"role": "assistant", "content": content});
             if !calls.is_empty() {
@@ -475,17 +478,22 @@ fn encode_message(message: Message) -> Vec<Value> {
     }
 }
 
-fn encode_tool_result(call_id: &str, content: String) -> Vec<Value> {
+fn encode_tool_result(call_id: &str, content: &str, is_structured: Option<bool>) -> Vec<Value> {
+    use pi_rs_durable::tool_projection::{self, Block};
+
     let mut messages = Vec::new();
-    let (content, images) = pi_rs_core::extract_tool_images(content);
-    let mut images: Vec<_> = images
-        .into_iter()
-        .map(|image| {
-            let url = format!("data:{};base64,{}", image.mime_type, image.data);
-            json!({"type":"image_url","image_url":{"url":url}})
-        })
-        .collect();
-    messages.push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for block in tool_projection::inline_blocks(content, is_structured) {
+        match block {
+            Block::Text(text) => texts.push(text),
+            Block::Image { image, .. } => {
+                let url = format!("data:{};base64,{}", image.mime_type, image.data);
+                images.push(json!({"type":"image_url","image_url":{"url":url}}));
+            }
+        }
+    }
+    messages.push(json!({"role":"tool","tool_call_id":call_id,"content":texts.join("\n")}));
     if !images.is_empty() {
         images.insert(
             0,
