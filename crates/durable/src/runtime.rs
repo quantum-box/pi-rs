@@ -14608,6 +14608,15 @@ impl Harness {
     /// are included. Use [`Self::view_positioned_page_with_blocks`] to continue
     /// reading them from the returned `older` cursor.
     pub fn view(&self, id: Uuid, limit: std::num::NonZeroUsize) -> Result<ConversationView, Error> {
+        self.view_messages(id, limit, false)
+    }
+
+    fn view_messages(
+        &self,
+        id: Uuid,
+        limit: std::num::NonZeroUsize,
+        restore_truncated_tool_images: bool,
+    ) -> Result<ConversationView, Error> {
         let ConversationStatusView {
             state,
             live,
@@ -14627,11 +14636,28 @@ impl Harness {
             },
             limit,
         )?;
+        let truncated_results: HashMap<_, _> = if restore_truncated_tool_images {
+            state
+                .tool_results
+                .iter()
+                .filter(|result| result.metadata_truncated && !result.redacted)
+                .filter_map(|result| result.content_block_id.map(|id| (id, result)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut entries = Vec::with_capacity(page.entries.len());
         let mut entry_blocks = HashMap::new();
         for entry in page.entries {
-            if let Some(blocks) = entry.content_blocks {
-                entry_blocks.insert(entries.len(), blocks);
+            let projected = entry.content_blocks.as_ref().and_then(|binding| {
+                let result = truncated_results.get(&binding.message_id)?;
+                self.project_truncated_tool_envelope(&entry, binding, result)
+            });
+            if let Some(mut binding) = entry.content_blocks {
+                if let Some(projected) = projected {
+                    binding.blocks.splice(..1, projected.blocks);
+                }
+                entry_blocks.insert(entries.len(), binding);
             }
             entries.push(entry.message);
         }
@@ -14644,6 +14670,74 @@ impl Harness {
             entry_blocks,
             older: page.older,
         })
+    }
+
+    fn project_truncated_tool_envelope(
+        &self,
+        entry: &PositionedMessage,
+        binding: &crate::transcript::MessageContentBlocks,
+        result: &ToolResultMetadata,
+    ) -> Option<pi_rs_core::ToolOutputImages> {
+        let Message::Tool {
+            call_id,
+            is_structured: Some(true),
+            ..
+        } = &entry.message
+        else {
+            return None;
+        };
+        let first = binding.blocks.first()?;
+        let text = first["text"].as_str()?;
+        if call_id != &result.call_id
+            || first["type"] != "text"
+            || first.as_object()?.len() != 2
+            || !text.starts_with('{')
+            || !binding.blocks.iter().any(|block| block["type"] == "image")
+        {
+            return None;
+        }
+
+        // An already expanded image result can have an envelope-shaped caption.
+        // Require the original pre-hook output of this occurrence as evidence.
+        let history = entry
+            .history
+            .as_ref()
+            .filter(|history| history.id == binding.message_id)?;
+        self.verify_occurrence_origin(
+            entry.position.cursor.transcript_id(),
+            &entry.position.cursor,
+            history.origin,
+            history.commit,
+        )
+        .ok()?;
+        let previous = history.commit.checked_sub(1)?;
+        let [_, fork] = self.fork_anchor_checks(history.origin, previous).ok()?;
+        let snapshot = self.owner.store().get(&fork.key).ok()??;
+        let Expected::Version(version) = fork.expected else {
+            return None;
+        };
+        if version != snapshot.version {
+            return None;
+        }
+        let mut snapshot: serde_json::Value = serde_json::from_slice(&snapshot.value).ok()?;
+        let Phase::ToolFinished {
+            operation_id,
+            calls,
+            index,
+            content,
+            ..
+        } = serde_json::from_value(snapshot.get_mut("phase")?.take()).ok()?
+        else {
+            return None;
+        };
+        if operation_id != result.operation_id
+            || &calls.get(index)?.id != call_id
+            || !leading_tool_projection_matches(&binding.blocks, &content)
+        {
+            return None;
+        }
+        pi_rs_core::project_tool_output_images(text, Some(true))
+            .filter(|projection| projection.retained_envelope)
     }
 
     fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
@@ -30511,6 +30605,17 @@ impl Scheduler {
         self.harness.foreground_subagent_view(parent, child, limit)
     }
 
+    /// Read a foreground child's display snapshot, restoring proven legacy tool images.
+    pub fn foreground_subagent_display_view(
+        &self,
+        parent: Uuid,
+        child: Uuid,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ConversationView, Error> {
+        self.harness.require_foreground_subagent(parent, child)?;
+        self.harness.view_messages(child, limit, true)
+    }
+
     pub fn view(&self, id: Uuid, limit: std::num::NonZeroUsize) -> Result<ConversationView, Error> {
         self.harness.view(id, limit)
     }
@@ -36345,6 +36450,120 @@ mod scheduler_tests {
         assert!(tool_error_bindings(&c).is_err());
         c.tool_results.clear();
         assert!(tool_error_bindings(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreground_restores_truncated_legacy_tool_images_only_with_the_original_output() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"aGk="});
+        let appended = json!({"type":"image","mimeType":"image/png","data":"AA=="});
+        let mut rich = json!({
+            "attachments":[{"id":"asset","media_type":"image/png"}],
+            "data":{"content":[image]}
+        });
+        let note = "[warn] saved result";
+        let text = json!({"type":"text","text":format!("{rich}\r\n{note}")});
+        let warning =
+            json!({"type":"text","text":"[warn] tool result metadata exceeded 65536 bytes"});
+        let saved = vec![text.clone(), appended.clone(), warning.clone()];
+        let original = Outcome::StructuredWithDetails {
+            data: rich["data"].clone(),
+            attachments: serde_json::from_value(rich["attachments"].clone()).unwrap(),
+            details: json!("x".repeat(70_000)),
+        };
+        // Old content-only results were expanded on write. After truncation,
+        // a caption containing the rich envelope can yield the same saved blocks.
+        let quote = Outcome::StructuredWithDetails {
+            data: json!({"content":[text, appended]}),
+            attachments: vec![],
+            details: json!("x".repeat(70_000)),
+        };
+        let calls = vec![ToolCall {
+            id: "read-1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        }];
+        let mut cases = Vec::new();
+        for (case, outcome, structured, redacted, has_predecessor, restores) in [
+            ("legacy rich envelope", &original, true, false, true, true),
+            ("native caption", &quote, true, false, true, false),
+            ("plain text", &original, false, false, true, false),
+            ("redacted", &original, true, true, true, false),
+            (
+                "missing original output",
+                &original,
+                true,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let id = h.create_conversation(config()).unwrap();
+            let (mut state, version) = h.load(id).unwrap();
+            let operation_id = Uuid::new_v4();
+            record_tool_result(&mut state, &calls, 0, operation_id, outcome, vec![]).unwrap();
+            assert!(state.tool_results[0].metadata_truncated);
+            assert!(state.tool_results[0].structured_output.is_none());
+            state.messages.push(Message::Assistant {
+                content: String::new(),
+                calls: calls.clone(),
+                replay: None,
+            });
+            if has_predecessor {
+                state.phase = Phase::ToolFinished {
+                    turns: 0,
+                    calls: calls.clone(),
+                    index: 0,
+                    operation_id,
+                    arguments: json!({}),
+                    content: outcome.tool_content(),
+                };
+            }
+            h.save(&state, Expected::Version(version)).unwrap();
+
+            let (mut state, version) = h.load(id).unwrap();
+            if let Some(pending) = state.pending_tool_result.take() {
+                state.tool_results.push(pending);
+            }
+            let message_id = Uuid::new_v4();
+            state.tool_results[0].content_block_id = Some(message_id);
+            state.tool_results[0].redacted = redacted;
+            let position = state.messages.len();
+            append_tool(&mut state, &calls, 0, String::new(), Some(structured)).unwrap();
+            state.content_blocks.insert(
+                position,
+                crate::transcript::MessageContentBlocks {
+                    message_id,
+                    blocks: saved.clone(),
+                },
+            );
+            state.phase = Phase::Idle;
+            state.pending_diagnostic_provenance = None;
+            h.save(&state, Expected::Version(version)).unwrap();
+            cases.push((case, id, restores));
+        }
+        drop(h);
+
+        let h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        rich["data"]["content"][0]["data"] = json!("[image attached]");
+        let restored = vec![
+            json!({"type":"text","text":rich.to_string()}),
+            image,
+            json!({"type":"text","text":note}),
+            appended,
+            warning,
+        ];
+        let limit = std::num::NonZeroUsize::MIN;
+        for (case, id, restores) in cases {
+            let display = h.view_messages(id, limit, true).unwrap();
+            let expected = if restores { &restored } else { &saved };
+            assert_eq!(&display.entry_blocks[&0].blocks, expected, "{case}");
+            assert_eq!(h.view(id, limit).unwrap().entry_blocks[&0].blocks, saved);
+        }
     }
 
     struct GatedModel {

@@ -1416,7 +1416,7 @@ fn foreground_subagent_view(
         .ok_or("conversationId must be a UUID")?;
     let limit = NonZeroUsize::new(32).expect("nonzero transcript read limit");
     let child_view = scheduler
-        .foreground_subagent_view(parent, child, limit)
+        .foreground_subagent_display_view(parent, child, limit)
         .map_err(|error| error.to_string())?;
     let metadata_by_block: HashMap<_, _> = child_view
         .state

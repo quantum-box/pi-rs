@@ -412,6 +412,11 @@ and additional structured data stay in the residual text. Line notes, including 
 follow the projected payload. Saved envelopes with unusable inline images stay literal. A saved binding
 with native images keeps its captions literal. The foreground viewer also restores an older envelope ahead of an
 appended native image when the leading text matches the structured metadata for that message occurrence.
+If the metadata was truncated and the saved result is explicitly structured, the viewer can verify the leading
+text against the original tool output in the committed snapshot immediately before publication. The snapshot
+must identify the same tool operation. An already expanded result with an envelope-shaped caption can have the
+same saved blocks and truncated metadata as an unexpanded result. When the original output cannot be verified,
+the caption stays literal.
 Ordered Google keeps a bound envelope as text when its inferred images are unsupported by the ordered format.
 Text-only requests replace projected images with the omission placeholder on the request copy.
 A hook replacement with a matching structured envelope must pass inline image validation even when it includes attachment references.
