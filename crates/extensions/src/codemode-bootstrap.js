@@ -121,6 +121,24 @@
                 !withdrawnMcpTools.has(name) && !withdrawnMcpTools.has(original)) yield original;
         }
     }
+    const embeddedMembers = new Map();
+    const embeddedMember = (owner, name) => {
+        let members = embeddedMembers.get(owner);
+        if (!members) {
+            members = { tools: new Set(), parents: new Set() };
+            const prefix = owner + "__";
+            for (const path of embeddedMemberPaths(owner)) {
+                if (!path.startsWith(prefix)) continue;
+                members.tools.add(path);
+                // Extra underscores can be part of either member segment.
+                for (let i = path.indexOf("__", prefix.length); i !== -1; i = path.indexOf("__", i + 1)) {
+                    members.parents.add(path.slice(0, i));
+                }
+            }
+            embeddedMembers.set(owner, members);
+        }
+        return { tool: members.tools.has(name), hasChildren: members.parents.has(name) };
+    };
     const routedTool = (name, owner, flat, boundOwner) => memberPath((args = {}) => {
         // Discovery can bind a cached path. Keep that owner once bound.
         boundOwner ??= publishedOwner(name, flat, flat ? undefined : owner);
@@ -143,12 +161,10 @@
         if (boundOwner !== undefined || publishedOwner(name, flat, selectedOwner) !== undefined) return false;
         const child = name + "__" + key;
         if (flat || !embeddedNamespaces.has(owner)) return hasPublishedChild(child, selectedOwner);
-        let hasChild = false;
-        for (const path of embeddedMemberPaths(owner)) {
-            if (path === name) return false;
-            if (atOrBelow(path, child)) hasChild = true;
-        }
-        return hasChild;
+        const parent = embeddedMember(owner, name);
+        if (parent.tool || !parent.hasChildren) return false;
+        const member = embeddedMember(owner, child);
+        return member.tool || member.hasChildren;
     });
     const publishedTool = (name, flat, selectedOwner) => {
         const owner = publishedOwner(name, flat, selectedOwner);
@@ -173,8 +189,6 @@
         }
         return tools[matches[0]];
     };
-    const embeddedAliasParent = (name, owner) =>
-        embeddedNamespaces.has(owner) && scopedAliases.get(owner)?.parents.has(name);
     for (const tool of __catalog) {
         // Published attempts are listed at startup and still use their captured
         // pending routes for calls and namespace resolution.
@@ -265,6 +279,8 @@
         const namespaceOwner = prefix?.slice(0, -2);
         const connectingNamespace = pending.has(namespaceOwner);
         const embeddedOwner = embeddedNamespaces.has(selectedOwner) ? selectedOwner : undefined;
+        // An explicitly selected embedded owner fixes the server boundary.
+        const inferNamespace = prefix !== undefined && embeddedOwner === undefined;
         // Only registered members contribute fixed alias candidates. Startup
         // arrivals are still exported, but their loose aliases use the live set.
         const candidates = names.filter(name => prefix === undefined || aliases.has(prefix + name))
@@ -277,26 +293,28 @@
                 if (!own && (key === "then" || key === "toJSON")) {
                     return Reflect.get(object, key, receiver);
                 }
-                // An exact embedded namespace treats the rest as a member path.
-                if (prefix && !embeddedOwner) checkMemberPath(prefix, key, label + "." + key);
+                if (prefix && inferNamespace) checkMemberPath(prefix, key, label + "." + key);
                 // A frozen own member must keep its exported value. Namespace
                 // lookups can still prefer a newly published tool to an inherited method.
                 if (own) return Reflect.get(object, key, receiver);
                 if (prefix !== undefined) {
                     const name = prefix + key;
-                    if (embeddedAliasParent(name, selectedOwner)) return toolPath(name, selectedOwner);
                     const published = publishedTool(name, prefix === "", selectedOwner);
                     if (published) return published;
+                    if (embeddedOwner) {
+                        const member = embeddedMember(embeddedOwner, name);
+                        if (member.tool || member.hasChildren) return toolPath(name, embeddedOwner);
+                    }
                     const original = scopedAlias(name, selectedOwner);
                     if (original) return original;
                     if (prefix === "") {
-                        const owner = pendingOwner(name);
-                        if (owner) return toolPath(name, owner, true);
-                        // An exact flat key can name the entire server without
-                        // exposing it as a chain of namespace segments.
+                        // An exact server key selects that server, even if an
+                        // ancestor could also publish a tool at that path.
                         if (embeddedNamespaces.has(name)) {
                             return namespaceView(name, name, embeddedNamespaces.get(name), embeddedGroups);
                         }
+                        const owner = pendingOwner(name);
+                        if (owner) return toolPath(name, owner, true);
                     }
                 }
                 // A namespace with no startup members can still receive a tool with an inherited name.
@@ -304,7 +322,7 @@
                     return Reflect.get(object, key, receiver);
                 }
                 if (prefix === "") checkMemberPath(prefix, key, label + "." + key);
-                if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
+                if (inferNamespace && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const liveCandidates = candidates.filter(({ name }) =>
                     !withdrawnMcpTools.has(aliases.get(prefix + name)));
@@ -329,7 +347,7 @@
                     comparable(key.slice(0, split)) === "mcp";
                 // After an MCP server was selected, a known child namespace
                 // owns the rest of a mixed path just as it does a dotted one.
-                if (!embeddedOwner && prefix?.startsWith("mcp__") && prefix !== "mcp__" && split > 0 && !key.includes("___")) {
+                if (inferNamespace && prefix.startsWith("mcp__") && prefix !== "mcp__" && split > 0 && !key.includes("___")) {
                     const child = namespace(prefix + key.slice(0, split));
                     if (child) return child[key.slice(split + 2)];
                 }
@@ -345,22 +363,22 @@
                 // mcpdocs namespace. Otherwise honor the selected parent.
                 const joined = !serverPath && !mcpPath && split !== -1 && matches.length === 1 &&
                     comparable(key.slice(0, split)) !== comparable(matches[0].name.split("__", 1)[0]);
-                if (!embeddedOwner && !flat && joined && prefix !== undefined && !key.includes("___")) {
+                if (inferNamespace && !flat && joined && !key.includes("___")) {
                     // A matching namespace still takes precedence over a
                     // sibling's collapsed spelling, including mixed paths.
                     const group = namespace(prefix + key);
                     if (group) return group;
                 }
                 // Within tools.mcp, an explicit server segment owns the remaining path.
-                if (!embeddedOwner && !flat && !joined && split !== -1 && !key.includes("___")) {
+                if (inferNamespace && !flat && !joined && split !== -1 && !key.includes("___")) {
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
-                if (prefix !== undefined && !embeddedOwner && requiresExactName(prefix, wanted)) {
+                if (inferNamespace && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if (selectedOwner !== undefined && !key.includes("___") && published.length) {
-                    if (!embeddedOwner) {
+                    if (inferNamespace) {
                         for (const name of published) checkMemberPath("", name, label + "." + key);
                     }
                     // Resolve the member against the captured owner's current
@@ -380,7 +398,7 @@
                         // the whole name without traversing a server path.
                         const wholeMcpName = split === -1 && (prefix === "" || prefix === "mcp__") &&
                             owner?.startsWith("mcp__") && (prefix + name).startsWith(owner + "__");
-                        if (!wholeMcpName && !embeddedOwner) checkMemberPath(prefix, name, label + "." + key);
+                        if (!wholeMcpName && inferNamespace) checkMemberPath(prefix, name, label + "." + key);
                         if (publishedName !== undefined) {
                             if (!aliasablePublished.has(publishedName)) {
                                 throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
@@ -388,14 +406,14 @@
                             return publishedTool(publishedName, prefix === "");
                         }
                         // Loose aliases do not inherit a published tool's exact route.
-                        return prefix === undefined ? object[name] : tools[prefix + name];
+                        return prefix === undefined || embeddedOwner ? object[name] : tools[prefix + name];
                     }
                 }
-                if (prefix !== undefined && key.includes("___")) {
-                    throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
-                }
-                if (prefix !== undefined) {
-                    const group = embeddedOwner ? undefined : namespace(prefix + key);
+                if (inferNamespace) {
+                    if (key.includes("___")) {
+                        throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                    }
+                    const group = namespace(prefix + key);
                     if (group) return group;
                 }
                 if (connectingNamespace) return toolPath(prefix + key, namespaceOwner);
@@ -475,6 +493,7 @@
         return false;
     };
     const rebuildAliasRules = (startup = false) => {
+        embeddedMembers.clear();
         exactOnly.clear();
         embeddedAliases.clear();
         embeddedServers.clear();
@@ -573,10 +592,12 @@
         // Function metadata must not shadow nested namespaces.
         delete group.name;
         delete group.length;
+        const embedded = embeddedNamespaces.has(selectedOwner);
         for (const key of keys) {
             const name = prefix + "__" + key;
-            if (embeddedAliasParent(name, selectedOwner)) {
-                Object.defineProperty(group, key, { value: toolPath(name, selectedOwner), enumerable: true });
+            if (embedded && embeddedMember(selectedOwner, name).hasChildren) {
+                const value = publishedTool(name, false, selectedOwner) ?? toolPath(name, selectedOwner);
+                Object.defineProperty(group, key, { value, enumerable: true });
                 continue;
             }
             // A script may keep the namespace while discovery publishes an exact

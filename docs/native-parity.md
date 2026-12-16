@@ -2142,12 +2142,13 @@ name. This rule applies while discovering the server and in later scripts
 after its catalog is registered. For a server whose name contains `__`, select
 the exact server key first. Both `tools["mcp__docs__v2__items"]["_lookup__item__status"]`
 and `tools["mcp__docs__v2__items"]._lookup.item.status` resolve the same old
-member before and after registration. Once selected, that namespace resolves
-the remaining path within its server even if a longer server name shares the
-same prefix. A known child of a namespace can be named `call`, `bind`, or
-`apply`. A callable tool at the parent path keeps those function methods,
-and a joined member key can still select its child. The exact flat tool name
-calls the owner that published it.
+member before and after registration. Selecting the exact server key fixes
+the owner for pending calls, arrivals visible at script startup, and registered
+tools. Paths that overlap another server or its tool namespaces stay within
+the selected owner. Once an old name is visible, its path can include inherited
+properties such as `toString`, `call`, `bind`, or `apply`. A callable tool at the
+parent path keeps its function methods, and a joined member key can still
+select its child. The exact flat tool name calls the owner that published it.
 Exact namespace names take precedence over aliases, including when the selected
 server's connection has already failed. Failed attempts participate in namespace
 lookup only when the server or one of its tools is configured for Code Mode or
