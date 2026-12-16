@@ -1392,9 +1392,9 @@ fn foreground_subagent_view(
         .map(|(index, message)| {
             let mut message = json!(message);
             if let Some(binding) = entry_blocks.remove(&index) {
-                // Status-aware adapters can store a native structured outcome
-                // in a text block. Use metadata from the same saved occurrence.
-                if let Some(result) = metadata_by_block.get(&binding.message_id)
+                // Infer the type only for older results without a saved flag.
+                if message["is_structured"].is_null()
+                    && let Some(result) = metadata_by_block.get(&binding.message_id)
                     && !result.metadata_truncated
                 {
                     let is_structured = !result.redacted

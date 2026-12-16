@@ -498,6 +498,7 @@ impl Dialog {
             column,
         ))
     }
+    #[cfg(test)]
     pub fn render(&self, theme: &Theme, width: usize, height: usize, keys: &Keys) -> Vec<Line> {
         self.render_with_transcript_options(
             theme,

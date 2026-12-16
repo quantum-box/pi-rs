@@ -7107,7 +7107,7 @@ impl Harness {
         let message_id = Uuid::new_v4();
         metadata.content_block_id = Some(message_id);
         let position = c.messages.len();
-        append_tool(c, calls, index, String::new(), None)?;
+        append_tool(c, calls, index, String::new(), is_structured)?;
         c.content_blocks.insert(
             position,
             crate::transcript::MessageContentBlocks {
@@ -7180,6 +7180,7 @@ impl Harness {
         // structured value violates the currently configured schema.
         let schema = c.tool_filters.output_schemas.get(&call.name);
         let mut structured_projection = None;
+        let mut output_type_known = host_generated;
         if !host_generated {
             let checkpoint = task.checkpoint();
             let evidence = if checkpoint.phase == "replay-safe-async-after" {
@@ -7197,6 +7198,7 @@ impl Harness {
             } else {
                 None
             };
+            output_type_known = evidence.is_some();
             if let Some(crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome)) =
                 evidence
                 && let Outcome::Structured { data, .. }
@@ -7273,19 +7275,31 @@ impl Harness {
         let simple = result.output.len() == 1
             && result.output[0].as_object().is_some_and(|o| o.len() == 2)
             && result.output[0]["type"] == "text";
+        let is_structured = result
+            .output
+            .first()
+            .filter(|block| block["type"] == "text")
+            .and_then(|block| block["text"].as_str())
+            .zip(structured_projection.as_deref())
+            .is_some_and(|(text, projection)| {
+                text.strip_prefix(projection)
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
+            });
         if simple && !self.status_aware(c) {
             let text = result.output[0]["text"]
                 .as_str()
                 .ok_or_else(|| Error::Invalid("invalid result text".into()))?
                 .to_owned();
-            let is_structured = structured_projection.as_ref().is_some_and(|projection| {
-                text.strip_prefix(projection.as_str())
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
-            });
             append_tool(c, calls, index, text, Some(is_structured))?;
         } else {
             let position = c.messages.len();
-            append_tool(c, calls, index, String::new(), None)?;
+            append_tool(
+                c,
+                calls,
+                index,
+                String::new(),
+                output_type_known.then_some(is_structured),
+            )?;
             let message_id = Uuid::new_v4();
             metadata.content_block_id = Some(message_id);
             c.content_blocks.insert(
@@ -27576,7 +27590,7 @@ impl Harness {
                         append_tool(&mut c, &calls, index, content, is_structured)?;
                     } else {
                         let position = c.messages.len();
-                        append_tool(&mut c, &calls, index, String::new(), None)?;
+                        append_tool(&mut c, &calls, index, String::new(), is_structured)?;
                         let message_id = Uuid::new_v4();
                         if let Some(metadata) = c
                             .tool_results
