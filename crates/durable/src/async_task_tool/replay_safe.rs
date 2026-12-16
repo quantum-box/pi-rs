@@ -485,6 +485,16 @@ pub(super) fn register_conversation_candidate(
     };
     let has_hook = hook.is_some();
     let has_conversation_cancel = conversation_cancel.is_some();
+    let code_mode_children = if spec.name == "codemode" {
+        tool.code_mode_host()
+            .map(|foreground| crate::task_tool::CodeModeChildren {
+                advisor: tool.clone(),
+                tools: names.values().cloned().collect(),
+                foreground,
+            })
+    } else {
+        None
+    };
     let handler: Arc<dyn Handler> = Arc::new(Executor {
         stateful,
         tool: tool.clone(),
@@ -505,6 +515,7 @@ pub(super) fn register_conversation_candidate(
     let mut adapter = TaskTool::new(spec, kind, replay_safe, version, handler)
         .with_deferred_arguments()
         .with_script_discovery(tool.as_ref());
+    adapter.code_mode_children = code_mode_children;
     if has_hook {
         adapter = adapter.with_conversation_hooks(
             selection.clone().ok_or("missing selection")?,

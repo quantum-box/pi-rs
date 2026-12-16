@@ -1774,6 +1774,15 @@ async fn codemode_excludes_failed_direct_only_startups_from_namespace_candidates
 
 #[tokio::test]
 async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
+    verify_same_reply_mcp_tool_search(false).await;
+}
+
+#[tokio::test]
+async fn codemode_only_keeps_mcp_tools_script_only_after_same_reply_search() {
+    verify_same_reply_mcp_tool_search(true).await;
+}
+
+async fn verify_same_reply_mcp_tool_search(only: bool) {
     use pi_rs::{
         Message, ModelEvent, ModelRequest, ModelStream, RegistryRefresher as _, SessionBuilder,
         ToolCall,
@@ -1783,7 +1792,10 @@ async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
 
     const REMOTE: &str = "mcp__docs__shared";
 
-    struct FixtureModel(Mutex<Option<oneshot::Sender<()>>>);
+    struct FixtureModel {
+        release: Mutex<Option<oneshot::Sender<()>>>,
+        only: bool,
+    }
     #[async_trait::async_trait]
     impl pi_rs::Model for FixtureModel {
         async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
@@ -1804,7 +1816,7 @@ async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
                 name: name.into(),
                 arguments: args.to_string(),
             };
-            let release = self.0.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
             let mut events = Vec::new();
             let calls = if let Some(release) = release {
                 assert!(declares("codemode"));
@@ -1839,12 +1851,26 @@ async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
                     assert_eq!(output["data"]["loaded"], expected);
                 }
                 let (output, is_error) = result("guessed").unwrap();
-                assert!(
-                    is_error && output.contains("not registered or advertised"),
-                    "{output}"
-                );
-                assert!(declares(REMOTE));
-                vec![call("actual", REMOTE, json!({}))]
+                if self.only {
+                    assert!(is_error, "{output}");
+                    let expected = format!(
+                        "Tool did not start: Tool {REMOTE} is not available as a direct tool call: call it from a codemode script, as `await tools.{REMOTE}(args)`"
+                    );
+                    assert_eq!(output, expected);
+                    assert!(!declares(REMOTE));
+                    vec![call(
+                        "actual",
+                        "codemode",
+                        json!({"code": format!("return await tools.{REMOTE}({{}})")}),
+                    )]
+                } else {
+                    assert!(
+                        is_error && output.contains("not registered or advertised"),
+                        "{output}"
+                    );
+                    assert!(declares(REMOTE));
+                    vec![call("actual", REMOTE, json!({}))]
+                }
             };
             events.push(Ok(ModelEvent::Complete { calls, usage: None }));
             Ok(Box::pin(futures_util::stream::iter(events)))
@@ -1896,22 +1922,29 @@ async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
         closing: Default::default(),
     });
     let mut registry = Registry::default();
-    registry
-        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
-        .unwrap();
+    // Use the Workbench registration order so only mode can hide a loaded tool.
     registry
         .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
             vec![],
         )))
         .unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode {
+            only,
+            ..pi_rs_extensions::codemode::Codemode::default()
+        }))
+        .unwrap();
     let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
     registry.set_refresher(catalog.clone());
-    let mut session =
-        SessionBuilder::new(Arc::new(FixtureModel(Mutex::new(Some(release)))), "fixture")
-            .registry(registry.clone())
-            .system_prompt(system_prompt)
-            .in_memory()
-            .unwrap();
+    let model = Arc::new(FixtureModel {
+        release: Mutex::new(Some(release)),
+        only,
+    });
+    let mut session = SessionBuilder::new(model, "fixture")
+        .registry(registry.clone())
+        .system_prompt(system_prompt)
+        .in_memory()
+        .unwrap();
     let result =
         tokio::time::timeout(Duration::from_secs(8), session.prompt("Find the tool")).await;
     let has_pending = !catalog.startups.lock().unwrap().pending.is_empty();

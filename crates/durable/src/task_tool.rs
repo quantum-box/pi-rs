@@ -20,7 +20,16 @@ pub struct TaskTool {
     conversation_hooks: bool,
     conversation_selection: Option<crate::extension::StableExtensionSelection>,
     conversation_registration: Option<crate::extension::RegistrationEvidence>,
+    // Runtime-only catalog for direct-call diagnostics. It is not task identity.
+    pub(crate) code_mode_children: Option<CodeModeChildren>,
 }
+
+pub(crate) struct CodeModeChildren {
+    pub(crate) advisor: Arc<dyn Tool>,
+    pub(crate) tools: Vec<Arc<TaskTool>>,
+    pub(crate) foreground: bool,
+}
+
 /// Handle for a keyed task-backed nested tool. It can be stored in a checkpoint
 /// and resolved after a child wake. The child is admitted only when the parent
 /// handler's transition commits successfully.
@@ -114,6 +123,7 @@ impl TaskTool {
             conversation_hooks: false,
             conversation_selection: None,
             conversation_registration: None,
+            code_mode_children: None,
         }
     }
     pub(crate) fn with_script_discovery(mut self, tool: &dyn Tool) -> Self {

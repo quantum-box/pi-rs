@@ -1,5 +1,5 @@
 use crate::runtime::time as platform_time;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
@@ -1302,6 +1302,15 @@ pub trait ToolHost: Send + Sync {
     }
 }
 
+/// The native tool loadout at the time of a missing direct call.
+pub struct ToolLoadout<'a> {
+    /// Effective declarations from the committed tool selection and the request.
+    /// This can include tools activated after the model request was sent.
+    pub declared: &'a HashSet<String>,
+    /// Tools available to the native nested tool host, before tool-specific restrictions.
+    pub callable: &'a [ToolSpec],
+}
+
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
@@ -1339,6 +1348,12 @@ pub trait Tool: Send + Sync {
     /// Programmatic calls stay subject to the usual validation and authorization.
     fn is_model_declarable(&self) -> bool {
         true
+    }
+    /// Optionally explain a missing direct model call while this tool is in the effective declaration set.
+    /// The first answer in tool-name order replaces the default diagnostic.
+    /// This callback does not authorize or dispatch the missing call.
+    fn direct_call_error(&self, _name: &str, _loadout: &ToolLoadout<'_>) -> Option<String> {
+        None
     }
     /// Whether this tool's input schema comes from an MCP tool declaration.
     fn is_mcp_tool(&self) -> bool {
@@ -2789,6 +2804,18 @@ pub trait Extension: Send + Sync {
         _host: Arc<dyn ToolHost>,
     ) -> ExtensionResult<ContextChange> {
         self.before_request(request, purpose, state).await
+    }
+
+    /// Apply a pure change to the effective tool declarations using committed state.
+    /// Missing-call diagnostics run these projections in registration order, without
+    /// running request hooks. Share this projection with the request hook when the
+    /// declaration change also applies to requests.
+    fn update_tool_declarations(
+        &self,
+        _tools: &mut Vec<ToolSpec>,
+        _state: Option<&ExtensionState>,
+    ) -> ExtensionResult<()> {
+        Ok(())
     }
 
     /// Opt in to transforming the complete message list after context hooks.
@@ -4902,6 +4929,46 @@ impl Registry {
     pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {
         self.tool(name)
             .is_some_and(|tool| tool.tool.is_model_declarable())
+    }
+
+    pub(crate) fn missing_tool_error(
+        &self,
+        name: &str,
+        advertised: &HashSet<String>,
+        callable: &[ToolSpec],
+        states: &ExtensionStates,
+    ) -> Option<String> {
+        let tools = self.tool_snapshot();
+        let mut projected: Vec<_> = tools
+            .iter()
+            .filter(|(name, tool)| self.tool_is_active(name, tool))
+            .map(|(_, tool)| tool.spec.clone())
+            .collect();
+        for extension in &self.extensions {
+            extension
+                .update_tool_declarations(&mut projected, states.get(extension.id()))
+                .ok()?;
+        }
+        // Keep declarations added to the actual request by SDK request hooks.
+        // Request-level removals do not change the committed tool selection.
+        let declared = projected
+            .into_iter()
+            .map(|spec| spec.name)
+            .chain(advertised.iter().cloned())
+            .filter(|name| {
+                tools
+                    .get(name)
+                    .is_some_and(|tool| tool.tool.is_model_declarable())
+            })
+            .collect();
+        let loadout = ToolLoadout {
+            declared: &declared,
+            callable,
+        };
+        tools
+            .iter()
+            .filter(|(name, _)| declared.contains(*name))
+            .find_map(|(_, tool)| tool.tool.direct_call_error(name, &loadout))
     }
 
     fn tool_info(&self, name: &str, tool: &RegisteredTool) -> RegisteredToolInfo {

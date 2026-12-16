@@ -12,7 +12,7 @@ use base64::Engine;
 use pi_rs_core::{
     CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart, Extension, ExtensionResult,
     ExtensionState, Outcome, RequestPurpose, Tool, ToolConstraint, ToolContext,
-    ToolGrammarVariants, ToolHost, ToolReply, ToolSpec, json_syntax_diagnostic,
+    ToolGrammarVariants, ToolHost, ToolLoadout, ToolReply, ToolSpec, json_syntax_diagnostic,
 };
 use rquickjs::{
     Array, AsyncContext, AsyncRuntime, Ctx, Exception, Function, Object, Promise,
@@ -484,7 +484,7 @@ impl Extension for Codemode {
         &self,
         request: &mut pi_rs_core::ContextRequest<'_>,
         _: RequestPurpose,
-        _: Option<&ExtensionState>,
+        previous: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs_core::ContextChange> {
         let original_tools = request.tools.clone();
         let declarations = inline_declarations(&request.tools, self.inline_budget);
@@ -496,19 +496,27 @@ impl Extension for Codemode {
             tool.description
                 .push_str("\n\nAvailable tool declarations\n");
             tool.description.push_str(&declarations);
-            if self.only {
-                request
-                    .tools_mut()
-                    .retain(|tool| matches!(tool.name.as_str(), "codemode" | "tool_search"));
-            }
         }
+        self.update_tool_declarations(request.tools_mut(), previous)?;
         Ok(if request.tools == original_tools {
             pi_rs_core::ContextChange::Unchanged
         } else {
             pi_rs_core::ContextChange::Changed
         })
     }
+
+    fn update_tool_declarations(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        _: Option<&ExtensionState>,
+    ) -> ExtensionResult<()> {
+        if self.only && tools.iter().any(|tool| tool.name == ID) {
+            tools.retain(|tool| matches!(tool.name.as_str(), ID | "tool_search"));
+        }
+        Ok(())
+    }
 }
+
 struct ScriptTool {
     timeout: Option<Duration>,
 }
@@ -519,6 +527,35 @@ impl Tool for ScriptTool {
     }
     fn reaches_tools(&self) -> bool {
         true
+    }
+    fn direct_call_error(&self, name: &str, loadout: &ToolLoadout<'_>) -> Option<String> {
+        if loadout.declared.contains(name) {
+            return None;
+        }
+        let mut names = loadout
+            .callable
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .filter(|name| is_script_tool(name));
+        if !names.clone().any(|candidate| candidate == name) {
+            return None;
+        }
+        let callee = if typescript_identifier(name) {
+            script_callee(name)
+        } else {
+            let alias: String = script_alias_bytes(name).map(char::from).collect();
+            if typescript_identifier(&alias)
+                && !names.any(|other| other != name && script_alias_bytes(other).eq(alias.bytes()))
+            {
+                script_callee(&alias)
+            } else {
+                // The exact property always reaches this tool, even when its alias collides.
+                script_callee(name)
+            }
+        };
+        Some(format!(
+            "Tool {name} is not available as a direct tool call: call it from a {ID} script, as `await {callee}(args)`"
+        ))
     }
     fn use_default_timeout(&self) -> bool {
         false
@@ -1025,15 +1062,14 @@ fn wall_time_millis() -> Result<i64, String> {
     i64::try_from(elapsed.as_millis()).map_err(|_| "Invalid Code Mode wall clock".into())
 }
 
+fn is_script_tool(name: &str) -> bool {
+    !matches!(name, ID | "tool_search" | MODEL_OPERATION)
+}
+
 fn visible_script_tools(host: &dyn ToolHost) -> Vec<ToolSpec> {
     host.tools()
         .into_iter()
-        .filter(|tool| {
-            !matches!(
-                tool.name.as_str(),
-                "codemode" | "tool_search" | MODEL_OPERATION
-            )
-        })
+        .filter(|tool| is_script_tool(&tool.name))
         .collect()
 }
 
@@ -1800,12 +1836,7 @@ fn install_globals(
                         );
                     }
                     let result = match serde_json::from_str(&arguments) {
-                        Ok(_)
-                            if matches!(
-                                name.as_str(),
-                                "codemode" | "tool_search" | MODEL_OPERATION
-                            ) =>
-                        {
+                        Ok(_) if !is_script_tool(&name) => {
                             json!({"ok":false,"error":"This tool is not callable from a script"})
                         }
                         Ok(parsed) => {
@@ -2406,10 +2437,7 @@ fn discovery_namespace(
 fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
     let mut groups = BTreeMap::<String, Vec<(usize, usize)>>::new();
     let mut sections = Vec::new();
-    for tool in tools
-        .iter()
-        .filter(|tool| !matches!(tool.name.as_str(), ID | "tool_search" | MODEL_OPERATION))
-    {
+    for tool in tools.iter().filter(|tool| is_script_tool(&tool.name)) {
         let section = inline_declaration(tool);
         let cost = section.encode_utf16().count().div_ceil(4);
         groups
@@ -2778,18 +2806,17 @@ fn script_tool_by_name<'a>(documents: &'a [SearchDocument], name: &str) -> Optio
         return Some(tool);
     }
 
-    // Match the bootstrap's ASCII allowlist on JavaScript's UTF-16 code units.
-    let mut aliases = tools.filter(|tool| {
-        tool.name
-            .encode_utf16()
-            .map(|unit| match u8::try_from(unit) {
-                Ok(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') => byte,
-                _ => b'_',
-            })
-            .eq(name.bytes())
-    });
+    let mut aliases = tools.filter(|tool| script_alias_bytes(&tool.name).eq(name.bytes()));
     let tool = aliases.next()?;
     aliases.next().is_none().then_some(tool)
+}
+
+fn script_alias_bytes(name: &str) -> impl Iterator<Item = u8> + '_ {
+    // Match the bootstrap's ASCII allowlist on JavaScript's UTF-16 code units.
+    name.encode_utf16().map(|unit| match u8::try_from(unit) {
+        Ok(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') => byte,
+        _ => b'_',
+    })
 }
 
 fn script_callee(name: &str) -> String {
@@ -8753,6 +8780,172 @@ mod tests {
         session.close().await.unwrap();
     }
 
+    const HINT_TOOLS: [&str; 6] = [
+        "read",
+        "mcp__docs__look-up",
+        "mcp__docs__find-file",
+        "mcp__docs__find_file",
+        "disabled",
+        "tool_search",
+    ];
+
+    struct HintTools;
+    impl Extension for HintTools {
+        fn id(&self) -> &str {
+            "hint-fixtures"
+        }
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            HINT_TOOLS
+                .iter()
+                .map(|&name| Arc::new(HintTool(name)) as Arc<dyn Tool>)
+                .collect()
+        }
+    }
+
+    struct HintTool(&'static str);
+    #[async_trait::async_trait]
+    impl Tool for HintTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: "A fixture tool".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+        fn is_model_declarable(&self) -> bool {
+            self.0 == "read"
+        }
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded(self.0.into())
+        }
+    }
+
+    struct HintModel {
+        active: bool,
+        only: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl pi_rs_core::Model for HintModel {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+        ) -> pi_rs_core::Result<pi_rs_core::ModelStream> {
+            use pi_rs_core::{Message, ModelEvent, ToolCall};
+            let result = |id: &str| {
+                request.messages.iter().find_map(|message| match message {
+                    Message::Tool {
+                        call_id,
+                        content,
+                        is_error,
+                        ..
+                    } if call_id == id => Some((content.as_str(), *is_error)),
+                    _ => None,
+                })
+            };
+            let fallback = Some((
+                "Tool did not start: tool is not registered or advertised",
+                true,
+            ));
+            let events = if result("read").is_some() {
+                let assert_hint = |name: &str, callee: &str| {
+                    let expected = format!(
+                        "Tool did not start: Tool {name} is not available as a direct tool call: call it from a codemode script, as `await {callee}(args)`"
+                    );
+                    assert_eq!(result(name), Some((expected.as_str(), true)));
+                };
+                if self.only {
+                    assert_hint("read", "tools.read");
+                } else {
+                    assert_eq!(result("read"), Some(("read", false)));
+                }
+                if self.active {
+                    assert_hint("mcp__docs__look-up", "tools.mcp__docs__look_up");
+                    assert_hint("mcp__docs__find-file", r#"tools["mcp__docs__find-file"]"#);
+                    let (script, is_error) = result("script").unwrap();
+                    assert!(!is_error, "{script}");
+                    assert!(
+                        script.contains("mcp__docs__look-up,mcp__docs__find-file"),
+                        "{script}"
+                    );
+                } else {
+                    assert_eq!(result("mcp__docs__look-up"), fallback);
+                    assert_eq!(result("mcp__docs__find-file"), fallback);
+                }
+                for name in ["unknown", "disabled", "tool_search"] {
+                    assert_eq!(result(name), fallback, "{name}");
+                }
+                vec![
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ]
+            } else {
+                assert_eq!(
+                    request.tools.iter().any(|tool| tool.name == ID),
+                    self.active
+                );
+                assert_eq!(
+                    request.tools.iter().any(|tool| tool.name == "read"),
+                    !self.only
+                );
+                let mut calls: Vec<_> = [
+                    "read",
+                    "mcp__docs__look-up",
+                    "mcp__docs__find-file",
+                    "unknown",
+                    "disabled",
+                    "tool_search",
+                ]
+                .into_iter()
+                .map(|name| ToolCall {
+                    id: name.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                })
+                .collect();
+                if self.active {
+                    calls.push(ToolCall {
+                        id: "script".into(),
+                        name: ID.into(),
+                        arguments: json!({
+                            "code": r#"text([await tools.mcp__docs__look_up({}), await tools["mcp__docs__find-file"]({})].join(","))"#
+                        })
+                        .to_string(),
+                    });
+                }
+                vec![Ok(ModelEvent::Complete { calls, usage: None })]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_call_hints_use_the_active_codemode_catalog() {
+        for (active, only) in [(true, false), (true, true), (false, false)] {
+            let mut registry = pi_rs_core::Registry::default();
+            registry
+                .register(Arc::new(Codemode {
+                    only,
+                    ..Codemode::default()
+                }))
+                .unwrap();
+            registry.register(Arc::new(HintTools)).unwrap();
+            registry.retain_tools(|tool| tool.name != "disabled");
+            if !active {
+                registry.set_active_tools(["read".into()]).unwrap();
+            }
+            let mut session =
+                pi_rs_core::SessionBuilder::new(Arc::new(HintModel { active, only }), "fixture")
+                    .registry(registry)
+                    .in_memory()
+                    .unwrap();
+            assert_eq!(session.prompt("Try the tools").await.unwrap(), "done");
+        }
+    }
+
     struct ParallelTool(Arc<tokio::sync::Barrier>);
     #[async_trait::async_trait]
     impl Tool for ParallelTool {
@@ -9252,7 +9445,11 @@ mod tests {
             host.clone(),
         )
         .await;
-        assert!(matches!(reply.outcome, Outcome::Structured { .. }));
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. }),
+            "unexpected result while settling previews: {:?}",
+            reply.outcome
+        );
         assert!(reply.outcome.tool_content().contains("result kept"));
         assert_eq!(reply.state.unwrap().data["settled"], true);
         let updates = host.0.lock().unwrap();

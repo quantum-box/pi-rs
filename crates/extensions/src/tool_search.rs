@@ -106,8 +106,21 @@ impl Extension for ToolSearch {
         previous: Option<&ExtensionState>,
     ) -> ExtensionResult<pi_rs_core::ContextChange> {
         let original_tools = request.tools.clone();
+        self.update_tool_declarations(request.tools_mut(), previous)?;
+        Ok(if request.tools == original_tools {
+            pi_rs_core::ContextChange::Unchanged
+        } else {
+            pi_rs_core::ContextChange::Changed
+        })
+    }
+
+    fn update_tool_declarations(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        previous: Option<&ExtensionState>,
+    ) -> ExtensionResult<()> {
         let loaded = state(previous)?.loaded;
-        request.tools_mut().retain(|tool| {
+        tools.retain(|tool| {
             loaded.contains(&tool.name)
                 || !self
                     .catalog
@@ -121,20 +134,13 @@ impl Extension for ToolSearch {
             .iter()
             .filter(|document| loaded.contains(&document.tool.name))
         {
-            if !request
-                .tools
-                .iter()
-                .any(|tool| tool.name == document.tool.name)
-            {
-                request.tools_mut().push(document.tool.clone());
+            if !tools.iter().any(|tool| tool.name == document.tool.name) {
+                tools.push(document.tool.clone());
             }
         }
-        Ok(if request.tools == original_tools {
-            pi_rs_core::ContextChange::Unchanged
-        } else {
-            pi_rs_core::ContextChange::Changed
-        })
+        Ok(())
     }
+
     fn after_tool(
         &self,
         name: &str,
@@ -577,11 +583,11 @@ mod tests {
         assert_eq!(rank("get__widget", &local_docs, 1)[0].0, 1);
     }
 
-    struct HiddenTool;
+    struct HiddenTool(&'static str, &'static str);
     #[async_trait::async_trait]
     impl Tool for HiddenTool {
         fn spec(&self) -> ToolSpec {
-            document("mcp__tickets__read", "Read support tickets").tool
+            document(self.0, self.1).tool
         }
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             Outcome::Succeeded("ticket".into())
@@ -593,9 +599,509 @@ mod tests {
             "tickets"
         }
         fn tools(&self) -> Vec<Arc<dyn Tool>> {
-            vec![Arc::new(HiddenTool)]
+            vec![Arc::new(HiddenTool(
+                "mcp__tickets__read",
+                "Read support tickets",
+            ))]
         }
     }
+    struct UnrelatedCodemode;
+
+    impl Extension for UnrelatedCodemode {
+        fn id(&self) -> &str {
+            "custom-codemode"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![Arc::new(Self)]
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for UnrelatedCodemode {
+        fn spec(&self) -> ToolSpec {
+            document("codemode", "Unrelated nested-tool runner").tool
+        }
+
+        fn reaches_tools(&self) -> bool {
+            true
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded("unrelated".into())
+        }
+    }
+
+    struct SameReplyDiscoveryModel {
+        real_codemode: bool,
+        script_only_after_search: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl pi_rs_core::Model for SameReplyDiscoveryModel {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+        ) -> pi_rs_core::Result<pi_rs_core::ModelStream> {
+            use pi_rs_core::{Message, ModelEvent, ToolCall};
+
+            let name = "mcp__tickets__read";
+            let declared = request.tools.iter().any(|tool| tool.name == name);
+            let result = |id: &str| {
+                request.messages.iter().find_map(|message| match message {
+                    Message::Tool {
+                        call_id,
+                        content,
+                        is_error,
+                        ..
+                    } if call_id == id => Some((content.as_str(), *is_error)),
+                    _ => None,
+                })
+            };
+            let read = |id: &str| ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            };
+
+            let hint = (
+                "Tool did not start: Tool mcp__tickets__read is not available as a direct tool call: call it from a codemode script, as `await tools.mcp__tickets__read(args)`",
+                true,
+            );
+            let unavailable = (
+                "Tool did not start: tool is not registered or advertised",
+                true,
+            );
+            let after_search = if self.script_only_after_search {
+                hint
+            } else {
+                unavailable
+            };
+
+            let events = if let Some(retried) = result("next-request") {
+                if self.script_only_after_search {
+                    assert!(!declared);
+                    assert_eq!(retried, hint);
+                    let (output, is_error) = result("script").unwrap();
+                    assert!(!is_error && output.contains("ticket"), "{output}");
+                } else {
+                    assert!(declared);
+                    assert_eq!(retried, ("ticket", false));
+                }
+                vec![
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ]
+            } else if let Some(before_search) = result("before-search") {
+                assert_eq!(declared, !self.script_only_after_search);
+                assert_eq!(
+                    before_search,
+                    if self.real_codemode {
+                        hint
+                    } else {
+                        unavailable
+                    },
+                );
+                assert_eq!(result("after-search"), Some(after_search));
+                let mut calls = vec![read("next-request")];
+                if self.script_only_after_search {
+                    calls.push(ToolCall {
+                        id: "script".into(),
+                        name: "codemode".into(),
+                        arguments: json!({
+                            "code": "return await tools.mcp__tickets__read({})"
+                        })
+                        .to_string(),
+                    });
+                }
+                vec![Ok(ModelEvent::Complete { calls, usage: None })]
+            } else {
+                assert!(!declared);
+                vec![Ok(ModelEvent::Complete {
+                    calls: vec![
+                        read("before-search"),
+                        ToolCall {
+                            id: "search".into(),
+                            name: "tool_search".into(),
+                            arguments: json!({"query":"tickets"}).to_string(),
+                        },
+                        read("after-search"),
+                    ],
+                    usage: None,
+                })]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_updates_codemode_advice_according_to_request_hook_order() {
+        for (only, search_first) in [(false, true), (true, true), (true, false)] {
+            let codemode = Arc::new(crate::codemode::Codemode {
+                only,
+                ..crate::codemode::Codemode::default()
+            });
+            check_discovery_advice(codemode, search_first, true, only && search_first).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_does_not_advise_using_an_unrelated_codemode() {
+        check_discovery_advice(Arc::new(UnrelatedCodemode), true, false, false).await;
+    }
+
+    async fn check_discovery_advice(
+        codemode: Arc<dyn Extension>,
+        search_first: bool,
+        real_codemode: bool,
+        script_only_after_search: bool,
+    ) {
+        let search: Arc<dyn Extension> = Arc::new(ToolSearch::new(vec![document(
+            "mcp__tickets__read",
+            "Read support tickets",
+        )]));
+        let [first, second] = if search_first {
+            [search, codemode]
+        } else {
+            [codemode, search]
+        };
+        let model = SameReplyDiscoveryModel {
+            real_codemode,
+            script_only_after_search,
+        };
+        let mut session = pi_rs_core::SessionBuilder::new(Arc::new(model), "fixture")
+            .extension(Arc::new(HiddenExtension))
+            .unwrap()
+            .extension(first)
+            .unwrap()
+            .extension(second)
+            .unwrap()
+            .in_memory()
+            .unwrap();
+        assert_eq!(
+            session.prompt("Find and read tickets").await.unwrap(),
+            "done"
+        );
+        session.close().await.unwrap();
+    }
+
+    const SDK_HINT_TARGET: &str = "mcp__tickets__read";
+    const SECOND_SEARCH_TARGET: &str = "mcp__tickets__list";
+    const SDK_HINT: &str = "Retry the ticket lookup on the next request";
+    const SDK_ADVISOR: &str = "sdk_advisor";
+    const ADVISOR_NAMES: [&str; 2] = ["a_sdk_advisor", SDK_ADVISOR];
+    const BEFORE_PROBE: &str = "before_probe";
+    const AFTER_PROBE: &str = "after_probe";
+    const SCRIPT_HINT: &str = "Tool did not start: Tool mcp__tickets__read is not available as a direct tool call: call it from a codemode script, as `await tools.mcp__tickets__read(args)`";
+
+    #[derive(Default)]
+    struct AdviceObservations {
+        requests: std::sync::atomic::AtomicUsize,
+        loadouts: std::sync::Mutex<Vec<(String, BTreeSet<String>)>>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RequestAdjustment {
+        None,
+        FilterTarget,
+        FilterAdvisor,
+        DiscoverAdvisor,
+    }
+
+    struct SdkAdvisors {
+        observed: Arc<AdviceObservations>,
+        adjustment: RequestAdjustment,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for SdkAdvisors {
+        fn id(&self) -> &str {
+            "sdk-advisors"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(HiddenTool(
+                SECOND_SEARCH_TARGET,
+                "List support tickets",
+            ))];
+            tools
+                .extend(ADVISOR_NAMES.map(|name| {
+                    Arc::new(SdkAdvisor(name, self.observed.clone())) as Arc<dyn Tool>
+                }));
+            tools
+        }
+
+        async fn before_request(
+            &self,
+            request: &mut pi_rs_core::ContextRequest<'_>,
+            _: RequestPurpose,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<pi_rs_core::ContextChange> {
+            use std::sync::atomic::Ordering;
+
+            self.observed.requests.fetch_add(1, Ordering::SeqCst);
+            let original_tools = request.tools.clone();
+            let tools = request.tools_mut();
+            match self.adjustment {
+                RequestAdjustment::FilterTarget => {
+                    tools.retain(|tool| tool.name != SDK_HINT_TARGET);
+                }
+                RequestAdjustment::FilterAdvisor => {
+                    assert!(tools.iter().any(|tool| tool.name == SDK_ADVISOR));
+                    tools.retain(|tool| tool.name != SDK_ADVISOR);
+                }
+                _ => {}
+            }
+            // Restore SDK declarations hidden by native only mode.
+            for name in ADVISOR_NAMES {
+                if name == SDK_ADVISOR
+                    && matches!(
+                        self.adjustment,
+                        RequestAdjustment::FilterAdvisor | RequestAdjustment::DiscoverAdvisor
+                    )
+                {
+                    continue;
+                }
+                if !tools.iter().any(|tool| tool.name == name) {
+                    tools.push(document(name, "Advise on ticket lookup").tool);
+                }
+            }
+            Ok(if request.tools == original_tools {
+                pi_rs_core::ContextChange::Unchanged
+            } else {
+                pi_rs_core::ContextChange::Changed
+            })
+        }
+    }
+
+    struct SdkAdvisor(&'static str, Arc<AdviceObservations>);
+
+    #[async_trait::async_trait]
+    impl Tool for SdkAdvisor {
+        fn spec(&self) -> ToolSpec {
+            document(self.0, "Advise on ticket lookup").tool
+        }
+
+        fn direct_call_error(
+            &self,
+            name: &str,
+            loadout: &pi_rs_core::ToolLoadout<'_>,
+        ) -> Option<String> {
+            if matches!(name, BEFORE_PROBE | AFTER_PROBE) {
+                self.1
+                    .loadouts
+                    .lock()
+                    .unwrap()
+                    .push((name.into(), loadout.declared.iter().cloned().collect()));
+            }
+            (self.0 == SDK_ADVISOR && name == SDK_HINT_TARGET && loadout.declared.contains(name))
+                .then(|| SDK_HINT.into())
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded(SDK_HINT.into())
+        }
+    }
+
+    struct SdkAdviceAfterSearch {
+        target_in_loadout: bool,
+        target_in_request: bool,
+        adjustment: RequestAdjustment,
+    }
+
+    #[async_trait::async_trait]
+    impl pi_rs_core::Model for SdkAdviceAfterSearch {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+        ) -> pi_rs_core::Result<pi_rs_core::ModelStream> {
+            use pi_rs_core::{Message, ModelEvent, ToolCall};
+
+            assert!(
+                request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == ADVISOR_NAMES[0])
+            );
+            let advisor_declared = request.tools.iter().any(|tool| tool.name == SDK_ADVISOR);
+            let declared = request
+                .tools
+                .iter()
+                .any(|tool| tool.name == SDK_HINT_TARGET);
+            let result = |id: &str| {
+                request.messages.iter().find_map(|message| match message {
+                    Message::Tool {
+                        call_id,
+                        content,
+                        is_error,
+                        ..
+                    } if call_id == id => Some((content.as_str(), *is_error)),
+                    _ => None,
+                })
+            };
+            let lookup = result("lookup");
+            let advisor_in_request = match self.adjustment {
+                RequestAdjustment::FilterAdvisor => false,
+                RequestAdjustment::DiscoverAdvisor => lookup.is_some(),
+                _ => true,
+            };
+            assert_eq!(advisor_declared, advisor_in_request);
+            let events = if let Some((content, is_error)) = lookup {
+                assert!(is_error);
+                assert_eq!(declared, self.target_in_request);
+                assert_eq!(result("initial-lookup"), Some((SCRIPT_HINT, true)));
+                if matches!(
+                    self.adjustment,
+                    RequestAdjustment::FilterAdvisor | RequestAdjustment::DiscoverAdvisor
+                ) {
+                    assert_eq!(
+                        result("direct-advisor"),
+                        Some((
+                            "Tool did not start: tool is not registered or advertised",
+                            true
+                        ))
+                    );
+                }
+                assert!(request.messages.iter().any(|message| matches!(
+                    message,
+                    Message::Tool { call_id, content, is_error: false, .. }
+                        if call_id == "search" && content.contains(SDK_HINT_TARGET)
+                            && content.contains(SECOND_SEARCH_TARGET)
+                )));
+                if self.target_in_loadout {
+                    assert_eq!(content, format!("Tool did not start: {SDK_HINT}"));
+                } else {
+                    assert_eq!(content, SCRIPT_HINT);
+                }
+                vec![
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ]
+            } else {
+                assert!(!declared);
+                assert!(
+                    !request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == SECOND_SEARCH_TARGET)
+                );
+                let call = |id: &str, name: &str| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                };
+                let mut calls = vec![
+                    call(BEFORE_PROBE, BEFORE_PROBE),
+                    call("initial-lookup", SDK_HINT_TARGET),
+                    ToolCall {
+                        id: "search".into(),
+                        name: "tool_search".into(),
+                        arguments: json!({"query":"tickets"}).to_string(),
+                    },
+                    call("lookup", SDK_HINT_TARGET),
+                    call(AFTER_PROBE, AFTER_PROBE),
+                ];
+                if !advisor_in_request {
+                    calls.push(call("direct-advisor", SDK_ADVISOR));
+                }
+                vec![Ok(ModelEvent::Complete { calls, usage: None })]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn advisors_share_the_live_loadout_without_rerunning_request_hooks() {
+        use std::sync::atomic::Ordering;
+
+        for (only, search_first, adjustment) in [
+            (false, true, RequestAdjustment::None),
+            (false, false, RequestAdjustment::None),
+            (true, true, RequestAdjustment::None),
+            (true, false, RequestAdjustment::None),
+            (false, true, RequestAdjustment::FilterTarget),
+            (false, true, RequestAdjustment::FilterAdvisor),
+            (false, true, RequestAdjustment::DiscoverAdvisor),
+        ] {
+            let mut documents = vec![
+                document(SDK_HINT_TARGET, "Read support tickets"),
+                document(SECOND_SEARCH_TARGET, "List support tickets"),
+            ];
+            if adjustment == RequestAdjustment::DiscoverAdvisor {
+                documents.push(document(SDK_ADVISOR, "Advise on ticket lookup"));
+            }
+            let search: Arc<dyn Extension> = Arc::new(ToolSearch::new(documents));
+            let codemode: Arc<dyn Extension> = Arc::new(crate::codemode::Codemode {
+                only,
+                ..crate::codemode::Codemode::default()
+            });
+            let [first, second] = if search_first {
+                [search, codemode]
+            } else {
+                [codemode, search]
+            };
+            let target_in_loadout = !(only && search_first);
+            let model = SdkAdviceAfterSearch {
+                target_in_loadout,
+                target_in_request: target_in_loadout
+                    && adjustment != RequestAdjustment::FilterTarget,
+                adjustment,
+            };
+            let observed = Arc::new(AdviceObservations::default());
+            let mut session = pi_rs_core::SessionBuilder::new(Arc::new(model), "fixture")
+                .extension(Arc::new(HiddenExtension))
+                .unwrap()
+                .extension(first)
+                .unwrap()
+                .extension(second)
+                .unwrap()
+                .extension(Arc::new(SdkAdvisors {
+                    observed: observed.clone(),
+                    adjustment,
+                }))
+                .unwrap()
+                .in_memory()
+                .unwrap();
+            assert_eq!(
+                session.prompt("Find and read tickets").await.unwrap(),
+                "done"
+            );
+            session.close().await.unwrap();
+
+            assert_eq!(observed.requests.load(Ordering::SeqCst), 2);
+            let loadouts = observed.loadouts.lock().unwrap();
+            for (probe, targets_declared) in
+                [(BEFORE_PROBE, false), (AFTER_PROBE, target_in_loadout)]
+            {
+                let declarations: Vec<_> = loadouts
+                    .iter()
+                    .filter(|(name, _)| name == probe)
+                    .map(|(_, names)| names)
+                    .collect();
+                let advisor_in_loadout =
+                    probe != BEFORE_PROBE || adjustment != RequestAdjustment::DiscoverAdvisor;
+                let expected_count = if advisor_in_loadout { 2 } else { 1 };
+                assert_eq!(declarations.len(), expected_count, "{adjustment:?} {probe}");
+                assert!(declarations.iter().all(|names| *names == declarations[0]));
+                assert!(declarations[0].contains(ADVISOR_NAMES[0]));
+                assert_eq!(declarations[0].contains(SDK_ADVISOR), advisor_in_loadout);
+                for name in [SDK_HINT_TARGET, SECOND_SEARCH_TARGET] {
+                    assert_eq!(
+                        declarations[0].contains(name),
+                        targets_declared,
+                        "{probe} {name}"
+                    );
+                }
+            }
+        }
+    }
+
     struct DiscoveryModel(std::sync::atomic::AtomicUsize);
     #[async_trait::async_trait]
     impl pi_rs_core::Model for DiscoveryModel {
