@@ -3035,6 +3035,8 @@ struct MutableProfileAdapter {
     image_admissions: std::sync::atomic::AtomicUsize,
     block_support: AtomicBool,
     admission_change: Option<(usize, FinalImageAdmissionChange)>,
+    #[cfg(feature = "test-hooks")]
+    profile_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MutableProfileAdapter {
@@ -3045,6 +3047,8 @@ impl MutableProfileAdapter {
             image_admissions: 0.into(),
             block_support: true.into(),
             admission_change: None,
+            #[cfg(feature = "test-hooks")]
+            profile_hook: Mutex::new(None),
         }
     }
 }
@@ -3111,6 +3115,13 @@ impl ProviderAdapter for MutableProfileAdapter {
     }
     fn image_profile(&self, _: &str) -> Option<ModelImageProfile> {
         use std::sync::atomic::Ordering::SeqCst;
+        #[cfg(feature = "test-hooks")]
+        {
+            let hook = self.profile_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if self
             .reads_until_change
             .fetch_update(SeqCst, SeqCst, |reads| reads.checked_sub(1))
@@ -3417,6 +3428,33 @@ fn task_image_cancellation_precedes_profile_change_after_writer_acquisition() {
     );
 }
 
+#[cfg(feature = "test-hooks")]
+#[test]
+fn task_image_capability_panic_under_writer_lock_rolls_back_and_keeps_store_readable() {
+    for (change, cancel_during_failure) in [
+        (
+            FinalImageAdmissionChange::ShrinkProfile { reject: false },
+            false,
+        ),
+        (
+            FinalImageAdmissionChange::Cancel(CancellationToken::new()),
+            false,
+        ),
+        (
+            FinalImageAdmissionChange::ShrinkProfile { reject: false },
+            true,
+        ),
+    ] {
+        check_task_image_settlement(
+            change,
+            true,
+            ImageSettlementTiming::WriterAcquiredPanic {
+                cancel_during_failure,
+            },
+        );
+    }
+}
+
 enum ImageSettlementTiming {
     InitialValidation,
     FinalValidation,
@@ -3424,6 +3462,10 @@ enum ImageSettlementTiming {
     WriterBusy,
     #[cfg(feature = "test-hooks")]
     WriterAcquired,
+    #[cfg(feature = "test-hooks")]
+    WriterAcquiredPanic {
+        cancel_during_failure: bool,
+    },
 }
 
 fn check_task_image_settlement(
@@ -3509,6 +3551,15 @@ fn check_task_image_settlement(
     let block_support_changes =
         matches!(change, FinalImageAdmissionChange::LoseBlockSupport { .. });
     let initial_validation = matches!(timing, ImageSettlementTiming::InitialValidation);
+    #[cfg(feature = "test-hooks")]
+    let panic_under_writer = matches!(timing, ImageSettlementTiming::WriterAcquiredPanic { .. });
+    #[cfg(feature = "test-hooks")]
+    let cancel_during_failure = matches!(
+        timing,
+        ImageSettlementTiming::WriterAcquiredPanic {
+            cancel_during_failure: true
+        }
+    );
     let expected_initial_validations = if initial_validation { 1 } else { 2 };
     let writer_change: Option<FinalImageAdmissionChange> = match timing {
         ImageSettlementTiming::InitialValidation | ImageSettlementTiming::FinalValidation => {
@@ -3578,7 +3629,14 @@ fn check_task_image_settlement(
                 }
                 FinalImageAdmissionChange::RejectQueuedInput { .. } => unreachable!(),
             };
-            if matches!(timing, ImageSettlementTiming::WriterAcquired) {
+            if matches!(timing, ImageSettlementTiming::WriterAcquired) || panic_under_writer {
+                if cancel_during_failure {
+                    let cancel = cancel.clone();
+                    hook_fence_test_hook::install(task.id(), "failure-settlement", move || {
+                        cancel.cancel();
+                    });
+                }
+                let hooked_adapter = adapter.clone();
                 let contender = rusqlite::Connection::open(&path).unwrap();
                 contender.busy_timeout(std::time::Duration::ZERO).unwrap();
                 hook_fence_test_hook::install(task.id(), "settlement-writer-locked", move || {
@@ -3587,7 +3645,16 @@ fn check_task_image_settlement(
                         Err(rusqlite::Error::SqliteFailure(code, _))
                             if code.code == rusqlite::ErrorCode::DatabaseBusy
                     ));
-                    change_capabilities_or_cancel();
+                    if panic_under_writer {
+                        *hooked_adapter.profile_hook.lock().unwrap() = Some(Box::new(move || {
+                            change_capabilities_or_cancel();
+                            panic!(
+                                "capability callback panicked while holding the SQLite writer lock"
+                            );
+                        }));
+                    } else {
+                        change_capabilities_or_cancel();
+                    }
                 });
                 assert!(tasks.settle_invocation(completed).unwrap());
             } else {
@@ -3629,6 +3696,19 @@ fn check_task_image_settlement(
     assert!(store.list(b"runtime/task-input-wake/").unwrap().is_empty());
 
     let state = tasks.get(task.id()).unwrap().unwrap();
+    #[cfg(feature = "test-hooks")]
+    if cancel_during_failure {
+        assert!(cancel.is_cancelled());
+    }
+    #[cfg(feature = "test-hooks")]
+    if panic_under_writer && !cancel.is_cancelled() {
+        assert!(matches!(
+            state.state(),
+            TaskState::Failed(reason)
+                if reason.contains("image admission capability check panicked")
+        ));
+        return;
+    }
     if cancel.is_cancelled() {
         assert!(
             matches!(state.state(), TaskState::Failed(reason)

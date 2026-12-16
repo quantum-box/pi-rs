@@ -19538,6 +19538,33 @@ impl Scheduler {
             prepared.writer_busy = false;
             if matches!(
                 result,
+                Err(crate::document::Error::Store(StoreError::Storage(
+                    rusqlite::Error::UnwindingPanic
+                )))
+            ) && let Some(guard) = &prepared.image_admission
+            {
+                prepared.commit_uncertain = false;
+                return self.finish_failure_settlement(
+                    FailureSettlement {
+                        attachment: self.attachment.clone(),
+                        running: prepared.running.clone(),
+                        reason: "image admission capability check panicked".into(),
+                        subject: None,
+                        completed: true,
+                        check_pending: true,
+                        attempt: 0,
+                        candidate: None,
+                        image_cancellation: guard.cancellation.clone(),
+                        writer_busy: false,
+                    },
+                    owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
+            }
+            if matches!(
+                result,
                 Err(crate::document::Error::Store(
                     durable_store::Error::CommitCancelled
                 ))

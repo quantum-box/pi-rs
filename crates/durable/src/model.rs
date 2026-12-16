@@ -108,8 +108,8 @@ impl DurableToolRequest {
 ///
 /// Fitted task input settlement reads `image_profile`, `supports_durable_blocks`,
 /// and `supports_durable_tool_blocks` while holding the SQLite writer lock.
-/// These methods must use fast, nonblocking reads of in-memory state and must
-/// not reenter the runtime or store.
+/// These methods may read committed data through the runtime's store. Keep
+/// them fast and avoid writes or operations that wait for settlement.
 #[async_trait::async_trait]
 pub trait ProviderAdapter: Send + Sync {
     /// Check an image admission against the currently known request context.

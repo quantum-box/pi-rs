@@ -144,7 +144,7 @@ pub enum Error {
         key: Vec<u8>,
     },
     Storage(rusqlite::Error),
-    /// The SQLite writer lock was unavailable before a transaction began.
+    /// The writer was unavailable before a transaction began.
     WriteLockBusy(rusqlite::Error),
     /// The guarded transaction was cancelled and rolled back before commit.
     CommitCancelled,
@@ -210,14 +210,12 @@ pub enum CommitPhase {
     BeforeCommit,
 }
 
-/// A nonblocking check that runs inside the SQLite transaction.
+/// A synchronous check that runs inside the SQLite transaction.
 pub type CommitValidator<'a> = dyn FnMut(CommitPhase) -> Result<(), Error> + 'a;
 
-fn check_cancellation(is_cancelled: Option<&dyn Fn() -> bool>) -> Result<(), Error> {
-    if is_cancelled.is_some_and(|check| check()) {
-        return Err(Error::CommitCancelled);
-    }
-    Ok(())
+enum CommitValidation<'check, 'callback> {
+    Cancellation(&'check dyn Fn() -> bool),
+    Callback(&'check mut CommitValidator<'callback>),
 }
 
 /// Explicit acquisition of an exact document key in the same transaction as
@@ -1153,10 +1151,17 @@ mod owned_reservation_validation_tests {
     }
 }
 
-/// A single connection, safe to share between threads. Different instances
-/// opening the same database coordinate through SQLite's write lock.
+struct ValidationWriter {
+    connection: Mutex<Connection>,
+    #[cfg(feature = "experimental-graph-revision")]
+    graph_protocol_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A thread-safe store. Connections opening the same database coordinate
+/// through SQLite's write lock.
 pub struct Store {
     connection: Mutex<Connection>,
+    validation_writer: Option<ValidationWriter>,
     #[cfg(feature = "experimental-graph-revision")]
     graph_protocol_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     commits: tokio::sync::watch::Sender<u64>,
@@ -1423,25 +1428,48 @@ impl Store {
     }
     #[cfg(unix)]
     pub(crate) fn open_owned(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::initialize(Connection::open(path)?, true, true)
+        let path = path.as_ref();
+        let mut store = Self::initialize(Connection::open(path)?, true, true)?;
+        // Open both connections under ownership. Capabilities may read via the
+        // main connection while the other connection holds the SQLite writer lock.
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA synchronous=FULL;")?;
+        #[cfg(feature = "experimental-graph-revision")]
+        let graph_protocol_active = Self::install_graph_protocol_function(&connection)?;
+        store.validation_writer = Some(ValidationWriter {
+            connection: Mutex::new(connection),
+            #[cfg(feature = "experimental-graph-revision")]
+            graph_protocol_active,
+        });
+        Ok(store)
     }
+
+    #[cfg(feature = "experimental-graph-revision")]
+    fn install_graph_protocol_function(
+        conn: &Connection,
+    ) -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>, Error> {
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = active.clone();
+        conn.create_scalar_function(
+            "pi_graph_protocol_v4",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(i64::from(flag.load(std::sync::atomic::Ordering::Acquire))),
+        )?;
+        Ok(active)
+    }
+
     fn initialize(
         conn: Connection,
         disk: bool,
         _migration_authorized: bool,
     ) -> Result<Self, Error> {
         #[cfg(feature = "experimental-graph-revision")]
-        let graph_protocol_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(feature = "experimental-graph-revision")]
-        {
-            let active = graph_protocol_active.clone();
-            conn.create_scalar_function(
-                "pi_graph_protocol_v4",
-                0,
-                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-                move |_| Ok(i64::from(active.load(std::sync::atomic::Ordering::Acquire))),
-            )?;
-        }
+        let graph_protocol_active = Self::install_graph_protocol_function(&conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let protected: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='durable_graph_protocol')", [], |row| row.get(0))?;
         #[cfg(not(feature = "experimental-graph-revision"))]
@@ -1695,6 +1723,7 @@ impl Store {
         let (commits, _) = tokio::sync::watch::channel(sequence);
         Ok(Self {
             connection: Mutex::new(conn),
+            validation_writer: None,
             #[cfg(feature = "experimental-graph-revision")]
             graph_protocol_active,
             commits,
@@ -1794,7 +1823,7 @@ impl Store {
             [sequence],
         )?;
         tx.commit()?;
-        self.commits.send_replace(sequence as u64);
+        self.publish_commit(sequence as u64);
         Ok(())
     }
 
@@ -1807,14 +1836,22 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let previous = *self.commits.borrow();
-        if previous != sequence {
-            self.commits.send_replace(sequence);
-        }
+        self.publish_commit(sequence);
         Ok(CommitUpdates {
             receiver: self.commits.subscribe(),
         })
     }
+    fn publish_commit(&self, sequence: u64) {
+        // The two writer connections can publish in a different order from COMMIT.
+        self.commits.send_if_modified(|latest| {
+            if sequence <= *latest {
+                return false;
+            }
+            *latest = sequence;
+            true
+        });
+    }
+
     /// Current store-wide sequence. Zero is the migration boundary; only
     /// successful commits containing mutations advance it, once per batch.
     pub fn commit_sequence(&self) -> Result<u64, Error> {
@@ -3168,8 +3205,14 @@ impl Store {
         mutations: &[Mutation],
         is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(), Error> {
-        let mut validate = |_| check_cancellation(is_cancelled);
-        self.commit_inner(checks, mutations, &[], None, None, Some(&mut validate))
+        self.commit_inner(
+            checks,
+            mutations,
+            &[],
+            None,
+            None,
+            is_cancelled.map(CommitValidation::Cancellation),
+        )
     }
 
     /// Replace an eligible inline running model partial with its expiration
@@ -3469,20 +3512,22 @@ impl Store {
         boundary: u64,
         is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(), Error> {
-        let mut validate = |_| check_cancellation(is_cancelled);
-        self.commit_task_documents_with_validation(
+        self.commit_inner(
             checks,
             mutations,
             acquisitions,
-            prefixes,
-            boundary,
-            Some(&mut validate),
+            Some((prefixes, boundary)),
+            None,
+            is_cancelled.map(CommitValidation::Cancellation),
         )
     }
 
     /// Validate immediately after BEGIN IMMEDIATE and again before COMMIT.
-    /// An error rolls back the transaction. The validator runs under the
-    /// connection lock, so it must be nonblocking and must not call the store.
+    /// An error or panic rolls back the transaction. A caught panic returns
+    /// `Error::Storage(rusqlite::Error::UnwindingPanic)`. On an owned store,
+    /// the validator can read committed state through the main connection.
+    /// Other stores use their single connection and require a non-reentrant
+    /// validator. Validators must not write or wait for the active writer.
     pub fn commit_task_documents_with_validation(
         &self,
         checks: &[Check],
@@ -3498,23 +3543,21 @@ impl Store {
             acquisitions,
             Some((prefixes, boundary)),
             None,
-            validate,
+            validate.map(CommitValidation::Callback),
         )
     }
 
-    // Use only while holding the connection mutex. This authorizes writes on
-    // this Store connection and resets the flag before returning it.
+    // Use only while holding the corresponding connection mutex.
     #[cfg(feature = "experimental-graph-revision")]
-    fn graph_protocol_write_scope(&self) -> impl Drop + '_ {
+    fn graph_protocol_write_scope(active: &std::sync::atomic::AtomicBool) -> impl Drop + '_ {
         struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
                 self.0.store(false, std::sync::atomic::Ordering::Release);
             }
         }
-        self.graph_protocol_active
-            .store(true, std::sync::atomic::Ordering::Release);
-        Reset(&self.graph_protocol_active)
+        active.store(true, std::sync::atomic::Ordering::Release);
+        Reset(active)
     }
 
     fn commit_inner(
@@ -3524,11 +3567,31 @@ impl Store {
         acquisitions: &[TaskDocumentAcquisition],
         prefix_fence: Option<(&[&[u8]], u64)>,
         inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
-        mut validate: Option<&mut CommitValidator<'_>>,
+        mut validate: Option<CommitValidation<'_, '_>>,
     ) -> Result<(), Error> {
-        let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let validation_writer = if matches!(validate, Some(CommitValidation::Callback(_))) {
+            self.validation_writer.as_ref()
+        } else {
+            None
+        };
+        let mut conn = match validation_writer {
+            Some(writer) => writer.connection.try_lock().map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    Error::WriteLockBusy(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    ))
+                }
+                std::sync::TryLockError::Poisoned(_) => Error::LockPoisoned,
+            })?,
+            None => self.connection.lock().map_err(|_| Error::LockPoisoned)?,
+        };
         #[cfg(feature = "experimental-graph-revision")]
-        let _protocol = self.graph_protocol_write_scope();
+        let protocol = Self::graph_protocol_write_scope(
+            validation_writer.map_or(self.graph_protocol_active.as_ref(), |writer| {
+                writer.graph_protocol_active.as_ref()
+            }),
+        );
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| match &error {
@@ -3542,11 +3605,60 @@ impl Store {
                 }
                 _ => Error::Storage(error),
             })?;
-        if let Some(check) = validate.as_mut() {
-            if let Err(error) = check(CommitPhase::WriterLocked) {
-                tx.rollback()?;
-                return Err(error);
+        let mut panic_payload = None;
+        let mut check = |phase| match validate.as_mut() {
+            Some(CommitValidation::Cancellation(cancel)) if cancel() => Err(Error::CommitCancelled),
+            Some(CommitValidation::Callback(callback)) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(phase))) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        panic_payload = Some(payload);
+                        Err(Error::Storage(rusqlite::Error::UnwindingPanic))
+                    }
+                }
             }
+            _ => Ok(()),
+        };
+        let result = Self::commit_transaction(
+            tx,
+            checks,
+            mutations,
+            acquisitions,
+            prefix_fence,
+            inline_progress_expiry,
+            &mut check,
+        );
+        if let Ok(Some(sequence)) = result {
+            self.publish_commit(sequence);
+        }
+        #[cfg(feature = "experimental-graph-revision")]
+        drop(protocol);
+        drop(conn);
+
+        // A custom panic payload can run host code when dropped. Run it only
+        // after rollback and after releasing the connection.
+        if let Some(payload) = panic_payload {
+            if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+            {
+                std::mem::forget(secondary);
+            }
+        }
+        result.map(|_| ())
+    }
+
+    fn commit_transaction(
+        tx: rusqlite::Transaction<'_>,
+        checks: &[Check],
+        mutations: &[Mutation],
+        acquisitions: &[TaskDocumentAcquisition],
+        prefix_fence: Option<(&[&[u8]], u64)>,
+        inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
+        validate: &mut CommitValidator<'_>,
+    ) -> Result<Option<u64>, Error> {
+        if let Err(error) = validate(CommitPhase::WriterLocked) {
+            tx.rollback()?;
+            return Err(error);
         }
         #[cfg(feature = "experimental-graph-revision")]
         validate_owned_reservation(&tx, mutations)?;
@@ -4138,17 +4250,12 @@ impl Store {
                 }
             }
         }
-        if let Some(check) = validate {
-            if let Err(error) = check(CommitPhase::BeforeCommit) {
-                tx.rollback()?;
-                return Err(error);
-            }
+        if let Err(error) = validate(CommitPhase::BeforeCommit) {
+            tx.rollback()?;
+            return Err(error);
         }
         tx.commit()?;
-        if let Some(sequence) = sequence {
-            self.commits.send_replace(sequence as u64);
-        }
-        Ok(())
+        Ok(sequence.map(|sequence| sequence as u64))
     }
 }
 
@@ -4166,6 +4273,116 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod document_history_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_commit_validator_can_read_committed_state_under_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let owner = owner::OwnedStore::open(&path).unwrap();
+        let store = owner.store();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: b"guarded/profile".to_vec(),
+                    value: b"committed".to_vec(),
+                }],
+            )
+            .unwrap();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let contender = Connection::open(&path).unwrap();
+        contender.busy_timeout(Duration::ZERO).unwrap();
+        let mut phases = Vec::new();
+        let mut validate = |phase| {
+            assert!(matches!(
+                contender.execute_batch("BEGIN IMMEDIATE"),
+                Err(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::DatabaseBusy
+            ));
+            // Check before the blocking read so the regression fails without hanging.
+            assert!(store.connection.try_lock().is_ok());
+            assert_eq!(store.get(b"guarded/profile")?.unwrap().value, b"committed");
+            assert!(store.get(b"guarded/candidate")?.is_none());
+            phases.push(phase);
+            Ok(())
+        };
+        store
+            .commit_task_documents_with_validation(
+                &[],
+                &[Mutation::Put {
+                    key: b"guarded/candidate".to_vec(),
+                    value: b"value".to_vec(),
+                }],
+                &[],
+                &[b"guarded/"],
+                before,
+                Some(&mut validate),
+            )
+            .unwrap();
+        assert!(matches!(
+            phases.as_slice(),
+            [CommitPhase::WriterLocked, CommitPhase::BeforeCommit]
+        ));
+        assert_eq!(
+            store.get(b"guarded/candidate").unwrap().unwrap().value,
+            b"value"
+        );
+        assert_eq!(updates.current(), sequence + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_commit_validator_panic_rolls_back_and_leaves_both_connections_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = owner::OwnedStore::open(dir.path().join("db")).unwrap();
+        let store = owner.store();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let mutation = Mutation::Put {
+            key: b"guarded/candidate".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let mut validate = |phase| {
+            if matches!(phase, CommitPhase::BeforeCommit) {
+                panic!("injected validator panic after staging mutations");
+            }
+            Ok(())
+        };
+        assert!(matches!(
+            store.commit_task_documents_with_validation(
+                &[],
+                std::slice::from_ref(&mutation),
+                &[],
+                &[b"guarded/"],
+                before,
+                Some(&mut validate),
+            ),
+            Err(Error::Storage(rusqlite::Error::UnwindingPanic))
+        ));
+        assert_eq!(store.put_version().unwrap(), before);
+        assert_eq!(updates.current(), sequence);
+        assert!(store.get(b"guarded/candidate").unwrap().is_none());
+
+        store
+            .commit_task_documents_with_validation(
+                &[],
+                &[mutation],
+                &[],
+                &[b"guarded/"],
+                before,
+                Some(&mut |_| Ok(())),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get(b"guarded/candidate").unwrap().unwrap().value,
+            b"value"
+        );
+        assert_eq!(updates.current(), sequence + 1);
+    }
 
     #[test]
     fn cancellation_during_sqlite_writer_wait_prevents_commit() {
