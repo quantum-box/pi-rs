@@ -223,6 +223,11 @@ pub trait ProviderAdapter: Send + Sync {
     fn image_profile(&self, model: &str) -> Option<crate::images::ModelImageProfile> {
         crate::images::builtin_model_image_profile(self.id(), model)
     }
+    /// Whether a tool image inferred from a structured text envelope can be
+    /// committed as an image block. Returning false preserves the source text.
+    fn supports_inferred_tool_image(&self, _model: &str, _mime_type: &str) -> bool {
+        true
+    }
     /// Stable, versioned identity used to bind persisted conversations.
     fn id(&self) -> &str;
     async fn prepare(

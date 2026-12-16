@@ -152,6 +152,10 @@ fn gemini_major(id: &str) -> Option<u32> {
     version.split(['.', '-']).next()?.parse().ok()
 }
 
+fn ordered_tool_image_type(mime_type: &str) -> bool {
+    matches!(mime_type, "image/png" | "image/jpeg" | "image/webp")
+}
+
 /// Whether the model expects call IDs in both function calls and their responses.
 pub fn uses_tool_call_ids(model: &str) -> bool {
     let id = model_id(model);
@@ -475,11 +479,9 @@ fn wire_request_with_blocks(
                     return Err(Error::Config("ambiguous tool result call ID".into()));
                 }
                 let ordered_binding = binding.filter(|_| ordered_tool_blocks);
-                let ordered_image_type =
-                    |mime: &str| matches!(mime, "image/png" | "image/jpeg" | "image/webp");
                 let projected = if let Some(tools) = tools {
                     tool_projection::blocks_with_bound_image_support(tools, index, false, |mime| {
-                        ordered_binding.is_none() || (gemini_v3 && ordered_image_type(mime))
+                        ordered_binding.is_none() || (gemini_v3 && ordered_tool_image_type(mime))
                     })?
                 } else {
                     tool_projection::inline_blocks(content, *is_structured)
@@ -501,7 +503,7 @@ fn wire_request_with_blocks(
                                 if !gemini_v3 {
                                     return Err(Error::Config("ordered Google tool images require a recognized Gemini 3 or later model".into()));
                                 }
-                                if !ordered_image_type(&image.mime_type) {
+                                if !ordered_tool_image_type(&image.mime_type) {
                                     return Err(Error::Config(
                                         "unsupported Google function response image type".into(),
                                     ));
@@ -675,6 +677,12 @@ impl ProviderAdapter for GoogleAdapter {
             }),
             None => catalog,
         }
+    }
+    fn supports_inferred_tool_image(&self, model: &str, mime_type: &str) -> bool {
+        !self.ordered_tool_blocks
+            || !self.accepts_tool_images(model)
+            || (gemini_major(model_id(model)).is_some_and(|version| version >= 3)
+                && ordered_tool_image_type(mime_type))
     }
     fn supports_tool_result_metadata(&self) -> bool {
         true

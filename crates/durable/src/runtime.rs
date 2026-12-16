@@ -3908,6 +3908,8 @@ pub struct SessionBranchSummaryPlan {
     common_ancestor: Option<Uuid>,
     config: Config,
     messages: Vec<SessionMessageEntry>,
+    // Present when the selected hooks can see tool results omitted from messages().
+    hook_messages: Option<Vec<SessionMessageEntry>>,
     user_wants_summary: bool,
     // A selection that stays at the current entry needs no extension decision.
     extensions: Option<crate::extension::Resolved>,
@@ -3922,6 +3924,8 @@ struct SessionBranchTransition {
 }
 
 impl SessionBranchSummaryPlan {
+    /// The abandoned messages used for model summarization, in transcript order.
+    /// Tool results are omitted.
     pub fn messages(&self) -> &[SessionMessageEntry] {
         &self.messages
     }
@@ -3962,7 +3966,7 @@ impl SessionBranchSummaryPlan {
                     target: self.target,
                     old_leaf: self.leaf,
                     common_ancestor: self.common_ancestor,
-                    messages: &self.messages,
+                    messages: self.hook_messages.as_deref().unwrap_or(self.messages()),
                     instructions,
                     replace_instructions,
                 },
@@ -8002,6 +8006,22 @@ impl Harness {
             .and_then(|id| self.provider_adapter.as_ref().filter(|a| a.id() == id))
             .is_some_and(|a| a.supports_tool_result_metadata())
     }
+    fn expand_tool_result_images(
+        &self,
+        c: &Conversation,
+        blocks: &mut Vec<serde_json::Value>,
+        is_structured: Option<bool>,
+    ) {
+        let adapter = self
+            .provider_adapter
+            .as_deref()
+            .filter(|adapter| c.provider_adapter.as_deref() == Some(adapter.id()));
+        crate::tool_projection::expand_bound_tool_images(blocks, is_structured, |mime_type| {
+            adapter.is_none_or(|adapter| {
+                adapter.supports_inferred_tool_image(&c.config.model, mime_type)
+            })
+        });
+    }
     /// Append a finalized result and bind the operation identity when the
     /// selected provider consumes result metadata.
     fn append_tool_with_status(
@@ -8042,7 +8062,7 @@ impl Harness {
         let position = c.messages.len();
         append_tool(c, calls, index, String::new(), is_structured)?;
         let mut blocks = vec![serde_json::json!({"type":"text","text":content})];
-        crate::tool_projection::expand_bound_tool_images(&mut blocks, is_structured);
+        self.expand_tool_result_images(c, &mut blocks, is_structured);
         c.content_blocks.insert(
             position,
             crate::transcript::MessageContentBlocks { message_id, blocks },
@@ -8275,7 +8295,8 @@ impl Harness {
             )?;
             let message_id = Uuid::new_v4();
             metadata.content_block_id = Some(message_id);
-            crate::tool_projection::expand_bound_tool_images(
+            self.expand_tool_result_images(
+                c,
                 &mut result.output,
                 output_type_known.then_some(is_structured),
             );
@@ -13517,17 +13538,39 @@ impl Harness {
             current = nodes.get(&entry).ok_or(InvalidCursor)?.parent_id;
         }
         current = tree.leaf_id;
-        let mut messages = Vec::new();
+        let mut abandoned = Vec::new();
         while let Some(entry) = current.filter(|entry| !retained_path.contains(entry)) {
             let node = nodes.get(&entry).ok_or(InvalidCursor)?;
-            if let SessionEntry::Message(message) = &node.entry
-                && !matches!(message.message, Message::Tool { .. })
-            {
-                messages.push(message.clone());
+            if let SessionEntry::Message(message) = &node.entry {
+                abandoned.push(message);
             }
             current = node.parent_id;
         }
-        messages.reverse();
+        abandoned.reverse();
+        let messages: Vec<_> = abandoned
+            .iter()
+            .copied()
+            .filter(|entry| !matches!(entry.message, Message::Tool { .. }))
+            .cloned()
+            .collect();
+        let hook_messages = if messages.len() != abandoned.len()
+            && extensions
+                .as_ref()
+                .is_some_and(crate::extension::Resolved::has_hooks)
+        {
+            let errors = self.session_tool_errors(abandoned.iter().copied())?;
+            let mut entries: Vec<_> = abandoned.into_iter().cloned().collect();
+            for entry in &mut entries {
+                if let Message::Tool { is_error, .. } = &mut entry.message
+                    && let Some(error) = errors.get(&entry.history.id)
+                {
+                    *is_error = *error;
+                }
+            }
+            Some(entries)
+        } else {
+            None
+        };
         Ok(SessionBranchSummaryPlan {
             conversation: id,
             target: entry_id,
@@ -13538,6 +13581,7 @@ impl Harness {
             extensions,
             config: state.config,
             messages,
+            hook_messages,
             report_owner: Arc::downgrade(&self.owner),
             storage_failed: self.storage_failed.clone(),
         })
@@ -14190,13 +14234,13 @@ impl Harness {
 
     /// Read result statuses at their original observations, even when the
     /// active conversation no longer contains those entries after compaction.
-    fn session_tree_tool_errors(&self, tree: &SessionTree) -> Result<HashMap<Uuid, bool>, Error> {
+    fn session_tool_errors<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a SessionMessageEntry>,
+    ) -> Result<HashMap<Uuid, bool>, Error> {
         let mut visited = HashSet::new();
         let mut errors = HashMap::new();
-        for node in &tree.entries {
-            let SessionEntry::Message(entry) = &node.entry else {
-                continue;
-            };
+        for entry in entries {
             let history = &entry.history;
             if !matches!(&entry.message, Message::Tool { .. })
                 || !visited.insert((history.origin, history.commit))
@@ -29865,10 +29909,7 @@ impl Harness {
                         {
                             metadata.content_block_id = Some(message_id);
                         }
-                        crate::tool_projection::expand_bound_tool_images(
-                            &mut block_result.output,
-                            is_structured,
-                        );
+                        self.expand_tool_result_images(&c, &mut block_result.output, is_structured);
                         c.content_blocks.insert(
                             position,
                             crate::transcript::MessageContentBlocks {
@@ -31969,7 +32010,12 @@ impl Scheduler {
         capture: &SessionEntryCursor,
     ) -> Result<(SessionTree, HashMap<Uuid, bool>), Error> {
         let tree = self.harness.session_tree(capture)?;
-        let errors = self.harness.session_tree_tool_errors(&tree)?;
+        let errors = self
+            .harness
+            .session_tool_errors(tree.entries.iter().filter_map(|node| match &node.entry {
+                SessionEntry::Message(entry) => Some(entry),
+                _ => None,
+            }))?;
         Ok((tree, errors))
     }
 

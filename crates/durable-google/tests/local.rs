@@ -929,6 +929,209 @@ impl pi_rs_durable::extension::Hook for ImageBlocks {
     }
 }
 #[tokio::test]
+async fn ordered_google_commits_unrepresentable_inferred_tool_images_as_text() {
+    use pi_rs_core::{Outcome, Tool, ToolContext};
+    use pi_rs_durable::{
+        extension::{
+            Context, Extension, GenerationDecision, GenerationEvent, Hook, ToolCall, ToolResult,
+        },
+        recovery::{ReplayPolicy, UncertainPolicy},
+        runtime::{Config, Harness, Options, RegisteredTool},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    const WARNING: &str = "[warn] saved result";
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+    struct ReadFixture(Outcome);
+    #[async_trait::async_trait]
+    impl Tool for ReadFixture {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "read".into(),
+                description: "Read the image fixture".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            self.0.clone()
+        }
+    }
+
+    struct SaveBoundary(AtomicBool);
+    #[async_trait::async_trait]
+    impl Hook for SaveBoundary {
+        async fn after_tool_result(
+            &self,
+            _: &ToolCall,
+            result: &ToolResult,
+            _: &Context<'_>,
+        ) -> Result<Option<ToolResult>, String> {
+            let mut result = result.clone();
+            result.output.push_str("\r\n");
+            result.output.push_str(WARNING);
+            Ok(Some(result))
+        }
+
+        async fn generation(
+            &self,
+            event: GenerationEvent,
+            value: &Value,
+            _: &Context<'_>,
+        ) -> Result<GenerationDecision, String> {
+            if event == GenerationEvent::BeforeRequest
+                && value.get("tool_content_blocks").is_some()
+                && self.0.load(Ordering::SeqCst)
+            {
+                // Pause after tool publication and before dispatch so the next
+                // request must load the committed result from disk.
+                let mut changed = value.clone();
+                changed["tool_content_blocks"] = json!({});
+                return Ok(GenerationDecision::Replace(changed));
+            }
+            Ok(GenerationDecision::Pass)
+        }
+    }
+
+    let first: &str = Box::leak(sse(r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","id":"c1","args":{}}}]},"finishReason":"STOP"}]}"#).into_boxed_str());
+    let done: &str = Box::leak(
+        sse(r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]}"#)
+            .into_boxed_str(),
+    );
+    for (model, mime_type, data, structured, expands) in [
+        ("models/gemini-2.5-flash", "image/png", PNG, true, false),
+        ("gemini-3-flash", "image/gif", GIF, true, false),
+        ("gemini-3-flash", "image/png", PNG, true, true),
+        ("gemini-3-flash", "image/png", PNG, false, false),
+    ] {
+        let caption = json!({"type":"text","text":"read fixture"});
+        let image = json!({"type":"image","data":data,"mimeType":mime_type});
+        let outcome = Outcome::Structured {
+            data: json!({"content":[caption, image]}),
+            attachments: vec![],
+        };
+        // Use identical envelope-shaped text in the user prompt and in the
+        // plain tool case to verify that neither quotation acquires image blocks.
+        let prompt = outcome.tool_content();
+        let expected_text = format!("{prompt}\r\n{WARNING}");
+        let outcome = if structured {
+            outcome
+        } else {
+            Outcome::Succeeded(prompt.clone())
+        };
+        let expected_blocks = if expands {
+            vec![caption, image, json!({"type":"text","text":WARNING})]
+        } else {
+            vec![json!({"type":"text","text":expected_text})]
+        };
+        let options = || Options {
+            model: Arc::new(UnusedModel),
+            tools: vec![RegisteredTool {
+                tool: Arc::new(ReadFixture(outcome.clone())),
+                replay: ReplayPolicy::Unsafe,
+            }],
+            restart_limit: 3,
+            max_turns: 3,
+            uncertain_policy: UncertainPolicy::InterruptedResult,
+        };
+        let boundary = Arc::new(SaveBoundary(AtomicBool::new(true)));
+        let extension = || Extension {
+            name: "save-boundary".into(),
+            hooks: vec![boundary.clone()],
+            ..Default::default()
+        };
+        let path = std::env::temp_dir().join(format!("pi-google-ordered-saved-{}", Uuid::new_v4()));
+        let adapter = |url: &str| {
+            Arc::new(GoogleAdapter::new_ordered_tool_blocks(url, "secret-key").unwrap())
+        };
+        let (url, first_request) = server(first, false).await;
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(adapter(&url)).unwrap();
+        h.install_extension(extension()).unwrap();
+        let id = h
+            .create_conversation(Config {
+                model: model.into(),
+                system_prompt: String::new(),
+                max_output_tokens: 100,
+            })
+            .unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        h.select_extensions(id, vec!["save-boundary".into()])
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let stopped = h
+            .submit_and_run(id, None, prompt.clone(), &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            stopped
+                .to_string()
+                .contains("before-request cannot replace durable tool content bindings"),
+            "{stopped}"
+        );
+        first_request.await.unwrap();
+        drop(h);
+
+        boundary.0.store(false, Ordering::SeqCst);
+        let (url, next_request) = server(done, false).await;
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        h.install_provider_adapter(adapter(&url)).unwrap();
+        h.install_extension(extension()).unwrap();
+        let saved = h.conversation(id).unwrap();
+        assert!(saved.messages.contains(&Message::User {
+            content: prompt.clone(),
+        }));
+        let tool_index = saved
+            .messages
+            .iter()
+            .position(|message| matches!(message, Message::Tool { .. }))
+            .unwrap();
+        assert!(matches!(
+            &saved.messages[tool_index],
+            Message::Tool { is_structured: Some(flag), content, .. }
+                if *flag == structured && content.is_empty()
+        ));
+        let binding = &saved.content_blocks[&tool_index];
+        assert_eq!(binding.blocks, expected_blocks, "{model} {mime_type}");
+        h.resume_conversation(id, &cancel).await.unwrap();
+        let bytes = next_request.await.unwrap();
+        let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_slice(&bytes[split + 4..]).unwrap();
+        assert_eq!(body["contents"][0]["parts"], json!([{"text":prompt}]));
+        let response = body["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["parts"].as_array().unwrap())
+            .find_map(|part| part.get("functionResponse"))
+            .unwrap();
+        if expands {
+            let reference = format!("pi-{}-1", binding.message_id);
+            assert_eq!(
+                response["response"]["output"],
+                json!(["read fixture", {"$ref":reference}, WARNING])
+            );
+            assert_eq!(response["parts"][0]["inlineData"]["data"], data);
+        } else {
+            assert_eq!(response["response"]["output"], expected_text);
+            assert!(response.get("parts").is_none());
+        }
+        let resumed = h.conversation(id).unwrap();
+        assert_eq!(resumed.messages[tool_index], saved.messages[tool_index]);
+        assert_eq!(resumed.content_blocks[&tool_index], *binding);
+        drop(h);
+        for suffix in ["", "-wal", "-shm", ".owner"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn failed_tool_result_reopens_and_reaches_google_http() {
     use pi_rs_durable::{
         extension::Extension,
