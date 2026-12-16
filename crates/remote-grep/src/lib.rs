@@ -119,7 +119,7 @@ fn normalize(value: &str, remote_home: Option<&Path>) -> Result<PathBuf> {
             ch => ch,
         })
         .collect();
-    let value = value.strip_prefix('@').unwrap_or(&value);
+    let value = value.as_str();
     #[cfg(windows)]
     let windows_value = windows_shell_path(value);
     #[cfg(windows)]
