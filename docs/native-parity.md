@@ -10494,7 +10494,12 @@ platform defaults. On successful return it decodes UTF-8 with replacement,
 strips one leading BOM and removes exactly one final LF. Failed editors leave
 the draft unchanged. As in Pi, the temporary draft is closed before the editor
 launches, allowing editors that require exclusive file access. Native shell-style
-command splitting remains supported.
+command splitting remains supported. In fullscreen, opening an external editor
+replaces the main terminal screen and scrollback with the themed conversation
+before launching the editor, using all history retained by the TUI. Each launch
+replaces the previous copy. Drafts, dialog fields, and widgets stay out of
+scrollback. Returning to Pi restores fullscreen, including after cancellation
+or a launch failure.
 Multiline extension editor dialogs and local multiline editors use the same
 external-editor action and configured keybinding. Editor failures remain
 visible in the dialog without submitting or losing its draft. Escape cancels

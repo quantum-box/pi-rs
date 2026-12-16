@@ -16466,6 +16466,149 @@ fn vertex_login_saves_service_account_configuration() {
     );
 }
 
+fn external_editor_replays_the_fullscreen_transcript_once_per_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let history_marker = regex::Regex::new(r"history-\d{2}").unwrap();
+    for mode in ["fullscreen", "regular"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let editor = root.path().join("editor");
+        let release = root.path().join("release-editor");
+        let session = root.path().join("session.jsonl");
+        let messages: Vec<_> = (0..24).map(|index| format!("history-{index:02}")).collect();
+        let events = std::iter::once(pi_rs::Event::Created {
+            session_id: uuid::Uuid::new_v4(),
+        })
+        .chain(messages.iter().enumerate().map(|(index, message)| {
+            if index % 2 == 0 {
+                pi_rs::Event::User {
+                    content: message.as_str().into(),
+                    input_id: None,
+                }
+            } else {
+                pi_rs::Event::Assistant {
+                    content: format!("**{message}**").into(),
+                    invocations: vec![],
+                    request_id: None,
+                    usage: None,
+                }
+            }
+        }));
+        let records = events.zip(1..).map(|(event, id)| pi_rs::Record {
+            id,
+            parent: (id > 1).then_some(id - 1),
+            run_id: None,
+            version: 3,
+            timestamp: None,
+            event,
+        });
+        pi_rs::Session::from_records(records.collect())
+            .unwrap()
+            .export_jsonl(&session)
+            .unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"theme":"dark","quietStartup":true,"terminal":{"trueColor":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &editor,
+            r#"#!/bin/sh
+printf 'EDITOR_READY\n'
+attempt=0
+while [ "$attempt" -lt 200 ]; do
+    if [ -f release-editor ]; then
+        action=$(cat release-editor)
+        rm release-editor
+        if [ "$action" = cancel ]; then
+            printf 'DISCARDED_DRAFT\n' > "$1"
+            exit 130
+        fi
+        printf 'EDITED_DRAFT\n' > "$1"
+        exit 0
+    fi
+    attempt=$((attempt + 1))
+    sleep .05
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("VISUAL", &editor)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--offline",
+                "--model",
+                "fixture",
+                "--tui-mode",
+                mode,
+                "--session",
+            ])
+            .arg(session);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        set_fixture_intro_seen(&command).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 8, 38);
+        output_until(&mut master, |text| text.contains("history-23"));
+        master.write_all(b"ORIGINAL_DRAFT").unwrap();
+        output_until(&mut master, |text| text.contains("ORIGINAL_DRAFT"));
+
+        for action in ["save", "cancel"] {
+            master.write_all(&[7]).unwrap();
+            output_until(&mut master, |text| {
+                let Some((handoff, _)) = text.split_once("EDITOR_READY") else {
+                    return false;
+                };
+                let Some((_, main_screen)) = handoff.split_once("\x1b[?1049l") else {
+                    assert_eq!(mode, "regular", "{handoff:?}");
+                    assert!(!handoff.contains("\x1b[3J"), "{handoff:?}");
+                    return true;
+                };
+                assert_eq!(mode, "fullscreen", "{handoff:?}");
+                assert_eq!(main_screen.matches("\x1b[3J").count(), 1, "{main_screen:?}");
+                assert!(main_screen.contains("\x1b[48;2;"), "{main_screen:?}");
+                let plain = strip_sgr(main_screen);
+                assert_eq!(
+                    history_marker
+                        .find_iter(&plain)
+                        .map(|matched| matched.as_str())
+                        .collect::<Vec<_>>(),
+                    messages.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                assert!(!plain.contains("_DRAFT"), "{plain:?}");
+                true
+            });
+            // Publish the release atomically so the editor cannot read an empty file.
+            let ready = root.path().join("ready");
+            std::fs::write(&ready, action).unwrap();
+            std::fs::rename(ready, &release).unwrap();
+            output_until(&mut master, |text| {
+                if mode == "fullscreen" && !text.contains("\x1b[?1049h") {
+                    return false;
+                }
+                assert!(!text.contains("DISCARDED_DRAFT"), "{text:?}");
+                text.contains("EDITED_DRAFT")
+            });
+        }
+    }
+}
+
 fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -16596,7 +16739,7 @@ else:
     frame = json.loads(sys.stdin.readline())
     assert frame['request']['type'] == 'invoke'
     print(json.dumps({'type':'ui','request':{
-        'method':'editor','title':'EDIT EXTENSION DRAFT','prefill':'original','timeout':6000
+        'method':'editor','title':'EDIT EXTENSION DRAFT','prefill':'PRIVATE_FORM_VALUE','timeout':6000
     }}), flush=True)
     response = json.loads(sys.stdin.readline())
     pathlib.Path('ui-reply').write_text(json.dumps(response))
@@ -16751,6 +16894,8 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
             "--no-trust",
             "--no-mcp",
             "--offline",
+            "--tui-mode",
+            "fullscreen",
             "--model",
             "fixture",
             "--endpoint",
@@ -16782,7 +16927,18 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
     master.write_all(b"exercise editor fixture\r").unwrap();
     output_until(master, |text| text.contains("EDIT EXTENSION DRAFT"));
     master.write_all(&[7]).unwrap();
-    output_until(master, |text| text.contains("EDITOR READY 110x32"));
+    output_until(master, |text| {
+        let Some((handoff, _)) = text.split_once("EDITOR READY 110x32") else {
+            return false;
+        };
+        let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+        let (_, transcript) = main_screen.split_once("\x1b[3J").unwrap();
+        let plain = strip_sgr(transcript);
+        assert!(plain.contains("exercise editor fixture"), "{plain:?}");
+        assert!(!plain.contains("PRIVATE_FORM_VALUE"), "{plain:?}");
+        assert!(!plain.contains("EDIT EXTENSION DRAFT"), "{plain:?}");
+        true
+    });
     size.ws_row = 34;
     size.ws_col = 112;
     assert_eq!(
@@ -18272,6 +18428,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         bedrock_login_selects_profile_chain_and_logout,
         tree_navigation_during_streaming_restores_the_queue_before_checkout,
         vertex_login_saves_service_account_configuration,
+        external_editor_replays_the_fullscreen_transcript_once_per_launch,
         external_editor_ctrl_c_does_not_cancel_active_backend_shell,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         extension_editor_timeout_disconnects_reparented_terminal_reader,

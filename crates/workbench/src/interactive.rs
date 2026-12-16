@@ -728,6 +728,8 @@ struct RegularState {
     region_height: usize,
     started: bool,
     redraw: bool,
+    // The external editor handoff replaced the regular screen and its scrollback.
+    editor_transcript: bool,
     layout: Option<RegularLayout>,
 }
 
@@ -6748,7 +6750,7 @@ render_call_id: None,
         }
     }
 
-    fn replay_transcript(&mut self, args: &Cli, theme: &Theme) -> Result<()> {
+    fn replay_transcript(&mut self, args: &Cli, theme: &Theme, for_editor: bool) -> Result<()> {
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         self.graphics.reset();
         let output = TranscriptOptions {
@@ -6759,15 +6761,33 @@ render_call_id: None,
         };
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
-        let mut out = std::io::stdout().lock();
-        queue!(out, MoveToColumn(0), Print("\r\n"))?;
-        for entry in &self.lines {
-            for line in entry.render(theme, width, self.expand_tools, !self.hide_thinking, output) {
-                line.draw(&mut out, width, color_mode)?;
-                self.graphics
-                    .paint_history(&line, &mut out, usize::from(height))?;
-                queue!(out, Print("\r\n"))?;
+        let expand_tools = self.expand_tools;
+        let show_thinking = !self.hide_thinking;
+        let render_entry =
+            |entry: &Entry| entry.render(theme, width, expand_tools, show_thinking, output);
+        let mut live = Vec::new();
+        if for_editor {
+            // Only render conversation rows. Drafts and dialog values may be private.
+            live.extend(self.render_live_markdown(args, theme, width, true));
+            if !self.streaming.is_empty() {
+                live.extend(self.render_live_markdown(args, theme, width, false));
             }
+            for entry in self.streaming_tool_entries() {
+                live.extend(render_entry(&entry));
+            }
+        }
+        let mut out = std::io::stdout().lock();
+        if for_editor || self.regular.editor_transcript {
+            self.regular.editor_transcript = for_editor;
+            self.graphics.purge_regular_transcript(&mut out)?;
+        } else {
+            queue!(out, MoveToColumn(0), Print("\r\n"))?;
+        }
+        for line in self.lines.iter().flat_map(render_entry).chain(live) {
+            line.draw(&mut out, width, color_mode)?;
+            self.graphics
+                .paint_history(&line, &mut out, usize::from(height))?;
+            queue!(out, Print("\r\n"))?;
         }
         out.flush()?;
         Ok(())
@@ -6877,7 +6897,8 @@ render_call_id: None,
         }
         let stale_iterm2 = self.graphics.regular_image_protocol() == Some(images::Protocol::Iterm2)
             && self.graphics.protocol() != Some(images::Protocol::Iterm2);
-        let redraw = stale_iterm2
+        let redraw = self.regular.editor_transcript
+            || stale_iterm2
             || (!self.regular.started && !self.regular.live_prefix.is_empty())
             || (self.regular.layout.is_some()
                 && (self.regular.redraw
@@ -7123,6 +7144,7 @@ render_call_id: None,
         self.regular.started = true;
         self.write_radius_url_copy(&mut out)?;
         out.finish()?;
+        self.regular.editor_transcript = false;
         let scrollback = if committing {
             &pending
         } else {
@@ -10025,6 +10047,7 @@ async fn run_terminal(
                 {
                     external_editor = open_external_editor(
                         &args,
+                        &theme,
                         &mut view,
                         &mut _terminal,
                         #[cfg(any(unix, windows))]
@@ -10909,6 +10932,7 @@ async fn run_terminal(
                     "app.editor.external" => {
                         external_editor = open_external_editor(
                             &args,
+                            &theme,
                             &mut view,
                             &mut _terminal,
                             #[cfg(any(unix, windows))]
@@ -11249,7 +11273,7 @@ async fn run_terminal(
     if args.tui_mode != Some(TuiMode::Regular)
         && args.settings.string("fullscreenExitOutput") != Some("resume-hint")
     {
-        view.replay_transcript(&args, &theme)?;
+        view.replay_transcript(&args, &theme, false)?;
     }
     if !args.no_session
         && args.session.is_file()
@@ -14654,11 +14678,13 @@ fn cancel_running_extension_editor(
 
 fn open_external_editor(
     args: &Cli,
+    theme: &Theme,
     view: &mut View,
     terminal: &mut Option<Terminal>,
     #[cfg(any(unix, windows))] editor_colors: &mut Option<ColorQueries>,
     dialog: bool,
 ) -> Result<Option<RunningExternalEditor>> {
+    let fullscreen = terminal.as_ref().is_some_and(|terminal| terminal.alternate);
     if args.tui_mode == Some(TuiMode::Regular) {
         view.finish_regular()?;
     }
@@ -14691,7 +14717,13 @@ fn open_external_editor(
         std::env::var("VISUAL").ok().as_deref(),
         std::env::var("EDITOR").ok().as_deref(),
     );
-    match RunningExternalEditor::start(&command, &text, target) {
+    let launch = if fullscreen {
+        // The terminal guard has restored the main screen and released input.
+        view.replay_transcript(args, theme, true)
+    } else {
+        Ok(())
+    };
+    match launch.and_then(|()| RunningExternalEditor::start(&command, &text, target)) {
         Ok(editor) => Ok(Some(editor)),
         Err(error) => {
             finish_external_editor(
