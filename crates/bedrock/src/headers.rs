@@ -1,5 +1,51 @@
 //! Pi-compatible Bedrock request-header filtering.
+use pi_rs_core::{ClientIdentity, Error, Result, UserAgentMode};
 use std::collections::BTreeMap;
+
+pub(crate) const DEFAULT_USER_AGENT_SUFFIX: &str =
+    concat!("pi-rs/", env!("CARGO_PKG_VERSION"), " pi-rs-sdk");
+
+pub(crate) fn user_agent_suffix(identity: &ClientIdentity) -> Result<Option<String>> {
+    let mut suffix = match &identity.user_agent {
+        Some(UserAgentMode::Custom(value)) => value.clone(),
+        Some(UserAgentMode::Short) => "pi-rs".to_owned(),
+        Some(UserAgentMode::Detailed) | None => {
+            let version = identity.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
+            format!("pi-rs/{version}")
+        }
+    };
+    if !matches!(&identity.user_agent, Some(UserAgentMode::Custom(_))) {
+        let client = identity.client.as_deref().unwrap_or("pi-rs-sdk");
+        if !client.is_empty() {
+            suffix.push(' ');
+            suffix.push_str(client);
+        }
+    }
+    if suffix.is_empty() {
+        return Ok(None);
+    }
+    if !http::HeaderValue::from_str(&suffix).is_ok_and(|value| value.to_str().is_ok()) {
+        return Err(Error::Config("invalid model User-Agent".into()));
+    }
+    Ok(Some(suffix))
+}
+
+pub(crate) fn append_user_agent(
+    request: &mut aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    suffix: &str,
+) {
+    // The pinned SDK emits its legacy User-Agent before operation request mutations.
+    // Keep caller-supplied values and the SDK's separate x-amz-user-agent metadata.
+    let headers = request.headers_mut();
+    if headers.get_all("user-agent").count() == 1
+        && let Some(sdk) = headers
+            .get("user-agent")
+            .filter(|value| value.starts_with("aws-sdk-rust/"))
+    {
+        let value = format!("{sdk} {suffix}");
+        headers.insert(http::header::USER_AGENT, value);
+    }
+}
 
 pub(crate) fn filtered(
     headers: http::HeaderMap,
@@ -109,6 +155,18 @@ impl tracing::Subscriber for SigningTraceGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_user_agent_suffix_returns_a_redacted_config_error() {
+        let identity = ClientIdentity {
+            user_agent: Some(UserAgentMode::Custom("private\r\nx-amz-user-agent: injected".into())),
+            ..Default::default()
+        };
+        assert!(matches!(
+            user_agent_suffix(&identity),
+            Err(Error::Config(message)) if message == "invalid model User-Agent"
+        ));
+    }
+
     #[test]
     fn repeated_custom_values_replace_all_existing_values() {
         let mut original = http::Request::new(aws_smithy_types::body::SdkBody::empty());

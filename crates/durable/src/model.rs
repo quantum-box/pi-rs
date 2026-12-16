@@ -14,6 +14,16 @@ use pi_rs_core::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Default client identity for the native Durable adapters.
+#[doc(hidden)]
+pub fn durable_client_identity() -> pi_rs_core::ClientIdentity {
+    pi_rs_core::ClientIdentity {
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        client: Some("pi-rs-durable".into()),
+        ..Default::default()
+    }
+}
+
 /// Construct a provider request from already prepared core conversation and tool definitions.
 pub fn model_request(
     model: impl Into<String>,

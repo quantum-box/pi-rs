@@ -463,6 +463,13 @@ async fn model_requests_use_authorized_routes_without_metadata_probes() {
             max_output_tokens: 16,
         };
         let captured = capture_model_headers(listener, model, request).await;
+        let default_user_agent = pi_rs::ClientIdentity::default().format_user_agent();
+        let expected_user_agent = format!("user-agent: {default_user_agent}");
+        assert!(
+            captured
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&expected_user_agent))
+        );
         assert!(
             captured.starts_with(&format!("POST {expected_path} HTTP/1.1\r\n")),
             "{captured}"
@@ -472,6 +479,53 @@ async fn model_requests_use_authorized_routes_without_metadata_probes() {
                 .to_ascii_lowercase()
                 .contains(&auth_header.to_ascii_lowercase())
         );
+    }
+}
+
+#[tokio::test]
+async fn explicit_model_headers_win_over_sdk_client_identity() {
+    use pi_rs::{ClientIdentity, ModelRequest, UserAgentMode};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    for explicit in [None, Some("explicit/2")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(value) = explicit {
+            headers.insert(
+                reqwest::header::HeaderName::from_bytes(b"User-Agent").unwrap(),
+                reqwest::header::HeaderValue::from_static(value),
+            );
+        }
+        let model = pi_rs::ollama::Ollama::new_without_environment(&endpoint, None)
+            .unwrap()
+            .with_headers(headers)
+            .with_client_identity(&ClientIdentity {
+                user_agent: Some(UserAgentMode::Short),
+                client: Some("embedder/1".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .with_native_probes(false);
+        let request = ModelRequest {
+            model: "test-model".into(),
+            messages: vec![pi_rs::Message::User {
+                content: "hello".into(),
+            }],
+            tools: vec![],
+            max_output_tokens: 16,
+        };
+        let captured = capture_model_headers(listener, Arc::new(model), request).await;
+        let captured = captured.to_ascii_lowercase();
+        let user_agents: Vec<_> = captured
+            .lines()
+            .filter_map(|line| line.strip_prefix("user-agent: "))
+            .collect();
+        assert_eq!(user_agents, [explicit.unwrap_or("pi-rs embedder/1")]);
     }
 }
 
