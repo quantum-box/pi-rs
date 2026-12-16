@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pi_rs::pi_session::wire::custom_message_value;
 #[cfg(test)]
 use pi_rs::pi_session::wire::tool_result_value;
 pub(super) use pi_rs::pi_session::wire::{
@@ -18,11 +19,24 @@ use uuid::Uuid;
 
 use super::Cli;
 
+const PREPARATION_RETRY_FORMAT: &str = "pi-rs:preparation-retry-v1";
+pub(super) const REQUEST_PREPARATION_EVENT: &str = "internal_request_preparation";
+pub(super) const BEFORE_SETTLE_ERROR_EVENT: &str = "internal_before_settle_error";
+pub(super) const RUN_ENDED_EVENT: &str = "internal_rpc_run_ended";
+
+pub(super) fn before_settle_error_event(error: &pi_rs::Error) -> Value {
+    json!({"type":BEFORE_SETTLE_ERROR_EVENT,"errorMessage":error.to_string()})
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     compact_message_updates: bool,
-    rpc_agent_active: bool,
-    rpc_initial_input: Option<Value>,
+    rpc_agent: RpcAgentState,
+    rpc_initial_messages: Vec<Value>,
+    rpc_run_id: Option<Uuid>,
+    rpc_run_end: Option<Value>,
+    rpc_chained_run: bool,
+    rpc_unstarted_run_ended: bool,
     messages: Vec<Value>,
     assistant: Value,
     request_id: Option<Uuid>,
@@ -43,12 +57,19 @@ pub(super) struct Stream {
     aborted: bool,
     summary: bool,
     retryable_failure: bool,
+    request_preparing: bool,
+    preparation_retry_scheduled: bool,
     retry_attempt: RetryAttempt,
+    retry_inputs: Vec<Value>,
     retry_end: Option<Value>,
 }
 
-fn is_run_input(record: &Value) -> bool {
-    record["run_id"].is_string() && record["event"]["input_id"] == record["run_id"]
+#[derive(Default, PartialEq)]
+enum RpcAgentState {
+    #[default]
+    Idle,
+    Preparing,
+    Active,
 }
 
 #[derive(Default, PartialEq)]
@@ -57,6 +78,7 @@ enum RetryAttempt {
     Initial,
     Waiting,
     Resumed,
+    Finished,
 }
 
 #[derive(Default)]
@@ -86,44 +108,56 @@ impl Stream {
     }
 
     pub fn rpc_agent_active(&self) -> bool {
-        self.rpc_agent_active
+        self.rpc_agent == RpcAgentState::Active
     }
 
-    pub fn start_rpc_agent(&mut self, args: &Cli) -> Vec<Value> {
-        let input = self.rpc_initial_input.take();
-        self.reset();
-        self.rpc_agent_active = true;
-        input.map_or_else(Vec::new, |event| self.observe(&event, args))
+    pub fn prepare_rpc_agent(&mut self) {
+        self.rpc_agent = RpcAgentState::Preparing;
+    }
+
+    pub fn start_rpc_agent(&mut self) -> Vec<Value> {
+        *self = Self {
+            compact_message_updates: self.compact_message_updates,
+            rpc_agent: RpcAgentState::Active,
+            rpc_initial_messages: std::mem::take(&mut self.rpc_initial_messages),
+            ..Self::default()
+        };
+        let mut events = Vec::new();
+        if !self.rpc_initial_messages.is_empty() {
+            self.begin_turn(&mut events);
+            events.extend(self.flush_rpc_initial_messages());
+        }
+        events
+    }
+
+    pub fn start_rpc_run(&mut self, args: &Cli, run_id: Option<Uuid>) -> Vec<Value> {
+        let chained = self.rpc_agent_active() && run_id.is_some() && self.rpc_run_id != run_id;
+        let mut events = Vec::new();
+        if chained && let Some(end) = self.rpc_run_end.take() {
+            events.extend(self.settle_rpc(
+                args,
+                false,
+                end["success"] == true,
+                end["errorMessage"].as_str(),
+            ));
+        }
+        events.push(json!({"type":"agent_start"}));
+        events.extend(self.start_rpc_agent());
+        self.rpc_run_id = run_id;
+        self.rpc_chained_run = chained;
+        events
+    }
+
+    pub fn flush_rpc_initial_messages(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        for message in std::mem::take(&mut self.rpc_initial_messages) {
+            self.message(message, &mut events);
+        }
+        events
     }
 
     pub fn set_request_thinking(&mut self, thinking: Option<String>) {
         self.request_thinking = thinking;
-    }
-
-    pub fn defer_rpc_initial_input(&mut self, event: &Value) -> bool {
-        // The worker can commit an image prompt before reporting agent_started.
-        // A cancelled run can commit it as text if preparation omitted every image.
-        // Keep the message events ordered while forwarding the journal record immediately.
-        let record = &event["record"];
-        if !self.rpc_agent_active
-            && event["type"] == "record"
-            && (record["event"]["type"] == "user_with_images"
-                || (record["event"]["type"] == "user" && is_run_input(record)))
-        {
-            self.rpc_initial_input = Some(event.clone());
-            return true;
-        }
-        false
-    }
-
-    pub fn has_committed_rpc_initial_input(&self, precommitted_input: Option<&str>) -> bool {
-        self.rpc_initial_input.as_ref().is_some_and(|event| {
-            let record = &event["record"];
-            // Direct attachments are committed before the journal has a run ID.
-            is_run_input(record)
-                || precommitted_input
-                    .is_some_and(|id| record["event"]["input_id"].as_str() == Some(id))
-        })
     }
 
     pub fn aborted(&self) -> bool {
@@ -148,6 +182,31 @@ impl Stream {
     pub fn observe(&mut self, event: &Value, args: &Cli) -> Vec<Value> {
         let mut events = Vec::new();
         match event["type"].as_str() {
+            Some(REQUEST_PREPARATION_EVENT) if self.rpc_agent_active() => {
+                self.request_preparing = true;
+            }
+            Some(RUN_ENDED_EVENT) => {
+                let ended_run = event["runId"].as_str().and_then(|id| id.parse::<Uuid>().ok());
+                if ended_run.is_some() && ended_run == self.rpc_run_id {
+                    self.rpc_run_end = Some(event.clone());
+                } else if ended_run.is_some() && self.rpc_run_end.is_some() {
+                    // A later run ended before publishing its own agent_start.
+                    self.rpc_unstarted_run_ended = true;
+                }
+            }
+            Some(BEFORE_SETTLE_ERROR_EVENT) => {
+                if self.report_preparation_failure(
+                    args,
+                    false,
+                    event["errorMessage"].as_str(),
+                    &mut events,
+                ) {
+                    events.extend(self.settle(false, false));
+                    // The activity marker can open a continuation. Final
+                    // settlement must not close this failed activity again.
+                    self.retry_attempt = RetryAttempt::Finished;
+                }
+            }
             Some("internal_request_thinking") => {
                 self.set_request_thinking(event["level"].as_str().map(str::to_owned));
             }
@@ -175,10 +234,12 @@ impl Stream {
             }
             Some("compaction_end") => self.summary = false,
             Some("auto_retry_start" | "auto_retry_end") => {
-                self.retry(event.clone(), &mut events);
+                self.retry(event.clone(), args, &mut events);
             }
             Some("record") => {
-                if let Ok(record) = Record::deserialize(&event["record"]) {
+                if event["_boundary_draft"] != true
+                    && let Ok(record) = Record::deserialize(&event["record"])
+                {
                     self.record(record.event, args, &mut events);
                 }
             }
@@ -284,6 +345,7 @@ impl Stream {
             Notification::Retry(event) => {
                 self.retry(
                     serde_json::to_value(event).expect("retry event"),
+                    args,
                     &mut events,
                 );
             }
@@ -302,7 +364,9 @@ impl Stream {
                         );
                     }
                 }
-                self.record(record.event.clone(), args, &mut events)
+                if !is_boundary_draft(record) {
+                    self.record(record.event.clone(), args, &mut events);
+                }
             }
             Notification::Text(delta) if !self.assistant.is_null() => {
                 self.delta("text", delta, &mut events);
@@ -355,22 +419,168 @@ impl Stream {
         Some(event)
     }
 
-    fn retry(&mut self, event: Value, events: &mut Vec<Value>) {
-        if event["type"] == "auto_retry_start" && std::mem::take(&mut self.retryable_failure) {
-            events.push(self.agent_end(false, true));
-            self.retry_attempt = RetryAttempt::Waiting;
-        } else if event["type"] == "auto_retry_end" && self.retry_attempt == RetryAttempt::Resumed {
-            // A resumed attempt reports recovery after message_end and reports
-            // exhaustion after its terminal agent_end.
-            self.retry_end = Some(event);
-            return;
+    fn retry(&mut self, event: Value, args: &Cli, events: &mut Vec<Value>) {
+        if event["type"] == "auto_retry_start" {
+            let response_failed = std::mem::take(&mut self.retryable_failure);
+            let preparation_failed = std::mem::take(&mut self.preparation_retry_scheduled);
+            if preparation_failed {
+                self.request_preparing = false;
+            }
+            // A newly scheduled preparation retry can end an already started
+            // RPC activity even if it never reached ModelRequested.
+            let active_preparation_failed = preparation_failed
+                && self.rpc_agent == RpcAgentState::Active
+                && matches!(
+                    self.retry_attempt,
+                    RetryAttempt::Initial | RetryAttempt::Resumed
+                );
+            if active_preparation_failed {
+                self.report_undispatched_failure(
+                    args,
+                    event["errorMessage"]
+                        .as_str()
+                        .unwrap_or("Model request failed"),
+                    false,
+                    events,
+                );
+            }
+            if response_failed || active_preparation_failed {
+                self.finish_turn(events);
+                events.push(self.agent_end(false, true));
+                self.retry_attempt = RetryAttempt::Waiting;
+            }
+        } else if event["type"] == "auto_retry_end" {
+            match self.retry_attempt {
+                RetryAttempt::Resumed
+                    if self.rpc_agent == RpcAgentState::Active && event["success"] == false =>
+                {
+                    // Close the failed attempt before the extension boundary
+                    // can start another RPC activity.
+                    events.extend(self.settle(false, false));
+                    self.retry_attempt = RetryAttempt::Finished;
+                    self.retryable_failure = false;
+                }
+                RetryAttempt::Resumed => {
+                    self.retry_end = Some(event);
+                    return;
+                }
+                RetryAttempt::Waiting if event["success"] == false => {
+                    self.retry_attempt = RetryAttempt::Finished;
+                }
+                _ => {}
+            }
         }
         events.push(event);
+        if self.retry_attempt == RetryAttempt::Finished {
+            self.flush_retry_inputs(events);
+        }
+    }
+
+    fn flush_retry_inputs(&mut self, events: &mut Vec<Value>) {
+        for message in self.retry_inputs.drain(..) {
+            Self::emit_message(&message, events);
+        }
     }
 
     fn agent_end(&mut self, success: bool, will_retry: bool) -> Value {
         let messages = std::mem::take(&mut self.messages);
         json!({"type":"agent_end","success":success,"messages":messages,"willRetry":will_retry})
+    }
+
+    fn report_undispatched_failure(
+        &mut self,
+        args: &Cli,
+        error: &str,
+        aborted: bool,
+        events: &mut Vec<Value>,
+    ) {
+        // A completed tool turn can still be open until the next request is dispatched.
+        self.finish_turn(events);
+        self.begin_turn(events);
+        self.assistant = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": ""}],
+            "api": args.model_profiles.model_adapter(&args.provider, &args.model).api(),
+            "provider": args.provider.id(),
+            "model": args.model,
+            "usage": usage_value(Usage::default(), &ModelMetadata::default()),
+            "stopReason": if aborted { "aborted" } else { "error" },
+            "errorMessage": error,
+            "timestamp": timestamp(),
+        });
+        self.started = false;
+        // Pi reports only the failure response in this agent_end.
+        self.messages.clear();
+        self.finish_message(None, events);
+    }
+
+    fn report_preparation_failure(
+        &mut self,
+        args: &Cli,
+        aborted: bool,
+        error: Option<&str>,
+        events: &mut Vec<Value>,
+    ) -> bool {
+        // Admission and migration may publish user input before a model attempt.
+        if !self.rpc_agent_active()
+            || !matches!(
+                self.retry_attempt,
+                RetryAttempt::Initial | RetryAttempt::Resumed
+            )
+            || !std::mem::take(&mut self.request_preparing)
+        {
+            return false;
+        }
+        let aborted = self.aborted || aborted;
+        let error = error.unwrap_or(if aborted {
+            "Model request cancelled"
+        } else {
+            "Model request failed"
+        });
+        self.report_undispatched_failure(args, error, aborted, events);
+        true
+    }
+
+    pub fn settle_rpc_operation(
+        &mut self,
+        args: &Cli,
+        aborted: bool,
+        success: bool,
+        error: Option<&str>,
+    ) -> Vec<Value> {
+        // The worker's overall result can describe a different run in the chain.
+        if (self.rpc_chained_run || self.rpc_unstarted_run_ended)
+            && let Some(end) = self.rpc_run_end.take()
+        {
+            let events = self.settle_rpc(
+                args,
+                aborted && !self.rpc_unstarted_run_ended,
+                end["success"] == true,
+                end["errorMessage"].as_str(),
+            );
+            self.mark_aborted(aborted);
+            return events;
+        }
+        self.settle_rpc(args, aborted, success, error)
+    }
+
+    pub fn settle_rpc(
+        &mut self,
+        args: &Cli,
+        aborted: bool,
+        success: bool,
+        error: Option<&str>,
+    ) -> Vec<Value> {
+        if !self.rpc_agent_active() {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if !success {
+            self.report_preparation_failure(args, aborted, error, &mut events);
+        }
+        self.request_preparing = false;
+        events.extend(self.settle(aborted, success));
+        events
     }
 
     pub fn settle(&mut self, aborted: bool, success: bool) -> Vec<Value> {
@@ -386,8 +596,12 @@ impl Stream {
             self.finish_message(None, &mut events);
         }
         self.finish_turn(&mut events);
-        // A retry cancelled during the wait has already ended its last attempt.
-        if self.retry_attempt != RetryAttempt::Waiting {
+        // Waiting and finished retries have already emitted their last agent_end.
+        self.flush_retry_inputs(&mut events);
+        if !matches!(
+            self.retry_attempt,
+            RetryAttempt::Waiting | RetryAttempt::Finished
+        ) {
             events.push(self.agent_end(success, false));
         }
         events.extend(self.retry_end.take());
@@ -404,14 +618,41 @@ impl Stream {
             } => {
                 self.user(user_content(&content, &images), events);
             }
+            Event::CustomMessage { message } if args.mode == Some(super::OutputMode::Rpc) => {
+                Self::emit_message(&custom_message_value(&message, timestamp()), events);
+            }
+            Event::SourceEntry { format, .. } if format == PREPARATION_RETRY_FORMAT => {
+                self.preparation_retry_scheduled = true;
+            }
+            Event::SourceEntry { format, .. }
+                if self.rpc_agent == RpcAgentState::Active
+                    && self.retry_attempt == RetryAttempt::Finished
+                    && format == "pi-rs:before-settle-activity-v1" =>
+            {
+                self.retry_attempt = RetryAttempt::Initial;
+                events.push(json!({"type":"agent_start"}));
+            }
+            Event::CustomMessageDelivered { message, .. }
+                if self.rpc_agent != RpcAgentState::Idle =>
+            {
+                self.input_message(custom_message_value(&message, timestamp()), events);
+            }
             Event::ModelRequested { .. } if self.summary => {}
             Event::ModelRequested {
                 model, request_id, ..
             } => {
+                self.request_preparing = false;
                 // The journal closes a logical turn after its final answer.
                 // Pi emits a turn for every assistant response and tool batch.
                 self.finish_turn(events);
+                if self.retry_attempt == RetryAttempt::Waiting {
+                    self.retry_attempt = RetryAttempt::Resumed;
+                    events.push(json!({"type":"agent_start"}));
+                }
                 self.begin_turn(events);
+                for message in std::mem::take(&mut self.retry_inputs) {
+                    self.message(message, events);
+                }
                 self.retryable_failure = false;
                 self.started = false;
                 self.ended = false;
@@ -643,10 +884,6 @@ impl Stream {
     }
 
     fn begin_turn(&mut self, events: &mut Vec<Value>) {
-        if self.retry_attempt == RetryAttempt::Waiting {
-            self.retry_attempt = RetryAttempt::Resumed;
-            events.push(json!({"type":"agent_start"}));
-        }
         if !self.turn {
             self.turn = true;
             events.push(json!({"type":"turn_start"}));
@@ -669,20 +906,41 @@ impl Stream {
     }
 
     fn user(&mut self, content: Value, events: &mut Vec<Value>) {
-        if self.ended {
+        if self.ended && self.rpc_agent != RpcAgentState::Preparing {
             self.finish_turn(events);
         }
-        self.begin_turn(events);
-        self.message(
+        self.input_message(
             json!({"role":"user","content":content,"timestamp":timestamp()}),
             events,
         );
     }
 
+    fn input_message(&mut self, message: Value, events: &mut Vec<Value>) {
+        if self.rpc_agent == RpcAgentState::Preparing {
+            // Initial user input and supplements can commit before agent_start.
+            self.rpc_initial_messages.push(message);
+            return;
+        }
+        match self.retry_attempt {
+            // A steering message can commit before request preparation fails.
+            // Wait for dispatch before opening the retry's RPC activity.
+            RetryAttempt::Waiting => self.retry_inputs.push(message),
+            RetryAttempt::Finished => Self::emit_message(&message, events),
+            _ => {
+                self.begin_turn(events);
+                self.message(message, events);
+            }
+        }
+    }
+
     fn message(&mut self, message: Value, events: &mut Vec<Value>) {
+        Self::emit_message(&message, events);
+        self.messages.push(message);
+    }
+
+    fn emit_message(message: &Value, events: &mut Vec<Value>) {
         events.push(json!({"type":"message_start","message":message}));
         events.push(json!({"type":"message_end","message":message}));
-        self.messages.push(message);
     }
 
     fn start_message(&mut self, events: &mut Vec<Value>) {
@@ -979,6 +1237,17 @@ impl Stream {
     }
 }
 
+fn is_boundary_draft(record: &Record) -> bool {
+    matches!(record.event, Event::CustomMessage { .. })
+        && pi_rs::record_event_metadata(record.id)
+            .is_some_and(|metadata| metadata["boundaryDraft"] == true)
+}
+
+pub(super) fn boundary_draft_event(record: &Record) -> Option<Value> {
+    is_boundary_draft(record)
+        .then(|| json!({"type":"record","record":record,"_boundary_draft":true}))
+}
+
 pub(super) fn auto_compaction_value(
     reason: pi_rs::CompactionTrigger,
     update: &pi_rs::AutoCompactionUpdate,
@@ -1033,11 +1302,11 @@ pub(super) fn auto_compaction_value(
     }
 }
 
-fn timestamp() -> u64 {
+fn timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis() as i64
 }
 
 #[cfg(test)]
@@ -1321,6 +1590,1168 @@ mod streaming_tool_tests {
     }
 
     #[test]
+    fn rpc_context_messages_after_retry_wait_do_not_start_a_turn() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+        let mut stream = Stream {
+            rpc_agent: RpcAgentState::Active,
+            retry_attempt: RetryAttempt::Finished,
+            ..Default::default()
+        };
+        let message = |content: &str| pi_rs::CustomMessage {
+            custom_type: "fixture".into(),
+            content: pi_rs::ContextContent::Text(content.into()),
+            display: true,
+            details: None,
+        };
+        let mut events = Vec::new();
+        stream.record(
+            Event::CustomMessageDelivered {
+                id: Uuid::new_v4(),
+                message: message("final drain"),
+            },
+            &args,
+            &mut events,
+        );
+        stream.record(
+            Event::CustomMessage {
+                message: message("settled hook"),
+            },
+            &args,
+            &mut events,
+        );
+        assert_eq!(events.len(), 4);
+        for (pair, content) in events.chunks_exact(2).zip(["final drain", "settled hook"]) {
+            assert_eq!(pair[0]["type"], "message_start");
+            assert_eq!(pair[1]["type"], "message_end");
+            assert_eq!(pair[0]["message"], pair[1]["message"]);
+            assert_eq!(pair[1]["message"]["content"], content);
+        }
+        assert!(stream.messages.is_empty());
+        assert!(stream.settle(false, false).is_empty());
+    }
+
+    #[test]
+    fn rpc_preparation_retry_does_not_end_an_unstarted_activity() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+        let preparation_retry = || Event::SourceEntry {
+            format: PREPARATION_RETRY_FORMAT.into(),
+            entry: Value::Null,
+        };
+        for state in [RpcAgentState::Idle, RpcAgentState::Preparing] {
+            let mut stream = Stream {
+                rpc_agent: state,
+                ..Stream::default()
+            };
+            let start = json!({"type":"auto_retry_start","attempt":1});
+            let end = json!({"type":"auto_retry_end","success":false,"attempt":1});
+            let mut events = Vec::new();
+            stream.record(preparation_retry(), &args, &mut events);
+            stream.retry(start.clone(), &args, &mut events);
+            stream.retry(end.clone(), &args, &mut events);
+            assert_eq!(events, [start, end]);
+            assert!(
+                stream
+                    .settle_rpc(&args, false, false, Some("preflight failed"))
+                    .is_empty()
+            );
+        }
+
+        let mut stream = Stream {
+            rpc_agent: RpcAgentState::Active,
+            ..Stream::default()
+        };
+        let mut events = Vec::new();
+        let restored = json!({"type":"auto_retry_start","attempt":1,"delayMs":0});
+        stream.retry(restored.clone(), &args, &mut events);
+        assert_eq!(events, [restored]);
+        events.clear();
+        for attempt in [1, 2] {
+            stream.record(preparation_retry(), &args, &mut events);
+            stream.retry(
+                json!({"type":"auto_retry_start","attempt":attempt}),
+                &args,
+                &mut events,
+            );
+        }
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "turn_start",
+                "message_start",
+                "message_end",
+                "turn_end",
+                "agent_end",
+                "auto_retry_start",
+                "auto_retry_start",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_preparation_retries_preserve_turn_and_activity_boundaries() {
+        use pi_rs::{
+            Error, Message, Model, ModelEvent, ModelRequest, ModelStream, RetryEvent,
+            RetrySettings, SessionBuilder, Usage,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicU32, Ordering},
+        };
+        use std::time::Duration;
+
+        const PREPARATION_ERROR: &str = "temporary preparation outage";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Backoff {
+            Wait,
+            CancelRetry,
+            AbortRun,
+        }
+
+        struct PreparingModel {
+            failures_remaining: AtomicU32,
+            requests: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for PreparingModel {
+            async fn prepare_context<'a>(
+                &'a self,
+                _: &ModelRequest,
+            ) -> pi_rs::Result<Option<Arc<dyn Model + 'a>>> {
+                let failure = self.failures_remaining.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |remaining| remaining.checked_sub(1),
+                );
+                if failure.is_ok() {
+                    return Err(Error::RetryableModel(PREPARATION_ERROR.into()));
+                }
+                Ok(None)
+            }
+
+            async fn stream(&self, request: ModelRequest) -> pi_rs::Result<ModelStream> {
+                self.requests.lock().unwrap().push(request.messages);
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("continued".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: Vec::new(),
+                        usage: Some(Usage {
+                            input_tokens: 10,
+                            output_tokens: 2,
+                        }),
+                    }),
+                ])))
+            }
+        }
+
+        for (failures, backoff) in [
+            (0, Backoff::Wait),
+            (1, Backoff::Wait),
+            (2, Backoff::Wait),
+            (2, Backoff::CancelRetry),
+            (2, Backoff::AbortRun),
+        ] {
+            let abort_run = backoff == Backoff::AbortRun;
+            let model = Arc::new(PreparingModel {
+                failures_remaining: AtomicU32::new(failures),
+                requests: Mutex::default(),
+            });
+            let mut session = SessionBuilder::new(model.clone(), "fixture")
+                .in_memory()
+                .unwrap();
+            let control = session.controls();
+            control
+                .set_retry_settings(RetrySettings {
+                    enabled: true,
+                    max_retries: 2,
+                    base_delay_ms: 100,
+                    max_agent_delay_ms: 100,
+                })
+                .unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+            let waiting = tokio::sync::Notify::new();
+            let args = Cli::parse_from(["pi", "--mode", "rpc", "--model", "fixture"]);
+            let mut stream = Stream::default();
+            assert!(stream.start_rpc_agent().is_empty());
+            let mut events = vec![json!({"type":"agent_start"})];
+            let mut observer = |notification: Notification<'_>| {
+                let event = match notification {
+                    Notification::Committed(record) => json!({"type":"record","record":record}),
+                    Notification::ToolInventory {
+                        phase: pi_rs::ToolInventoryPhase::RequestPreparation,
+                        ..
+                    } => json!({"type":REQUEST_PREPARATION_EVENT}),
+                    Notification::Retry(event) => {
+                        if matches!(event, RetryEvent::Start { attempt, .. } if attempt == failures)
+                        {
+                            waiting.notify_one();
+                        }
+                        serde_json::to_value(event).unwrap()
+                    }
+                    _ => return,
+                };
+                events.extend(stream.observe(&event, &args));
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    session.prompt_with_observer("initial", &mut observer),
+                    async {
+                        if backoff != Backoff::Wait {
+                            waiting.notified().await;
+                            control.follow_up("queued").await.unwrap();
+                            if abort_run {
+                                control.abort();
+                            } else {
+                                control.abort_retry().unwrap();
+                            }
+                        }
+                    },
+                )
+            })
+            .await
+            .unwrap();
+
+            let settlement = settlements.try_recv().unwrap();
+            assert_eq!(settlement.aborted, abort_run);
+            assert!(settlements.try_recv().is_err());
+            events.extend(stream.settle_rpc(&args, settlement.aborted, result.is_ok(), None));
+            events.push(json!({"type":"agent_settled","aborted":stream.aborted()}));
+
+            let mut expected = vec!["agent_start", "turn_start"];
+            if failures > 0 {
+                expected.extend(["turn_end", "agent_end"]);
+                expected.extend(std::iter::repeat_n("auto_retry_start", failures as usize));
+                if backoff == Backoff::Wait {
+                    expected.extend(["agent_start", "turn_start"]);
+                }
+                expected.push("auto_retry_end");
+                if backoff == Backoff::CancelRetry {
+                    expected.extend(["agent_start", "turn_start"]);
+                }
+            }
+            if !abort_run {
+                expected.extend(["turn_end", "agent_end"]);
+            }
+            expected.push("agent_settled");
+
+            let boundaries: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event["type"].as_str().unwrap(),
+                        "agent_start"
+                            | "turn_start"
+                            | "turn_end"
+                            | "agent_end"
+                            | "auto_retry_start"
+                            | "auto_retry_end"
+                            | "agent_settled"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                boundaries
+                    .iter()
+                    .map(|event| event["type"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "failures={failures}, backoff={backoff:?}, events={events:?}"
+            );
+            assert_eq!(boundaries.last().unwrap()["aborted"], abort_run);
+
+            let requests = model.requests.lock().unwrap();
+            if abort_run {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(requests.is_empty());
+            } else {
+                assert_eq!(result.unwrap(), "continued");
+                assert_eq!(requests.len(), 1);
+                assert_eq!(boundaries[boundaries.len() - 2]["success"], true);
+                let last_input = if backoff == Backoff::CancelRetry {
+                    "queued"
+                } else {
+                    "initial"
+                };
+                assert!(
+                    matches!(requests[0].last(), Some(Message::User { content }) if content == last_input)
+                );
+            }
+
+            if failures == 0 {
+                continue;
+            }
+            let failure = &boundaries[2]["message"];
+            assert_eq!(
+                failure,
+                &json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": ""}],
+                    "api": args.model_profiles.model_adapter(&args.provider, &args.model).api(),
+                    "provider": args.provider.id(),
+                    "model": "fixture",
+                    "usage": {
+                        "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.0},
+                    },
+                    "stopReason": "error",
+                    "errorMessage": PREPARATION_ERROR,
+                    "timestamp": failure["timestamp"].as_u64().unwrap(),
+                })
+            );
+            assert_eq!(boundaries[2]["toolResults"], json!([]));
+            assert_eq!(boundaries[3]["messages"], json!([failure]));
+            assert_eq!(boundaries[3]["willRetry"], true);
+            assert_eq!(boundaries[3]["success"], false);
+
+            let turn_end = events
+                .iter()
+                .position(|event| event["type"] == "turn_end")
+                .unwrap();
+            assert_eq!(
+                events[turn_end - 2..turn_end],
+                [
+                    json!({"type": "message_start", "message": failure}),
+                    json!({"type": "message_end", "message": failure}),
+                ],
+            );
+            let retry_end = events
+                .iter()
+                .find(|event| event["type"] == "auto_retry_end")
+                .unwrap();
+            assert_eq!(retry_end["success"], backoff == Backoff::Wait);
+            assert_eq!(retry_end["attempt"], failures);
+            if backoff != Backoff::Wait {
+                assert_eq!(retry_end["finalError"], "Retry cancelled");
+            }
+            if backoff == Backoff::CancelRetry {
+                let start = events
+                    .iter()
+                    .rposition(|event| event["type"] == "agent_start")
+                    .unwrap();
+                let queued = events
+                    .iter()
+                    .position(|event| {
+                        event["type"] == "message_end"
+                            && event["message"]["role"] == "user"
+                            && event["message"]["content"][0]["text"] == "queued"
+                    })
+                    .unwrap();
+                assert!(start < queued);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_closes_preparation_failures_after_tools_and_before_continuation() {
+        use pi_rs::{
+            AgentActivityOutcome, AgentBeforeSettle, BoundaryDecision, BoundaryDraft,
+            ContextContent, CustomMessage, Error, Extension, ExtensionResult, ExtensionState,
+            Message, Model, ModelEvent, ModelRequest, ModelStream, RetrySettings, SessionBuilder,
+            Tool, ToolContext, ToolSpec, with_before_settle_error_callback,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        const FAILURE: &str = "request preparation failed";
+        const TOOL_RESULT: &str = "tool completed";
+
+        #[derive(Clone, Copy)]
+        struct TestTool {
+            continue_after_error: Option<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for TestTool {
+            fn id(&self) -> &str {
+                "preparation-fixture"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn Tool>> {
+                vec![Arc::new(*self)]
+            }
+
+            fn handles_agent_before_settle(&self) -> bool {
+                self.continue_after_error.is_some()
+            }
+
+            async fn agent_before_settle(
+                &self,
+                event: &AgentBeforeSettle,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<BoundaryDecision> {
+                if !matches!(event.outcome, AgentActivityOutcome::Error) {
+                    return Ok(BoundaryDecision::default());
+                }
+                Ok(BoundaryDecision {
+                    entries: Some(vec![BoundaryDraft::CustomMessage {
+                        message: CustomMessage {
+                            custom_type: "boundary".into(),
+                            content: ContextContent::Text("preparation failed".into()),
+                            display: false,
+                            details: None,
+                        },
+                    }]),
+                    should_continue: self.continue_after_error,
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for TestTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "fixture_tool".into(),
+                    description: "Return a fixture result".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+
+            async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+                Outcome::Succeeded(TOOL_RESULT.into())
+            }
+        }
+
+        struct PreparingModel {
+            after_tool: bool,
+            failed: AtomicBool,
+        }
+
+        fn has_tool_result(request: &ModelRequest) -> bool {
+            request.messages.iter().any(|message| {
+                matches!(message, Message::Tool { content, is_error: false, .. }
+                    if content == TOOL_RESULT)
+            })
+        }
+
+        #[async_trait::async_trait]
+        impl Model for PreparingModel {
+            async fn prepare_context<'a>(
+                &'a self,
+                request: &ModelRequest,
+            ) -> pi_rs::Result<Option<Arc<dyn Model + 'a>>> {
+                if (!self.after_tool || has_tool_result(request))
+                    && !self.failed.swap(true, Ordering::Relaxed)
+                {
+                    return Err(Error::RetryableModel(FAILURE.into()));
+                }
+                Ok(None)
+            }
+
+            async fn stream(&self, request: ModelRequest) -> pi_rs::Result<ModelStream> {
+                assert!(self.after_tool, "failed preparation must not dispatch");
+                let events = if has_tool_result(&request) {
+                    vec![
+                        Ok(ModelEvent::Text("recovered".into())),
+                        Ok(ModelEvent::Complete {
+                            calls: vec![],
+                            usage: None,
+                        }),
+                    ]
+                } else {
+                    vec![Ok(ModelEvent::Complete {
+                        calls: vec![ToolCall {
+                            id: "call-1".into(),
+                            name: "fixture_tool".into(),
+                            arguments: "{}".into(),
+                        }],
+                        usage: None,
+                    })]
+                };
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Completion {
+            Settle,
+            Abort,
+            Retry,
+            Boundary(bool),
+        }
+
+        for (after_tool, completion) in [
+            (false, Completion::Settle),
+            (true, Completion::Settle),
+            (true, Completion::Abort),
+            (true, Completion::Retry),
+            (true, Completion::Boundary(false)),
+            (true, Completion::Boundary(true)),
+        ] {
+            let retry = matches!(completion, Completion::Retry);
+            let aborted = matches!(completion, Completion::Abort);
+            let continue_after_error = match completion {
+                Completion::Boundary(should_continue) => Some(should_continue),
+                _ => None,
+            };
+            let recovered = retry || continue_after_error == Some(true);
+            let model = Arc::new(PreparingModel {
+                after_tool,
+                failed: AtomicBool::new(false),
+            });
+            let mut session = SessionBuilder::new(model, "fixture")
+                .extension(Arc::new(TestTool {
+                    continue_after_error,
+                }))
+                .unwrap()
+                .in_memory()
+                .unwrap();
+            let control = session.controls();
+            control
+                .set_retry_settings(RetrySettings {
+                    enabled: retry,
+                    max_retries: 1,
+                    base_delay_ms: 10,
+                    max_agent_delay_ms: 10,
+                })
+                .unwrap();
+            control.set_auto_compaction_enabled(false).unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+            let args = Cli::parse_from(["pi", "--mode", "rpc", "--model", "fixture"]);
+            let mut stream = Stream::default();
+            assert!(stream.start_rpc_agent().is_empty());
+            let mut events = vec![json!({"type":"agent_start"})];
+
+            let wire_events = Arc::new(Mutex::new(Vec::new()));
+            let boundary_events = wire_events.clone();
+            let mut preparations = 0;
+            let result = with_before_settle_error_callback(
+                move |error| {
+                    boundary_events
+                        .lock()
+                        .unwrap()
+                        .push(before_settle_error_event(error));
+                },
+                session.prompt_with_observer("initial", &mut |event| {
+                    let wire = match event {
+                        Notification::Committed(record) => boundary_draft_event(record)
+                            .unwrap_or_else(|| json!({"type":"record","record":record})),
+                        Notification::Retry(event) => serde_json::to_value(event).unwrap(),
+                        Notification::ToolInventory {
+                            phase: pi_rs::ToolInventoryPhase::RequestPreparation,
+                            ..
+                        } => {
+                            preparations += 1;
+                            if aborted && preparations == 2 {
+                                control.abort();
+                            }
+                            json!({"type":REQUEST_PREPARATION_EVENT})
+                        }
+                        _ => return,
+                    };
+                    wire_events.lock().unwrap().push(wire);
+                }),
+            )
+            .await;
+            let wire_events = Arc::try_unwrap(wire_events).unwrap().into_inner().unwrap();
+            assert_eq!(
+                wire_events
+                    .iter()
+                    .filter(|event| event["type"] == BEFORE_SETTLE_ERROR_EVENT)
+                    .count(),
+                usize::from(continue_after_error.is_some())
+            );
+            for wire in wire_events {
+                events.extend(stream.observe(&wire, &args));
+                if wire["_boundary_draft"] == true {
+                    events.push(json!({"type":"entry_appended"}));
+                }
+            }
+            let settlement = settlements.try_recv().unwrap();
+            assert_eq!(settlement.aborted, aborted);
+            assert!(settlements.try_recv().is_err());
+            let error = result.as_ref().err().map(ToString::to_string);
+            events.extend(stream.settle_rpc(
+                &args,
+                settlement.aborted,
+                result.is_ok(),
+                error.as_deref(),
+            ));
+            events.push(json!({"type":"agent_settled","aborted":stream.aborted()}));
+
+            let boundaries: Vec<_> = events
+                .iter()
+                .filter_map(|event| {
+                    let kind = event["type"].as_str().unwrap();
+                    (kind.starts_with("agent_")
+                        || kind.starts_with("turn_")
+                        || kind.starts_with("auto_retry_")
+                        || kind == "entry_appended")
+                        .then_some(kind)
+                })
+                .collect();
+            let mut expected = vec!["agent_start", "turn_start"];
+            if after_tool {
+                expected.extend(["turn_end", "turn_start"]);
+            }
+            if recovered {
+                assert_eq!(result.unwrap(), "recovered");
+            } else if aborted {
+                assert!(matches!(result, Err(Error::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(Error::RetryableModel(_))));
+            }
+            expected.extend(["turn_end", "agent_end"]);
+            if continue_after_error.is_some() {
+                expected.push("entry_appended");
+            }
+            if retry {
+                expected.push("auto_retry_start");
+            }
+            if recovered {
+                expected.extend(["agent_start", "turn_start"]);
+                if retry {
+                    expected.push("auto_retry_end");
+                }
+                expected.extend(["turn_end", "agent_end"]);
+                assert_eq!(events[events.len() - 2]["success"], true);
+            }
+            expected.push("agent_settled");
+            assert_eq!(boundaries, expected, "{events:?}");
+            assert_eq!(events.last().unwrap()["aborted"], aborted);
+
+            let reason = if aborted { "aborted" } else { "error" };
+            let failed_turn = events
+                .iter()
+                .position(|event| {
+                    event["type"] == "turn_end" && event["message"]["stopReason"] == reason
+                })
+                .unwrap();
+            let failure = &events[failed_turn]["message"];
+            let expected_error = if retry {
+                FAILURE.to_owned()
+            } else if aborted {
+                Error::Cancelled.to_string()
+            } else {
+                Error::RetryableModel(FAILURE.into()).to_string()
+            };
+            assert_eq!(failure["errorMessage"], expected_error);
+            assert_eq!(events[failed_turn]["toolResults"], json!([]));
+            assert_eq!(events[failed_turn + 1]["willRetry"], retry);
+            assert_eq!(events[failed_turn + 1]["success"], false);
+            assert_eq!(events[failed_turn + 1]["messages"], json!([failure]));
+            assert_eq!(
+                events[failed_turn - 2..failed_turn],
+                [
+                    json!({"type":"message_start","message":failure}),
+                    json!({"type":"message_end","message":failure}),
+                ]
+            );
+
+            let mut roles = vec!["user"];
+            if after_tool {
+                roles.extend(["assistant", "toolResult"]);
+            }
+            roles.push("assistant");
+            if recovered {
+                roles.push("assistant");
+            }
+            for kind in ["message_start", "message_end"] {
+                let published: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["type"] == kind)
+                    .map(|event| event["message"]["role"].as_str().unwrap())
+                    .collect();
+                assert_eq!(published, roles, "{events:?}");
+            }
+            if after_tool {
+                let first_turn = events
+                    .iter()
+                    .find(|event| event["type"] == "turn_end")
+                    .unwrap();
+                assert_eq!(first_turn["message"]["stopReason"], "toolUse");
+                let result = &first_turn["toolResults"][0];
+                assert_eq!(result["content"][0]["text"], TOOL_RESULT);
+                assert_eq!(first_turn["toolResults"].as_array().unwrap().len(), 1);
+                let mut tool_ends = events
+                    .iter()
+                    .filter(|event| event["type"] == "tool_execution_end");
+                let end = tool_ends.next().unwrap();
+                assert_eq!(end["toolCallId"], result["toolCallId"]);
+                assert_eq!(end["isError"], false);
+                assert!(tool_ends.next().is_none());
+                assert!(events.iter().any(|event| {
+                    event["type"] == "message_end" && event["message"] == first_turn["message"]
+                }));
+                assert!(events.iter().any(|event| {
+                    event["type"] == "message_end" && &event["message"] == result
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn rpc_before_settle_error_preserves_admitted_input_without_request_preparation() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+        for aborted in [false, true] {
+            let error = if aborted {
+                pi_rs::Error::Cancelled
+            } else {
+                pi_rs::Error::Config("preflight migration failed".into())
+            };
+            let wire = before_settle_error_event(&error);
+            let mut stream = Stream::default();
+            stream.prepare_rpc_agent();
+            let mut buffered = Vec::new();
+            stream.user(user_content("admitted", &[]), &mut buffered);
+            assert!(buffered.is_empty());
+            assert!(stream.observe(&wire, &args).is_empty());
+
+            let admitted = stream.start_rpc_agent();
+            assert_eq!(admitted.len(), 3);
+            assert_eq!(admitted[0]["type"], "turn_start");
+            assert_eq!(admitted[1]["message"]["role"], "user");
+            assert!(stream.observe(&wire, &args).is_empty());
+
+            let settled = stream.settle_rpc(&args, aborted, false, Some(&error.to_string()));
+            assert_eq!(
+                settled,
+                [json!({
+                    "type":"agent_end",
+                    "success":false,
+                    "willRetry":false,
+                    "messages":[admitted[1]["message"]],
+                })]
+            );
+            assert_eq!(stream.aborted(), aborted);
+        }
+    }
+
+    #[test]
+    fn rpc_settlement_preserves_tools_when_the_next_request_has_not_started_preparing() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc", "--model", "fixture"]);
+        for aborted in [false, true] {
+            let mut stream = Stream::default();
+            assert!(stream.start_rpc_agent().is_empty());
+            let mut events = stream.observe(&json!({"type":REQUEST_PREPARATION_EVENT}), &args);
+            let request_id = Uuid::new_v4();
+            stream.record(
+                Event::ModelRequested {
+                    model: "fixture".into(),
+                    messages: 1,
+                    tools: 1,
+                    max_output_tokens: 128,
+                    request_id: Some(request_id),
+                    context_head: None,
+                    context_sha256: None,
+                    context_transformed: None,
+                    context_configuration_sha256: None,
+                    tool_decision: None,
+                },
+                &args,
+                &mut events,
+            );
+            let operation_id = Uuid::new_v4();
+            stream.record(
+                Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: ToolCall {
+                            id: "call-1".into(),
+                            name: "fixture_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: Some(request_id),
+                },
+                &args,
+                &mut events,
+            );
+            events.extend(stream.start_tool(operation_id));
+            if !aborted {
+                stream.record(
+                    Event::ToolFinished {
+                        operation_id,
+                        outcome: Outcome::Failed("tool failed".into()),
+                        states: Default::default(),
+                    },
+                    &args,
+                    &mut events,
+                );
+            }
+
+            let settled = stream.settle_rpc(&args, aborted, false, Some("run failed"));
+            assert_eq!(settled.len(), 2, "{settled:?}");
+            assert_eq!(settled[0]["type"], "turn_end");
+            assert_eq!(settled[0]["message"]["stopReason"], "toolUse");
+            assert_eq!(settled[1]["type"], "agent_end");
+            assert_eq!(settled[1]["messages"][0], settled[0]["message"]);
+            if aborted {
+                assert_eq!(settled[0]["toolResults"], json!([]));
+            } else {
+                assert_eq!(settled[0]["toolResults"][0]["isError"], true);
+                assert_eq!(settled[1]["messages"][1], settled[0]["toolResults"][0]);
+            }
+            assert_eq!(stream.aborted(), aborted);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_retry_boundary_notifications_follow_the_actual_activities() {
+        use pi_rs::{
+            AgentActivityOutcome, AgentBeforeSettle, BoundaryDecision, BoundaryDraft,
+            ContextContent, CustomMessage, Error, Extension, ExtensionResult, ExtensionState,
+            LifecycleEvent, Message, Model, ModelEvent, ModelRequest, ModelStream, RetryEvent,
+            RetrySettings, SessionBuilder, SessionControl,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Scenario {
+            CancelWaitContinue,
+            CancelWaitSettle,
+            AbortRun,
+            AbortAtBoundary,
+            SteerThenPreparationFails,
+            SteerThenResend,
+            ResendFailsThenContinue,
+        }
+
+        #[derive(Default)]
+        struct RetryModel {
+            fail_preparation: bool,
+            fail_resend: bool,
+            preparation_failed: AtomicBool,
+            requests: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for RetryModel {
+            async fn prepare_context<'a>(
+                &'a self,
+                request: &ModelRequest,
+            ) -> pi_rs::Result<Option<Arc<dyn Model + 'a>>> {
+                if self.fail_preparation
+                    && request.messages.iter().any(
+                        |message| matches!(message, Message::User { content } if content == "steer"),
+                    )
+                    && !self.preparation_failed.swap(true, Ordering::SeqCst)
+                {
+                    return Err(Error::Model("retry preparation rejected".into()));
+                }
+                Ok(None)
+            }
+
+            async fn stream(&self, request: ModelRequest) -> pi_rs::Result<ModelStream> {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request.messages);
+                if requests.len() == 1 {
+                    return Err(Error::RetryableModel("temporary failure".into()));
+                }
+                if self.fail_resend && requests.len() == 2 {
+                    return Err(Error::RetryableModel("resend failed".into()));
+                }
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("recovered".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: Vec::new(),
+                        usage: Some(Usage {
+                            input_tokens: 10,
+                            output_tokens: 2,
+                        }),
+                    }),
+                ])))
+            }
+        }
+
+        struct Hook {
+            scenario: Scenario,
+            control: Mutex<Option<SessionControl>>,
+            settled: Mutex<Vec<bool>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for Hook {
+            fn id(&self) -> &str {
+                "retry-boundary"
+            }
+
+            fn handles_agent_before_settle(&self) -> bool {
+                true
+            }
+
+            async fn agent_before_settle(
+                &self,
+                event: &AgentBeforeSettle,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<BoundaryDecision> {
+                if !matches!(event.outcome, AgentActivityOutcome::Error) {
+                    return Ok(BoundaryDecision::default());
+                }
+                if self.scenario == Scenario::AbortAtBoundary {
+                    self.control.lock().unwrap().take().unwrap().abort();
+                }
+                Ok(BoundaryDecision {
+                    entries: Some(vec![BoundaryDraft::CustomMessage {
+                        message: CustomMessage {
+                            custom_type: "boundary".into(),
+                            content: ContextContent::Text("boundary context".into()),
+                            display: false,
+                            details: None,
+                        },
+                    }]),
+                    should_continue: Some(self.scenario != Scenario::CancelWaitSettle),
+                })
+            }
+
+            fn handles_lifecycle(&self) -> bool {
+                true
+            }
+
+            fn handles_session_lifecycle(&self) -> bool {
+                true
+            }
+
+            async fn lifecycle(
+                &self,
+                event: &LifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<()> {
+                if let LifecycleEvent::AgentSettled { aborted } = event {
+                    self.settled.lock().unwrap().push(*aborted);
+                }
+                Ok(())
+            }
+        }
+
+        for scenario in [
+            Scenario::CancelWaitContinue,
+            Scenario::CancelWaitSettle,
+            Scenario::AbortRun,
+            Scenario::AbortAtBoundary,
+            Scenario::SteerThenPreparationFails,
+            Scenario::SteerThenResend,
+            Scenario::ResendFailsThenContinue,
+        ] {
+            let steer = matches!(
+                scenario,
+                Scenario::SteerThenPreparationFails | Scenario::SteerThenResend
+            );
+            let resumed = matches!(
+                scenario,
+                Scenario::CancelWaitContinue
+                    | Scenario::SteerThenPreparationFails
+                    | Scenario::ResendFailsThenContinue
+            );
+            let aborted = matches!(scenario, Scenario::AbortRun | Scenario::AbortAtBoundary);
+            let resend_failed = scenario == Scenario::ResendFailsThenContinue;
+            let model = Arc::new(RetryModel {
+                fail_preparation: scenario == Scenario::SteerThenPreparationFails,
+                fail_resend: resend_failed,
+                ..Default::default()
+            });
+            let hook = Arc::new(Hook {
+                scenario,
+                control: Mutex::new(None),
+                settled: Mutex::new(Vec::new()),
+            });
+            let mut session = SessionBuilder::new(model.clone(), "fixture")
+                .extension(hook.clone())
+                .unwrap()
+                .in_memory()
+                .unwrap();
+            let control = session.controls();
+            if scenario == Scenario::AbortAtBoundary {
+                *hook.control.lock().unwrap() = Some(control.clone());
+            }
+            control
+                .set_retry_settings(RetrySettings {
+                    enabled: true,
+                    max_retries: 1,
+                    base_delay_ms: 100,
+                    max_agent_delay_ms: 100,
+                })
+                .unwrap();
+            control.set_auto_compaction_enabled(false).unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+            let backoff = tokio::sync::Notify::new();
+            let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+            let mut stream = Stream::default();
+            assert!(stream.start_rpc_agent().is_empty());
+            let mut events = vec![json!({"type":"agent_start"})];
+            let mut boundary_drafts = 0;
+            let mut retry_wait_cancelled = false;
+            let mut observe = |event: Notification<'_>| {
+                let value = match event {
+                    Notification::Committed(record) => {
+                        if matches!(
+                            record.event,
+                            Event::Run {
+                                state: pi_rs::RunState::Cancelled,
+                                ..
+                            }
+                        ) {
+                            retry_wait_cancelled = pi_rs::record_event_metadata(record.id)
+                                .is_some_and(|metadata| metadata["retryWaitCancelled"] == true);
+                        }
+                        if let Some(draft) = boundary_draft_event(record) {
+                            if resend_failed {
+                                assert_eq!(events.last().unwrap()["type"], "auto_retry_end");
+                            }
+                            boundary_drafts += 1;
+                            draft
+                        } else {
+                            json!({"type":"record","record":record})
+                        }
+                    }
+                    Notification::Retry(event) => {
+                        if matches!(event, RetryEvent::Start { .. }) {
+                            if steer {
+                                backoff.notify_one();
+                            } else if scenario == Scenario::AbortRun {
+                                control.abort();
+                            } else if !resend_failed {
+                                control.abort_retry().unwrap();
+                            }
+                        }
+                        serde_json::to_value(event).unwrap()
+                    }
+                    _ => return,
+                };
+                events.extend(stream.observe(&value, &args));
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    session.prompt_with_observer("initial", &mut observe),
+                    async {
+                        if steer {
+                            backoff.notified().await;
+                            control.steer("steer").await.unwrap();
+                        }
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            let settlement = settlements.try_recv().unwrap();
+            assert_eq!(settlement.aborted, aborted, "{scenario:?}");
+            assert_eq!(*hook.settled.lock().unwrap(), [aborted], "{scenario:?}");
+            assert!(settlements.try_recv().is_err(), "{scenario:?}");
+            assert_eq!(retry_wait_cancelled, scenario == Scenario::CancelWaitSettle);
+            let sent_retry = scenario == Scenario::SteerThenResend;
+            let succeeded = resumed || sent_retry;
+            if succeeded {
+                assert_eq!(result.unwrap(), "recovered", "{scenario:?}");
+            } else {
+                assert!(matches!(result, Err(Error::Cancelled)), "{scenario:?}");
+            }
+            assert_eq!(
+                boundary_drafts,
+                usize::from(scenario != Scenario::AbortRun && !sent_retry)
+            );
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                1 + usize::from(succeeded) + usize::from(resend_failed),
+                "{scenario:?}"
+            );
+            if resumed {
+                assert!(requests.last().unwrap().iter().any(
+                    |message| matches!(message, Message::User { content } if content == "boundary context"),
+                ));
+            }
+            if steer {
+                assert!(requests[1].iter().any(
+                    |message| matches!(message, Message::User { content } if content == "steer"),
+                ));
+            }
+
+            events.extend(stream.settle(settlement.aborted, succeeded));
+            events.push(json!({"type":"agent_settled","aborted":stream.aborted()}));
+            let mut expected = vec![
+                "agent_start",
+                "turn_start",
+                "message_start",
+                "message_end",
+                "message_start",
+                "message_end",
+                "turn_end",
+                "agent_end",
+                "auto_retry_start",
+            ];
+            if sent_retry {
+                expected.extend([
+                    "agent_start",
+                    "turn_start",
+                    "message_start",
+                    "message_end",
+                    "message_start",
+                    "message_end",
+                    "auto_retry_end",
+                    "turn_end",
+                    "agent_end",
+                ]);
+            } else {
+                if resend_failed {
+                    expected.extend([
+                        "agent_start",
+                        "turn_start",
+                        "message_start",
+                        "message_end",
+                        "turn_end",
+                        "agent_end",
+                    ]);
+                }
+                expected.push("auto_retry_end");
+                if steer {
+                    expected.extend(["message_start", "message_end"]);
+                }
+                if resumed {
+                    expected.extend([
+                        "agent_start",
+                        "turn_start",
+                        "message_start",
+                        "message_end",
+                        "turn_end",
+                        "agent_end",
+                    ]);
+                }
+            }
+            expected.push("agent_settled");
+            let kinds: Vec<_> = events
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, expected, "{scenario:?}");
+            assert_eq!(events[7]["willRetry"], true, "{scenario:?}");
+            if resend_failed {
+                let failed = &events[14];
+                assert_eq!(failed["willRetry"], false);
+                assert_eq!(failed["success"], false);
+                assert_eq!(failed["messages"], json!([events[12]["message"]]));
+                assert_eq!(failed["messages"][0]["stopReason"], "error");
+                assert_eq!(events[15]["success"], false);
+                assert_eq!(
+                    events[15]["finalError"],
+                    Error::RetryableModel("resend failed".into()).to_string()
+                );
+            }
+            assert_eq!(events.last().unwrap()["aborted"], aborted, "{scenario:?}");
+            if succeeded {
+                let end = &events[events.len() - 2];
+                assert_eq!(end["willRetry"], false, "{scenario:?}");
+                assert_eq!(end["success"], true, "{scenario:?}");
+                assert_eq!(
+                    end["messages"].as_array().unwrap().len(),
+                    if sent_retry { 2 } else { 1 }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rpc_initial_image_waits_for_agent_start() {
         let input_id = Uuid::from_u128(1);
         let record = Record {
@@ -1338,23 +2769,43 @@ mod streaming_tool_tests {
                 input_id: Some(input_id),
             },
         };
+        let args = Cli::parse_from(["pi"]);
         let mut stream = Stream::default();
+        stream.prepare_rpc_agent();
         let event = json!({"type":"record","record":record});
-        assert!(stream.defer_rpc_initial_input(&event));
-        assert!(!stream.has_committed_rpc_initial_input(None));
-        assert!(!stream.has_committed_rpc_initial_input(Some(&Uuid::nil().to_string())));
-        assert!(stream.has_committed_rpc_initial_input(Some(&input_id.to_string())));
+        assert!(stream.observe(&event, &args).is_empty());
+        let mut next = event.clone();
+        next["record"]["id"] = json!(3);
+        next["record"]["event"]["input_id"] = json!(Uuid::from_u128(2));
+        next["record"]["parent"] = json!(2);
+        next["record"]["event"]["content"] = json!("second prompt");
+        next["record"]["event"]["images"][0]["data"] = json!("YW5vdGhlcg==");
+        assert!(stream.observe(&next, &args).is_empty());
         assert!(stream.messages.is_empty());
-        let events = stream.start_rpc_agent(&Cli::parse_from(["pi"]));
-        let start = events
+        let events = stream.start_rpc_agent();
+        let kinds: Vec<_> = events
             .iter()
-            .find(|event| event["type"] == "message_start")
-            .unwrap();
-        assert_eq!(start["message"]["content"][1]["data"], "aW1hZ2U=");
-        assert_eq!(stream.messages.len(), 1);
-        assert!(!stream.defer_rpc_initial_input(&event));
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "turn_start",
+                "message_start",
+                "message_end",
+                "message_start",
+                "message_end"
+            ]
+        );
+        assert_eq!(stream.messages.len(), 2);
+        for (i, data) in ["aW1hZ2U=", "YW5vdGhlcg=="].iter().enumerate() {
+            assert_eq!(events[1 + 2 * i]["message"], stream.messages[i]);
+            assert_eq!(events[2 + 2 * i]["message"], stream.messages[i]);
+            assert_eq!(stream.messages[i]["content"][1]["data"], *data);
+        }
+        assert_eq!(stream.observe(&event, &args).len(), 2);
         stream.reset();
-        assert!(stream.start_rpc_agent(&Cli::parse_from(["pi"])).is_empty());
+        assert!(stream.start_rpc_agent().is_empty());
     }
 
     #[test]

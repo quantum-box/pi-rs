@@ -1,4 +1,5 @@
 //! Persistent native frontend worker. Idle workers release the journal between requests.
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::{
@@ -164,16 +165,13 @@ enum Request {
         id: Option<serde_json::Value>,
         #[serde(default, rename = "_rpc_operation")]
         rpc_operation: Option<u64>,
+        #[serde(skip)]
+        preflight: Option<Arc<RpcPromptPreflight>>,
     },
     Extension {
         extension_id: String,
         command: String,
         arguments: String,
-    },
-    ActiveInputCommand {
-        content: String,
-        fallback: Option<pi_rs::QueuedMessage>,
-        id: Option<serde_json::Value>,
     },
     Compact {
         summary: Option<String>,
@@ -203,10 +201,20 @@ enum Request {
         #[serde(default)]
         images: Vec<pi_rs::ImageContent>,
     },
+    ActivePrompt {
+        run: super::process::RpcModelRun,
+        content: String,
+        kind: Option<InputKind>,
+        id: Option<serde_json::Value>,
+    },
     QueueInput {
         message: QueuedMessage,
         command: String,
         id: Option<serde_json::Value>,
+        #[serde(rename = "_rpc_prompt_operation")]
+        prompt_operation: Option<u64>,
+        #[serde(skip)]
+        preflight: Option<Arc<RpcPromptPreflight>>,
     },
     Review {
         child: PathBuf,
@@ -232,8 +240,15 @@ enum Request {
         id: Uuid,
         value: pi_rs::UiResponse,
     },
-    ClearQueue {
+    ClearQueue(queue::ClearQueue),
+    #[serde(skip)]
+    IdleClearQueue {
         id: Option<serde_json::Value>,
+        ready: oneshot::Receiver<oneshot::Sender<()>>,
+    },
+    #[serde(skip)]
+    WaitForQueueClear {
+        ready: oneshot::Receiver<()>,
     },
     SetSessionName {
         name: String,
@@ -277,6 +292,7 @@ enum Request {
     CancelRpc {
         operation: u64,
     },
+    StopPromptPreparation,
     Shutdown {
         #[serde(default)]
         force: bool,
@@ -285,6 +301,20 @@ enum Request {
     },
 }
 impl Request {
+    fn queued_prompt() -> Self {
+        Self::Prompt {
+            content: None,
+            queued_only: true,
+            require_command: false,
+            command_probe: None,
+            images: Vec::new(),
+            rpc: false,
+            id: None,
+            rpc_operation: None,
+            preflight: None,
+        }
+    }
+
     fn rpc_operation(&self) -> Option<u64> {
         match self {
             Self::Prompt { rpc_operation, .. } | Self::Compact { rpc_operation, .. } => {
@@ -326,6 +356,9 @@ impl ToolRenderOptions {
 }
 
 struct ReaderControls {
+    rpc_commands: Arc<queue::RpcCommands>,
+    stop: CancellationToken,
+    shutdown_prompt: CancellationToken,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     render_transcript: bool,
     auto_compaction: pi_rs::AutoCompactionControl,
@@ -414,11 +447,36 @@ impl LiveModelRun {
     }
 }
 
+struct RpcPromptPreflight {
+    operation: Option<u64>,
+    handled: AtomicBool,
+    completed_run: AtomicBool,
+}
+
+impl RpcPromptPreflight {
+    fn new(operation: Option<u64>) -> Self {
+        Self {
+            operation,
+            handled: AtomicBool::new(false),
+            completed_run: AtomicBool::new(false),
+        }
+    }
+}
+
+struct RpcQueuedPrompt {
+    preflight: Arc<RpcPromptPreflight>,
+    id: Option<serde_json::Value>,
+    idle_when_prepared: bool,
+}
+
 #[derive(Default)]
 struct ControlState {
     live_model: Option<LiveModelRun>,
     token: Option<CancellationToken>,
-    operation_generation: u64,
+    rpc_prompt_preparing: bool,
+    // Kept until the journal owner takes or acknowledges the matching Enqueue.
+    rpc_queued_prompts: HashMap<Uuid, RpcQueuedPrompt>,
+    rpc_prompt_preflight: Option<Arc<RpcPromptPreflight>>,
     agent_input_scope: Option<CancellationToken>,
     input_image_profile: Option<ImageResizeProfile>,
     queued: usize,
@@ -426,12 +484,68 @@ struct ControlState {
     pending_rpc_cancels: std::collections::HashSet<u64>,
     queued_rpc_operations: std::collections::HashSet<u64>,
     rpc_operation: Option<u64>,
+    model_run: Option<ActiveModelRun>,
     shell: Option<CancellationToken>,
     shutdown: Option<(SessionShutdownReason, Option<PathBuf>)>,
     force_shutdown: bool,
 }
 
+#[derive(Clone)]
+struct ActiveModelRun {
+    generation: u64,
+    id: Uuid,
+    scope: pi_rs::ActiveExtensionCommandScope,
+}
+
 impl ControlState {
+    fn rpc_model_run(&self, generation: u64) -> Option<&ActiveModelRun> {
+        self.model_run
+            .as_ref()
+            .filter(|run| generation != 0 && run.generation == generation)
+    }
+
+    fn interactive_model_run(&self) -> Option<&ActiveModelRun> {
+        self.model_run
+            .as_ref()
+            .filter(|run| run.generation == 0 && self.agent_input_scope.is_some())
+    }
+
+    fn command_run_is_active(&self, run: &ActiveModelRun) -> bool {
+        let current = if run.generation == 0 {
+            self.interactive_model_run()
+        } else {
+            self.rpc_model_run(run.generation)
+        };
+        current.is_some_and(|current| current.id == run.id)
+    }
+
+    fn begin_model_run(
+        &mut self,
+        phase: Option<&super::process::RpcPhase>,
+        id: Uuid,
+        scope: pi_rs::ActiveExtensionCommandScope,
+    ) {
+        self.model_run = Some(ActiveModelRun {
+            generation: phase.map_or(0, super::process::RpcPhase::begin_model_run),
+            id,
+            scope,
+        });
+    }
+
+    fn end_model_run(&mut self, id: Uuid, phase: Option<&super::process::RpcPhase>) {
+        if self.model_run.as_ref().is_some_and(|run| run.id == id) {
+            self.clear_model_run(phase);
+        }
+    }
+
+    fn clear_model_run(&mut self, phase: Option<&super::process::RpcPhase>) {
+        self.model_run = None;
+        self.set_agent_input_active(false);
+        if let Some(phase) = phase {
+            phase.clear_model_run();
+        }
+    }
+
     fn set_agent_input_active(&mut self, active: bool) {
         if active {
             if self.agent_input_scope.is_none() {
@@ -1362,12 +1476,16 @@ pub fn run(
 fn worker_run_aborted(
     result: &Result<()>,
     rpc_preflight: bool,
+    admitted: bool,
     cancel: &CancellationToken,
 ) -> bool {
-    // A hard compaction budget error takes precedence in the prompt reply.
-    // Keep the simultaneous abort for settlement so RPC can publish a saved input.
-    matches!(result, Err(Error::Cancelled))
-        || (rpc_preflight && cancel.is_cancelled() && matches!(result, Err(Error::Budget)))
+    // Keep the error result and carry a concurrent abort to RPC settlement.
+    match result {
+        Err(Error::Cancelled) => true,
+        Err(Error::Budget) if rpc_preflight || admitted => cancel.is_cancelled(),
+        Err(Error::Extension { .. }) if admitted => cancel.is_cancelled(),
+        _ => false,
+    }
 }
 
 async fn run_worker(
@@ -1388,11 +1506,19 @@ async fn run_worker(
         });
     let mut model_reports_thinking = super::thinking::reported(&args).is_some();
     let mut runtime = runtime::configure(&args, true).await?;
-    if args.mode == Some(super::OutputMode::Rpc) {
-        super::output(
-            json!({"type":"worker_extension_sources", "sources":runtime.extension_sources}),
-        );
-    }
+    let rpc_phase = if args.mode == Some(super::OutputMode::Rpc) {
+        let commands: Vec<_> = runtime
+            .registry
+            .registered_commands()
+            .into_iter()
+            .map(|command| command.invocation_name)
+            .collect();
+        let phase = super::process::RpcPhase::open(&commands)?.map(Arc::new);
+        super::output(json!({"type":"worker_extension_sources", "sources":runtime.extension_sources}));
+        phase
+    } else {
+        None
+    };
     let mut ui = super::extension_ui::Broker::new(args.terminal_managed_worker);
     ui.autocomplete_extensions = runtime
         .registry
@@ -1420,15 +1546,12 @@ async fn run_worker(
             )));
     }
     let active = Arc::new(Mutex::new(ControlState::default()));
-    let rpc_phase = if args.mode == Some(super::OutputMode::Rpc) {
-        super::process::RpcPhase::open()?.map(Arc::new)
-    } else {
-        None
-    };
     let stopping = Arc::new(AtomicBool::new(false));
     let (commands, mut requests) = mpsc::channel(32);
     let (shell_completed, mut shell_results) = mpsc::channel(1);
-    let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let stop = CancellationToken::new();
+    let rpc_commands = Arc::new(queue::RpcCommands::default());
+    let shutdown_prompt = CancellationToken::new();
     let selection_interrupt = CancellationToken::new();
     let (inputs, mut queued) = mpsc::channel(32);
     let discover_resources = runtime.registry.has_resource_discovery_hooks();
@@ -1458,6 +1581,9 @@ async fn run_worker(
         stopping.clone(),
         ui.clone(),
         ReaderControls {
+            rpc_commands: rpc_commands.clone(),
+            stop: stop.clone(),
+            shutdown_prompt: shutdown_prompt.clone(),
             snapshot: snapshot.clone(),
             render_transcript: args.terminal_managed_worker,
             auto_compaction: runtime.auto_compaction.clone(),
@@ -1487,13 +1613,15 @@ async fn run_worker(
     );
     let signal_active = active.clone();
     let signal_stopping = stopping.clone();
-    let signal_notify = stop_notify.clone();
+    let signal_stop = stop.clone();
+    let signal_rpc_commands = rpc_commands.clone();
     let signal_selection_interrupt = selection_interrupt.clone();
     if !args.terminal_managed_worker {
         super::install_ctrl_c(move || {
+            signal_rpc_commands.stop_callbacks();
             signal_stopping.store(true, Ordering::SeqCst);
+            signal_stop.cancel();
             signal_selection_interrupt.cancel();
-            signal_notify.notify_one();
             cancel_active(&signal_active);
         })
         .await;
@@ -1510,71 +1638,80 @@ async fn run_worker(
             .collect();
         output(json!({"type":"autocomplete_extension_commands","names":names}));
     }
-    notify_worker_start(
-        &args,
-        &runtime,
-        &snapshot,
-        startup_reason,
-        previous_session_file,
-        expected_session_id,
-    )
-    .await?;
-    let mut session = Session::snapshot(&args.session)?;
-    check_startup_session(&session, expected_session_id)?;
-    // Startup entry writes have already released their journal locks.
-    // Discovery needs its own writer only if it can save state.
-    if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
-        session = if let Some(id) = expected_session_id {
-            open_existing_startup_session(&args, id)?
-        } else {
-            args.open_session()?
-        };
-    }
-    let needs_recovery_refresh =
-        snapshot.lock().expect("session snapshot").records.len() != session.records().len();
-    if needs_recovery_refresh {
-        refresh_snapshot(&snapshot, &session);
-    }
-    let discovered = runtime
-        .discover_resources_observed(
+    let startup = async {
+        notify_worker_start(
             &args,
-            &mut session,
-            if matches!(startup_reason, SessionStartReason::Reload) {
-                pi_rs::ResourceDiscoveryReason::Reload
-            } else {
-                pi_rs::ResourceDiscoveryReason::Startup
-            },
-            &mut |event| observe_snapshot(event, args.trace, &snapshot),
+            &runtime,
+            &snapshot,
+            startup_reason,
+            previous_session_file,
+            expected_session_id,
         )
         .await?;
-    if replacement {
-        // A rename can also replace the journal path while discovery holds its writer.
-        // The parent publishes the buffered startup entries only after readiness.
-        check_startup_session(&Session::snapshot(&args.session)?, expected_session_id)?;
-    }
-    *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
-    let refreshed = {
-        let mut snapshot = snapshot.lock().expect("session snapshot");
-        let entries = snapshot.refresh(&session);
-        snapshot.share_base = Some(Arc::new(runtime.share_base()));
-        entries
+        let mut session = Session::snapshot(&args.session)?;
+        check_startup_session(&session, expected_session_id)?;
+        // Startup entry writes have already released their journal locks.
+        // Discovery needs its own writer only if it can save state.
+        if (!args.terminal_managed_worker || discover_resources) && session.host_binding().is_none() {
+            session = if let Some(id) = expected_session_id {
+                open_existing_startup_session(&args, id)?
+            } else {
+                args.open_session()?
+            };
+        }
+        let needs_recovery_refresh =
+            snapshot.lock().expect("session snapshot").records.len() != session.records().len();
+        if needs_recovery_refresh {
+            refresh_snapshot(&snapshot, &session);
+        }
+        let discovered = runtime
+            .discover_resources_observed(
+                &args,
+                &mut session,
+                if matches!(startup_reason, SessionStartReason::Reload) {
+                    pi_rs::ResourceDiscoveryReason::Reload
+                } else {
+                    pi_rs::ResourceDiscoveryReason::Startup
+                },
+                &mut |event| observe_snapshot(event, args.trace, &snapshot),
+            )
+            .await?;
+        if replacement {
+            // A rename can also replace the journal path while discovery holds its writer.
+            // The parent publishes the buffered startup entries only after readiness.
+            check_startup_session(&Session::snapshot(&args.session)?, expected_session_id)?;
+        }
+        *render_registry.lock().expect("tool renderer registry") = runtime.registry.clone();
+        let refreshed = {
+            let mut snapshot = snapshot.lock().expect("session snapshot");
+            let entries = snapshot.refresh(&session);
+            snapshot.share_base = Some(Arc::new(runtime.share_base()));
+            entries
+        };
+        emit_refreshed_entries(refreshed);
+        share_ready.send_replace(true);
+        let startup_trigger = pending_worker_run(&session);
+        drop(session);
+        *shared_resources.lock().expect("resource catalog") = runtime.resources.clone();
+        *command_catalog.lock().expect("command catalog") = runtime.command_catalog(&args);
+        if runtime.registry.has_resource_discovery_hooks() {
+            ui.refresh_themes(&runtime.resources.themes);
+            output(json!({"type":"resources_discovered","resources":discovered}));
+        }
+        resources_ready.send_replace(true);
+        if rpc_phase.is_some() {
+            // Ordered after the final startup entry and after discovery releases
+            // its writer. An immediate fork or clone can now open the journal.
+            output(json!({"type":"worker_session_started","pid":std::process::id()}));
+        }
+        Ok::<_, Error>(startup_trigger)
     };
-    emit_refreshed_entries(refreshed);
-    share_ready.send_replace(true);
-    let startup_trigger = pending_worker_run(&session);
-    drop(session);
-    *shared_resources.lock().expect("resource catalog") = runtime.resources.clone();
-    *command_catalog.lock().expect("command catalog") = runtime.command_catalog(&args);
-    if runtime.registry.has_resource_discovery_hooks() {
-        ui.refresh_themes(&runtime.resources.themes);
-        output(json!({"type":"resources_discovered","resources":discovered}));
-    }
-    resources_ready.send_replace(true);
-    if rpc_phase.is_some() {
-        // Ordered after the final startup entry and after discovery releases
-        // its writer. An immediate fork or clone can now open the journal.
-        output(json!({"type":"worker_session_started","pid":std::process::id()}));
-    }
+    // Stop after the parent has given startup and accepted controls their grace period.
+    let mut startup_trigger = tokio::select! {
+        biased;
+        _ = stop.cancelled(), if rpc_phase.is_some() => None,
+        result = startup => result?,
+    };
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
         let entries = runtime.registry.custom_entry_renderers();
@@ -1592,18 +1729,25 @@ async fn run_worker(
             "markdown_transformers":!markdown.is_empty(),
             "custom_markdown_transformers":markdown.has_custom()
         }));
-    } else {
+    } else if !stop.is_cancelled() {
         output(json!({"type":"backend_ready"}));
     }
-    let mut continue_queue = false;
-    let mut pending_discovery_trigger = startup_trigger;
+    let mut resume_inputs = ResumeInputs::default();
+    let mut post_run_inputs = Vec::new();
+    let mut pending_discovery_trigger = None;
+    #[cfg(debug_assertions)]
+    let queue_resume_gate = std::env::var_os("PI_RS_TEST_RPC_QUEUE_RESUME_GATE").map(PathBuf::from);
     let cache = super::cache_warming::Controller::default();
     while !stopping.load(Ordering::SeqCst) {
-        let (request, scheduled) = if let Some(run_id) = pending_discovery_trigger.take() {
+        // Shutdown drains the startup trigger before any reserved RPC request.
+        let startup_run = startup_trigger.take();
+        let (request, scheduled) = if let Some(run_id) =
+            startup_run.or_else(|| pending_discovery_trigger.take())
+        {
             (Request::TriggerCustom { run_id }, false)
         } else {
             tokio::select! {
-                _ = stop_notify.notified() => break,
+                _ = stop.cancelled() => break,
                 Some(shell) = shell_results.recv() => {
                     cache.clear(&args.session, "conversation context changed");
                     save_shell(shell, &args, &snapshot, &active);
@@ -1625,19 +1769,63 @@ async fn run_worker(
                         let inputs = std::iter::once(input).chain(pending).inspect(|input| {
                             cache.observe_idle_input(&args.session, input);
                         });
-                        let result = apply_idle_inputs(&args, &snapshot, inputs);
-                        match result {
+                        match apply_idle_inputs(&args, &snapshot, &active, inputs, &mut resume_inputs, None) {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
-                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, command_probe: None, rpc: false, id: None, rpc_operation: None }, false),
-                            Ok((false, None)) => continue,
+                            Ok((true, None)) if requests.is_empty() => (Request::queued_prompt(), false),
+                            Ok((_, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
                         }
                     }
                     None => break,
                 },
-                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, command_probe: None, rpc: false, id: None, rpc_operation: None }, false),
+                _ = async {
+                    #[cfg(debug_assertions)]
+                    if let Some(path) = &queue_resume_gate {
+                        let release = path.join("release-queue-resume");
+                        while !release.exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }
+                }, if requests.is_empty() && queued.is_empty() && (!resume_inputs.ids.is_empty() || !post_run_inputs.is_empty()) => {
+                    // A clear can arrive after select evaluates the guard.
+                    // Apply pending work before choosing a continuation.
+                    if !requests.is_empty() || !queued.is_empty() {
+                        continue;
+                    }
+                    // A clear or an intervening turn can consume the inputs
+                    // that requested this continuation before we select it.
+                    let mut scheduled = std::mem::take(&mut resume_inputs.ids);
+                    scheduled.extend(post_run_inputs.drain(..));
+                    if !args.open_session().is_ok_and(|session| {
+                        session.queued_inputs().iter().any(|message| scheduled.contains(&message.input.id))
+                    }) {
+                        resume_inputs.acknowledge_prompts();
+                        #[cfg(debug_assertions)]
+                        if let Some(path) = &queue_resume_gate {
+                            let _ = std::fs::write(path.join("queue-resume-settled"), "");
+                        }
+                        continue;
+                    }
+                    (Request::queued_prompt(), false)
+                },
             }
         };
+        if let Request::WaitForQueueClear { ready } = request {
+            let _ = drain_queue_through_clear(
+                &args,
+                &snapshot,
+                &active,
+                IdleQueue {
+                    queued: &mut queued,
+                    resume_inputs: &mut resume_inputs,
+                    pending_trigger: &mut pending_discovery_trigger,
+                },
+                ready,
+                &stop,
+            )
+            .await;
+            continue;
+        }
         cache.clear(&args.session, "conversation context changed");
         if stopping.load(Ordering::SeqCst) {
             break;
@@ -1759,11 +1947,8 @@ async fn run_worker(
                                 Some(input) = queued.recv() => {
                                     let capacity = queued.max_capacity();
                                     let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
-                                    match apply_idle_inputs(&args, &snapshot, std::iter::once(input).chain(pending)) {
-                                        Ok((starts_run, trigger)) => {
-                                            continue_queue |= starts_run;
-                                            pending_discovery_trigger = trigger;
-                                        }
+                                    match apply_idle_inputs(&args, &snapshot, &active, std::iter::once(input).chain(pending), &mut resume_inputs, None) {
+                                        Ok((_, trigger)) => pending_discovery_trigger = trigger,
                                         Err(error) => output(json!({"type":"error","message":error.to_string()})),
                                     }
                                 }
@@ -1786,6 +1971,23 @@ async fn run_worker(
             output(json!({"type":"selection_notified","id":id}));
             continue;
         }
+        if let Request::IdleClearQueue { id, ready } = request {
+            let result = clear_idle_queue(
+                &args,
+                &snapshot,
+                &active,
+                IdleQueue {
+                    queued: &mut queued,
+                    resume_inputs: &mut resume_inputs,
+                    pending_trigger: &mut pending_discovery_trigger,
+                },
+                ready,
+                &stop,
+            )
+            .await;
+            control_response("clear_queue", id, result);
+            continue;
+        }
         if let Request::Configure {
             model,
             relay_model_override,
@@ -1799,6 +2001,9 @@ async fn run_worker(
             let previous_session = args.session.clone();
             let switched = previous_session != session;
             if switched {
+                resume_inputs.ids.clear();
+                resume_inputs.acknowledge_prompts();
+                post_run_inputs.clear();
                 ui.clear_chrome_renderers().await;
                 share_ready.send_replace(false);
                 if runtime.registry.has_resource_discovery_hooks() {
@@ -1880,32 +2085,7 @@ async fn run_worker(
             share_ready.send_replace(true);
             continue;
         }
-        let request = match request {
-            Request::QueueInput {
-                message,
-                command,
-                id,
-            } => {
-                let result = apply_idle_queue(&args, &snapshot, AgentInput::from(message))
-                    .map(|()| json!({"disposition":"queued"}));
-                control_response(&command, id, result);
-                continue;
-            }
-            Request::ClearQueue { id } => {
-                let (reply, mut receiver) = tokio::sync::oneshot::channel();
-                let result = apply_idle_queue(&args, &snapshot, AgentInput::ClearQueue { reply })
-                    .and_then(|()| {
-                        receiver
-                            .try_recv()
-                            .map_err(|_| Error::Config("queue control channel closed".into()))?
-                    })
-                    .map(queue::clear_payload);
-                control_response("clear_queue", id, result);
-                continue;
-            }
-            request => request,
-        };
-        continue_queue = false;
+        post_run_inputs.clear();
         let idle_callback_operation = matches!(
             &request,
             Request::BranchSummary { .. } | Request::Compact { .. }
@@ -1928,19 +2108,30 @@ async fn run_worker(
             Request::Prompt { rpc: true, id, .. } => Some(id.clone()),
             _ => None,
         };
+        let queued_prompt = matches!(&request, Request::Prompt { queued_only: true, .. });
+        if queued_prompt {
+            resume_inputs.ids.clear();
+        } else {
+            // An intervening operation keeps these inputs on the ordinary queue.
+            resume_inputs.acknowledge_prompts();
+        }
+        let preflight = match &request {
+            Request::Prompt { preflight, .. } => preflight.clone(),
+            _ => None,
+        };
+        let mut input_handled = false;
         let rpc_agent = prompt_response.is_some()
             || (args.mode == Some(super::OutputMode::Rpc)
-                && matches!(&request, Request::TriggerCustom { .. }));
+                && (queued_prompt || matches!(&request, Request::TriggerCustom { .. })));
         let mut started = !rpc_agent;
-        let mut agent_preflight = false;
-        let mut rpc_precommitted_input = None;
+        let mut agent_preflight = rpc_agent && queued_prompt;
+        let mut rpc_preflight_input_id = None;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
         let session_id = snapshot.lock().expect("session snapshot").session_id();
-        let (live_model, rpc_operation) = {
+        let (live_model, rpc_operation, preflight) = {
             let mut state = active.lock().expect("worker control");
             state.token = Some(cancel.clone());
-            state.operation_generation = state.operation_generation.wrapping_add(1);
             state.set_agent_input_active(false);
             state.input_image_profile = args.model_image_resize();
             let reserved = request.rpc_operation();
@@ -1964,6 +2155,11 @@ async fn run_worker(
                     phase.begin()
                 }
             });
+            let preflight = preflight.or_else(|| {
+                (rpc_agent && state.rpc_operation.is_some())
+                    .then(|| Arc::new(RpcPromptPreflight::new(state.rpc_operation)))
+            });
+            state.rpc_prompt_preflight = preflight.clone();
             if let Some(operation) = state.rpc_operation {
                 state.queued_rpc_operations.remove(&operation);
                 if state.pending_rpc_cancels.remove(&operation) {
@@ -1983,12 +2179,13 @@ async fn run_worker(
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
-            if std::mem::take(&mut state.pending_cancel) {
+            if std::mem::take(&mut state.pending_cancel) || stopping.load(Ordering::SeqCst) {
                 cancel.cancel();
             }
             (
                 state.live_model.as_ref().map(|run| run.control.clone()),
                 state.rpc_operation,
+                preflight,
             )
         };
         if rpc_agent {
@@ -2000,6 +2197,7 @@ async fn run_worker(
         }
         let mut completed_shells = Vec::new();
         let mut run_session = None;
+        let mut retry_wait_cancelled = false;
         let mut cache_capture = super::cache_warming::Capture::new(
             &args,
             matches!(&request, Request::Prompt { .. }),
@@ -2022,9 +2220,29 @@ async fn run_worker(
                         | Request::McpStatus { inspect: false }
                 )
             {
-                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel).await?;
+                prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel, None).await?;
             }
             let session = run_session.insert(args.open_session()?);
+            let command_scope = extension_input_enabled
+                .then(|| session.active_extension_command_scope(cancel.clone()));
+            let begin_prompt_preparation = || {
+                let mut control = active.lock().expect("worker control");
+                if cancel.is_cancelled() || (rpc_agent && shutdown_prompt.is_cancelled()) {
+                    return Err(Error::Cancelled);
+                }
+                control.rpc_prompt_preparing = rpc_agent;
+                Ok(())
+            };
+            let accept_prompt_start = || {
+                let mut control = active.lock().expect("worker control");
+                // Serialize accepting the start with shutdown. Once accepted,
+                // the operation follows the normal worker shutdown path.
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                control.rpc_prompt_preparing = false;
+                Ok(())
+            };
             session.set_auto_compaction_control(runtime.auto_compaction.clone());
             session.set_retry_control(runtime.retry.clone());
             if let Some(control) = &live_model {
@@ -2056,7 +2274,13 @@ async fn run_worker(
                 session
                     .wait_with_live_model(
                         &mut |event| observe_snapshot(event, args.trace, &snapshot),
-                        prepare_worker_mcp(&mut runtime, &args, ui.as_ref(), &cancel),
+                        prepare_worker_mcp(
+                            &mut runtime,
+                            &args,
+                            ui.as_ref(),
+                            &cancel,
+                            Some(&shutdown_prompt),
+                        ),
                     )
                     .await?;
                 snapshot.lock().expect("session snapshot").share_base =
@@ -2075,57 +2299,109 @@ async fn run_worker(
             });
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
-                if let pi_rs::Notification::Committed(record) = &event {
-                    let live = pi_rs::observed_live_model();
-                    let selection = match (&record.event, live.as_ref()) {
-                        (pi_rs::Event::ModelSelected { .. }, Some(live)) => Some(live),
-                        (pi_rs::Event::SourceEntry { format, .. }, Some(live))
-                            if format == "pi-rs:request-identity" =>
+                match &event {
+                    pi_rs::Notification::RunStarted { .. } => retry_wait_cancelled = false,
+                    pi_rs::Notification::ToolInventory {
+                        phase: pi_rs::ToolInventoryPhase::RequestPreparation,
+                        ..
+                    } if rpc_agent => {
+                        output(json!({"type":super::rpc_events::REQUEST_PREPARATION_EVENT}));
+                    }
+                    pi_rs::Notification::Committed(record) => {
+                        if let (pi_rs::Event::Run { state, .. }, Some(run_id)) =
+                            (&record.event, record.run_id)
                         {
-                            Some(live)
+                            retry_wait_cancelled = *state == pi_rs::RunState::Cancelled
+                                && pi_rs::record_event_metadata(record.id)
+                                    .is_some_and(|metadata| metadata["retryWaitCancelled"] == true);
+                            let mut control = active.lock().expect("worker control");
+                            if *state == pi_rs::RunState::Running {
+                                if let Some(scope) = &command_scope {
+                                    control.begin_model_run(
+                                        rpc_phase.as_deref(),
+                                        run_id,
+                                        scope.clone(),
+                                    );
+                                }
+                            } else {
+                                // The terminal record precedes the idle agent_end hook.
+                                control.end_model_run(run_id, rpc_phase.as_deref());
+                            }
                         }
-                        _ => None,
-                    };
-                    let tool_model = if let Some(selection) = selection {
-                        let profile_args = if selection.has_distinct_recorded_model {
-                            &args
-                        } else {
-                            explicit_model_args.as_ref().unwrap_or(&args)
+                        let live = pi_rs::observed_live_model();
+                        let selection = match (&record.event, live.as_ref()) {
+                            (pi_rs::Event::ModelSelected { .. }, Some(live)) => Some(live),
+                            (pi_rs::Event::SourceEntry { format, .. }, Some(live))
+                                if format == "pi-rs:request-identity" =>
+                            {
+                                Some(live)
+                            }
+                            _ => None,
                         };
-                        Some((
-                            profile_args,
-                            selection.provider.as_str(),
-                            selection.model.as_str(),
-                            selection.thinking.as_deref(),
-                        ))
-                    } else if let pi_rs::Event::ModelSelected {
-                        provider,
-                        model,
-                        thinking,
-                    } = &record.event
-                    {
-                        Some((
-                            &args,
-                            provider
-                                .as_deref()
-                                .unwrap_or(super::providers::Provider::Ollama.id()),
-                            model.as_str(),
-                            thinking.as_deref(),
-                        ))
-                    } else {
-                        None
-                    };
-                    if let Some((profile_args, provider, model, thinking)) = tool_model {
-                        active.lock().expect("worker control").input_image_profile = profile_args
-                            .model_profiles
-                            .provider(provider)
-                            .and_then(|provider| {
-                                profile_args.model_image_resize_for(&provider, model)
-                            });
-                        if let Some(update) = tool_model_context.as_mut() {
-                            update(profile_args, provider, model, thinking);
+                        let tool_model = if let Some(selection) = selection {
+                            let profile_args = if selection.has_distinct_recorded_model {
+                                &args
+                            } else {
+                                explicit_model_args.as_ref().unwrap_or(&args)
+                            };
+                            Some((
+                                profile_args,
+                                selection.provider.as_str(),
+                                selection.model.as_str(),
+                                selection.thinking.as_deref(),
+                            ))
+                        } else if let pi_rs::Event::ModelSelected {
+                            provider,
+                            model,
+                            thinking,
+                        } = &record.event
+                        {
+                            Some((
+                                &args,
+                                provider
+                                    .as_deref()
+                                    .unwrap_or(super::providers::Provider::Ollama.id()),
+                                model.as_str(),
+                                thinking.as_deref(),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((profile_args, provider, model, thinking)) = tool_model {
+                            active.lock().expect("worker control").input_image_profile =
+                                profile_args.model_profiles.provider(provider).and_then(
+                                    |provider| {
+                                        profile_args.model_image_resize_for(&provider, model)
+                                    },
+                                );
+                            if let Some(update) = tool_model_context.as_mut() {
+                                update(profile_args, provider, model, thinking);
+                            }
                         }
                     }
+                    pi_rs::Notification::RunEnded {
+                        run_id,
+                        succeeded,
+                        error,
+                    } => {
+                        if rpc_agent {
+                            output(json!({
+                                "type":super::rpc_events::RUN_ENDED_EVENT,
+                                "runId":run_id,"success":succeeded,"errorMessage":error
+                            }));
+                        }
+                        let mut control = active.lock().expect("worker control");
+                        control.end_model_run(*run_id, rpc_phase.as_deref());
+                        if rpc_agent {
+                            // The run and its end hooks have settled. A chained
+                            // trigger must pass prompt preparation again.
+                            control.rpc_prompt_preparing = true;
+                            if shutdown_prompt.is_cancelled() {
+                                cancel.cancel();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 snapshot
                     .lock()
@@ -2140,17 +2416,26 @@ async fn run_worker(
                         return Err(Error::Session("run is no longer pending".into()));
                     }
                     agent_preflight = rpc_agent;
-                    let answer = Box::pin(agent.run_correlated_with_start(
+                    if rpc_agent && session.pending_before_agent_start_run() == Some(run_id) {
+                        rpc_preflight_input_id = Some(run_id);
+                    }
+                    if startup_run.is_none() {
+                        begin_prompt_preparation()?;
+                    }
+                    let answer = Box::pin(agent.run_correlated_for_worker(
                         session,
                         run_id,
                         None,
+                        false,
                         &mut queued,
                         &cancel,
-                        &mut |_| {
-                            if rpc_agent && !started {
+                        &mut |run_id| {
+                            accept_prompt_start()?;
+                            if rpc_agent {
                                 started = true;
-                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
+                                output(json!({"type":"agent_started","runId":run_id,"thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
                             }
+                            Ok(())
                         },
                         &mut |event| match event {
                             pi_rs::AgentEvent::Notification(event) => observer(event),
@@ -2181,12 +2466,46 @@ async fn run_worker(
                             "resume the pending run preflight before submitting a prompt".into(),
                         ));
                     }
-                    if queued_only
-                        && !agent
-                            .apply_queued_inputs_with_lifecycle(session, &cancel, &mut observer)
-                            .await?
-                    {
-                        return Ok(());
+                    if queued_only {
+                        begin_prompt_preparation()?;
+                        let mut observe_delivery = |event: pi_rs::Notification<'_>| {
+                            // Delivery can commit input before returning Cancelled.
+                            if let pi_rs::Notification::Committed(record) = &event {
+                                match &record.event {
+                                    pi_rs::Event::User { input_id: Some(id), .. }
+                                    | pi_rs::Event::UserWithImages { input_id: Some(id), .. } => {
+                                        agent_preflight = false;
+                                        if prompt_response.is_none() {
+                                            prompt_response = resume_inputs.take_prompt(*id);
+                                        }
+                                    }
+                                    pi_rs::Event::CustomMessageDelivered { .. } => {
+                                        agent_preflight = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            observer(event);
+                        };
+                        let delivered = if rpc_agent {
+                            agent
+                                .apply_rpc_queued_inputs(session, &cancel, &mut observe_delivery)
+                                .await?
+                        } else {
+                            agent
+                                .apply_queued_inputs_with_lifecycle(
+                                    session,
+                                    &cancel,
+                                    &mut observe_delivery,
+                                )
+                                .await?
+                        };
+                        // Other prompts are already queued, even if this batch
+                        // starts a model run for an earlier steering input.
+                        resume_inputs.acknowledge_prompts();
+                        if !delivered {
+                            return Ok(());
+                        }
                     }
                     let command_probe = command_probe
                         .as_deref()
@@ -2194,7 +2513,12 @@ async fn run_worker(
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;
                     if let Some(input) = command_probe.or(content.as_deref()) {
-                        match agent.try_extension_command_with_submission(session, input, rpc, &mut observer) {
+                        match agent.try_extension_command_with_submission(
+                            session,
+                            input,
+                            rpc,
+                            &mut observer,
+                        ) {
                             Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
                                 let name = input
                                     .split_whitespace()
@@ -2216,7 +2540,15 @@ async fn run_worker(
                                         true
                                     }
                                     Submission::UserMessage(input) => {
-                                        if let Some(input) = agent.prepare_extension_user_input_in_session(session, input, &cancel, &mut observer).await? {
+                                        if let Some(input) = agent
+                                            .prepare_extension_user_input_in_session(
+                                                session,
+                                                input,
+                                                &cancel,
+                                                &mut observer,
+                                            )
+                                            .await?
+                                        {
                                             content = Some(input.text);
                                             images = input.images;
                                             extension_input = true;
@@ -2270,6 +2602,7 @@ async fn run_worker(
                         };
                         let Some(prepared) = prepared else {
                             pending_discovery_trigger = session.pending_custom_trigger();
+                            input_handled = true;
                             return Ok(());
                         };
                         content = Some(prepared.text);
@@ -2294,12 +2627,14 @@ async fn run_worker(
                     {
                         return Err(Error::Config("empty user input".into()));
                     }
-                    if cancel.is_cancelled() {
-                        return Err(Error::Cancelled);
+                    // Let an input hook acknowledge a handled prompt before
+                    // rejecting a continuation after shutdown.
+                    begin_prompt_preparation()?;
+                    if !queued_only {
+                        agent_preflight = rpc_agent;
                     }
-                    agent_preflight = rpc_agent;
                     let run_id = Uuid::new_v4();
-                    if !extension_input && !images.is_empty() {
+                    if !rpc_agent && !extension_input && !images.is_empty() {
                         agent
                             .append_prompt_with_images(
                                 session,
@@ -2310,44 +2645,57 @@ async fn run_worker(
                                 &mut observer,
                             )
                             .await?;
-                        if rpc_agent {
-                            rpc_precommitted_input = Some(run_id);
-                        }
                         observer(pi_rs::Notification::Committed(
                             session.records().last().expect("appended user input"),
                         ));
                     }
-                    let answer = Box::pin(agent.run_correlated_with_start_and_images(
+                    let mut on_started = |run_id| {
+                        accept_prompt_start()?;
+                        if rpc_agent {
+                            if !started && let Some(id) = prompt_response.take() {
+                                control_response(
+                                    "prompt",
+                                    id,
+                                    Ok(json!({"disposition":"started"})),
+                                );
+                            }
+                            started = true;
+                            output(
+                                json!({"type":"agent_started","runId":run_id,"thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}),
+                            );
+                        }
+                        Ok(())
+                    };
+                    let mut observe_run = |event: pi_rs::AgentEvent<'_>| match event {
+                        pi_rs::AgentEvent::Notification(event) => observer(event),
+                        event if args.trace => {
+                            let mut event = super::agent_stream_event_json(event);
+                            if args.mode == Some(super::OutputMode::Rpc) {
+                                super::attach_redacted_reasoning(&mut event);
+                            }
+                            output(super::trace_agent_event_json(event));
+                        }
+                        _ => {}
+                    };
+                    let extension_image = extension_input && !images.is_empty();
+                    let input = if images.is_empty() {
+                        content.map(|text| (text, images))
+                    } else {
+                        Some((content.unwrap_or_default(), images))
+                    };
+                    if rpc_agent && extension_image {
+                        // A cancelled image preflight can still commit this input.
+                        rpc_preflight_input_id = Some(run_id);
+                    }
+                    let answer = Box::pin(agent.run_correlated_for_worker(
                         session,
                         run_id,
-                        content,
-                        images,
+                        input,
+                        extension_image,
                         &mut queued,
                         &cancel,
-                        &mut |_| {
-                            if rpc_agent && !started {
-                                if let Some(id) = prompt_response.take() {
-                                    control_response(
-                                        "prompt",
-                                        id,
-                                        Ok(json!({"disposition":"started"})),
-                                    );
-                                }
-                                started = true;
-                                output(json!({"type":"agent_started","thinking":args.thinking.as_deref().unwrap_or("off"),"_rpc_operation":rpc_operation}));
-                            }
-                        },
-                        &mut |event| match event {
-                            pi_rs::AgentEvent::Notification(event) => observer(event),
-                            event if args.trace => {
-                                let mut event = super::agent_stream_event_json(event);
-                                if args.mode == Some(super::OutputMode::Rpc) {
-                                    super::attach_redacted_reasoning(&mut event);
-                                }
-                                output(super::trace_agent_event_json(event));
-                            }
-                            _ => {}
-                        },
+                        &mut on_started,
+                        &mut observe_run,
                     ))
                     .await?;
                     output(json!({"type":"answer","content":answer}));
@@ -2378,26 +2726,31 @@ async fn run_worker(
                             runtime.registry.clone();
                         let agent = runtime.agent(&args, session);
                         let run_id = Uuid::new_v4();
-                        let (text, images) = if let Submission::UserMessage(input) = submission {
+                        let input = if let Submission::UserMessage(input) = submission {
                             let Some(input) = agent
-                                .prepare_extension_user_input_in_session(session, input, &cancel, &mut observer)
+                                .prepare_extension_user_input_in_session(
+                                    session,
+                                    input,
+                                    &cancel,
+                                    &mut observer,
+                                )
                                 .await?
                             else {
                                 pending_discovery_trigger = session.pending_custom_trigger();
                                 return Ok(());
                             };
-                            (Some(input.text), input.images)
+                            Some((input.text, input.images))
                         } else {
-                            (None, Vec::new())
+                            None
                         };
-                        let answer = Box::pin(agent.run_correlated_with_start_and_images(
+                        let answer = Box::pin(agent.run_correlated_for_worker(
                             session,
                             run_id,
-                            text,
-                            images,
+                            input,
+                            true,
                             &mut queued,
                             &cancel,
-                            &mut |_| {},
+                            &mut |_| Ok(()),
                             &mut |event| match event {
                                 pi_rs::AgentEvent::Notification(event) => observer(event),
                                 event if args.trace => {
@@ -2597,16 +2950,39 @@ async fn run_worker(
             },
             operation,
         );
+        let operation = pi_rs::with_before_settle_error_callback(
+            move |error| {
+                if rpc_agent {
+                    output(super::rpc_events::before_settle_error_event(error));
+                }
+            },
+            operation,
+        );
         let operation_phase = rpc_phase.clone();
         let operation_control = active.clone();
-        let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
-            move |active| {
-                operation_control
-                    .lock()
-                    .expect("worker control")
-                    .set_agent_input_active(extension_input_enabled && active);
-                if let (Some(phase), Some(operation)) = (&operation_phase, rpc_operation) {
-                    phase.set_phase(operation, if active { 1 } else { 2 });
+        let mut operation = Box::pin(pi_rs::with_agent_run_activity_callback(
+            move |activity| {
+                let mut control = operation_control.lock().expect("worker control");
+                let phase = match activity {
+                    pi_rs::AgentRunActivity::Active => {
+                        control.set_agent_input_active(extension_input_enabled);
+                        1
+                    }
+                    pi_rs::AgentRunActivity::StartHooksCompleted(id) => {
+                        if let Some(phase) = &operation_phase
+                            && let Some(run) = control.model_run.as_ref().filter(|run| run.id == id)
+                        {
+                            phase.mark_model_run_started(run.generation);
+                        }
+                        return;
+                    }
+                    pi_rs::AgentRunActivity::Settled => {
+                        control.clear_model_run(operation_phase.as_deref());
+                        2
+                    }
+                };
+                if let (Some(rpc_phase), Some(operation)) = (&operation_phase, rpc_operation) {
+                    rpc_phase.set_phase(operation, phase);
                 }
             },
             operation,
@@ -2636,13 +3012,21 @@ async fn run_worker(
             }
         };
         drop(operation);
+        // Shutdown can cancel queue preflight before any input is delivered.
+        let shutdown_error = result
+            .as_ref()
+            .err()
+            .filter(|_| shutdown_prompt.is_cancelled());
+        resume_inputs.finish_prompts(shutdown_error);
         let live = {
             let mut state = active.lock().expect("worker control");
             state.token = None;
+            state.rpc_prompt_preparing = false;
             state.set_agent_input_active(false);
             state.rpc_operation = None;
-            if compact_response.is_none()
-                && let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
+            state.clear_model_run(rpc_phase.as_deref());
+            if let (Some(phase), Some(operation)) = (&rpc_phase, rpc_operation)
+                && compact_response.is_none()
             {
                 phase.set_phase(operation, 0);
             }
@@ -2691,12 +3075,53 @@ async fn run_worker(
         if idle_callback_operation {
             pending_discovery_trigger = run_session.as_ref().and_then(pending_worker_run);
         }
+        // A resumed preflight can have committed its user message in an earlier
+        // process. Use the selected branch to verify admission without replaying it.
+        let committed_initial_input = !started
+            && rpc_preflight_input_id.is_some_and(|input_id| {
+                run_session.as_ref().is_some_and(|session| {
+                    session.branch().iter().any(|record| {
+                        matches!(
+                            record.event,
+                            pi_rs::Event::User { input_id: Some(id), .. }
+                                | pi_rs::Event::UserWithImages { input_id: Some(id), .. }
+                                if id == input_id
+                        )
+                    })
+                })
+            });
         drop(run_session);
-        if started && resume_queued && (result.is_ok() || matches!(&result, Err(Error::Cancelled)))
+        if result.is_ok()
+            && !cancel.is_cancelled()
+            && !shutdown_prompt.is_cancelled()
+            && let Some(preflight) = preflight
         {
-            continue_queue = args
-                .open_session()
-                .is_ok_and(|session| !session.queued_inputs().is_empty());
+            preflight.handled.store(input_handled, Ordering::Release);
+            preflight.completed_run.store(started, Ordering::Release);
+        }
+        if started && rpc_agent {
+            resume_inputs.ids.clear();
+        }
+        // A message hook can be cancelled after committing the next input,
+        // before the model starts. Resume only if that attempt made progress.
+        let resumed_input_committed = queued_prompt && !agent_preflight;
+        // An explicit abort can leave accepted input queued even if the RPC
+        // prompt never started. A cancelled queue resume still needs progress.
+        let aborted_rpc_start = rpc_agent
+            && !started
+            && !queued_prompt
+            && cancel.is_cancelled()
+            && !shutdown_prompt.is_cancelled()
+            && !stopping.load(Ordering::SeqCst)
+            && matches!(&result, Err(Error::Cancelled));
+        if (started || resumed_input_committed || aborted_rpc_start)
+            && resume_queued
+            && (result.is_ok() || matches!(&result, Err(Error::Cancelled)))
+            && let Ok(session) = args.open_session()
+        {
+            post_run_inputs.extend(
+                session.queued_inputs().into_iter().map(|message| message.input.id),
+            );
         }
         if let Some(id) = prompt_response {
             control_response(
@@ -2704,7 +3129,10 @@ async fn run_worker(
                 id,
                 result
                     .as_ref()
-                    .map(|_| json!({"disposition":"handled"}))
+                    .map(|_| {
+                        let disposition = if queued_prompt { "queued" } else { "handled" };
+                        json!({"disposition":disposition})
+                    })
                     .map_err(|error| Error::Config(error.to_string())),
             );
         } else if compact_response.is_none()
@@ -2712,21 +3140,35 @@ async fn run_worker(
         {
             output(json!({"type":"error","message":error.to_string()}));
         }
-        let aborted = worker_run_aborted(&result, agent_preflight && !started, &cancel);
-        let mut settled = json!({
+        // abort_retry ends the wait without asking to abort the whole agent run.
+        // Both operations return Cancelled, but only abort signals the run token.
+        let retry_only = retry_wait_cancelled
+            && matches!(result, Err(Error::Cancelled))
+            && !cancel.is_cancelled();
+        let aborted = !retry_only
+            && worker_run_aborted(
+                &result,
+                agent_preflight && !started,
+                committed_initial_input || (rpc_agent && started),
+                &cancel,
+            );
+        let mut settlement = json!({
             "type":"agent_settled",
             "success":result.is_ok(),
             "aborted":aborted,
             "started":started,
             "preflight":agent_preflight,
-            "_rpc_operation":rpc_operation
+            "_rpc_operation":rpc_operation,
+            "_rpc_committed_initial_input":committed_initial_input
         });
-        if aborted && !started
-            && let Some(input_id) = rpc_precommitted_input
-        {
-            settled["_rpc_precommitted_input"] = json!(input_id);
+        if rpc_agent && let Err(error) = &result {
+            settlement["_rpc_error"] = json!(error.to_string());
         }
-        output(settled);
+        output(settlement);
+        #[cfg(debug_assertions)]
+        if queued_prompt && let Some(path) = &queue_resume_gate {
+            let _ = std::fs::write(path.join("queue-resume-settled"), "");
+        }
         #[cfg(debug_assertions)]
         if test_pause_after_trigger
             && let Some(path) = std::env::var_os("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE")
@@ -2750,6 +3192,8 @@ async fn run_worker(
             );
         }
     }
+    resume_inputs.acknowledge_prompts();
+    finish_with_usage(rpc_commands.drain(), &mut queued, &args, &snapshot).await;
     while let Ok(request) = requests.try_recv() {
         if let Request::SessionInfoChanged { session, name } = request
             && session == args.session
@@ -2766,22 +3210,15 @@ async fn run_worker(
     }
     if let Some((hooks, task)) = rpc_selection {
         let forced = active.lock().expect("worker control").force_shutdown;
-        let finish = hooks.finish(task, forced, &selection_interrupt);
-        tokio::pin!(finish);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut finish => break,
-                Some(input) = queued.recv() => {
-                    if matches!(input, AgentInput::AppendUsage { .. })
-                        && let Err(error) = apply_idle_inputs(&args, &snapshot, std::iter::once(input))
-                    {
-                        output(json!({"type":"error","message":error.to_string()}));
-                    }
-                }
-            }
-        }
+        finish_with_usage(
+            hooks.finish(task, forced, &selection_interrupt),
+            &mut queued,
+            &args,
+            &snapshot,
+        )
+        .await;
     }
+    drop(queued);
     let (reason, target_session_file) = active
         .lock()
         .expect("worker control")
@@ -2806,21 +3243,162 @@ async fn prepare_worker_mcp(
     args: &Cli,
     ui: &dyn pi_rs::ExtensionUi,
     cancel: &CancellationToken,
+    shutdown_prompt: Option<&CancellationToken>,
 ) -> Result<()> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Error::Cancelled),
         result = async {
             runtime.authorize_pending_mcp(args, ui, cancel).await?;
-            runtime.refresh_mcp(args).await
+            let refresh = runtime.refresh_mcp(args);
+            if let Some(shutdown) = shutdown_prompt {
+                tokio::select! {
+                    biased;
+                    // Let a ready refresh (including disabled MCP) finish.
+                    result = refresh => result,
+                    _ = shutdown.cancelled() => Err(Error::Cancelled),
+                }
+            } else {
+                refresh.await
+            }
         } => result,
     }
+}
+
+async fn finish_with_usage(
+    finish: impl std::future::Future<Output = ()>,
+    queued: &mut mpsc::Receiver<AgentInput>,
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+) {
+    tokio::pin!(finish);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut finish => break,
+            Some(input) = queued.recv() => {
+                // Drop unread command inputs to release their journal waiters.
+                // Selection callbacks still need their usage writes acknowledged.
+                if matches!(input, AgentInput::AppendUsage { .. })
+                    && let Err(error) = apply_idle_queue(args, snapshot, input, None)
+                {
+                    output(json!({"type":"error","message":error.to_string()}));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResumeInputs {
+    ids: HashSet<Uuid>,
+    prompts: Vec<(Uuid, Option<serde_json::Value>)>,
+}
+
+impl ResumeInputs {
+    fn take_prompt(&mut self, input_id: Uuid) -> Option<Option<serde_json::Value>> {
+        let index = self.prompts.iter().position(|(id, _)| *id == input_id)?;
+        Some(self.prompts.remove(index).1)
+    }
+
+    fn acknowledge_prompts(&mut self) {
+        self.finish_prompts(None);
+    }
+
+    fn finish_prompts(&mut self, error: Option<&Error>) {
+        for (_, id) in self.prompts.drain(..) {
+            let result = match error {
+                Some(error) => Err(Error::Config(error.to_string())),
+                None => Ok(json!({"disposition":"queued"})),
+            };
+            control_response("prompt", id, result);
+        }
+    }
+}
+
+struct IdleQueue<'a> {
+    queued: &'a mut mpsc::Receiver<AgentInput>,
+    resume_inputs: &'a mut ResumeInputs,
+    pending_trigger: &'a mut Option<Uuid>,
+}
+
+async fn clear_idle_queue(
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    active: &Mutex<ControlState>,
+    queue: IdleQueue<'_>,
+    ready: oneshot::Receiver<oneshot::Sender<()>>,
+    stop: &CancellationToken,
+) -> Result<serde_json::Value> {
+    let IdleQueue { queued, resume_inputs, pending_trigger } = queue;
+    let applied = drain_queue_through_clear(
+        args,
+        snapshot,
+        active,
+        IdleQueue {
+            queued,
+            resume_inputs: &mut *resume_inputs,
+            pending_trigger,
+        },
+        ready,
+        stop,
+    )
+    .await?;
+    resume_inputs.acknowledge_prompts();
+    let (reply, mut receiver) = oneshot::channel();
+    apply_idle_queue(args, snapshot, AgentInput::ClearQueue { reply }, Some(stop))?;
+    let result = receiver.try_recv().map_err(|_| queue::channel_closed())?;
+    let _ = applied.send(());
+    result.map(queue::clear_payload)
+}
+
+async fn drain_queue_through_clear<T>(
+    args: &Cli,
+    snapshot: &Mutex<SessionSnapshot>,
+    active: &Mutex<ControlState>,
+    IdleQueue { queued, resume_inputs, pending_trigger }: IdleQueue<'_>,
+    mut ready: oneshot::Receiver<T>,
+    stop: &CancellationToken,
+) -> Result<T> {
+    let mut apply = |first: Option<AgentInput>, queued: &mut mpsc::Receiver<AgentInput>| {
+        if stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let capacity = queued.max_capacity();
+        let pending = std::iter::from_fn(|| queued.try_recv().ok()).take(capacity);
+        apply_idle_inputs(
+            args,
+            snapshot,
+            active,
+            first.into_iter().chain(pending),
+            resume_inputs,
+            Some(stop),
+        )
+        .map(|(_, trigger)| *pending_trigger = trigger)
+    };
+    // Earlier input hooks can need the journal owner while preparing enqueues.
+    // Apply their inputs while waiting for the dispatcher to reach the clear.
+    let delivered = loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(Error::Cancelled),
+            result = &mut ready => break result.map_err(|_| queue::channel_closed())?,
+            Some(input) = queued.recv() => apply(Some(input), queued)?,
+        }
+    };
+    if !queued.is_empty() {
+        apply(None, queued)?;
+    }
+    Ok(delivered)
 }
 
 fn apply_idle_inputs(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
+    active: &Mutex<ControlState>,
     inputs: impl IntoIterator<Item = AgentInput>,
+    resume_inputs: &mut ResumeInputs,
+    before_clear: Option<&CancellationToken>,
 ) -> Result<(bool, Option<Uuid>)> {
     let mut replies = Vec::new();
     let result = args.open_session().and_then(|mut session| {
@@ -2831,23 +3409,72 @@ fn apply_idle_inputs(
         // input. The terminal can have checked out a branch since the last refresh.
         refresh_snapshot(snapshot, &session);
         let mut observer = |event: pi_rs::Notification<'_>| observe_snapshot(event, args.trace, snapshot);
-        let mut starts_run = false;
+        let mut immediate_inputs = HashSet::new();
         for input in inputs {
+            if before_clear.is_some_and(CancellationToken::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
             match input {
-                input @ AgentInput::EnqueueAndContinue { .. } => {
-                    starts_run |= input.apply(&mut session, &mut observer).is_ok();
+                AgentInput::EnqueueAndContinue { message, reply } => {
+                    let id = message.input.id;
+                    let input = AgentInput::EnqueueAndContinue { message, reply };
+                    if input.apply(&mut session, &mut observer).is_ok() {
+                        immediate_inputs.insert(id);
+                    }
                 }
                 AgentInput::Enqueue { message, reply } => {
+                    let id = message.input.id;
                     let result = AgentInput::from(message).apply(&mut session, &mut observer);
+                    if result.is_ok() {
+                        let mut state = active.lock().expect("worker control");
+                        if let Some(prompt) = state.rpc_queued_prompts.get(&id) {
+                            let origin = &prompt.preflight;
+                            let completed_run = origin.completed_run.load(Ordering::Acquire);
+                            if completed_run || origin.handled.load(Ordering::Acquire) {
+                                resume_inputs.ids.insert(id);
+                            }
+                            if completed_run && prompt.idle_when_prepared {
+                                // A prompt prepared while idle gets its response from
+                                // the continuation that actually starts.
+                                let prompt = state
+                                    .rpc_queued_prompts
+                                    .remove(&id)
+                                    .expect("queued prompt");
+                                resume_inputs.prompts.push((id, prompt.id));
+                            }
+                        }
+                    }
                     replies.push((reply, result));
                 }
                 input => {
-                    starts_run |= matches!(input, AgentInput::Message(_));
-                    input.apply(&mut session, &mut observer)?;
+                    if matches!(
+                        &input,
+                        AgentInput::ClearQueue { .. } | AgentInput::ClearQueueWithRead { .. }
+                    ) {
+                        resume_inputs.acknowledge_prompts();
+                    }
+                    let has_reply =
+                        !matches!(&input, AgentInput::Message(_) | AgentInput::CacheWarm { .. });
+                    if let AgentInput::Message(message) = &input {
+                        immediate_inputs.insert(message.input.id);
+                    }
+                    if let Err(error) = input.apply(&mut session, &mut observer) {
+                        if before_clear.is_none() {
+                            return Err(error);
+                        }
+                        // Acknowledged controls report their own errors.
+                        // Keep draining earlier inputs before applying the clear.
+                        if !has_reply {
+                            output(json!({"type":"error","message":error.to_string()}));
+                        }
+                    }
                 }
             }
         }
-        Ok((starts_run && !session.queued_inputs().is_empty(), pending_worker_run(&session)))
+        let starts_run = !immediate_inputs.is_empty()
+            && session.queued_inputs().iter().any(|message| immediate_inputs.contains(&message.input.id));
+        resume_inputs.ids.extend(immediate_inputs);
+        Ok((starts_run, pending_worker_run(&session)))
     });
     for (reply, result) in replies {
         let _ = reply.send(result);
@@ -3038,7 +3665,11 @@ fn apply_idle_queue(
     args: &Cli,
     snapshot: &Mutex<SessionSnapshot>,
     input: AgentInput,
+    stop: Option<&CancellationToken>,
 ) -> Result<()> {
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::Cancelled);
+    }
     let mut session = args.open_session()?;
     if session.host_binding().is_some() {
         return Err(Error::Session(
@@ -3046,6 +3677,9 @@ fn apply_idle_queue(
         ));
     }
     refresh_snapshot(snapshot, &session);
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::Cancelled);
+    }
     input.apply(&mut session, &mut |event| {
         observe_snapshot(event, args.trace, snapshot)
     })
@@ -3104,7 +3738,14 @@ fn observe_snapshot_with_metadata(
     } else {
         (Vec::new(), None)
     };
-    observe(event, trace);
+    if trace
+        && let pi_rs::Notification::Committed(record) = &event
+        && let Some(event) = super::rpc_events::boundary_draft_event(record)
+    {
+        output(event);
+    } else {
+        observe(event, trace);
+    }
     if let Some(error) = projection_error {
         output(json!({"type":"session_projection_error","error":error}));
     }
@@ -3364,6 +4005,9 @@ fn read_requests(
     controls: ReaderControls,
 ) {
     let ReaderControls {
+        rpc_commands,
+        stop,
+        shutdown_prompt,
         auto_compaction,
         retry,
         command_catalog,
@@ -3391,12 +4035,15 @@ fn read_requests(
         || registry.has_resource_discovery_hooks()
         || registry.has_active_input_commands();
     let processor = Arc::new(queue::Processor {
-        commands: commands.clone(),
         inputs,
         active: active.clone(),
         snapshot: snapshot.clone(),
         resources,
         resources_ready: resources_ready.clone(),
+        command_catalog: command_catalog.clone(),
+        command_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+        rpc_commands,
+        mode_coordinator: Default::default(),
         registry,
         lifecycle_timeout,
         rpc_selection_hooks,
@@ -3406,8 +4053,7 @@ fn read_requests(
     let render_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let tool_render_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let markdown_slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let (queue_requests, queue) = mpsc::channel(32);
-    let queue = prepare_in_background.then(|| runtime.spawn(processor.clone().run(queue)));
+    let (queue_requests, queue) = queue::Dispatcher::start(&processor, &runtime);
     // Discovery can wait on the router. Keep selection in FIFO order without
     // stopping the input reader from receiving interrupts or queued messages.
     let (live_selections, mut selections) = mpsc::channel::<(Uuid, LiveModelRequest)>(32);
@@ -3429,6 +4075,9 @@ fn read_requests(
     };
     std::thread::spawn(move || {
         let mut autocomplete: Option<AutocompleteTask> = None;
+        // Worker requests arrive in submission order. Keep the most recently
+        // submitted prompt available for controls still in transit at settlement.
+        let mut last_prompt_preflight: Option<Arc<RpcPromptPreflight>> = None;
         for line in std::io::stdin().lock().lines() {
             if stopping.load(Ordering::SeqCst) {
                 break;
@@ -3444,6 +4093,22 @@ fn read_requests(
                 }
             };
             match request {
+                Request::ActivePrompt {
+                    run,
+                    content,
+                    kind,
+                    id,
+                } => {
+                    if let Err(error) =
+                        processor.start_command(&runtime, run, &content, kind, id.clone())
+                    {
+                        let mut request = json!({"type":"prompt"});
+                        if let Some(id) = id {
+                            request["id"] = id;
+                        }
+                        output(super::rpc::response_value(&request, Err(error)));
+                    }
+                }
                 Request::RenderChrome {
                     id,
                     renderer,
@@ -3723,12 +4388,7 @@ fn read_requests(
                             )
                         },
                     );
-                    let command = request["type"].as_str().unwrap_or_default();
-                    if command == "get_entries" && matches!(&result, Err(Error::Config(_))) {
-                        output(super::rpc::response_value(&request, result.map(Some)));
-                    } else {
-                        control_response(command, request.get("id").cloned(), result);
-                    }
+                    respond_to_read(&request, result);
                 }
                 Request::GetShareContext { id, session } => {
                     let mut ready = share_ready.clone();
@@ -3894,6 +4554,21 @@ fn read_requests(
                     output(json!({"type":"extension_ui_theme_claim","id":id,"theme":theme}));
                 }
                 Request::ExtensionUiResponse { id, value } => ui.resolve(id, value),
+                Request::ClearQueue(mut clear) => {
+                    let state = active.lock().expect("worker control");
+                    let idle = state.token.is_none() && state.queued == 0;
+                    if idle || rpc_phase.is_some() {
+                        clear.phase = rpc_phase.clone();
+                        queue_requests.submit_clear(&commands, clear, idle);
+                        continue;
+                    }
+                    drop(state);
+                    if prepare_in_background || queue_requests.has_pending() {
+                        queue_requests.submit(Request::ClearQueue(clear), None);
+                    } else {
+                        runtime.block_on(processor.handle(Request::ClearQueue(clear), None));
+                    }
+                }
                 Request::EditPreviewReady { operation_id } => {
                     if let Some(frames) = &edit_preview {
                         frames.release(operation_id);
@@ -3902,17 +4577,37 @@ fn read_requests(
                 request @ (Request::Steer { .. }
                 | Request::Followup { .. }
                 | Request::QueueInput { .. }
-                | Request::ActiveInputCommand { .. }
-                | Request::ClearQueue { .. }
                 | Request::SetSessionName { .. }
                 | Request::SetSessionLabel { .. }
                 | Request::SetQueueMode { .. }) => {
-                    if prepare_in_background {
-                        if let Err(error) = queue_requests.try_send(request) {
-                            queue::reject(error.into_inner());
-                        }
+                    let mut request = request;
+                    if let Request::QueueInput {
+                        command,
+                        prompt_operation,
+                        preflight,
+                        ..
+                    } = &mut request
+                        && command.as_str() == "prompt"
+                    {
+                        *preflight = last_prompt_preflight
+                            .as_ref()
+                            .filter(|origin| origin.operation == *prompt_operation)
+                            .cloned()
+                            .or_else(|| {
+                                active
+                                    .lock()
+                                    .expect("worker control")
+                                    .rpc_prompt_preflight
+                                    .as_ref()
+                                    .filter(|origin| origin.operation == *prompt_operation)
+                                    .cloned()
+                            });
+                    }
+                    if prepare_in_background || queue_requests.has_pending() {
+                        let active_input = processor.admit_interactive_command(&request);
+                        queue_requests.submit(request, active_input);
                     } else {
-                        runtime.block_on(processor.handle(request));
+                        runtime.block_on(processor.handle(request, None));
                     }
                 }
                 Request::Cancel => {
@@ -3930,6 +4625,15 @@ fn read_requests(
                         rpc_phase.as_ref().map(|phase| phase.snapshot().0),
                     );
                 }
+                Request::StopPromptPreparation => {
+                    let state = active.lock().expect("worker control");
+                    shutdown_prompt.cancel();
+                    if state.rpc_prompt_preparing
+                        && let Some(cancel) = &state.token
+                    {
+                        cancel.cancel();
+                    }
+                }
                 Request::Shutdown {
                     force,
                     reason,
@@ -3940,7 +4644,7 @@ fn read_requests(
                     state.shutdown = reason.map(|reason| (reason, target_session_file));
                     break;
                 }
-                request => {
+                mut request => {
                     let counted = !matches!(
                         request,
                         Request::Configure { .. }
@@ -3952,6 +4656,19 @@ fn read_requests(
                             | Request::SelectionChanged { .. }
                     );
                     let rpc_operation = request.rpc_operation();
+                    let admitted_preflight = match &mut request {
+                        Request::Prompt {
+                            rpc: true,
+                            queued_only: false,
+                            preflight,
+                            ..
+                        } => {
+                            let origin = Arc::new(RpcPromptPreflight::new(rpc_operation));
+                            *preflight = Some(origin.clone());
+                            Some(origin)
+                        }
+                        _ => None,
+                    };
                     if counted {
                         let mut state = active.lock().expect("worker control");
                         state.queued += 1;
@@ -3974,16 +4691,18 @@ fn read_requests(
                         } else {
                             output(json!({"type":"input_rejected","reason":message}));
                         }
+                    } else if admitted_preflight.is_some() {
+                        last_prompt_preflight = admitted_preflight;
                     }
                 }
             }
         }
         drop(autocomplete);
+        processor.rpc_commands.stop_callbacks();
         selection_task.abort();
-        if let Some(queue) = queue {
-            queue.abort();
-        }
         stopping.store(true, Ordering::SeqCst);
+        stop.cancel();
+        queue.abort();
         cancel_active(&active);
     });
 }
@@ -4376,6 +5095,15 @@ impl RpcSelectionHooks {
             let _ = task.await;
         }
         output(json!({"type":"selection_shutdown_warning","message":message}));
+    }
+}
+
+fn respond_to_read(request: &serde_json::Value, result: Result<serde_json::Value>) {
+    let command = request["type"].as_str().unwrap_or_default();
+    if command == "get_entries" && matches!(&result, Err(Error::Config(_))) {
+        output(super::rpc::response_value(request, result.map(Some)));
+    } else {
+        control_response(command, request.get("id").cloned(), result);
     }
 }
 
@@ -4833,16 +5561,35 @@ mod share_context_tests {
     }
 
     #[test]
-    fn rpc_preflight_abort_keeps_the_budget_error_and_the_settlement_signal() {
+    fn rpc_preflight_abort_preserves_the_failure_and_the_settlement_signal() {
         let cancel = CancellationToken::new();
         let result = Err(Error::Budget);
-        assert!(!worker_run_aborted(&result, true, &cancel));
+        assert!(!worker_run_aborted(&result, true, false, &cancel));
         cancel.cancel();
-        assert!(worker_run_aborted(&result, true, &cancel));
+        assert!(worker_run_aborted(&result, true, false, &cancel));
         assert!(matches!(result, Err(Error::Budget)));
-        assert!(!worker_run_aborted(&result, false, &cancel));
-        assert!(!worker_run_aborted(&Ok(()), true, &cancel));
-        assert!(worker_run_aborted(&Err(Error::Cancelled), false, &cancel));
+        assert!(!worker_run_aborted(&result, false, false, &cancel));
+        assert!(!worker_run_aborted(&Ok(()), true, false, &cancel));
+        assert!(worker_run_aborted(
+            &Err(Error::Cancelled),
+            false,
+            false,
+            &cancel
+        ));
+
+        let migration_error = Err(Error::Extension {
+            id: "fixture".into(),
+            message: "migration failed".into(),
+        });
+        assert!(worker_run_aborted(&migration_error, true, true, &cancel));
+        assert!(!worker_run_aborted(&migration_error, true, false, &cancel));
+        assert!(worker_run_aborted(&migration_error, false, true, &cancel));
+        assert!(!worker_run_aborted(
+            &migration_error,
+            false,
+            true,
+            &CancellationToken::new(),
+        ));
     }
 
     #[test]

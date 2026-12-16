@@ -75,7 +75,7 @@ pub struct ThinkingLevelChanged {
 pub struct RunSettlement {
     /// The ID reported by [`SessionEvent::RunStarted`].
     pub run_id: Uuid,
-    /// Whether a run-wide abort was requested before settlement.
+    /// Whether the run was cancelled or a run-wide abort was requested before settlement.
     pub aborted: bool,
 }
 
