@@ -4482,6 +4482,13 @@ impl View {
             .clone_from(&args.model_scope_patterns);
         selected.model_profiles.clone_from(&args.model_profiles);
         selected
+            .openrouter_session_catalog
+            .clone_from(&args.openrouter_session_catalog);
+        openrouter_catalog::reconcile_route(
+            &mut selected,
+            openrouter_catalog::account(args, &args.model_profiles),
+        );
+        selected
             .llama_chat_catalog
             .clone_from(&args.llama_chat_catalog);
         selected.selection_events.clear();
@@ -4586,11 +4593,16 @@ impl View {
             return false;
         };
 
+        let previous = openrouter_catalog::account(args, &args.model_profiles);
         args.provider = selected.provider;
         args.model = selected.model;
+        args.model_is_literal = selected.model_is_literal;
         args.endpoint = selected.endpoint;
         args.thinking = selected.thinking;
         args.thinking_profile = selected.thinking_profile;
+        if openrouter_catalog::reconcile_route(args, previous) {
+            self.adopt_openrouter_catalog(args);
+        }
         args.selection_events.append(&mut selected.selection_events);
         true
     }
@@ -8425,7 +8437,7 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
 pub(super) async fn run(
     args: Cli,
     follow_up_prompts: Vec<String>,
-    openrouter_refreshed: bool,
+    openrouter_startup_checked: bool,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
 ) -> Result<()> {
@@ -8433,7 +8445,7 @@ pub(super) async fn run(
     let result = run_terminal(
         args,
         follow_up_prompts,
-        openrouter_refreshed,
+        openrouter_startup_checked,
         ready,
         resume_token,
         &mut package_updates,
@@ -8446,7 +8458,7 @@ pub(super) async fn run(
 async fn run_terminal(
     mut args: Cli,
     follow_up_prompts: Vec<String>,
-    openrouter_refreshed: bool,
+    openrouter_startup_checked: bool,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
     package_updates: &mut super::packages::package_update_notice::StartupCheck,
@@ -8557,7 +8569,7 @@ async fn run_terminal(
     }
     let mut worker: Option<Worker> = None;
     let mut auth_reload: Option<AuthReload> = None;
-    if !openrouter_refreshed {
+    if !openrouter_startup_checked && openrouter_catalog::can_refresh_at_startup(&args) {
         view.start_openrouter_refresh(&args, OpenRouterRefreshSource::Background);
     }
     let mut startup_extensions: Option<Vec<PathBuf>> = None;
@@ -11861,12 +11873,16 @@ fn select_model(
         let persist = save_default.then_some(SelectionDefault::Model);
         return view.stage_model_choice(worker, selected, status, persist);
     }
+    let profile_revision = args.model_profiles.revision().to_owned();
     args.change_model(
         provider,
         selection.model,
         selection.thinking,
         pi_rs::ModelSelectSource::Set,
     )?;
+    if profile_revision != args.model_profiles.revision() {
+        view.adopt_openrouter_catalog(args);
+    }
     if save_default {
         save_current_default_model(args)?;
     }
@@ -11965,12 +11981,16 @@ fn cycle_model(
         let status = model_cycle_status(&selected, None);
         return view.stage_model_choice(worker, selected, status, None);
     }
+    let profile_revision = args.model_profiles.revision().to_owned();
     args.change_model(
         choice.provider,
         choice.model,
         choice.thinking,
         pi_rs::ModelSelectSource::Cycle,
     )?;
+    if profile_revision != args.model_profiles.revision() {
+        view.adopt_openrouter_catalog(args);
+    }
     view.show_status(args.tui_mode, model_cycle_status(args, None));
     Ok(())
 }

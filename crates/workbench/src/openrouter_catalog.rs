@@ -9,7 +9,7 @@ use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Cli, config, http_proxy, model_auth, model_profiles};
+use super::{Cli, config, http_proxy, model_auth, model_profiles, model_selection::ScopedChoice};
 use model_profiles::{Profiles, normalize_openrouter_catalog};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -418,6 +418,50 @@ pub(super) fn account(args: &Cli, profiles: &Profiles) -> Option<Account> {
     authorization(args, profiles, &provider, &url, CredentialScope::Session)
 }
 
+#[derive(Clone)]
+pub(super) struct SessionCatalog {
+    account: Account,
+    base_revision: String,
+    key_revision: Option<[u8; 32]>,
+    snapshot: std::sync::Arc<Value>,
+}
+
+pub(super) fn reuse(args: &Cli, profiles: Profiles) -> Profiles {
+    if let Some(catalog) = &args.openrouter_session_catalog
+        && profiles.warning().is_none()
+        && !overridden(args, &profiles)
+        && profiles.base_revision() == catalog.base_revision
+        && args.model_keys.openrouter_revision() == catalog.key_revision
+        && account(args, &profiles).as_ref() == Some(&catalog.account)
+        && let Ok(updated) = profiles.with_openrouter_catalog(Some(catalog.snapshot.as_ref()))
+    {
+        return updated;
+    }
+    cached(args, profiles)
+}
+
+pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool {
+    let current = account(args, &args.model_profiles);
+    if args.worker_settings_stdin
+        || (previous == current
+            && (current.is_some() || !args.model_profiles.has_openrouter_catalog()))
+    {
+        return false;
+    }
+
+    let profiles = reuse(args, args.model_profiles.without_openrouter_catalog());
+    if profiles.revision() == args.model_profiles.revision() {
+        return false;
+    }
+    args.model_profiles = profiles;
+    args.thinking_profile = None;
+    if !args.model_scope_patterns.is_empty() {
+        let catalogs = super::model_selection::cached_catalogs(args);
+        args.resolve_model_scope(args.model_scope_patterns.clone(), &catalogs);
+    }
+    true
+}
+
 pub(super) fn eligible(args: &Cli) -> bool {
     refresh_target(args)
         .and_then(|(provider, url)| {
@@ -434,14 +478,25 @@ pub(super) fn eligible(args: &Cli) -> bool {
         })
 }
 
+pub(super) fn can_refresh_at_startup(args: &Cli) -> bool {
+    args.provider.id() == "openrouter"
+        && refresh_target(args).is_some()
+        && account(args, &args.model_profiles).is_some_and(|account| {
+            account
+                .credential
+                .as_ref()
+                .and_then(model_auth::Credential::literal)
+                .is_some()
+        })
+}
+
 fn needs_startup_refresh(args: &Cli, interactive_terminal: bool) -> bool {
     interactive_terminal
         && matches!(args.command, None | Some(super::Command::Interactive))
         && args.model.is_empty()
-        && args.provider.id() == "openrouter"
         && (!args.model_profiles.has_openrouter_catalog()
             || args.model_profiles.model_ids(&args.provider).is_empty())
-        && eligible(args)
+        && can_refresh_at_startup(args)
 }
 
 pub(super) async fn refresh_startup_catalog(args: &mut Cli, interactive_terminal: bool) -> bool {
@@ -449,6 +504,48 @@ pub(super) async fn refresh_startup_catalog(args: &mut Cli, interactive_terminal
     if !needs_startup_refresh(args, interactive_terminal) {
         return false;
     }
+    publish_startup_catalog(args).await
+}
+
+pub(super) async fn refresh_automatic_startup_catalog(
+    args: &mut Cli,
+    choice: &ScopedChoice,
+    interactive_terminal: bool,
+    refresh: impl std::ops::AsyncFnOnce(&mut Cli) -> bool,
+) -> bool {
+    if !interactive_terminal
+        || !matches!(args.command, None | Some(super::Command::Interactive))
+        || args.model_explicit
+        || args.continue_session
+        || args.resume_session.is_some()
+        || args.fork_session.is_some()
+        || (!args.no_session && args.session.is_file())
+        || choice.provider.id() != "openrouter"
+        || args.model_profiles.has_openrouter_catalog()
+    {
+        return false;
+    }
+
+    // The provisional selection is needed to check model-specific URLs and headers.
+    let mut candidate = args.clone();
+    candidate.endpoint = args.endpoint_for(&choice.provider).to_owned();
+    candidate.provider.clone_from(&choice.provider);
+    candidate.model.clone_from(&choice.model);
+    candidate.model_is_literal = true;
+    if !can_refresh_at_startup(&candidate) {
+        return false;
+    }
+
+    if refresh(&mut candidate).await {
+        args.model_profiles = candidate.model_profiles;
+        args.openrouter_session_catalog = candidate.openrouter_session_catalog;
+        args.thinking_profile = None;
+    }
+    // A failed request keeps the existing catalog. Avoid retrying it on TUI entry.
+    true
+}
+
+pub(super) async fn publish_startup_catalog(args: &mut Cli) -> bool {
     match fetch(args).await {
         Ok(Some(update)) => update.publish(args).unwrap_or(false),
         _ => false,
@@ -623,8 +720,17 @@ impl Update {
         if !self.session_only && !self.save(path)? {
             return Ok(false);
         }
+        args.openrouter_session_catalog = self
+            .account
+            .filter(|_| self.session_only)
+            .zip(profiles.openrouter_snapshot())
+            .map(|(account, snapshot)| SessionCatalog {
+                account,
+                base_revision: profiles.base_revision().to_owned(),
+                key_revision: self.key_revision,
+                snapshot: std::sync::Arc::new(snapshot.clone()),
+            });
         args.model_profiles = profiles;
-        args.openrouter_session_catalog = self.session_only;
         args.thinking_profile = None;
         Ok(true)
     }
@@ -941,7 +1047,7 @@ mod tests {
         update.document["models"] = json!({"openai/gpt-6.2-sol":{"maxTokens":8192}});
 
         assert!(update.publish_at(&mut args, &path).unwrap());
-        assert!(args.openrouter_session_catalog);
+        assert!(args.openrouter_session_catalog.is_some());
         assert_eq!(
             args.model_profiles.model_ids(&provider),
             ["openai/gpt-6.2-sol"]
@@ -954,6 +1060,61 @@ mod tests {
             Some(8192)
         );
         assert_eq!(read_cache(&path).unwrap().unwrap(), before);
+    }
+
+    #[test]
+    fn a_model_switch_reuses_the_session_catalog_only_on_its_original_route() {
+        let mut args = fixture_args();
+        let regular = args.model.clone();
+        let provider = args.provider.clone();
+        let alternate = "fixture/alternate";
+        args.model_profiles = Profiles::parse(&json!({
+            "providers": {"openrouter":{
+                "apiKey":"fixture-saved",
+                "models":[{
+                    "id":alternate,
+                    "baseUrl":"https://alternate.invalid/v1",
+                    "headers":{"Authorization":"Bearer fixture-alternate"}
+                }]
+            }}
+        }))
+        .unwrap();
+        args.model_is_literal = true;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("openrouter-models.json");
+        let (mut update, _, _) = prepare_update(&args, CredentialScope::Session, &path)
+            .unwrap()
+            .unwrap();
+        assert!(update.session_only);
+        // An empty account result is still an active filter.
+        update.document["models"] = json!({});
+        assert!(update.publish_at(&mut args, &path).unwrap());
+        assert_eq!(args.model_profiles.model_ids(&provider), [alternate]);
+        args.offline = true;
+
+        let away = args
+            .prepare_model_change(
+                provider.clone(),
+                alternate.into(),
+                None,
+                pi_rs::ModelSelectSource::Set,
+                super::super::ModelChangeMode::Live,
+            )
+            .unwrap();
+        assert!(!away.model_profiles.has_openrouter_catalog());
+        assert!(away.model_profiles.model_ids(&provider).contains(&regular));
+        let back = away
+            .prepare_model_change(
+                provider.clone(),
+                regular,
+                None,
+                pi_rs::ModelSelectSource::Set,
+                super::super::ModelChangeMode::Live,
+            )
+            .unwrap();
+        assert_eq!(back.model_profiles.openrouter_snapshot(), Some(&json!({})));
+        assert_eq!(back.model_profiles.model_ids(&provider), [alternate]);
+        assert!(!path.exists());
     }
 
     #[test]

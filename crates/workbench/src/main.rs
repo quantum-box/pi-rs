@@ -132,7 +132,7 @@ struct Cli {
     #[arg(skip)]
     model_profiles: model_profiles::Profiles,
     #[arg(skip)]
-    openrouter_session_catalog: bool,
+    openrouter_session_catalog: Option<openrouter_catalog::SessionCatalog>,
     #[arg(skip)]
     model_keys: model_auth::Keys,
     #[arg(skip)]
@@ -1099,10 +1099,13 @@ impl Cli {
 
     fn replace_model_keys(&mut self, keys: model_auth::Keys) -> Result<()> {
         let previous = openrouter_catalog::account(self, &self.model_profiles);
+        if self.model_keys.openrouter_revision() != keys.openrouter_revision() {
+            self.openrouter_session_catalog = None;
+        }
         self.model_keys = keys;
         if previous != openrouter_catalog::account(self, &self.model_profiles) {
-            self.model_profiles = self.model_profiles.with_openrouter_catalog(None)?;
-            self.openrouter_session_catalog = false;
+            self.model_profiles = self.model_profiles.without_openrouter_catalog();
+            self.openrouter_session_catalog = None;
             self.thinking_profile = None;
         }
         if self.model_profiles.cloudflare_gateway_route()
@@ -1120,20 +1123,7 @@ impl Cli {
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
-        let overridden = openrouter_catalog::overridden(self, &profiles);
-        let keep_session_catalog = self.openrouter_session_catalog
-            && !overridden
-            && profiles.warning().is_none()
-            && profiles.base_revision() == self.model_profiles.base_revision()
-            && openrouter_catalog::account(self, &profiles)
-                == openrouter_catalog::account(self, &self.model_profiles);
-        let profiles = if overridden {
-            profiles
-        } else if keep_session_catalog {
-            profiles.with_openrouter_catalog(self.model_profiles.openrouter_snapshot())?
-        } else {
-            openrouter_catalog::cached(self, profiles)
-        };
+        let profiles = openrouter_catalog::reuse(self, profiles);
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
                 "model provider {} is no longer configured",
@@ -1204,7 +1194,6 @@ impl Cli {
         }
         self.provider = provider;
         self.model_profiles = profiles;
-        self.openrouter_session_catalog = keep_session_catalog;
         self.thinking_profile = None;
         Ok(())
     }
@@ -1246,6 +1235,11 @@ impl Cli {
         let mut selected = self.clone();
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
+        selected.model_is_literal = true;
+        openrouter_catalog::reconcile_route(
+            &mut selected,
+            openrouter_catalog::account(self, &self.model_profiles),
+        );
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
         let cache = operation_models::LlamaCachePolicy::ReadWrite;
         match mode {
@@ -1597,6 +1591,13 @@ impl Cli {
     }
 
     fn restore_session_model(&mut self, session: &Session) -> Result<()> {
+        let previous = openrouter_catalog::account(self, &self.model_profiles);
+        self.restore_session_model_inner(session)?;
+        openrouter_catalog::reconcile_route(self, previous);
+        Ok(())
+    }
+
+    fn restore_session_model_inner(&mut self, session: &Session) -> Result<()> {
         // Pi treats a journal with no projected messages as a new session,
         // even if it already contains model or thinking bookkeeping.
         if !rpc_entries::Entries::new(session).has_session_context()? {
@@ -2943,7 +2944,7 @@ async fn execute(
         && matches!(args.mode, None | Some(OutputMode::Text))
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
-    let openrouter_refreshed =
+    let mut openrouter_startup_checked =
         openrouter_catalog::refresh_startup_catalog(&mut args, interactive_terminal).await;
     let degraded = args.model_profiles.warning().is_some();
     let can_select_automatically = starts_model_session
@@ -3134,11 +3135,14 @@ async fn execute(
                 || (args.settings.string("defaultProvider").is_none()
                     && args.settings.string("defaultModel").is_none()))
         {
-            model_selection::automatic_startup_model(
-                &args,
+            let (choice, checked) = model_selection::automatic_startup_model(
+                &mut args,
                 preferred_fallback.as_deref().or(custom_fallback.as_deref()),
+                interactive_terminal && !openrouter_startup_checked,
             )
-            .await
+            .await;
+            openrouter_startup_checked |= checked;
+            choice
         } else {
             selected
         };
@@ -3394,7 +3398,7 @@ async fn execute(
         return interactive::run(
             args,
             follow_up_prompts,
-            openrouter_refreshed,
+            openrouter_startup_checked,
             ready,
             resume_token,
         )

@@ -2694,6 +2694,7 @@ fn command_cancellable(
             } else {
                 crate::ModelChangeMode::Idle
             };
+            let profile_revision = args.model_profiles.revision().to_owned();
             args.change_model_in_mode(
                 provider,
                 model.to_owned(),
@@ -2701,6 +2702,11 @@ fn command_cancellable(
                 pi_rs::ModelSelectSource::Set,
                 mode,
             )?;
+            let value = if profile_revision == args.model_profiles.revision() {
+                value
+            } else {
+                model_value(args, &args.provider, &args.model)
+            };
             Ok(Some(value))
         }
         "edit_context" => {
@@ -6165,6 +6171,59 @@ mod tests {
                 .unwrap()["thinkingLevel"],
             "high"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_switch_model_rechecks_the_openrouter_account_catalog() {
+        use crate::model_selection::Catalog;
+
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "apiKey":"fixture-a",
+                "models":[{"id":ALTERNATE, "headers":{"Authorization":"Bearer fixture-b"}}]
+            }}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = INITIAL.into();
+        args.model_is_literal = true;
+
+        let models = args.model_profiles.model_ids(&args.provider);
+        assert!(!models.iter().any(|id| id == MASKED));
+        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
+        args.resolve_model_scope(vec![format!("openrouter/{MASKED}")], &catalogs);
+        assert!(args.model_scope.is_empty());
+
+        let response = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(response["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        // Query the same OpenRouter listing used by get_available_models, with
+        // discovery disabled so the fixture needs no server or other credentials.
+        let catalog = crate::model_selection::listing_catalog(&args, args.provider.clone(), false)
+            .await
+            .unwrap();
+        assert!(catalog.models.iter().any(|id| id == MASKED));
+        let (cycle_scope, _) = available_models(&args, false).unwrap();
+        assert_eq!(cycle_scope.len(), 1);
+        let next = crate::model_selection::next_model(&args, &cycle_scope, false).unwrap();
+        assert_eq!(next.model, MASKED);
     }
 
     #[test]

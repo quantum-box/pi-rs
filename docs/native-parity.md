@@ -8868,9 +8868,17 @@ snapshot forward if the OpenRouter entry is identical. Edits outside the
 shared write path invalidate login-backed snapshots when the file metadata
 changes.
 
-When interactive startup needs to select an OpenRouter default and there is
-no matching nonempty snapshot, it refreshes the current account before
-choosing the model. A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
+When interactive startup needs an OpenRouter default, it can refresh using an
+already available key before choosing the model. For unscoped automatic selection
+in a fresh session without a snapshot, the workbench refreshes only when its
+first candidate is OpenRouter. It keeps the same provider preference order if the list removes that
+candidate. Startup leaves credential commands to the usual request or catalog
+refresh paths. On a model change, the workbench rechecks the catalog URL and
+authorization. A model-specific route or authorization can suspend the account
+filter. Returning to the original account can restore its matching snapshot
+from memory or disk.
+
+A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. An HTTP 404 from
 `/models/user` leaves an unfiltered discovery request in flight, including
 during a retry. Removing a previously applied account filter restarts
