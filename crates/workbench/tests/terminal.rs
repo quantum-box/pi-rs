@@ -2574,6 +2574,14 @@ fn spawn_pty_child(command: &mut Command, rows: u16, columns: u16) -> (File, Fil
     );
     let master = unsafe { File::from_raw_fd(master_fd) };
     let slave = unsafe { File::from_raw_fd(slave_fd) };
+    // Only the stdio duplicates should survive exec. A child retaining the
+    // master would keep a blocked terminal write alive after test cleanup.
+    for fd in [master_fd, slave_fd] {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
     let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
     assert_eq!(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
