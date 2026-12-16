@@ -6996,14 +6996,17 @@ mod tests {
                             authorized = value.trim().strip_prefix("Bearer ") == Some(KEY);
                         }
                     }
-                    let body = if catalog {
-                        assert!(authorized, "expected the Qwen relay credential");
-                        saw_catalog = true;
-                        let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
-                        json!({"data":models}).to_string()
-                    } else {
-                        json!({"models":[]}).to_string()
-                    };
+                    if !catalog {
+                        reader
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                        continue;
+                    }
+                    assert!(authorized, "expected the Qwen relay credential");
+                    saw_catalog = true;
+                    let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+                    let body = json!({"data":models}).to_string();
                     write!(
                         reader.get_mut(),
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -7109,7 +7112,9 @@ mod tests {
             assert_eq!(args.provider, provider);
             assert_eq!(args.model, id);
             assert_eq!(args.recorded_model(), if retired { id } else { original });
-            assert_eq!(args.advertised_models(&provider).unwrap(), ids.as_slice());
+            let mut expected_ids = ids;
+            expected_ids.sort_unstable();
+            assert_eq!(args.advertised_models(&provider).unwrap(), expected_ids.as_slice());
             if retired {
                 let expected_limit = if id == original { 8192 } else { 20_000 };
                 assert_eq!(args.effective_max_output_tokens(), expected_limit);
