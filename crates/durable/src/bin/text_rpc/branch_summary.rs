@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use pi_rs_core::{CancellationToken, Message, Model, ModelRequest, estimate_message_tokens};
 use pi_rs_durable::model;
-use pi_rs_durable::runtime::SessionMessageEntry;
+use pi_rs_durable::runtime::{GeneratedBranchSummary, SessionMessageEntry};
 
 pub(super) struct Options {
     pub model_name: String,
@@ -18,7 +18,7 @@ pub(super) async fn generate(
     options: Options,
     branch: &[SessionMessageEntry],
     cancel: &CancellationToken,
-) -> Result<Option<pi_rs_core::TreeSummary>, String> {
+) -> Result<Option<GeneratedBranchSummary>, String> {
     if branch.is_empty() {
         return Ok(None);
     }
@@ -102,7 +102,10 @@ pub(super) async fn generate(
     {
         return Err("Branch summary reached the output token limit".into());
     }
-    files.finish(result.content, result.usage).map(Some)
+    Ok(Some(GeneratedBranchSummary {
+        summary: files.finish(result.content, result.usage)?,
+        model_metadata: result.metadata,
+    }))
 }
 
 // Match prepareBranchEntries in pi's branch-summarization.ts. Previous summary
@@ -274,6 +277,7 @@ mod tests {
             from_extension,
             details: Some(details),
             usage: None,
+            usage_metadata: None,
         };
         let mut files = SummaryFiles::default();
         files
@@ -359,6 +363,7 @@ mod tests {
                 from_extension: false,
                 details: Some(json!({"modifiedFiles":["inherited"]})),
                 usage: None,
+                usage_metadata: None,
             })
             .unwrap();
         let call = |path: &str| Message::Assistant {

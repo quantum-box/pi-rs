@@ -3585,6 +3585,9 @@ pub struct SessionBranchSummary {
     pub details: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<pi_rs_core::Usage>,
+    /// Accounting fields for provider-generated summaries. Older records only have totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_metadata: Option<pi_rs_core::ModelMetadata>,
 }
 
 impl SessionBranchSummary {
@@ -3596,6 +3599,12 @@ impl SessionBranchSummary {
             content: format!("{}{}", Self::PREFIX, self.summary),
         }
     }
+}
+
+/// A generated branch summary and the provider metadata used to project its usage.
+pub struct GeneratedBranchSummary {
+    pub summary: pi_rs_core::TreeSummary,
+    pub model_metadata: pi_rs_core::ModelMetadata,
 }
 
 /// A snapshot of the abandoned entries and the session version they came from.
@@ -3610,6 +3619,8 @@ pub struct SessionBranchSummaryPlan {
     messages: Vec<SessionMessageEntry>,
     // A selection that stays at the current entry needs no extension decision.
     extensions: Option<crate::extension::Resolved>,
+    report_owner: std::sync::Weak<OwnedStore>,
+    storage_failed: Arc<AtomicBool>,
 }
 
 struct SessionBranchTransition {
@@ -3639,7 +3650,8 @@ impl SessionBranchSummaryPlan {
         if cancel.is_cancelled() {
             return Err("Branch summary cancelled".into());
         }
-        extensions
+        let mut reports = Vec::new();
+        let decision = extensions
             .before_branch_summary(
                 &crate::extension::BranchSummaryRequest {
                     conversation: self.conversation,
@@ -3651,8 +3663,24 @@ impl SessionBranchSummaryPlan {
                     replace_instructions,
                 },
                 cancel,
+                &mut reports,
             )
-            .await
+            .await;
+        if !reports.is_empty() {
+            let owner = self
+                .report_owner
+                .upgrade()
+                .ok_or_else(|| "Branch summary host is closed".to_owned())?;
+            ExtensionReportBatch {
+                conversation_id: self.conversation,
+                operation_id: Uuid::new_v4(),
+                phase: "before_branch_summary".into(),
+                reports,
+            }
+            .record(&owner, &self.storage_failed)
+            .map_err(|error| error.to_string())?;
+        }
+        decision
     }
 }
 
@@ -3824,6 +3852,28 @@ pub struct ExtensionReportBatch {
     pub operation_id: Uuid,
     pub phase: String,
     pub reports: Vec<crate::extension::Report>,
+}
+
+impl ExtensionReportBatch {
+    fn record(&self, owner: &OwnedStore, storage_failed: &AtomicBool) -> Result<(), Error> {
+        let key = format!(
+            "runtime/extension-report/{}/{}/{}",
+            self.conversation_id, self.operation_id, self.phase
+        )
+        .into_bytes();
+        let result = crate::report::index(owner.store(), key, self, false);
+        poison_on_report_storage_error(storage_failed, &result);
+        result
+    }
+}
+
+fn poison_on_report_storage_error<T>(storage_failed: &AtomicBool, result: &Result<T, Error>) {
+    if matches!(
+        result,
+        Err(Error::Storage(_)) | Err(Error::Observer(crate::observer::Error::Store(_)))
+    ) {
+        storage_failed.store(true, Ordering::Release);
+    }
 }
 
 struct RuntimeStreamOutput {
@@ -6567,7 +6617,7 @@ impl Harness {
     /// Subscribe to committed extension batches, including batches from older databases.
     pub fn subscribe_extension_reports(&self) -> Result<crate::report::Subscription<'_>, Error> {
         let result = crate::report::Subscription::open(self.owner.store());
-        self.poison_on_report_storage_error(&result);
+        poison_on_report_storage_error(&self.storage_failed, &result);
         result
     }
 
@@ -6583,17 +6633,8 @@ impl Harness {
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
         let result = crate::report::Dispatcher::start(self.owner.clone(), cursor, poll, listener);
-        self.poison_on_report_storage_error(&result);
+        poison_on_report_storage_error(&self.storage_failed, &result);
         result
-    }
-
-    fn poison_on_report_storage_error<T>(&self, result: &Result<T, Error>) {
-        if matches!(
-            result,
-            Err(Error::Storage(_)) | Err(Error::Observer(crate::observer::Error::Store(_)))
-        ) {
-            self.storage_failed.store(true, Ordering::Release);
-        }
     }
 
     fn record_extension_reports(
@@ -6606,17 +6647,13 @@ impl Harness {
         if reports.is_empty() {
             return Ok(());
         }
-        let key = format!("runtime/extension-report/{conversation_id}/{operation_id}/{phase}")
-            .into_bytes();
-        let batch = ExtensionReportBatch {
+        ExtensionReportBatch {
             conversation_id,
             operation_id,
             phase: phase.into(),
             reports,
-        };
-        let result = crate::report::index(self.owner.store(), key, &batch, false);
-        self.poison_on_report_storage_error(&result);
-        result
+        }
+        .record(&self.owner, &self.storage_failed)
     }
 
     pub(crate) async fn run_independent_before_compact(
@@ -12390,6 +12427,8 @@ impl Harness {
             extensions,
             config: state.config,
             messages,
+            report_owner: Arc::downgrade(&self.owner),
+            storage_failed: self.storage_failed.clone(),
         })
     }
 
@@ -12424,6 +12463,20 @@ impl Harness {
         generated: Option<pi_rs_core::TreeSummary>,
         decision: pi_rs_core::TreeDecision,
     ) -> Result<Option<SessionMessageEntry>, Error> {
+        let generated = generated.map(|summary| GeneratedBranchSummary {
+            summary,
+            model_metadata: Default::default(),
+        });
+        self.finish_session_branch_summary_with_generation(plan, generated, decision)
+    }
+
+    /// Keep provider accounting metadata with a generated summary.
+    pub fn finish_session_branch_summary_with_generation(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
         if plan.extensions.is_some() && decision.cancel {
             return Err(Error::WaitCancelled);
         }
@@ -12451,6 +12504,9 @@ impl Harness {
         if !from_extension && generated.is_some() != needs_model {
             return Err(Error::Invalid("Invalid branch summary".into()));
         }
+        let (generated, metadata) = generated
+            .map(|generation| (Some(generation.summary), generation.model_metadata))
+            .unwrap_or_default();
         let summary = match decision.summary.or(generated) {
             Some(generated)
                 if !generated.summary.trim().is_empty()
@@ -12461,6 +12517,16 @@ impl Harness {
                         "Branch summary details are too large".into(),
                     ));
                 }
+                let usage_metadata = pi_rs_core::ModelMetadata {
+                    cached_input_tokens: metadata.cached_input_tokens,
+                    cache_creation_input_tokens: metadata.cache_creation_input_tokens,
+                    cache_write_1h_tokens: metadata.cache_write_1h_tokens,
+                    reasoning_output_tokens: metadata.reasoning_output_tokens,
+                    cost_usd: metadata.cost_usd,
+                    cost_breakdown: metadata.cost_breakdown,
+                    cost_from_provider: metadata.cost_from_provider,
+                    ..Default::default()
+                };
                 Some(SessionBranchSummary {
                     id: Uuid::new_v4(),
                     from_id: plan.leaf.map_or(
@@ -12471,6 +12537,10 @@ impl Harness {
                     from_extension,
                     details: generated.details,
                     usage: generated.usage,
+                    usage_metadata: (!from_extension
+                        && generated.usage.is_some()
+                        && usage_metadata != Default::default())
+                    .then_some(usage_metadata),
                 })
             }
             None => None,
@@ -29680,6 +29750,17 @@ impl Scheduler {
     ) -> Result<Option<SessionMessageEntry>, Error> {
         self.harness
             .finish_session_branch_summary_with_metadata(plan, generated, decision)
+    }
+
+    /// Commit model accounting metadata with the generated summary.
+    pub fn finish_session_branch_summary_with_generation(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        generated: Option<GeneratedBranchSummary>,
+        decision: pi_rs_core::TreeDecision,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness
+            .finish_session_branch_summary_with_generation(plan, generated, decision)
     }
 
     pub fn active_branch_summaries(

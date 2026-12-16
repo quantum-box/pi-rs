@@ -15,7 +15,7 @@ use pi_rs_durable::progress;
 use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
-    Error, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
+    Error, GeneratedBranchSummary, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
     SessionBranchSummaryPlan, Status, Submission, ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
@@ -587,7 +587,7 @@ pub(super) async fn run(
                 let pending = summary.take().unwrap();
                 let result = result.map_err(|error| error.to_string()).and_then(|(plan, result)| {
                     let (decision, generated) = result?;
-                    let draft = scheduler.finish_session_branch_summary_with_metadata(plan, generated, decision)
+                    let draft = scheduler.finish_session_branch_summary_with_generation(plan, generated, decision)
                         .map_err(|error| error.to_string())?
                         .as_ref().map(session_history::editor_draft);
                     let state = scheduler.conversation(id).map_err(|error| error.to_string())?;
@@ -657,7 +657,7 @@ struct SessionSwitch {
 
 type SummaryResult = (
     SessionBranchSummaryPlan,
-    Result<(pi_rs_core::TreeDecision, Option<pi_rs_core::TreeSummary>), String>,
+    Result<(pi_rs_core::TreeDecision, Option<GeneratedBranchSummary>), String>,
 );
 
 struct PendingSummary {
@@ -2598,6 +2598,18 @@ mod occurrence_tests {
             }
         }
 
+        struct FailingHook;
+        #[async_trait::async_trait]
+        impl Hook for FailingHook {
+            async fn before_branch_summary(
+                &self,
+                _: &BranchSummaryRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<Option<TreeDecision>, String> {
+                Err("summary source unavailable".into())
+            }
+        }
+
         struct Summarizer;
         #[async_trait::async_trait]
         impl Hook for Summarizer {
@@ -2660,13 +2672,20 @@ mod occurrence_tests {
         assert_eq!(tree(&harness).leaf_id, None);
         harness
             .install_extension(Extension {
+                name: "failing-hook".into(),
+                hooks: vec![Arc::new(FailingHook)],
+                ..Default::default()
+            })
+            .unwrap();
+        harness
+            .install_extension(Extension {
                 name: "root-summarizer".into(),
                 hooks: vec![Arc::new(Summarizer)],
                 ..Default::default()
             })
             .unwrap();
         harness
-            .select_extensions(id, vec!["root-summarizer".into()])
+            .select_extensions(id, vec!["failing-hook".into(), "root-summarizer".into()])
             .unwrap();
         let plan = harness.plan_session_branch_summary(id, target).unwrap();
         let decision = plan.before_summary(None, false, &cancel).await.unwrap();
@@ -2679,6 +2698,20 @@ mod occurrence_tests {
         drop(harness);
 
         let scheduler = Scheduler::open_paused(&db, options()).unwrap();
+        let subscription = scheduler.subscribe_extension_reports().unwrap();
+        let batches = subscription.read(0, 10).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0].batch;
+        assert_eq!(batch.conversation_id, id);
+        assert_eq!(batch.phase, "before_branch_summary");
+        assert_eq!(
+            batch.reports,
+            [pi_rs_durable::extension::Report {
+                extension: "failing-hook".into(),
+                operation: "before_branch_summary".into(),
+                error: "summary source unavailable".into(),
+            }]
+        );
         let history = session_history::snapshot(&scheduler, id)
             .unwrap()
             .entries_after(None)

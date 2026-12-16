@@ -1020,7 +1020,19 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
                 assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
                 vec![
                     json!({"type":"response.output_text.delta","output_index":0,"delta":"The fixture was read."}),
-                    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The fixture was read."}]}],"usage":{"input_tokens":17,"output_tokens":3}}}),
+                    json!({
+                        "type":"response.completed",
+                        "response":{
+                            "status":"completed",
+                            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The fixture was read."}]}],
+                            "usage":{
+                                "input_tokens":17,
+                                "input_tokens_details":{"cached_tokens":5,"cache_write_tokens":2},
+                                "output_tokens":3,
+                                "output_tokens_details":{"reasoning_tokens":1}
+                            }
+                        }
+                    }),
                 ]
             };
             let response = events
@@ -1246,6 +1258,7 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
         &[
             json!({"type":"get_messages"}),
             json!({"type":"get_entries"}),
+            json!({"type":"get_tree"}),
         ],
     ));
     let summary = &saved[0]["data"]["messages"][0];
@@ -1257,9 +1270,20 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     );
     let nodes = saved[1]["data"]["entries"].as_array().unwrap();
     let saved_summary = nodes.last().unwrap();
-    assert_eq!(saved_summary["usage"]["input"], 17);
+    assert_eq!(saved_summary["usage"]["input"], 10);
     assert_eq!(saved_summary["usage"]["output"], 3);
+    assert_eq!(saved_summary["usage"]["cacheRead"], 5);
+    assert_eq!(saved_summary["usage"]["cacheWrite"], 2);
+    assert_eq!(saved_summary["usage"]["reasoning"], 1);
     assert_eq!(saved_summary["usage"]["totalTokens"], 20);
+    let tree_summary = saved[2]["data"]["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| &node["entry"])
+        .find(|entry| entry["id"] == saved_summary["id"])
+        .unwrap();
+    assert_eq!(tree_summary["usage"], saved_summary["usage"]);
     assert_eq!(
         saved_summary["details"],
         json!({"readFiles":["fixture.txt","missing.txt"],"modifiedFiles":[]})

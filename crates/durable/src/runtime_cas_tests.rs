@@ -1510,13 +1510,19 @@ fn branch_summary_source_round_trips_legacy_uuid_and_root_strings() {
         ),
         (json!("root"), SessionBranchSummarySource::Root),
     ] {
-        let summary_record = json!({
+        let mut summary_record = json!({
             "id": Uuid::new_v4(),
             "from_id": stored,
             "summary": "Saved summary",
         });
         let summary: SessionBranchSummary = serde_json::from_value(summary_record.clone()).unwrap();
         assert_eq!(summary.from_id, source);
+        assert_eq!(serde_json::to_value(summary).unwrap(), summary_record);
+
+        summary_record["usage"] = json!({"input_tokens": 19, "output_tokens": 4});
+        let summary: SessionBranchSummary = serde_json::from_value(summary_record.clone()).unwrap();
+        assert_eq!(summary.usage.unwrap().input_tokens, 19);
+        assert!(summary.usage_metadata.is_none());
         assert_eq!(serde_json::to_value(summary).unwrap(), summary_record);
     }
 
@@ -1533,7 +1539,7 @@ fn branch_summary_source_round_trips_legacy_uuid_and_root_strings() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn extension_branch_summary_fences_replacement_and_persists_label() {
     use crate::extension::{BranchSummaryRequest, Extension, Hook};
     use pi_rs_core::{TreeDecision, TreeSummary, Usage};
@@ -1553,6 +1559,9 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
                     cancel: true,
                     ..Default::default()
                 }));
+            }
+            if request.instructions == Some("timeout") {
+                return std::future::pending().await;
             }
             assert_eq!(request.instructions, Some("keep the decision"));
             assert!(!request.replace_instructions);
@@ -1621,6 +1630,11 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
         plan.before_summary(Some("cancel"), false, &token).await,
         Err(reason) if reason == "Branch summary cancelled"
     ));
+    assert!(matches!(
+        plan.before_summary(Some("timeout"), false, &token).await,
+        Err(reason) if reason == "summary-extension branch summary hook timed out"
+    ));
+    assert!(h.extension_reports().unwrap().is_empty());
     let decision = plan
         .before_summary(Some("keep the decision"), false, &token)
         .await

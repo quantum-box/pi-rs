@@ -1507,6 +1507,7 @@ impl Resolved {
         &self,
         request: &BranchSummaryRequest<'_>,
         cancel: &pi_rs_core::CancellationToken,
+        reports: &mut Vec<Report>,
     ) -> Result<pi_rs_core::TreeDecision, String> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut decision = pi_rs_core::TreeDecision::default();
@@ -1519,14 +1520,18 @@ impl Resolved {
                         deadline, protect(async { hook.before_branch_summary(request, cancel).await })
                     ) => result,
                 };
-                let result = result
-                    .map_err(|_| format!("{} branch summary hook timed out", extension.name))?
-                    .map_err(|error| format!("{} branch summary hook: {error}", extension.name))?;
-                if let Some(next) = result {
-                    if next.cancel {
+                match result {
+                    Ok(Ok(Some(next))) if next.cancel => {
                         return Err("Branch summary cancelled".into());
                     }
-                    decision = next;
+                    Ok(Ok(Some(next))) => decision = next,
+                    Ok(Ok(None)) => (),
+                    Ok(Err(error)) => {
+                        reports.push(failure(&extension.name, "before_branch_summary", error));
+                    }
+                    Err(_) => {
+                        return Err(format!("{} branch summary hook timed out", extension.name));
+                    }
                 }
             }
         }

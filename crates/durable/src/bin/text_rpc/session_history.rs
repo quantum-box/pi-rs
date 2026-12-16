@@ -134,7 +134,10 @@ fn project(
                 if let Some(usage) = summary.usage {
                     value["usage"] = pi_rs_workbench::native_pi_messages::usage_value(
                         usage,
-                        &Default::default(),
+                        summary
+                            .usage_metadata
+                            .as_ref()
+                            .unwrap_or(&Default::default()),
                     );
                 }
                 value
