@@ -313,24 +313,31 @@ fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {
         // A pattern with an unsupported or oversized expansion can still
         // contain a simple brace group in one path segment. Dot matching
         // and the literal parent rule belong to the matching alternative.
-        let expanded = segment.contains('{').then(|| expand_braces(segment, true)).flatten();
+        let expanded = segment
+            .contains('{')
+            .then(|| expand_braces(segment, true))
+            .flatten();
         let patterns = expanded.as_deref().map_or_else(
             || vec![segment],
             |variants| variants.iter().map(String::as_str).collect(),
         );
-        let matchers = patterns.into_iter().filter_map(|part| {
-            let glob = resource_glob(part, true).ok()?;
-            let dot = part.starts_with('.') || part.starts_with("[.]");
-            Some((part == "..", dot, glob.compile_matcher()))
-        }).collect::<Vec<_>>();
+        let matchers = patterns
+            .into_iter()
+            .filter_map(|part| {
+                let glob = resource_glob(part, true).ok()?;
+                let dot = part.starts_with('.') || part.starts_with("[.]");
+                Some((part == "..", dot, glob.compile_matcher()))
+            })
+            .collect::<Vec<_>>();
         for (index, component) in components.iter().enumerate().rev() {
-            matched[index + 1] = matched[index] && matchers.iter().any(|(parent, dot, matcher)| {
-                if *component == ".." {
-                    *parent
-                } else {
-                    (*dot || !component.starts_with('.')) && matcher.is_match(component)
-                }
-            });
+            matched[index + 1] = matched[index]
+                && matchers.iter().any(|(parent, dot, matcher)| {
+                    if *component == ".." {
+                        *parent
+                    } else {
+                        (*dot || !component.starts_with('.')) && matcher.is_match(component)
+                    }
+                });
         }
         matched[0] = false;
     }
