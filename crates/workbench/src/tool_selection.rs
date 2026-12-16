@@ -15,12 +15,18 @@ const BUILTINS: &[&str] = &[
     "ls",
 ];
 
+#[derive(Clone, Default)]
+struct McpSelectionKeys {
+    logical: Option<String>,
+    legacy: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Selection {
     active: BTreeSet<String>,
     allow: Option<Vec<regex::Regex>>,
     exclude: Vec<regex::Regex>,
-    mcp_names: BTreeMap<String, String>,
+    mcp_names: BTreeMap<String, McpSelectionKeys>,
     mcp_owners: BTreeMap<String, Option<String>>,
     mcp_modifiers: Vec<String>,
     removed: BTreeSet<String>,
@@ -128,7 +134,8 @@ impl Selection {
     }
     pub fn register_mcp_aliases<'a>(&mut self, aliases: impl Iterator<Item = (&'a str, &'a str)>) {
         for (published, logical) in aliases {
-            self.mcp_names.insert(published.to_owned(), logical.to_owned());
+            self.mcp_names.entry(published.to_owned()).or_default().logical =
+                Some(logical.to_owned());
             // Different pairs of server and tool names may join to the same
             // long key. Never use that key to opt in to either tool.
             let owner = self.mcp_owners.entry(logical.to_owned())
@@ -138,12 +145,21 @@ impl Selection {
             }
         }
     }
+    pub fn register_mcp_exclusion_aliases<'a>(
+        &mut self,
+        aliases: impl Iterator<Item = (&'a str, &'a str)>,
+    ) {
+        for (published, legacy) in aliases {
+            self.mcp_names.entry(published.to_owned()).or_default().legacy =
+                Some(legacy.to_owned());
+        }
+    }
     fn unique_mcp_key(&self, name: &str) -> Option<&str> {
-        let key = self.mcp_names.get(name)?;
-        self.mcp_owners.get(key)?.as_ref().map(|_| key.as_str())
+        let key = self.mcp_names.get(name)?.logical.as_deref()?;
+        self.mcp_owners.get(key)?.as_ref().map(|_| key)
     }
     fn mcp_modifier(&self, name: &str) -> Option<bool> {
-        let key = self.mcp_names.get(name)?;
+        let key = self.mcp_names.get(name)?.logical.as_deref()?;
         self.mcp_modifiers.iter().rev().find_map(|entry| {
             let enable = entry.starts_with('+');
             let target = &entry[1..];
@@ -159,9 +175,15 @@ impl Selection {
     }
     fn is_excluded(&self, name: &str) -> bool {
         // Exclude every matching owner, even for an ambiguous key.
+        let keys = self.mcp_names.get(name);
         self.exclude.iter().any(|pattern| {
             pattern.is_match(name)
-                || self.mcp_names.get(name).is_some_and(|key| pattern.is_match(key))
+                || keys.is_some_and(|keys| {
+                    [&keys.logical, &keys.legacy]
+                        .into_iter()
+                        .flatten()
+                        .any(|key| pattern.is_match(key))
+                })
         })
     }
     pub fn callable(&self, name: &str) -> bool {
@@ -286,6 +308,25 @@ mod tests {
             assert!(!selection.callable(&registered));
         }
     }
+    #[test]
+    fn legacy_mcp_keys_only_filter_exclusions() {
+        let legacy = "mcp__docs__A_B";
+        let published = "mcp__docs__A__B";
+        for filter in [legacy, "mcp__docs__A_*", published] {
+            let args = Cli::try_parse_from(["pi", "--exclude-tools", filter]).unwrap();
+            let mut selection = Selection::new(&args).unwrap();
+            selection.register_mcp_exclusion_aliases([(published, legacy)].into_iter());
+            assert!(!selection.includes(published));
+            assert!(!selection.callable(published));
+            assert!(selection.callable("mcp__docs__unrelated"));
+        }
+        let args = Cli::try_parse_from(["pi", "--tools", legacy]).unwrap();
+        let mut selection = Selection::new(&args).unwrap();
+        selection.register_mcp_exclusion_aliases([(published, legacy)].into_iter());
+        assert!(!selection.includes(published));
+        assert!(!selection.callable(published));
+    }
+
     #[test]
     fn shortened_mcp_modifiers_follow_cli_order_across_both_spellings() {
         let logical = format!("mcp__{}__read_resource", "s".repeat(54));

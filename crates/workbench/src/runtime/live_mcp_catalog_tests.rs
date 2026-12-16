@@ -91,7 +91,9 @@ async fn reply_to_mcp(
                     session_header = "Mcp-Session-Id: fixture-old\r\n";
                 }
             }
-            let capabilities = if path == "/image-resource" || path.starts_with("/link-") {
+            let capabilities = if matches!(path.as_str(), "/image-resource" | "/exclusion-names")
+                || path.starts_with("/link-")
+            {
                 json!({"tools":{},"resources":{}})
             } else {
                 json!({"tools":{}})
@@ -134,6 +136,16 @@ async fn reply_to_mcp(
             };
             if let Some(name) = collision {
                 tools.push(json!({"name":name,"inputSchema":{"type":"object"}}));
+            }
+            if path == "/search-names" {
+                tools.push(json!({
+                    "name":"get_widget","description":"Fixture","inputSchema":{"type":"object"}
+                }));
+            }
+            if path == "/exclusion-names" {
+                tools.extend(["A😀B", "A__B", "read😀resource"].map(|name| {
+                    json!({"name":name,"inputSchema":{"type":"object"}})
+                }));
             }
             if path == "/schemas" {
                 tools.extend([
@@ -1449,6 +1461,125 @@ async fn shortened_mcp_tools_respect_exclusions_at_startup_and_catalog_refresh()
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
     peer.abort();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn tool_search_loads_the_published_name_when_only_the_original_name_matches() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/search-names", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({
+        "url":url,"oauth":false,"exposure":"deferred"
+    }))
+    .unwrap();
+    let name = "s".repeat(54);
+    let server = Arc::new(
+        McpExtension::connect(&name, &config, workspace.path()).await.unwrap(),
+    );
+    let published = server
+        .model_content_tools()
+        .find(|(_, member, _)| *member == "get_widget")
+        .unwrap()
+        .0;
+    assert_eq!(published.len(), 64);
+    assert!(!published.contains("widget"));
+    let mut registry = Registry::default();
+    registry.register(server.clone()).unwrap();
+    let args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    let servers = [server.clone()];
+    let (_, documents, _) = tool_discovery(&args, &registry, &servers).unwrap();
+    let search = mcp_tool_search(documents, &registry, &servers);
+    let result = search.tools()[0]
+        .invoke(
+            json!({"query":"get_widget"}),
+            pi_rs::ToolContext {
+                operation_id: uuid::Uuid::new_v4(),
+                cancellation: CancellationToken::new(),
+            },
+        )
+        .await;
+    let pi_rs::Outcome::Structured { data, .. } = result else {
+        panic!("expected a tool_search result");
+    };
+    assert_eq!(data["loaded"], json!([published]));
+    assert_eq!(data["tools"][0]["name"], published);
+    server.close().await;
+    peer.abort();
+}
+
+#[tokio::test]
+async fn legacy_mcp_exclusions_survive_startup_and_late_registration() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/exclusion-names", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({
+        "url":url,"oauth":false,"exposure":"deferred"
+    }))
+    .unwrap();
+    let server = Arc::new(
+        McpExtension::connect("docs", &config, workspace.path()).await.unwrap(),
+    );
+    let args = Cli::try_parse_from([
+        "pi",
+        "--offline",
+        "--no-trust",
+        "--exclude-tools",
+        "mcp__docs__A_B,mcp__docs__read_resource_resource",
+    ])
+    .unwrap();
+    let mut configured = [server.clone()];
+    let (mut registry, names) = compose_startup_extensions(
+        vec![],
+        &Default::default(),
+        true,
+        &mut configured,
+        &mut [],
+    )
+    .unwrap();
+    let previous = McpCatalogState {
+        installed_ids: [configured[0].id().to_owned()].into(),
+        declarations: Default::default(),
+        servers: configured.to_vec(),
+        names,
+    };
+    let catalog = LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(previous),
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let check = |registry: &Registry, servers: &[Arc<McpExtension>]| {
+        let (_, documents, _) = tool_discovery(&catalog.args, registry, servers).unwrap();
+        for (published, member, _) in servers[0].model_content_tools() {
+            let included = !matches!(member, "A😀B" | "read_resource");
+            assert_eq!(registry.has_tool(published), included, "{published}");
+            assert_eq!(
+                documents.iter().any(|doc| doc.tool.name == published),
+                included,
+                "{published}",
+            );
+        }
+    };
+    catalog.select_mcp_tools(&mut registry, &configured).unwrap();
+    check(&registry, &configured);
+
+    let empty = McpCatalogState {
+        installed_ids: Default::default(),
+        declarations: Default::default(),
+        servers: vec![],
+        names: Default::default(),
+    };
+    let late = catalog
+        .prepare_refresh(&Registry::default(), &empty, vec![], &mut [server.clone()])
+        .unwrap();
+    check(&late.update.registry, &late.servers);
+    server.close().await;
+    peer.abort();
 }
 
 #[tokio::test]

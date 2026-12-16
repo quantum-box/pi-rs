@@ -1555,6 +1555,12 @@ impl crate::ToolHost for ScopedIdleHost {
         }
         self.inner.script_tool_namespaces()
     }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        if self.scope.lifetime.is_cancelled() {
+            return BTreeMap::new();
+        }
+        self.inner.script_tool_original_names()
+    }
     fn supports_progress(&self) -> bool {
         self.inner.supports_progress()
     }
@@ -1696,6 +1702,9 @@ impl crate::ToolHost for OwnerBoundHost {
     }
     fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
         self.inner.script_tool_namespaces()
+    }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.inner.script_tool_original_names()
     }
     fn supports_progress(&self) -> bool {
         self.inner.supports_progress()

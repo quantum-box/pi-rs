@@ -468,7 +468,7 @@ struct Connection {
     config: ServerConfig,
     workspace: PathBuf,
     provider_token: Option<TokenResolver>,
-    http_options: Option<HttpOptionsWithProxyHosts>,
+    clients: HttpClients,
     closed: AtomicBool,
     page_outputs: PageOutputs,
 }
@@ -495,12 +495,12 @@ impl Connection {
             return Err(Error::Config("MCP connection is closed".into()));
         }
         if service.is_closed() || service.peer().is_transport_closed() {
-            let replacement = McpExtension::connect_with_proxy_hosts(
+            let replacement = McpExtension::connect_with_http_clients(
                 &self.name,
                 &self.config,
                 &self.workspace,
                 self.provider_token.clone(),
-                self.http_options.clone(),
+                self.clients.clone(),
             )
             .await?;
             if replacement.connection.identity() != self.identity()
@@ -527,12 +527,12 @@ impl Connection {
                 "MCP connection changed during reauthorization".into(),
             ));
         }
-        let replacement = McpExtension::connect_with_proxy_hosts(
+        let replacement = McpExtension::connect_with_http_clients(
             &self.name,
             &self.config,
             &self.workspace,
             None,
-            self.http_options.clone(),
+            self.clients.clone(),
         )
         .await?;
         let identity = replacement.connection.identity();
@@ -674,6 +674,54 @@ impl std::ops::Deref for HttpOptionsWithProxyHosts {
     }
 }
 
+/// Transport role for a host-supplied MCP HTTP client builder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum HttpClientKind {
+    /// The MCP server itself, including connections restored after sign-in.
+    Resource,
+    /// OAuth operations for which the protocol permits checked redirects.
+    OAuthWithRedirects,
+    /// OAuth operations that must not follow redirects, including token requests.
+    OAuthNoRedirect,
+}
+
+/// Constructs a fresh builder each time a transport is created or reconnected.
+pub type HttpClientFactory =
+    Arc<dyn Fn(HttpClientKind) -> reqwest_mcp::ClientBuilder + Send + Sync>;
+
+/// Per-connection HTTP customization for trusted embedding hosts.
+///
+/// Use the factory for transport defaults such as a user agent or extra root
+/// certificates. Do not attach credentials or per-host DNS overrides to these
+/// builders. Discovery can contact origins other than the configured server.
+/// Supply proxies and their host names in [HttpClients::options], never in
+/// the factory. A builder does not expose its proxy host names to the OAuth
+/// resolver. With no options, the resolver uses the environment proxy names.
+/// MCP applies its redirect, timeout, OAuth resolver and explicit proxy settings
+/// after invoking the factory. Without a factory it uses the standard builder.
+#[derive(Clone, Default)]
+pub struct HttpClients {
+    pub options: Option<HttpOptionsWithProxyHosts>,
+    pub factory: Option<HttpClientFactory>,
+}
+
+impl HttpClients {
+    pub(crate) fn from_options(options: Option<&HttpOptionsWithProxyHosts>) -> Self {
+        Self {
+            options: options.cloned(),
+            factory: None,
+        }
+    }
+
+    pub(crate) fn builder(&self, kind: HttpClientKind) -> reqwest_mcp::ClientBuilder {
+        match &self.factory {
+            Some(factory) => factory(kind),
+            None => reqwest_mcp::Client::builder(),
+        }
+    }
+}
+
 impl McpExtension {
     pub async fn connect(name: &str, config: &ServerConfig, workspace: &Path) -> Result<Self> {
         Self::connect_with_provider_token(name, config, workspace, None).await
@@ -715,8 +763,29 @@ impl McpExtension {
         provider_token: Option<TokenResolver>,
         http_options: Option<HttpOptionsWithProxyHosts>,
     ) -> Result<Self> {
-        Self::connect_with_owned_stdio(name, config, workspace, provider_token, http_options, None)
-            .await
+        Self::connect_with_http_clients(
+            name,
+            config,
+            workspace,
+            provider_token,
+            HttpClients {
+                options: http_options,
+                factory: None,
+            },
+        )
+        .await
+    }
+
+    /// Connect with host HTTP builders for both the resource and OAuth.
+    /// The same factory is retained for reconnects and scope upgrades.
+    pub async fn connect_with_http_clients(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &Path,
+        provider_token: Option<TokenResolver>,
+        clients: HttpClients,
+    ) -> Result<Self> {
+        Self::connect_inner(name, config, workspace, provider_token, clients, None, None).await
     }
 
     #[doc(hidden)]
@@ -747,6 +816,30 @@ impl McpExtension {
         workspace: &Path,
         provider_token: Option<TokenResolver>,
         http_options: Option<HttpOptionsWithProxyHosts>,
+        owned_stdio: Option<&Children>,
+        startup: Option<Arc<McpStartupConnection>>,
+    ) -> Result<Self> {
+        Self::connect_inner(
+            name,
+            config,
+            workspace,
+            provider_token,
+            HttpClients {
+                options: http_options,
+                factory: None,
+            },
+            owned_stdio,
+            startup,
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &Path,
+        provider_token: Option<TokenResolver>,
+        clients: HttpClients,
         owned_stdio: Option<&Children>,
         startup: Option<Arc<McpStartupConnection>>,
     ) -> Result<Self> {
@@ -894,7 +987,8 @@ impl McpExtension {
             let observer = Arc::clone(&status);
             let endpoint = reqwest_mcp::Url::parse(url)
                 .map_err(|_| Error::Config("invalid MCP resource URL".into()))?;
-            let client = reqwest_mcp::Client::builder()
+            let client = clients
+                .builder(HttpClientKind::Resource)
                 .observe_post_status(move |status| {
                     observer.store(status.as_u16(), Ordering::Relaxed)
                 })
@@ -903,7 +997,7 @@ impl McpExtension {
                 })
                 .redirect(reqwest_mcp::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10));
-            let client = if let Some(options) = &http_options {
+            let client = if let Some(options) = &clients.options {
                 let mut client = client.no_proxy();
                 for proxy in &options.proxies {
                     client = client.proxy(proxy.clone());
@@ -931,13 +1025,9 @@ impl McpExtension {
                             "MCP OAuth cannot be combined with an Authorization header".into(),
                         ));
                     }
-                    let (client, generation) = crate::mcp_auth::client_with_http_options(
-                        name,
-                        url,
-                        client,
-                        http_options.as_ref(),
-                    )
-                    .await?;
+                    let (client, generation) =
+                        crate::mcp_auth::client_with_http_clients(name, url, client, &clients)
+                            .await?;
                     identity.update(generation.as_bytes());
                     oauth_generation =
                         Some(Uuid::parse_str(&generation).map_err(|_| {
@@ -1050,7 +1140,7 @@ impl McpExtension {
             config: config.clone(),
             workspace: workspace.to_owned(),
             provider_token,
-            http_options,
+            clients,
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
@@ -1205,6 +1295,7 @@ impl McpExtension {
                 connection: connection.clone(),
                 remote_name: definition.name.to_string(),
                 logical_name: name.logical.clone(),
+                legacy_name: name.legacy.clone(),
                 spec,
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
@@ -1249,8 +1340,11 @@ impl McpExtension {
                 if !tool_enabled(&config, policy) {
                     continue;
                 }
-                let McpToolName { logical, published } =
-                    mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_resource", &tools);
+                let McpToolName {
+                    logical,
+                    published,
+                    legacy,
+                } = mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_resource", &tools);
                 if is_deferred(&config, policy) {
                     has_deferred |= tool_exposure(&config, policy) == "deferred";
                     has_codemode |= matches!(
@@ -1263,6 +1357,7 @@ impl McpExtension {
                     connection: connection.clone(),
                     remote_name: name.into(),
                     logical_name: logical,
+                    legacy_name: legacy,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1290,8 +1385,11 @@ impl McpExtension {
                 if !tool_enabled(&config, name) {
                     continue;
                 }
-                let McpToolName { logical, published } =
-                    mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_prompt", &tools);
+                let McpToolName {
+                    logical,
+                    published,
+                    legacy,
+                } = mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_prompt", &tools);
                 if is_deferred(&config, name) {
                     has_deferred |= tool_exposure(&config, name) == "deferred";
                     has_codemode |= matches!(
@@ -1304,6 +1402,7 @@ impl McpExtension {
                     connection: connection.clone(),
                     remote_name: name.into(),
                     logical_name: logical,
+                    legacy_name: legacy,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1374,6 +1473,24 @@ impl McpExtension {
         self.tools
             .iter()
             .filter(|tool| tool.logical_name.len() > MAX_MCP_TOOL_NAME_LENGTH)
+            .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
+    }
+
+    /// Additional `--exclude-tools` keys from the previous MCP naming scheme.
+    #[doc(hidden)]
+    pub fn tool_exclusion_aliases(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.tools.iter().filter_map(|tool| {
+            let legacy = tool.legacy_name.as_deref()?;
+            (legacy != tool.spec.name).then_some((tool.spec.name.as_str(), legacy))
+        })
+    }
+
+    /// Unshortened search names keyed by published name.
+    #[doc(hidden)]
+    pub fn tool_search_original_names(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.tools
+            .iter()
+            .filter(|tool| tool.logical_name != tool.spec.name)
             .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
     }
 
@@ -1464,6 +1581,7 @@ struct McpTool {
     connection: Arc<Connection>,
     remote_name: String,
     logical_name: String,
+    legacy_name: Option<String>,
     spec: ToolSpec,
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
@@ -2226,7 +2344,7 @@ impl McpTool {
             url,
             previous,
             scopes,
-            connection.http_options.as_ref(),
+            &connection.clients,
             |_| {},
         )
         .await?;
@@ -2554,6 +2672,10 @@ impl Tool for McpTool {
         Some(self.connection.tool_namespace())
     }
 
+    fn script_tool_original_name(&self) -> Option<String> {
+        (self.logical_name != self.spec.name).then(|| self.logical_name.clone())
+    }
+
     fn is_model_declarable(&self) -> bool {
         self.model_declarable
     }
@@ -2679,6 +2801,18 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
+fn legacy_normalize(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
 
@@ -2726,6 +2860,18 @@ impl McpToolNameOwners {
 struct McpToolName {
     logical: String,
     published: String,
+    // Previous published spelling, when it differs from the unshortened name.
+    legacy: Option<String>,
+}
+
+fn logical_mcp_tool_name(prefix: &str, raw: &str, normalized: &str, count: usize) -> String {
+    let mut name = format!("{prefix}{normalized}");
+    if count > 1 {
+        let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        name.push('_');
+        name.push_str(&hash[..MCP_TOOL_HASH_LENGTH]);
+    }
+    name
 }
 
 fn mcp_tool_names<'a>(
@@ -2734,25 +2880,33 @@ fn mcp_tool_names<'a>(
     definitions: &'a [rmcp::model::Tool],
 ) -> BTreeMap<&'a str, McpToolName> {
     let mut counts = BTreeMap::<String, usize>::new();
+    let mut legacy_counts = BTreeMap::<String, usize>::new();
     for definition in definitions {
         *counts.entry(normalize(&definition.name)).or_default() += 1;
+        *legacy_counts
+            .entry(legacy_normalize(&definition.name))
+            .or_default() += 1;
     }
+    let legacy_prefix = format!("mcp__{}__", legacy_normalize(server));
     let mut names: BTreeMap<_, _> = definitions
         .iter()
         .map(|definition| {
             let raw: &str = definition.name.as_ref();
             let normalized = normalize(raw);
-            let mut name = format!("{prefix}{normalized}");
-            if counts[&normalized] > 1 {
-                let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
-                name.push('_');
-                name.push_str(&hash[..MCP_TOOL_HASH_LENGTH]);
-            }
+            let logical = logical_mcp_tool_name(prefix, raw, &normalized, counts[&normalized]);
+            let legacy_normalized = legacy_normalize(raw);
+            let legacy = logical_mcp_tool_name(
+                &legacy_prefix,
+                raw,
+                &legacy_normalized,
+                legacy_counts[&legacy_normalized],
+            );
             (
                 raw,
                 McpToolName {
-                    published: name.clone(),
-                    logical: name,
+                    published: logical.clone(),
+                    legacy: (legacy != logical).then_some(legacy),
+                    logical,
                 },
             )
         })
@@ -2788,6 +2942,19 @@ fn mcp_tool_names<'a>(
     names
 }
 
+fn available_auxiliary_name(
+    prefix: &str,
+    member: &str,
+    suffix: &str,
+    is_taken: impl Fn(&str) -> bool,
+) -> String {
+    let mut name = format!("{prefix}{member}");
+    while is_taken(&name) {
+        name.push_str(suffix);
+    }
+    name
+}
+
 fn mcp_auxiliary_tool_name(
     server: &str,
     prefix: &str,
@@ -2796,10 +2963,15 @@ fn mcp_auxiliary_tool_name(
     tools: &[Arc<McpTool>],
 ) -> McpToolName {
     // Resolve the logical collision the same way as before names were shortened.
-    let mut logical = format!("{prefix}{tool}");
-    while tools.iter().any(|tool| tool.logical_name == logical) {
-        logical.push_str(suffix);
-    }
+    let logical = available_auxiliary_name(prefix, tool, suffix, |name| {
+        tools.iter().any(|tool| tool.logical_name == name)
+    });
+    let legacy_prefix = format!("mcp__{}__", legacy_normalize(server));
+    let legacy = available_auxiliary_name(&legacy_prefix, tool, suffix, |name| {
+        tools
+            .iter()
+            .any(|tool| tool.legacy_name.as_deref().unwrap_or(&tool.logical_name) == name)
+    });
     let is_taken = |name: &str| tools.iter().any(|tool| tool.spec.name == name);
     let mut member = tool.to_owned();
     let published = loop {
@@ -2812,7 +2984,11 @@ fn mcp_auxiliary_tool_name(
         }
         member.push_str(suffix);
     };
-    McpToolName { logical, published }
+    McpToolName {
+        legacy: (legacy != logical).then_some(legacy),
+        logical,
+        published,
+    }
 }
 
 /// Published names remain reserved during this runtime, including after withdrawal.
@@ -3499,12 +3675,13 @@ for line in sys.stdin:
                 config: serde_json::from_value(json!({"command":"fixture"})).unwrap(),
                 workspace: PathBuf::new(),
                 provider_token: None,
-                http_options: None,
+                clients: HttpClients::default(),
                 closed: AtomicBool::new(false),
                 page_outputs: std::sync::Mutex::new(VecDeque::new()),
             }),
             remote_name: "work".into(),
             logical_name: "mcp__fixture__work".into(),
+            legacy_name: None,
             spec: ToolSpec {
                 name: "work".into(),
                 description: "fixture".into(),
@@ -4136,7 +4313,7 @@ for line in sys.stdin:
             config,
             workspace: dir.path().to_owned(),
             provider_token: None,
-            http_options: None,
+            clients: HttpClients::default(),
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
@@ -4145,6 +4322,7 @@ for line in sys.stdin:
             connection,
             remote_name: "mutate".into(),
             logical_name: "mcp__fixture__mutate".into(),
+            legacy_name: None,
             spec: ToolSpec {
                 name: "mutate".into(),
                 description: "fixture".into(),
@@ -4231,6 +4409,15 @@ for line in sys.stdin:
     }
     #[tokio::test]
     async fn http_proxy_is_preserved_when_transport_reconnects() {
+        check_http_reconnect(false).await;
+    }
+
+    #[tokio::test]
+    async fn host_http_builder_is_preserved_when_transport_reconnects() {
+        check_http_reconnect(true).await;
+    }
+
+    async fn check_http_reconnect(custom: bool) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = reqwest_mcp::Proxy::all(format!(
@@ -4277,6 +4464,7 @@ for line in sys.stdin:
                     if socket.read_line(&mut first).await.is_err() {
                         return;
                     }
+                    let mut custom_agent = false;
                     loop {
                         let mut line = String::new();
                         if socket.read_line(&mut line).await.is_err()
@@ -4285,6 +4473,9 @@ for line in sys.stdin:
                         {
                             break;
                         }
+                        custom_agent |= line
+                            .trim()
+                            .eq_ignore_ascii_case("user-agent: fixture-resource");
                         assert!(
                             !line
                                 .to_ascii_lowercase()
@@ -4302,6 +4493,7 @@ for line in sys.stdin:
                     }
                     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
                     let response = if request["method"] == "initialize" {
+                        assert_eq!(custom_agent, custom);
                         assert!(first.starts_with("POST /mcp "));
                         count.fetch_add(1, Ordering::SeqCst);
                         Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":request["params"]["protocolVersion"],"capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}).to_string())
@@ -4321,17 +4513,33 @@ for line in sys.stdin:
         let config: ServerConfig =
             serde_json::from_value(json!({"url":"http://127.0.0.1:1/mcp","oauth":false})).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let extension = McpExtension::connect_with_http_options(
-            "fixture",
-            &config,
-            root.path(),
-            None,
-            Some(HttpOptions {
-                proxies: vec![proxy],
-                idle_timeout: None,
-            }),
-        )
-        .await
+        let options = HttpOptions {
+            proxies: vec![proxy],
+            idle_timeout: None,
+        };
+        let extension = if custom {
+            let clients = HttpClients {
+                options: Some(HttpOptionsWithProxyHosts {
+                    http: options,
+                    proxy_hosts: vec![],
+                }),
+                factory: Some(Arc::new(|kind| {
+                    assert_eq!(kind, HttpClientKind::Resource);
+                    reqwest_mcp::Client::builder().user_agent("fixture-resource")
+                })),
+            };
+            McpExtension::connect_with_http_clients("fixture", &config, root.path(), None, clients)
+                .await
+        } else {
+            McpExtension::connect_with_http_options(
+                "fixture",
+                &config,
+                root.path(),
+                None,
+                Some(options),
+            )
+            .await
+        }
         .unwrap();
         assert!(extension.remote_tool_names().is_empty());
         assert!(!extension.offers_resources());
@@ -4803,6 +5011,24 @@ for line in sys.stdin:
         assert_eq!(names[second_literal], fallback);
         definitions.reverse();
         assert_eq!(assigned(&definitions), names);
+    }
+
+    #[test]
+    fn legacy_exclusion_names_preserve_the_previous_collision_suffixes() {
+        let definitions = ["A😀B", "A_B"].map(|name| {
+            serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
+        });
+        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        assert_eq!(names["A😀B"].published, "mcp__docs__A__B");
+        assert_eq!(names["A_B"].published, "mcp__docs__A_B");
+        assert_eq!(
+            names["A😀B"].legacy.as_deref(),
+            Some("mcp__docs__A_B_aacfb663")
+        );
+        assert_eq!(
+            names["A_B"].legacy.as_deref(),
+            Some("mcp__docs__A_B_6c1908f9")
+        );
     }
 
     #[test]

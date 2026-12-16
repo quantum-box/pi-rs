@@ -8,6 +8,8 @@ pub mod application_entry;
 mod async_task_protocol;
 pub mod async_task_tool;
 mod chord_ops;
+mod code_mode_dispatch;
+pub mod code_mode_journal;
 #[cfg(feature = "coding-tools")]
 pub mod coding_tools;
 pub mod compact;
