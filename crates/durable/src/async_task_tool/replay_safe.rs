@@ -872,8 +872,50 @@ impl ReportedMetadata {
     }
 }
 
-/// Follow recorded wake intents back through legacy parks. Each hop names
-/// the exact earlier attempt and must have a park result committed by this task.
+/// Older v1 wakes did not copy the completed park attempt into the reservation.
+fn unlinked_v1_park_attempt(
+    store: &durable_store::Store,
+    task: uuid::Uuid,
+    wake_commit: u64,
+) -> Result<Option<(uuid::Uuid, u64)>, durable_store::Error> {
+    use durable_store::Error;
+
+    // A committed park writes Waiting with its result. The wake and execution
+    // reservation each write the task before dispatch writes its intent.
+    // Inspect only that position. Extra writes can hide the park, and a
+    // different park needs its own intervening reservation and settlement.
+    let task_key = crate::task_store::key(task);
+    let mut park_commit = wake_commit;
+    for _ in 0..3 {
+        let Some(commit) = store.previous_commit_for_key(&task_key, park_commit)? else {
+            return Ok(None);
+        };
+        park_commit = commit;
+    }
+
+    let prefix = format!("durable/replay-safe-async/{task}/");
+    let keys = match store.scoped_put_keys_at_commit(prefix.as_bytes(), park_commit) {
+        Ok(keys) => keys,
+        Err(Error::InvalidSnapshot | Error::DocumentFrameTooLarge) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let [key] = keys.as_slice() else {
+        return Ok(None);
+    };
+    let Some(raw) = key
+        .strip_prefix(prefix.as_bytes())
+        .and_then(|key| key.strip_suffix(b"/intent/result"))
+    else {
+        return Ok(None);
+    };
+    let Ok(attempt) = uuid::Uuid::try_parse_ascii(raw) else {
+        return Ok(None);
+    };
+    Ok((raw == attempt.hyphenated().to_string().as_bytes()).then_some((attempt, park_commit)))
+}
+
+/// Follow recorded wake intents back through legacy parks. Each hop must
+/// identify the exact earlier attempt and its original committed park result.
 fn legacy_park_metadata(
     store: &durable_store::Store,
     task: &Task,
@@ -899,16 +941,24 @@ fn legacy_park_metadata(
             saved.validate()?;
             return saved.merge(metadata);
         }
-        let Some(attempt) = wake
-            .waking_park_attempt()
-            .or(park.park_attempt)
-            .filter(|id| !id.is_nil() && Some(*id) != wake.attempt_id())
-        else {
-            break;
+        let (attempt, unlinked_commit) = match wake.waking_park_attempt().or(park.park_attempt) {
+            Some(attempt) => (attempt, None),
+            None if park.version == 1 => {
+                let Some((attempt, commit)) =
+                    unlinked_v1_park_attempt(store, task.id(), wake_commit)
+                        .map_err(storage_error)?
+                else {
+                    break;
+                };
+                (attempt, Some(commit))
+            }
+            None => break,
         };
-        if park
-            .park_attempt
-            .is_some_and(|recorded| recorded != attempt)
+        if attempt.is_nil()
+            || Some(attempt) == wake.attempt_id()
+            || park
+                .park_attempt
+                .is_some_and(|recorded| recorded != attempt)
         {
             break;
         }
@@ -936,6 +986,8 @@ fn legacy_park_metadata(
             || intent.state() != &TaskState::Running
             || intent.abort_requested()
             || intent.attempt_id() != Some(attempt)
+            || (unlinked_commit.is_some()
+                && intent.checkpoint().data.get("arguments") != Some(&park.arguments))
             || !park_subject_result_matches(&wake, attempt, &park.arguments, &result.value)
         {
             break;
@@ -956,6 +1008,7 @@ fn legacy_park_metadata(
             break;
         };
         if !(intent_commit < result_commit && result_commit < wake_commit)
+            || unlinked_commit.is_some_and(|commit| commit != result_commit)
             || store
                 .first_commit_for_key(&intent_key)
                 .map_err(storage_error)?
@@ -5446,6 +5499,15 @@ mod evidence_tests {
 
     #[test]
     fn legacy_silent_repark_recovers_only_progress_linked_by_retained_intents_and_results() {
+        exercise_legacy_silent_repark(true);
+    }
+
+    #[test]
+    fn unlinked_v1_silent_repark_recovers_progress_from_the_original_park_commit() {
+        exercise_legacy_silent_repark(false);
+    }
+
+    fn exercise_legacy_silent_repark(linked: bool) {
         use crate::async_task_tool::durable_progress_key;
         use crate::runtime::{DiagnosticSeverity, ToolDiagnostic};
         use crate::task::{RegistryWake, TaskOwner};
@@ -5482,20 +5544,34 @@ mod evidence_tests {
             }],
             ..Default::default()
         };
-        let mut silent_result_key = Vec::new();
+        let persisted = |task: &Task, old_schema: bool| {
+            let mut value = serde_json::to_value(task).unwrap();
+            if old_schema {
+                // The old reservation cleared retired_attempt_id without
+                // copying it to a waking_park_attempt field.
+                value.as_object_mut().unwrap().remove("waking_park_attempt");
+            }
+            serde_json::to_vec(&value).unwrap()
+        };
+        let park_without_result = if linked {
+            "silent repark"
+        } else {
+            "first park"
+        };
+        let mut missing_result_key = Vec::new();
         for checkpoint in ["first park", "silent repark"] {
             let attempt = Uuid::new_v4();
             task.start_attempt(attempt).unwrap();
             let running = task.clone();
+            store
+                .commit(&[], &[put(key(id), persisted(&running, !linked))])
+                .unwrap();
             let mut intent_key =
                 format!("durable/replay-safe-async/{id}/{attempt}/intent").into_bytes();
             store
                 .commit(
                     &[],
-                    &[put(
-                        intent_key.clone(),
-                        serde_json::to_vec(&running).unwrap(),
-                    )],
+                    &[put(intent_key.clone(), persisted(&running, !linked))],
                 )
                 .unwrap();
             if checkpoint == "first park" {
@@ -5526,7 +5602,7 @@ mod evidence_tests {
                     .unwrap();
             }
 
-            let legacy = if checkpoint == "first park" {
+            let legacy = if checkpoint == "first park" || !linked {
                 json!({"version": 1, "arguments": arguments, "checkpoint": checkpoint})
             } else {
                 json!({
@@ -5559,16 +5635,20 @@ mod evidence_tests {
                 .commit(
                     &[],
                     &[
-                        put(key(id), serde_json::to_vec(&task).unwrap()),
+                        put(key(id), persisted(&task, !linked)),
                         put(intent_key.clone(), serde_json::to_vec(&result).unwrap()),
                     ],
                 )
                 .unwrap();
+            if checkpoint == park_without_result {
+                missing_result_key = intent_key;
+            }
             if checkpoint == "first park" {
                 task.wake().unwrap();
                 task.set_registry_wake(RegistryWake::Published);
-            } else {
-                silent_result_key = intent_key;
+                store
+                    .commit(&[], &[put(key(id), persisted(&task, !linked))])
+                    .unwrap();
             }
         }
         drop(store);
@@ -5577,14 +5657,17 @@ mod evidence_tests {
         let mut task = TaskStore::new(&store).load(id).unwrap().unwrap().task;
         task.wake().unwrap();
         task.set_registry_wake(RegistryWake::Published);
+        store
+            .commit(&[], &[put(key(id), persisted(&task, false))])
+            .unwrap();
         let attempt = Uuid::new_v4();
         task.start_attempt(attempt).unwrap();
+        store
+            .commit(&[], &[put(key(id), persisted(&task, false))])
+            .unwrap();
         let wake_key = format!("durable/replay-safe-async/{id}/{attempt}/intent").into_bytes();
         store
-            .commit(
-                &[],
-                &[put(wake_key.clone(), serde_json::to_vec(&task).unwrap())],
-            )
+            .commit(&[], &[put(wake_key.clone(), persisted(&task, false))])
             .unwrap();
 
         let recovered = legacy_park_metadata(&store, &task, &wake_key).unwrap();
@@ -5592,13 +5675,13 @@ mod evidence_tests {
         assert_eq!(recovered.diagnostics, report.diagnostics);
         assert!(!recovered.diagnostics_truncated);
 
-        // The earlier report still exists, but the silent repark now lacks
-        // evidence that its execution actually ended in the committed wait.
+        // The earlier report still exists, but part of its park evidence
+        // is missing. The unrelated report must remain excluded.
         store
             .commit(
                 &[],
                 &[Mutation::Delete {
-                    key: silent_result_key,
+                    key: missing_result_key,
                 }],
             )
             .unwrap();

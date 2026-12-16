@@ -663,11 +663,15 @@ recovery.
 
 For older parks without saved metadata, recovery follows the attempt IDs
 recorded in wake intents. Each step requires the same task's original park
-result, committed with the task before the next wake intent. A report must
-have committed between its own intent and park result. A silent repark can
-carry an earlier report across an upgrade while that chain is available.
-Recovery stops at a missing or mismatched link and keeps the metadata already
-verified.
+result, committed with the task before the next wake intent. For a v1
+checkpoint without an attempt ID, recovery requires the tracked park, wake,
+and reservation writes immediately preceding that task's wake intent. The
+park commit must identify a single result. The execution intent and result
+must match the saved arguments and checkpoint. A report must have committed
+between its own intent and park result. A silent repark can carry an earlier
+report across an upgrade while that chain is available. Missing or ambiguous
+records, including additional task writes that obscure the v1 sequence, stop
+recovery at that link and preserve the metadata already verified.
 See [upstream wake initialization](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L752-L777)
 and [upstream result assembly](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L1152-L1173).
 The parent receives the rich result from the hooks with the subject derived

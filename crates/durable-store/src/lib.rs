@@ -3042,6 +3042,21 @@ impl Store {
         )?)
     }
 
+    /// Last tracked put of a key strictly before a store commit sequence.
+    pub fn previous_commit_for_key(&self, key: &[u8], before: u64) -> Result<Option<u64>, Error> {
+        if before > i64::MAX as u64 {
+            return Err(Error::InvalidSnapshot);
+        }
+        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        Ok(conn
+            .query_row(
+                "SELECT sequence FROM durable_commit_versions WHERE key=?1 AND sequence<?2 ORDER BY version DESC LIMIT 1",
+                params![key, before],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Find the immutable fork snapshot from the last tracked runtime write at
     /// or before `sequence`. A write lacking a matching snapshot fails closed.
     pub fn runtime_snapshot_at(
