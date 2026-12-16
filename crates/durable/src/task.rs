@@ -57,6 +57,7 @@ impl Task {
             restarts: 0,
             restart_limit,
             recovered_restart_subject_intent: None,
+            recovered_initial_subject_arguments_version: None,
             delivered_signal: None,
             typed_wake: None,
             registry_wake: None,
@@ -203,6 +204,7 @@ impl Task {
         self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         // Migration does not consume a child wake or unfreeze a replayed one.
         self.checkpoint = checkpoint;
@@ -229,6 +231,7 @@ impl Task {
             && self.woken_interrupted_attempt.is_none()
             && self.restarts == 0
             && self.recovered_restart_subject_intent.is_none()
+            && self.recovered_initial_subject_arguments_version.is_none()
             && self.attempt_id.is_none()
             && self.nested_tool_subject.is_none()
             && self.nested_cancel_subject.is_none()
@@ -242,6 +245,24 @@ impl Task {
             && self.ended_children.is_none()
             && self.wake_children.is_none()
             && self.child_wait_deadline_millis.is_none()
+    }
+
+    pub(crate) fn tracks_initial_subject_recovery(&self) -> bool {
+        self.replay_safe
+            && self.task_tool
+            && matches!(self.owner, TaskOwner::Task(_))
+            && matches!(
+                self.checkpoint.phase.as_str(),
+                "initial" | "replay-safe-async-prepared"
+            )
+    }
+
+    pub(crate) fn recovered_initial_subject_arguments_version(&self) -> Option<u64> {
+        self.recovered_initial_subject_arguments_version
+    }
+
+    pub(crate) fn record_recovered_initial_subject_arguments(&mut self, version: u64) {
+        self.recovered_initial_subject_arguments_version = Some(version);
     }
 
     fn tracks_nested_tool_park(&self) -> bool {
@@ -533,6 +554,7 @@ impl Task {
         self.aborted_park_attempt = None;
         self.restarts = 0;
         self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -625,6 +647,7 @@ impl Task {
         self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         Ok(())
     }
 
@@ -651,6 +674,7 @@ impl Task {
         self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -866,6 +890,7 @@ impl Task {
         self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -880,6 +905,7 @@ impl Task {
             return Err(TransitionError::InvalidState);
         }
         self.state = TaskState::Failed("abort restart limit".into());
+        self.recovered_initial_subject_arguments_version = None;
         self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.typed_wake = None;
@@ -922,6 +948,7 @@ impl Task {
         self.waking_park_attempt = None;
         self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;

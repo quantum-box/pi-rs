@@ -1872,6 +1872,29 @@ async fn exercise_conversation_park_claim_with_late_publication(
             retry_final_park_receipt.then(|| contend_for_cancel_receipt(root_id, &path));
         let nested_receipt_attempts =
             retry_final_unhooked_receipt.then(|| contend_for_cancel_receipt(child_id, &path));
+        let unhooked_settlements = retry_final_unhooked_receipt.then(|| {
+            [child_id, root_id].map(|id| {
+                let path = path.clone();
+                let calls = calls.clone();
+                let receipt_key =
+                    format!("durable/replay-safe-async/{id}/conversation-park-cancel-receipt")
+                        .into_bytes();
+                let observed_key = receipt_key.clone();
+                let (observed, settlement) = tokio::sync::oneshot::channel();
+                crate::task_scheduler::on_conversation_cancel_settlement(id, move || {
+                    let store = durable_store::Store::open(path).unwrap();
+                    let running = crate::task_store::TaskStore::new(&store)
+                        .load(id)
+                        .unwrap()
+                        .unwrap();
+                    let receipt = store.get(&observed_key).unwrap().unwrap();
+                    observed
+                        .send((running, receipt.version, calls.load(Ordering::SeqCst)))
+                        .unwrap();
+                });
+                (id, receipt_key, settlement)
+            })
+        });
         let foreign_receipt_saved = substitute_final_park_receipt.then(|| {
             let path = path.clone();
             let (saved, observed) = tokio::sync::oneshot::channel();
@@ -2126,23 +2149,91 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     }
                 );
             }
-            if retry_final_unhooked_receipt {
-                for (id, attempts) in [
-                    (child_id, nested_receipt_attempts.unwrap()),
-                    (root_id, receipt_attempts.unwrap()),
-                ] {
+            if let Some(settlements) = unhooked_settlements {
+                use crate::task_scheduler::{
+                    ConversationCancelReceipt, conversation_cancel_terminal_key,
+                    nested_cancel_terminal_checks, read_conversation_cancel_claim,
+                    validate_conversation_cancel_receipt,
+                };
+                use durable_store::{Check, Expected};
+
+                let attempts = [nested_receipt_attempts.unwrap(), receipt_attempts.unwrap()];
+                let mut checks = Vec::new();
+                // Final unhooked cancellation settles directly from the checked receipt.
+                for (index, ((id, receipt_key, mut settlement), attempts)) in
+                    settlements.into_iter().zip(attempts).enumerate()
+                {
                     assert_eq!(attempts.load(Ordering::SeqCst), BUSY_RECEIPT_ATTEMPTS + 1);
-                    let task = tasks.load(id).unwrap().unwrap();
-                    assert!(task.task.is_final_abort_attempt());
-                    let (receipt, checks) =
-                        crate::task_scheduler::parked_terminal_receipt_checks(&store, &task)
-                            .unwrap();
+                    let (running, receipt_version, callback_count) = settlement.try_recv().unwrap();
+                    assert_eq!(callback_count, index + 1);
+                    assert_eq!(running.task.state(), &TaskState::Running);
+                    assert!(running.task.is_final_abort_attempt());
+
+                    let entry = store.get(&receipt_key).unwrap().unwrap();
+                    assert_eq!(entry.version, receipt_version);
+                    let receipt: ConversationCancelReceipt =
+                        serde_json::from_slice(&entry.value).unwrap();
+                    let (claim, claim_check) = read_conversation_cancel_claim(
+                        &store,
+                        id,
+                        running.task.attempt_id().unwrap(),
+                        receipt.claim.claim_id,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    validate_conversation_cancel_receipt(&receipt, &claim).unwrap();
+                    assert_eq!(&claim.checkpoint, running.task.checkpoint());
+                    assert_eq!(Some(claim.kind.as_str()), running.task.kind());
+                    assert_eq!(claim.definition_version, running.task.definition_version());
                     assert_eq!(receipt.version, 1);
+                    assert_eq!(receipt.result, "callback returned");
                     assert!(receipt.after_result.is_none());
                     assert!(receipt.abort_result.is_none());
                     assert!(receipt.nested_subject.is_none());
-                    store.commit(&checks, &[]).unwrap();
+
+                    let terminal = tasks.load(id).unwrap().unwrap();
+                    let mut expected = running.task;
+                    expected.cancel().unwrap();
+                    expected.set_nested_cancel_subject(None);
+                    assert_eq!(terminal.task, expected);
+                    let task_key = crate::task_store::key(id);
+                    let receipt_commit = store
+                        .commit_for_version(&receipt_key, receipt_version)
+                        .unwrap()
+                        .unwrap();
+                    let terminal_commit = store
+                        .commit_for_version(&task_key, terminal.version)
+                        .unwrap()
+                        .unwrap();
+                    assert!(receipt_commit < terminal_commit);
+                    checks.extend([
+                        claim_check,
+                        Check {
+                            key: receipt_key,
+                            expected: Expected::Version(receipt_version),
+                        },
+                        Check {
+                            key: task_key,
+                            expected: Expected::Version(terminal.version),
+                        },
+                        Check {
+                            key: conversation_cancel_terminal_key(id),
+                            expected: Expected::Missing,
+                        },
+                    ]);
                 }
+                let child = tasks.load(child_id).unwrap().unwrap();
+                let (child_checks, _identity) = nested_cancel_terminal_checks(
+                    &store,
+                    &child,
+                    &recovery_registry,
+                    store.put_version().unwrap(),
+                    None,
+                )
+                .unwrap();
+                checks.extend(child_checks);
+                store.commit(&checks, &[]).unwrap();
+                assert_eq!(after_calls.load(Ordering::SeqCst), 0);
                 assert_eq!(subject_calls.load(Ordering::SeqCst), subjects_before_abort);
             } else if final_abort {
                 if let Some(attempts) = receipt_attempts {

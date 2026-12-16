@@ -26,6 +26,10 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 enum LiveChildrenControl {
     Normal,
     CountSubjects(Arc<std::sync::atomic::AtomicUsize>),
+    InitialRestore(Arc<std::sync::atomic::AtomicUsize>),
+    RestartLimit {
+        pause_subject: bool,
+    },
     HoldAfterUnsafeReceipt,
     HoldDuringReceiptRecovery,
     ExpectUnsafeReceipt,
@@ -66,6 +70,15 @@ impl Tool for LiveChildrenTool {
 
     async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
         if self.name == "leaf" {
+            if matches!(
+                self.control,
+                LiveChildrenControl::InitialRestore(_) | LiveChildrenControl::RestartLimit { .. }
+            ) && arguments["value"] == "left"
+                && let Some(dir) = &self.journal
+            {
+                std::fs::write(dir.join("left-preparing"), b"ready").unwrap();
+                std::future::pending::<()>().await;
+            }
             arguments["path"] = json!("normalized/path");
             #[cfg(feature = "test-hooks")]
             if let LiveChildrenControl::PausePreparation { reached, resume } = &self.control {
@@ -84,6 +97,23 @@ impl Tool for LiveChildrenTool {
             return Ok(None);
         }
         assert_eq!(self.name, "leaf");
+        if let LiveChildrenControl::RestartLimit { pause_subject } = &self.control {
+            use std::io::Write;
+            let value = arguments["value"].as_str().unwrap();
+            let journal = self.journal.as_ref().unwrap();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(journal.join(format!("subject-{value}")))
+                .unwrap()
+                .write_all(b"x")
+                .unwrap();
+            if *pause_subject {
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
         if matches!(self.control, LiveChildrenControl::HoldAfterUnsafeReceipt) {
             // The executor captures the unsafe receipt before computing the
             // subject or staging the task result.
@@ -103,7 +133,9 @@ impl Tool for LiveChildrenTool {
                 std::thread::park();
             }
         }
-        if let LiveChildrenControl::CountSubjects(calls) = &self.control {
+        if let LiveChildrenControl::CountSubjects(calls)
+        | LiveChildrenControl::InitialRestore(calls) = &self.control
+        {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         match arguments["path"].as_str() {
@@ -203,6 +235,8 @@ impl DurableAsyncTool for LiveChildrenTool {
         if matches!(
             self.control,
             LiveChildrenControl::ParkChildren { park_parent: true }
+                | LiveChildrenControl::InitialRestore(_)
+                | LiveChildrenControl::RestartLimit { .. }
         ) {
             if resume.checkpoint.is_some() {
                 return Ok(DurableToolStep::Complete(Outcome::Succeeded("done".into())));
@@ -567,6 +601,7 @@ async fn replay_safe_checkpointable_parent_awaits_live_generic_task_tools() {
         false,
         None,
         false,
+        None,
     )
     .await;
 }
@@ -632,6 +667,7 @@ async fn replay_safe_checkpointable_parent_calls_an_ordinary_registered_leaf() {
         true,
         None,
         false,
+        None,
     )
     .await;
 }
@@ -762,6 +798,7 @@ async fn exercise_ordinary_tool_host(unsafe_parent: bool) {
         false,
         Some(parent),
         unsafe_parent,
+        None,
     )
     .await;
     assert_eq!(entered.available_permits(), 2);
@@ -775,6 +812,7 @@ async fn exercise_registered_leaf(
     reports_progress: bool,
     parent: Option<Arc<dyn DurableAsyncTool>>,
     unsafe_parent: bool,
+    extensions: Option<extension::Registry>,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let leaf_registration = leaf.register();
@@ -799,6 +837,18 @@ async fn exercise_registered_leaf(
             vec![leaf],
             UnsafeDurableAuthorization::interruption_requires_reconciliation(),
         )
+    } else if let Some(extensions) = &extensions {
+        register_conversation_replay_safe_durable_tool_with_selected_hooks(
+            &mut registry,
+            parent,
+            "live-generic-parent",
+            1,
+            vec![leaf],
+            &extensions.snapshot(),
+            &[INVALID_PARK_EXTENSION.into()],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+            ReplaySafeConversationHooksAuthorization::host_attests_hooks_replay_safe(),
+        )
     } else {
         register_conversation_replay_safe_durable_tool(
             &mut registry,
@@ -810,7 +860,8 @@ async fn exercise_registered_leaf(
         )
     }
     .unwrap();
-    let mut scheduler = Scheduler::open(
+    let selected_after = extensions.is_some();
+    let mut scheduler = Scheduler::open_with_extensions(
         dir.path().join("db"),
         Options {
             model: Arc::new(ModelStub {
@@ -821,6 +872,7 @@ async fn exercise_registered_leaf(
             max_turns: 4,
             uncertain_policy: UncertainPolicy::RequireReconciliation,
         },
+        extensions.unwrap_or_default(),
     )
     .unwrap();
     let driver = scheduler.start_tasks(registry).unwrap();
@@ -831,6 +883,11 @@ async fn exercise_registered_leaf(
             max_output_tokens: 100,
         })
         .unwrap();
+    if selected_after {
+        scheduler
+            .select_extensions(conversation, vec![INVALID_PARK_EXTENSION.into()])
+            .unwrap();
+    }
     let progress_cursor = scheduler.progress_history_from_now(conversation).unwrap();
     scheduler.submit(conversation, None, "work".into()).unwrap();
     tokio::time::timeout(Duration::from_secs(15), scheduler.wait(conversation))
@@ -878,39 +935,120 @@ async fn exercise_registered_leaf(
 
 #[tokio::test]
 async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
-    exercise_failed_nested_child(false, "validated/target", None).await;
+    exercise_failed_nested_child(
+        FailedChildStep::ExecutionError,
+        "validated/target",
+        None,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn invalid_nested_park_keeps_the_subject_of_its_validated_arguments() {
     // The path and the JSON object syntax total exactly 1,024 UTF-16 code units.
-    exercise_failed_nested_child(true, &"界".repeat(1013), None).await;
+    exercise_failed_nested_child(FailedChildStep::EmptyWait, &"界".repeat(1013), None, false).await;
 }
 
 #[tokio::test]
 async fn invalid_nested_park_keeps_the_warning_for_an_oversized_subject() {
     exercise_failed_nested_child(
-        true,
+        FailedChildStep::EmptyWait,
         &"界".repeat(1014),
         Some("tool subject exceeded 1,024 UTF-16 code units"),
+        false,
     )
     .await;
 }
 
+#[tokio::test]
+async fn empty_nested_wait_runs_selected_after_with_invalid_park() {
+    exercise_failed_nested_child(FailedChildStep::EmptyWait, "validated/target", None, true).await;
+}
+
+#[tokio::test]
+async fn invalid_nested_registry_wait_runs_selected_after_and_keeps_subject_warning() {
+    exercise_failed_nested_child(
+        FailedChildStep::InvalidRegistryWait,
+        &"界".repeat(1014),
+        Some("tool subject exceeded 1,024 UTF-16 code units"),
+        true,
+    )
+    .await;
+}
+
+const INVALID_PARK_EXTENSION: &str = "invalid-park-after";
+
+#[derive(Clone, Copy)]
+enum FailedChildStep {
+    ExecutionError,
+    EmptyWait,
+    InvalidRegistryWait,
+}
+
+impl FailedChildStep {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::ExecutionError => "fixture execution failed",
+            Self::EmptyWait => "invalid wait size",
+            Self::InvalidRegistryWait => "invalid registry wait",
+        }
+    }
+}
+
 async fn exercise_failed_nested_child(
-    invalid_park: bool,
+    step: FailedChildStep,
     validated_path: &str,
     subject_warning: Option<&'static str>,
+    selected_after: bool,
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ObserveInvalidPark {
+        validated_path: String,
+        reason: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Hook for ObserveInvalidPark {
+        async fn after_tool_blocks(
+            &self,
+            call: &extension::ToolCall,
+            result: &ToolBlockResult,
+            nested: bool,
+            _: &Context<'_>,
+        ) -> Result<Option<ToolBlockResult>, String> {
+            if call.name != "leaf" {
+                return Ok(None);
+            }
+            assert!(nested);
+            assert_eq!(call.arguments["path"], self.validated_path.as_str());
+            assert_eq!(result.extra["isError"], true);
+            assert!(result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code.as_deref() == Some("invalid_park")
+                    && matches!(
+                        diagnostic.severity,
+                        pi_rs_durable::runtime::DiagnosticSeverity::Error
+                    )
+                    && diagnostic.message.contains(self.reason)
+            }));
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut result = result.clone();
+            result.output = vec![json!({"type": "text", "text": "invalid park observed"})];
+            Ok(Some(result))
+        }
+    }
 
     #[derive(Clone)]
     struct SubjectTool {
         name: &'static str,
-        invalid_park: bool,
+        step: FailedChildStep,
         validated_path: String,
         subject_warning: Option<&'static str>,
+        selected_after: bool,
         subject_calls: Arc<AtomicUsize>,
+        execution_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -959,27 +1097,59 @@ async fn exercise_failed_nested_child(
             host: &dyn DurableTaskHost,
         ) -> Result<DurableToolStep, String> {
             if self.name == "leaf" {
+                self.execution_calls.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(args["path"], self.validated_path.as_str());
-                if self.invalid_park {
-                    args["path"] = json!("modified by execution");
-                    return Ok(DurableToolStep::Park {
-                        checkpoint: args,
-                        wait: DurableWait::All(vec![]),
-                    });
-                }
-                return Err("fixture execution failed".into());
+                let wait = match self.step {
+                    FailedChildStep::ExecutionError => return Err(self.step.reason().into()),
+                    FailedChildStep::EmptyWait => DurableWait::All(vec![]),
+                    FailedChildStep::InvalidRegistryWait => {
+                        if resume.checkpoint.is_none() {
+                            return Ok(DurableToolStep::Park {
+                                checkpoint: json!("before invalid registry wait"),
+                                wait: DurableWait::RegistryChange {
+                                    observed: host.registry_epoch()?,
+                                    until_millis: 0,
+                                },
+                            });
+                        }
+                        assert_eq!(
+                            resume.checkpoint,
+                            Some(json!("before invalid registry wait"))
+                        );
+                        DurableWait::RegistryChange {
+                            observed: uuid::Uuid::nil(),
+                            until_millis: 0,
+                        }
+                    }
+                };
+                args["path"] = json!("modified by execution");
+                return Ok(DurableToolStep::Park {
+                    checkpoint: args,
+                    wait,
+                });
             }
             if let Some(checkpoint) = resume.checkpoint {
                 let child: AsyncTaskCall = serde_json::from_value(checkpoint).unwrap();
-                let reason = if self.invalid_park {
-                    "invalid wait size"
+                let result = host.child_result(&child).await?;
+                if self.selected_after {
+                    let Some(AsyncTaskResult::Rich(result)) = result else {
+                        panic!("expected the selected after result");
+                    };
+                    assert_eq!(result.extra["isError"], true);
+                    assert_eq!(
+                        result.output,
+                        vec![json!({"type": "text", "text": "invalid park observed"})]
+                    );
+                    assert!(result.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code.as_deref() == Some("invalid_park")
+                            && diagnostic.message.contains(self.step.reason())
+                    }));
                 } else {
-                    "fixture execution failed"
-                };
-                assert_eq!(
-                    host.child_result(&child).await?,
-                    Some(AsyncTaskResult::Failed(reason.into()))
-                );
+                    assert_eq!(
+                        result,
+                        Some(AsyncTaskResult::Failed(self.step.reason().into()))
+                    );
+                }
                 let expected_subject = match self.subject_warning {
                     Some(warning) => Err(warning.into()),
                     None => Ok(serde_json::Map::from_iter([(
@@ -1003,26 +1173,64 @@ async fn exercise_failed_nested_child(
     }
 
     let subject_calls = Arc::new(AtomicUsize::new(0));
+    let execution_calls = Arc::new(AtomicUsize::new(0));
+    let after_calls = Arc::new(AtomicUsize::new(0));
     let root = SubjectTool {
         name: "root",
-        invalid_park,
+        step,
         validated_path: validated_path.into(),
         subject_warning,
+        selected_after,
         subject_calls: subject_calls.clone(),
+        execution_calls: execution_calls.clone(),
     };
+    let leaf = Arc::new(SubjectTool {
+        name: "leaf",
+        ..root.clone()
+    });
     let mut registry = Registry::default();
-    let leaf = register_conversation_replay_safe_durable_tool(
-        &mut registry,
-        Arc::new(SubjectTool {
-            name: "leaf",
-            ..root.clone()
-        }),
-        "failed-subject-child",
-        1,
-        vec![],
-        ReplaySafeAuthorization::host_attests_replay_safe(),
-    )
-    .unwrap();
+    let (leaf, extensions) = if selected_after {
+        let mut extensions = extension::Registry::default();
+        extensions
+            .install_identified(
+                Extension {
+                    name: INVALID_PARK_EXTENSION.into(),
+                    hooks: vec![Arc::new(ObserveInvalidPark {
+                        validated_path: validated_path.into(),
+                        reason: step.reason(),
+                        calls: after_calls.clone(),
+                    })],
+                    ..Default::default()
+                },
+                ExtensionIdentity::new(1, "invalid-park-after-v1".into(), vec!["hook-v1".into()])
+                    .unwrap(),
+            )
+            .unwrap();
+        let adapter = register_conversation_replay_safe_durable_tool_with_selected_hooks(
+            &mut registry,
+            leaf,
+            "failed-subject-child",
+            1,
+            vec![],
+            &extensions.snapshot(),
+            &[INVALID_PARK_EXTENSION.into()],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+            ReplaySafeConversationHooksAuthorization::host_attests_hooks_replay_safe(),
+        )
+        .unwrap();
+        (adapter, Some(extensions))
+    } else {
+        let adapter = register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            leaf,
+            "failed-subject-child",
+            1,
+            vec![],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+        .unwrap();
+        (adapter, None)
+    };
     exercise_registered_leaf(
         registry,
         leaf,
@@ -1030,9 +1238,20 @@ async fn exercise_failed_nested_child(
         false,
         Some(Arc::new(root)),
         false,
+        extensions,
     )
     .await;
+    let expected_executions = if matches!(step, FailedChildStep::InvalidRegistryWait) {
+        2
+    } else {
+        1
+    };
+    assert_eq!(execution_calls.load(Ordering::SeqCst), expected_executions);
     assert_eq!(subject_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        after_calls.load(Ordering::SeqCst),
+        if selected_after { 1 } else { 0 }
+    );
 }
 
 #[tokio::test]
@@ -1947,6 +2166,133 @@ async fn exercise_immediately_admitted_siblings(
     }
 }
 
+#[tokio::test]
+async fn replay_safe_child_restart_limit_worker() {
+    let Some(dir) = std::env::var_os("PI_CHILD_RESTART_LIMIT_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let stage = std::env::var("PI_CHILD_RESTART_LIMIT_STAGE").unwrap();
+    let (mut options, registry) = live_children_setup(
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Some(dir.clone()),
+        false,
+        false,
+        LiveChildrenParent::Controlled(LiveChildrenControl::RestartLimit {
+            pause_subject: stage == "subject",
+        }),
+        false,
+    );
+    options.restart_limit = 1;
+    let mut scheduler = Scheduler::open(dir.join("db"), options).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let conversation_file = dir.join("conversation");
+    if stage == "initial" {
+        let conversation = scheduler
+            .create_conversation(Config {
+                model: "test".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 100,
+            })
+            .unwrap();
+        std::fs::write(&conversation_file, conversation.to_string()).unwrap();
+        scheduler.submit(conversation, None, "work".into()).unwrap();
+        std::future::pending::<()>().await;
+    }
+    let conversation = std::fs::read_to_string(conversation_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+    scheduler.schedule(conversation);
+    scheduler.wait(conversation).await.unwrap();
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_safe_child_at_restart_limit_uses_recorded_arguments_once() {
+    use pi_rs_durable::{task::TaskOwner, task_store::TaskStore};
+
+    for interrupt_subject in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn = |stage: &str| {
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "replay_safe_child_restart_limit_worker"])
+                .env("PI_CHILD_RESTART_LIMIT_DIR", dir.path())
+                .env("PI_CHILD_RESTART_LIMIT_STAGE", stage)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let cuts: &[(&str, &[&str])] = if interrupt_subject {
+            &[
+                ("initial", &["left-preparing", "right"]),
+                ("subject", &["subject-right"]),
+            ]
+        } else {
+            &[("initial", &["left-preparing", "right"])]
+        };
+        for &(stage, markers) in cuts {
+            let mut worker = spawn(stage);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !markers.iter().all(|name| {
+                    std::fs::metadata(dir.path().join(name)).is_ok_and(|file| file.len() > 0)
+                }) {
+                    assert!(worker.try_wait().unwrap().is_none());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("worker did not reach the expected crash boundary");
+            worker.kill().await.unwrap();
+        }
+
+        let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+        let tasks = TaskStore::new(&store);
+        let children: Vec<_> = tasks
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|row| matches!(row.task.owner(), TaskOwner::Task(_)))
+            .collect();
+        assert_eq!(children.len(), 2);
+        let mut worker = spawn("resume");
+        let status = tokio::time::timeout(Duration::from_secs(15), worker.wait())
+            .await
+            .expect("restart-limit settlement did not finish")
+            .unwrap();
+        assert!(status.success());
+
+        for child in children {
+            let task = tasks.load(child.task.id()).unwrap().unwrap().task;
+            assert!(task.replay_safe());
+            assert_eq!(task.restart_limit(), 1);
+            assert!(matches!(
+                task.state(),
+                TaskState::Failed(reason) if reason == "restart limit"
+            ));
+            let right = task.input()["value"] == "right";
+            let expected = if right && !interrupt_subject {
+                json!({"Ok":{"path":"normalized/path"}})
+            } else {
+                Value::Null
+            };
+            assert_eq!(
+                serde_json::to_value(&task).unwrap()["nested_tool_subject"],
+                expected
+            );
+        }
+        assert_eq!(std::fs::read(dir.path().join("right")).unwrap(), b"x");
+        assert_eq!(
+            std::fs::read(dir.path().join("subject-right")).unwrap(),
+            b"x"
+        );
+        assert!(!dir.path().join("left").exists());
+        assert!(!dir.path().join("subject-left").exists());
+    }
+}
+
 const RECEIPT_RECOVERY_RESTART_LIMIT: u32 = 2;
 
 #[tokio::test]
@@ -1962,10 +2308,11 @@ async fn immediately_admitted_siblings_crash_worker() {
     let stop_after_receipt = std::env::var_os("PI_IMMEDIATE_CHILD_STOP_AFTER_RECEIPT").is_some();
     let receipt_recovery = std::env::var("PI_IMMEDIATE_CHILD_RECEIPT_RECOVERY").ok();
     let resume_receipt_recovery = receipt_recovery.as_deref() == Some("resume");
+    let initial_restore = std::env::var_os("PI_IMMEDIATE_CHILD_INITIAL_RESTORE").is_some();
     let (mut options, registry) = live_children_setup(
         Arc::new(tokio::sync::Semaphore::new(0)),
         Arc::new(tokio::sync::Semaphore::new(
-            if (unsafe_children || unsafe_parent) && !stop_after_receipt {
+            if initial_restore || (unsafe_children || unsafe_parent) && !stop_after_receipt {
                 0
             } else {
                 2
@@ -1976,6 +2323,10 @@ async fn immediately_admitted_siblings_crash_worker() {
         unsafe_children,
         if resume_receipt_recovery {
             LiveChildrenParent::Controlled(LiveChildrenControl::HoldDuringReceiptRecovery)
+        } else if initial_restore {
+            LiveChildrenParent::Controlled(LiveChildrenControl::InitialRestore(Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            )))
         } else if stop_after_receipt {
             LiveChildrenParent::Controlled(LiveChildrenControl::HoldAfterUnsafeReceipt)
         } else if grandchildren {
@@ -2020,6 +2371,144 @@ async fn immediately_admitted_siblings_crash_worker() {
     std::fs::write(dir.join("conversation"), conversation.to_string()).unwrap();
     scheduler.submit(conversation, None, "work".into()).unwrap();
     std::future::pending::<()>().await;
+}
+
+#[tokio::test]
+async fn abort_of_recovered_initial_children_uses_only_verified_execution_arguments() {
+    use durable_store::{Check, Expected, Mutation};
+    use pi_rs_durable::{
+        runtime::Harness, task::TaskOwner, task_scheduler::TickReservation, task_store::TaskStore,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (reserve_again, replace_arguments) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "immediately_admitted_siblings_crash_worker"])
+            .env("PI_IMMEDIATE_CHILD_CRASH_DIR", dir.path())
+            .env("PI_IMMEDIATE_CHILD_INITIAL_RESTORE", "1")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !dir.path().join("left-preparing").exists() || !dir.path().join("right").exists()
+            {
+                assert!(worker.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("left should be preparing while right is executing");
+        worker.kill().await.unwrap();
+
+        let store = durable_store::Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        let children: Vec<_> = tasks
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|record| matches!(record.task.owner(), TaskOwner::Task(_)))
+            .map(|record| {
+                let task = record.task;
+                let dispatched = task.input()["value"] == "right";
+                assert_eq!(task.state(), &TaskState::Running);
+                assert_eq!(task.checkpoint().phase, "initial");
+                let key = format!(
+                    "durable/checkpointable-cancel-subject/{}/arguments",
+                    task.id()
+                )
+                .into_bytes();
+                assert_eq!(store.get(&key).unwrap().is_some(), dispatched);
+                (task.id(), dispatched, key)
+            })
+            .collect();
+        assert_eq!(children.len(), 2);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (options, registry) = live_children_setup(
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            None,
+            false,
+            false,
+            LiveChildrenParent::Controlled(LiveChildrenControl::InitialRestore(calls.clone())),
+            false,
+        );
+        let mut harness = Harness::open_paused(&path, options.clone()).unwrap();
+        let mut scheduler = harness.attach_tasks(registry.clone()).unwrap();
+        for (id, _, _) in &children {
+            let recovered = tasks.load(*id).unwrap().unwrap().task;
+            assert_eq!(recovered.state(), &TaskState::Ready);
+            assert_eq!(recovered.restarts(), 1);
+        }
+
+        let mut reservations = Vec::new();
+        if reserve_again {
+            for _ in &children {
+                let TickReservation::Invocation(reservation) = scheduler.reserve_tick(0).unwrap()
+                else {
+                    panic!("expected to reserve a recovered child");
+                };
+                let id = reservation.task_id();
+                assert!(children.iter().any(|(child, _, _)| *child == id));
+                let task = tasks.load(id).unwrap().unwrap().task;
+                assert_eq!(task.state(), &TaskState::Running);
+                let snapshot = serde_json::to_value(&task).unwrap();
+                let attempt = snapshot["attempt_id"].as_str().unwrap();
+                let intent = format!("durable/replay-safe-async/{id}/{attempt}/intent");
+                assert!(store.get(intent.as_bytes()).unwrap().is_none());
+                reservations.push(reservation);
+            }
+        }
+        for (id, dispatched, key) in &children {
+            if *dispatched && replace_arguments {
+                let entry = store.get(key).unwrap().unwrap();
+                store
+                    .commit(
+                        &[Check {
+                            key: key.clone(),
+                            expected: Expected::Version(entry.version),
+                        }],
+                        &[Mutation::Put {
+                            key: key.clone(),
+                            value: entry.value,
+                        }],
+                    )
+                    .unwrap();
+            }
+            harness.request_abort_task(*id).unwrap();
+        }
+        drop(reservations);
+        drop(scheduler);
+        drop(harness);
+
+        let harness = Harness::open_paused(&path, options).unwrap();
+        let driver = harness.start_tasks(registry).unwrap();
+        let cancel = pi_rs_core::CancellationToken::new();
+        for (id, dispatched, _) in children {
+            tokio::time::timeout(Duration::from_secs(15), driver.wait_for_task(id, &cancel))
+                .await
+                .unwrap()
+                .unwrap();
+            let task = tasks.load(id).unwrap().unwrap().task;
+            assert_eq!(task.state(), &TaskState::Cancelled);
+            assert_eq!(task.restarts(), 0);
+            let expected = if dispatched && !replace_arguments {
+                json!({"Ok":{"path":"normalized/path"}})
+            } else {
+                Value::Null
+            };
+            let record = serde_json::to_value(&task).unwrap();
+            assert_eq!(record["nested_tool_subject"], expected);
+            assert!(record["nested_cancel_subject"].is_null());
+            assert!(record["aborted_park_attempt"].is_null());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(!replace_arguments)
+        );
+        driver.shutdown().unwrap();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

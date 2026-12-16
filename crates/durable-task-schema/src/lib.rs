@@ -182,6 +182,9 @@ macro_rules! declare_task_schema {
             /// Last verified dispatch within the current restart sequence.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             recovered_restart_subject_intent: Option<RestartSubjectIntent>,
+            /// Argument record verified when recovering a nested tool before its first park.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            recovered_initial_subject_arguments_version: Option<u64>,
             #[serde(default)]
             delivered_signal: Option<Uuid>,
             #[serde(default)]

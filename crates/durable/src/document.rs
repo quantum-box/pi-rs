@@ -3029,13 +3029,11 @@ impl<'a> TaskDocuments<'a> {
         Ok(())
     }
     /// Discard a handler's staged work without performing further storage I/O.
-    /// A panicked invocation must still be able to publish its failure even
-    /// when the handler left a conflict or staged input in this context.
-    pub(crate) fn discard_staged(self) -> Self {
-        Self {
+    pub(crate) fn discard_staged(&mut self) {
+        *self = Self {
             store: self.store,
             input_validator: self.input_validator,
-            task: self.task,
+            task: self.task.clone(),
             revision: self.revision,
             acquired: HashSet::new(),
             definitions: HashMap::new(),
@@ -3057,7 +3055,7 @@ impl<'a> TaskDocuments<'a> {
             keyed_child_handlers: HashMap::new(),
             reads: HashMap::new(),
             writes: HashMap::new(),
-        }
+        };
     }
 
     /// Detach only from the actual store owner and the handler's reservation.

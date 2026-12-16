@@ -780,6 +780,8 @@ struct HookCheckpoint {
     outcome: Option<Outcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    invalid_execution_park: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     diagnostics: Vec<crate::runtime::ToolDiagnostic>,
 }
@@ -791,6 +793,7 @@ pub(crate) fn invalid_raw_checkpoint() -> Result<Checkpoint, String> {
             "Invalid tool arguments: invalid checkpointable arguments".into(),
         )),
         host_error: Some("invalid_arguments".into()),
+        invalid_execution_park: false,
         diagnostics: Vec::new(),
     })
     .map_err(|error| error.to_string())?;
@@ -802,6 +805,21 @@ pub(crate) fn invalid_raw_checkpoint() -> Result<Checkpoint, String> {
 pub(crate) fn after_checkpoint_evidence(
     data: &serde_json::Value,
 ) -> Result<super::ReplaySafeAfterEvidence, String> {
+    checked_after_checkpoint_evidence(data).map(|(evidence, _)| evidence)
+}
+
+pub(crate) fn after_checkpoint_has_execution(task: &Task) -> bool {
+    checked_after_checkpoint_evidence(&task.checkpoint().data).is_ok_and(
+        |(evidence, invalid_execution_park)| {
+            matches!(evidence, super::ReplaySafeAfterEvidence::ToolOutcome(_))
+                || (invalid_execution_park && task.replay_safe())
+        },
+    )
+}
+
+fn checked_after_checkpoint_evidence(
+    data: &serde_json::Value,
+) -> Result<(super::ReplaySafeAfterEvidence, bool), String> {
     if serde_json::to_vec(data).map_err(|e| e.to_string())?.len() > 65536 {
         return Err("after checkpoint exceeds limit".into());
     }
@@ -820,6 +838,10 @@ pub(crate) fn after_checkpoint_evidence(
     if matches!(outcome, Outcome::Unknown(_) | Outcome::Pending { .. }) {
         return Err("uncertain after outcome".into());
     }
+    if checkpoint.invalid_execution_park && checkpoint.host_error.as_deref() != Some("invalid_park")
+    {
+        return Err("invalid execution park checkpoint".into());
+    }
     match checkpoint.host_error {
         Some(code)
             if matches!(
@@ -827,9 +849,12 @@ pub(crate) fn after_checkpoint_evidence(
                 "blocked" | "invalid_arguments" | "invalid_park" | "tool_unavailable"
             ) && matches!(outcome, Outcome::Failed(_)) =>
         {
-            Ok(super::ReplaySafeAfterEvidence::HostError { code, outcome })
+            Ok((
+                super::ReplaySafeAfterEvidence::HostError { code, outcome },
+                checkpoint.invalid_execution_park,
+            ))
         }
-        None => Ok(super::ReplaySafeAfterEvidence::ToolOutcome(outcome)),
+        None => Ok((super::ReplaySafeAfterEvidence::ToolOutcome(outcome), false)),
         _ => Err("invalid host error checkpoint".into()),
     }
 }
@@ -2222,27 +2247,53 @@ impl Host<'_, '_> {
         })
     }
 
-    fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
+    fn validate_wait(
+        &self,
+        calls: &[AsyncTaskCall],
+    ) -> Result<Vec<uuid::Uuid>, WaitValidationError> {
         if calls.is_empty() || calls.len() > 256 {
-            return Err("invalid wait size".into());
+            return Err(WaitValidationError::Invalid("invalid wait size"));
         }
         // Wait validation runs after runtime.block_on returns. Acquire
         // documents before started children, as in start_child.
-        let mut docs = self.docs.blocking_lock()?;
-        let started = self.started.lock().map_err(|e| e.to_string())?;
+        let mut docs = self
+            .docs
+            .blocking_lock()
+            .map_err(WaitValidationError::Host)?;
+        let started = self
+            .started
+            .lock()
+            .map_err(|e| WaitValidationError::Host(e.to_string()))?;
         let mut seen = HashSet::new();
         let mut ids = Vec::with_capacity(calls.len());
         for call in calls {
             let id = call.task_id();
             if !call.0.belongs_to(self.task.id()) || !seen.insert(id) {
-                return Err("wait must name distinct direct children".into());
+                return Err(WaitValidationError::Invalid(
+                    "wait must name distinct direct children",
+                ));
             }
             if !started.contains(&id) {
-                docs.get_owned_child(id)?;
+                docs.get_owned_child(id)
+                    .map_err(WaitValidationError::Host)?;
             }
             ids.push(id);
         }
         Ok(ids)
+    }
+}
+
+enum WaitValidationError {
+    Invalid(&'static str),
+    Host(String),
+}
+
+impl From<WaitValidationError> for String {
+    fn from(error: WaitValidationError) -> Self {
+        match error {
+            WaitValidationError::Invalid(reason) => reason.into(),
+            WaitValidationError::Host(reason) => reason,
+        }
     }
 }
 
@@ -2352,6 +2403,16 @@ impl Executor {
         code: &str,
         reason: &str,
     ) -> Result<Step, String> {
+        self.host_result_checkpoint_for_phase(args, code, reason, false)
+    }
+
+    fn host_result_checkpoint_for_phase(
+        &self,
+        args: serde_json::Value,
+        code: &str,
+        reason: &str,
+        invalid_execution_park: bool,
+    ) -> Result<Step, String> {
         self.bounded_hook_arguments(&args)?;
         if !matches!(
             code,
@@ -2368,6 +2429,9 @@ impl Executor {
         let reason = &reason[..end];
         let message = match code {
             "blocked" => format!("Tool call blocked: {reason}"),
+            "invalid_park" if invalid_execution_park => {
+                format!("Tool returned an invalid park: {reason}")
+            }
             "invalid_park" => format!("Tool call cannot wait at its gates: {reason}"),
             "tool_unavailable" => format!("Tool {reason} is not available"),
             _ => format!("Invalid tool arguments: {reason}"),
@@ -2377,6 +2441,7 @@ impl Executor {
             arguments: args,
             outcome: Some(Outcome::Failed(message)),
             host_error: Some(code.into()),
+            invalid_execution_park,
             diagnostics: Vec::new(),
         })
         .map_err(|e| e.to_string())?;
@@ -2559,6 +2624,7 @@ impl Executor {
             arguments: call.arguments,
             outcome: None,
             host_error: None,
+            invalid_execution_park: false,
             diagnostics: Vec::new(),
         })
         .map_err(|e| e.to_string())?;
@@ -2570,6 +2636,13 @@ impl Executor {
             data,
         }))
     }
+    fn uses_nested_invalid_park_after(&self, task: &Task, admission: &AdmissionHandle<'_>) -> bool {
+        self.replay_safe
+            && matches!(&self.hook, Some(ExecutorHook::Selected(_)))
+            && admission.is_conversation_checkpointable()
+            && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+    }
+
     fn nested_subject(
         &self,
         task: &Task,
@@ -2631,6 +2704,7 @@ impl Executor {
             arguments: args,
             outcome,
             host_error,
+            invalid_execution_park,
             mut diagnostics,
             ..
         } = stored;
@@ -2836,7 +2910,10 @@ impl Executor {
             value => value,
         }
         .ok_or("rich result exceeds size limit")?;
-        if host_error.is_none() {
+        if invalid_execution_park {
+            docs.cancel_children_on_completion = true;
+        }
+        if host_error.is_none() || invalid_execution_park {
             self.stage_nested_subject(task, docs, &args, admission, cancel);
         }
         Ok(Step::Succeed(value))
@@ -2859,7 +2936,13 @@ impl Executor {
         if self.unavailable != (stored.host_error.as_deref() == Some("tool_unavailable")) {
             return Err("unavailable checkpoint identity mismatch".into());
         }
-        if stored.host_error.is_none() {
+        if stored.invalid_execution_park
+            && (stored.host_error.as_deref() != Some("invalid_park")
+                || !self.uses_nested_invalid_park_after(task, admission))
+        {
+            return Err("invalid execution park checkpoint".into());
+        }
+        if stored.host_error.is_none() || stored.invalid_execution_park {
             self.validate_hook_arguments(&stored.arguments)?;
         }
         if stored.host_error.as_deref().is_some_and(|code| {
@@ -4556,7 +4639,11 @@ impl Handler for Executor {
             "replay-safe-async-prepared" if self.hook.is_some() => {
                 let stored: HookCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
                     .map_err(|_| "invalid hook checkpoint")?;
-                if stored.version != 1 || stored.outcome.is_some() || stored.host_error.is_some() {
+                if stored.version != 1
+                    || stored.outcome.is_some()
+                    || stored.host_error.is_some()
+                    || stored.invalid_execution_park
+                {
                     return Err("invalid prepared hook checkpoint".into());
                 }
                 (
@@ -4752,6 +4839,7 @@ impl Handler for Executor {
         } else {
             Vec::new()
         };
+        let mut invalid_wait = false;
         let step: Result<Step, String> = (|| match &result {
             _ if oversized => Err("durable result too large".into()),
             DurableToolStep::Complete(Outcome::Pending { .. } | Outcome::Unknown(_)) => {
@@ -4763,6 +4851,7 @@ impl Handler for Executor {
                     arguments: args.clone(),
                     outcome: Some(outcome.clone()),
                     host_error: None,
+                    invalid_execution_park: false,
                     diagnostics: if self.block_results {
                         std::mem::take(&mut successful_diagnostics)
                     } else {
@@ -4783,8 +4872,17 @@ impl Handler for Executor {
             )),
             DurableToolStep::Park { checkpoint, wait } => {
                 let condition = match wait {
-                    DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
-                    DurableWait::Any(calls) => WaitFor::TasksAny(host.validate_wait(calls)?),
+                    DurableWait::All(calls) | DurableWait::Any(calls) => {
+                        let children = host.validate_wait(calls).map_err(|error| {
+                            invalid_wait = matches!(error, WaitValidationError::Invalid(_));
+                            String::from(error)
+                        })?;
+                        if matches!(wait, DurableWait::All(_)) {
+                            WaitFor::Tasks(children)
+                        } else {
+                            WaitFor::TasksAny(children)
+                        }
+                    }
                     DurableWait::CodeMode(calls) => host.code_mode_wait(calls, None)?,
                     DurableWait::CodeModeRegistry {
                         calls,
@@ -4803,8 +4901,10 @@ impl Handler for Executor {
                         if !self.replay_safe {
                             return Err("registry waits require a replay-safe tool".into());
                         }
-                        validate_registry_wait(*observed, *until_millis)
-                            .map_err(|_| "invalid registry wait")?;
+                        validate_registry_wait(*observed, *until_millis).map_err(|_| {
+                            invalid_wait = true;
+                            "invalid registry wait"
+                        })?;
                         WaitFor::RegistryChange {
                             observed: *observed,
                             until_millis: *until_millis,
@@ -4858,8 +4958,18 @@ impl Handler for Executor {
                     && matches!(task.owner(), crate::task::TaskOwner::Task(_))
                     && !cancellation.is_cancelled() =>
             {
-                // The tool reached intent. Retain its subject with the failure.
                 let docs = host.docs.into_inner()?;
+                if invalid_wait && self.uses_nested_invalid_park_after(task, admission) {
+                    // A rejected park cannot commit the effects staged for that park.
+                    docs.discard_staged();
+                    return self.host_result_checkpoint_for_phase(
+                        args,
+                        "invalid_park",
+                        &reason,
+                        true,
+                    );
+                }
+                // The tool reached intent. Retain its subject with the failure.
                 self.stage_nested_subject(task, docs, &args, admission, cancellation);
                 return Ok(Step::Fail(reason));
             }
@@ -5015,6 +5125,7 @@ mod evidence_tests {
                 arguments: serde_json::json!({}),
                 outcome: Some(outcome),
                 host_error: host_error.map(str::to_owned),
+                invalid_execution_park: false,
                 diagnostics: Vec::new(),
             })
             .unwrap()

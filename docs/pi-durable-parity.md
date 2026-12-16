@@ -644,8 +644,14 @@ path. The object is retained with the child outcome and restored in the
 Code Mode call's `details.calls[].subject` when the journal is replayed.
 A replay-safe child that returns an execution error after input validation
 retains its subject with the failed task. A child also retains its subject if
-the executor rejects its park after execution. An invalid park from a
-replay-unsafe child still requires outcome reconciliation.
+the executor rejects its park after execution. For a replay-safe conversation
+child with selected hooks, an invalid direct-child wait or registry wait
+commits an after checkpoint with an `invalid_park` error. Recovery can run the
+selected after chain from that checkpoint. The parent receives the rich error
+result with the subject derived from the validated execution arguments. pi-rs
+uses the task result to carry that error and cancels outstanding descendants.
+An invalid park from a replay-unsafe child still requires outcome
+reconciliation.
 A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
 JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/docs/spec.md#L4184-L4216).
@@ -672,8 +678,13 @@ independently of the observer's index. Ordinary cancellation similarly retains
 the subject of an owned child whose exact execution attempt recorded validated
 final arguments, including while its parent drains children after failure or
 cancels them on successful completion. If cancellation wins during the after
-phase, the saved tool outcome supplies the validated arguments. The terminal
-transaction checks the versions along the ownership chain. A busy terminal
+phase, the saved tool outcome supplies the validated arguments. If a
+replay-safe child is interrupted during its initial execution, recovery binds
+the verified argument record before releasing the execution reservation.
+Cancellation can use that record while the child is ready or has a new
+reservation. A newer verified execution caught by cancellation takes
+precedence. The terminal transaction checks the versions along the ownership
+chain. A busy terminal
 write reuses the subject from the same settling attempt after rechecking
 the execution and ownership evidence. This also applies to live woken
 cleanup when the subject comes from the confirmed wake intent.
@@ -700,19 +711,26 @@ reconciliation. Neither interruption is a successful tool result. Restoring
 a subject never retries the tool. Recovery records each subject attempt before
 calling it. If those attempts exhaust the restart limit, the child settles for
 reconciliation without a subject and retains its original receipt.
-On the [last abort attempt](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/durable/src/harness/tool.ts#L322-L338)
+On the [last abort attempt](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L322-L338)
 the subject callback is skipped, including when the restart limit is one.
 For opted-in at-most-once cancellation, the final attempt skips the selected
-after hook for both parked and interrupted woken calls. A confirmed parked
-callback records the host-generated abort result. A confirmed woken callback
-records its completion and leaves the Tool outcome uncertain. When SQLite's
-writer is busy, the driver retains the finished callback's receipt and retries
-only the checked write. This includes the final parked attempt for ordinary
-registrations without selected hooks. The retry requires the original claim,
-lease and graph evidence. With legacy graph tracking, changes under the
-fenced graph prefixes after receipt preparation require reconciliation.
+after hook for both parked and interrupted woken calls. With selected hooks,
+a confirmed parked callback records the host-generated abort result. Without
+selected hooks, final parked cancellation settles from the callback-only
+version 1 receipt and commits separate terminal evidence for a nested child.
+A confirmed woken callback records its completion and leaves the Tool outcome
+uncertain. When SQLite's writer is busy, the driver retains the finished
+callback's receipt and retries only the checked write. The retry requires the
+original claim, lease and graph evidence. With legacy graph tracking, changes
+under the fenced graph prefixes after receipt preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
 on cancellation.
+At the restart limit, pi-rs gives a replay-safe conversation child one
+chance to save its subject from the interrupted initial execution's verified
+final arguments. A child cut off before recording those arguments has no
+subject. An interrupted subject callback consumes that chance. pi-rs
+conversation registrations keep restart-limit `afterTool` disabled.
+[Upstream runs `afterTool` and derives the subject at the limit](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L429-L456).
 A standalone nested tool also retains its subject at the restart limit
 when cleanup runs and a verified execution intent has matching validated
 arguments. If the final reservation stopped before recording intent, recovery
