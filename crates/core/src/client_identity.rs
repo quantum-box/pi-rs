@@ -108,6 +108,14 @@ mod tests {
     }
 
     #[test]
+    fn header_names_are_always_map_keys() {
+        let base = ProviderHeaders::from([("__PROTO__".into(), Some("old".into()))]);
+        let overrides = ProviderHeaders::from([("__proto__".into(), Some("new".into()))]);
+        let merged = merge_headers(Some(&base), Some(&overrides)).unwrap();
+        assert_eq!(merged, overrides);
+    }
+
+    #[test]
     fn request_overrides_replace_all_casings_in_insertion_order() {
         let base = ProviderHeaders::from([
             ("X-Title".into(), Some("first".into())),

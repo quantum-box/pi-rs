@@ -6984,6 +6984,10 @@ HTTP field name, in insertion order. The last spelling and value win.
 A `None` value is retained as JSON `null` so that the caller can suppress a
 default before building wire headers. Only two absent maps produce `None`.
 The helper does not mutate its inputs or send a request.
+Rust treats every valid HTTP field name as a map key. In particular, a
+`__proto__` override keeps its supplied value. This intentionally differs
+from assigning that property on an ordinary JavaScript object, where the
+assignment can drop the field.
 
 ### Session sharing destinations
 
