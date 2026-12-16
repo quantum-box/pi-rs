@@ -2277,6 +2277,14 @@ pub(crate) fn local_schema_references(value: &serde_json::Value) -> bool {
     }
 }
 
+pub(crate) fn tool_output_schema_matches(
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+) -> bool {
+    local_schema_references(schema)
+        && jsonschema::validator_for(schema).is_ok_and(|validator| validator.is_valid(value))
+}
+
 fn validate_tool_metadata(filters: &ToolFilters, metadata: &mut ToolResultMetadata) {
     if metadata.schema_validated {
         return;
@@ -2291,11 +2299,7 @@ fn validate_tool_metadata(filters: &ToolFilters, metadata: &mut ToolResultMetada
     let broken = match &metadata.structured_output {
         None if metadata.is_error => false,
         None => true,
-        Some(value) => {
-            !local_schema_references(schema)
-                || jsonschema::validator_for(schema)
-                    .map_or(true, |validator| !validator.is_valid(value))
-        }
+        Some(value) => !tool_output_schema_matches(schema, value),
     };
     if broken {
         metadata.structured_output = None;
@@ -7593,11 +7597,7 @@ impl Harness {
                     Outcome::Structured { data, .. }
                     | Outcome::StructuredWithDetails { data, .. } => {
                         let projection = outcome.tool_content();
-                        if schema.is_some_and(|schema| {
-                            !local_schema_references(schema)
-                                || jsonschema::validator_for(schema)
-                                    .map_or(true, |validator| !validator.is_valid(data))
-                        }) {
+                        if schema.is_some_and(|schema| !tool_output_schema_matches(schema, data)) {
                             strip_structured_projection(&mut result.output, &projection);
                         } else if !leading_replaced {
                             structured_projection = Some(projection);
@@ -28574,7 +28574,7 @@ impl Harness {
                     let mut content = result.as_str().unwrap_or(&content).to_owned();
                     let pending = c.pending_tool_result.take();
                     let is_pending = pending.is_some();
-                    let metadata = pending.or_else(|| {
+                    let mut metadata = pending.or_else(|| {
                         c.tool_results
                             .iter()
                             .find(|metadata| metadata.operation_id == operation_id)
@@ -28584,8 +28584,7 @@ impl Harness {
                     let mut explicit_diagnostics = Vec::new();
                     let mut gate_diagnostics = Vec::new();
                     let mut host_notice = None;
-                    let mut leading_output = LeadingToolOutput::Retained;
-                    if let Some(mut metadata) = metadata {
+                    if let Some(metadata) = &mut metadata {
                         (derived, explicit_diagnostics) =
                             diagnostic_origins(&c, operation_id, &metadata.diagnostics);
                         // A proved gate rejection is host metadata even when a
@@ -28612,7 +28611,7 @@ impl Harness {
                         if replaced {
                             derived.clear();
                             redact_tool_metadata(
-                                &mut metadata,
+                                metadata,
                                 "output_redacted",
                                 "tool metadata withheld after output replacement",
                             );
@@ -28631,91 +28630,10 @@ impl Harness {
                             );
                             derived.clear();
                         }
-                        let value = crate::extension::ToolResult {
-                            output: content.clone(),
-                            is_error: metadata.is_error,
-                            details: metadata.details.clone(),
-                            structured_output: metadata.structured_output.clone(),
-                            attachments: metadata.attachments.clone(),
-                            diagnostics: metadata.diagnostics.clone(),
-                        };
-                        let (
-                            value,
-                            result_changed,
-                            explicitly_replaced,
-                            rich_leading_output,
-                            reports,
-                        ) = fenced_poll(
-                            selected.after_tool_result_with_derived(
-                                &hook_call, value, &context, &derived,
-                            ),
-                            self.execution_gate.as_ref(),
-                            cancel,
-                        )
-                        .await
-                        .ok_or(Error::Interrupted)?;
-                        self.subagent_store()?;
-                        if cancel.is_cancelled() {
-                            self.failed = true;
-                            return Err(Error::Interrupted);
-                        }
-                        self.record_extension_reports(
-                            c.id,
-                            operation_id,
-                            "after_tool_result",
-                            reports,
-                        )?;
-                        if result_changed {
-                            leading_output = rich_leading_output;
-                            retained_output_unchanged &= !explicitly_replaced;
-                            if explicitly_replaced {
-                                derived.clear();
-                            } else {
-                                derived = crate::extension::remaining_derived_diagnostics(
-                                    &metadata.diagnostics,
-                                    &value.diagnostics,
-                                    &derived,
-                                );
-                            }
-                            content = value.output;
-                            metadata.is_error = value.is_error;
-                            metadata.details = value.details;
-                            metadata.structured_output = value.structured_output;
-                            metadata.attachments = value.attachments;
-                            metadata.diagnostics = value.diagnostics;
-                            // Values with ambiguous occurrence identity are all
-                            // treated as derived until the next redaction.
-                            explicit_diagnostics = metadata.diagnostics.clone();
-                            for diagnostic in &derived {
-                                if let Some(index) = explicit_diagnostics
-                                    .iter()
-                                    .rposition(|item| item == diagnostic)
-                                {
-                                    explicit_diagnostics.remove(index);
-                                }
-                            }
-                            metadata.redacted = false;
-                            metadata.metadata_truncated = false;
-                            metadata.schema_validated = false;
-                        }
-                        validate_tool_metadata(&c.tool_filters, &mut metadata);
-                        if is_pending {
-                            c.tool_results.push(metadata);
-                        } else if let Some(existing) = c
-                            .tool_results
-                            .iter_mut()
-                            .find(|item| item.operation_id == operation_id)
-                        {
-                            *existing = metadata;
-                        }
                     }
                     c.pending_diagnostic_provenance = None;
-                    let metadata = c
-                        .tool_results
-                        .iter()
-                        .find(|m| m.operation_id == operation_id);
                     let mut extra = std::collections::BTreeMap::new();
-                    if let Some(metadata) = metadata {
+                    if let Some(metadata) = &metadata {
                         extra.insert("isError".into(), serde_json::json!(metadata.is_error));
                         if let Some(details) = &metadata.details {
                             extra.insert("details".into(), details.clone());
@@ -28728,84 +28646,100 @@ impl Harness {
                             serde_json::to_value(&metadata.attachments)?,
                         );
                     }
-                    let block_result = crate::extension::ToolBlockResult {
+                    let initial = crate::extension::ToolBlockResult {
                         output: vec![serde_json::json!({"type":"text", "text":content})],
-                        diagnostics: metadata.map(|m| m.diagnostics.clone()).unwrap_or_default(),
+                        diagnostics: metadata
+                            .as_ref()
+                            .map(|m| m.diagnostics.clone())
+                            .unwrap_or_default(),
                         extra,
                     };
-                    let original_block_result = block_result.clone();
-                    let (mut block_result, blocks_replaced, leading_block_replaced, reports) =
-                        fenced_poll(
-                            selected.runtime_after_tool_blocks_with_derived(
-                                &hook_call,
-                                block_result,
-                                false,
-                                &context,
-                                &derived,
-                            ),
-                            self.execution_gate.as_ref(),
-                            cancel,
-                        )
-                        .await
-                        .ok_or(Error::Interrupted)?
-                        .map_err(Error::Invalid)?;
+                    let initial_leading_block = initial.output.first().cloned();
+                    let mut result = fenced_poll(
+                        selected.runtime_after_conversation_tool(
+                            &hook_call,
+                            initial,
+                            &context,
+                            c.tool_filters.output_schemas.get(&call.name),
+                            &derived,
+                        ),
+                        self.execution_gate.as_ref(),
+                        cancel,
+                    )
+                    .await
+                    .ok_or(Error::Interrupted)?
+                    .map_err(Error::Invalid)?;
                     self.subagent_store()?;
                     if cancel.is_cancelled() {
                         self.failed = true;
                         return Err(Error::Interrupted);
                     }
-                    if !reports.is_empty() {
+                    let (block_reports, result_reports): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut result.reports)
+                            .into_iter()
+                            .partition(|report| report.operation == "after_tool_blocks");
+                    self.record_extension_reports(
+                        c.id,
+                        operation_id,
+                        "after_tool_result",
+                        result_reports,
+                    )?;
+                    if !block_reports.is_empty() {
                         self.record_extension_reports(
                             c.id,
                             operation_id,
                             "after_tool_blocks",
-                            reports,
+                            block_reports,
                         )?;
                         return Err(Error::Invalid("block-aware after-tool hook failed".into()));
                     }
-                    if block_result != original_block_result
-                        && (block_result.diagnostics.len() > 32
-                            || block_result.diagnostics.iter().any(|d| {
-                                d.message.len() > 4096
-                                    || d.code.as_ref().is_some_and(|code| code.len() > 256)
-                            })
-                            || serde_json::to_vec(&block_result.diagnostics)?.len() > 65_536
-                            || serde_json::to_vec(&block_result.output)?.len() > 8 * 1024 * 1024)
-                    {
-                        return Err(Error::Invalid(
-                            "block-aware tool result exceeds limits".into(),
-                        ));
-                    }
-                    if let Some(metadata) = c
-                        .tool_results
-                        .iter_mut()
-                        .find(|m| m.operation_id == operation_id)
-                    {
-                        if block_result != original_block_result
-                            && serde_json::to_vec(&(
-                                &metadata.details,
-                                &metadata.structured_output,
-                                &metadata.attachments,
-                                &block_result.diagnostics,
-                            ))?
-                            .len()
-                                > 65_536
-                        {
-                            return Err(Error::Invalid(
-                                "block-aware tool metadata exceeds limits".into(),
-                            ));
+                    result
+                        .validate_runtime_block_limits()
+                        .map_err(Error::Invalid)?;
+                    let mut block_result = result.result;
+                    let leading_output = result.leading;
+                    let retained_leading_block =
+                        !output_replaced && leading_output == LeadingToolOutput::Retained;
+                    let leading_block_unchanged =
+                        initial_leading_block.as_ref() == block_result.output.first();
+                    retained_output_unchanged &= !result.output_replaced;
+                    derived = result.derived;
+                    if let Some(mut metadata) = metadata {
+                        if result.metadata_replaced {
+                            metadata.is_error = block_result.extra["isError"] == true;
+                            metadata.details = block_result.extra.remove("details");
+                            metadata.structured_output =
+                                block_result.extra.remove("structuredOutput");
+                            metadata.attachments = block_result
+                                .extra
+                                .remove("attachments")
+                                .map(serde_json::from_value)
+                                .transpose()?
+                                .unwrap_or_default();
+                            metadata.redacted = false;
+                            metadata.metadata_truncated = false;
+                            metadata.schema_validated = false;
                         }
-                        metadata.diagnostics = block_result.diagnostics;
-                    }
-                    let retained_leading_block = !output_replaced
-                        && leading_output == LeadingToolOutput::Retained
-                        && !leading_block_replaced;
-                    // Keep legacy envelope detection only while the leading block is unchanged.
-                    let leading_block_unchanged = retained_output_unchanged
-                        && original_block_result.output.first() == block_result.output.first();
-                    retained_output_unchanged &= !blocks_replaced;
-                    if blocks_replaced {
-                        derived.clear();
+                        metadata.diagnostics = std::mem::take(&mut block_result.diagnostics);
+                        explicit_diagnostics = metadata.diagnostics.clone();
+                        for diagnostic in &derived {
+                            if let Some(index) = explicit_diagnostics
+                                .iter()
+                                .rposition(|item| item == diagnostic)
+                            {
+                                explicit_diagnostics.remove(index);
+                            }
+                        }
+                        validate_tool_metadata(&c.tool_filters, &mut metadata);
+                        if is_pending {
+                            c.tool_results.push(metadata);
+                        } else if let Some(existing) = c
+                            .tool_results
+                            .iter_mut()
+                            .find(|item| item.operation_id == operation_id)
+                        {
+                            *existing = metadata;
+                        }
                     }
                     let bounded = result_limits.and_then(|proof| {
                         bound_tool_output(
@@ -28834,7 +28768,6 @@ impl Harness {
                         // A hook may supply a new structured projection. Require
                         // matching metadata before interpreting replacement text.
                         if leading_output == LeadingToolOutput::ReplacedWithMetadata
-                            && !leading_block_replaced
                             && bounded.is_none()
                             && !metadata.redacted
                             && !metadata.metadata_truncated
@@ -46497,6 +46430,7 @@ mod scheduler_tests {
             Context, Extension, ExtensionIdentity, Hook, OutputProvenance, ToolBlockResult,
             ToolResult,
         };
+        use crate::model::{DurableToolRequest, ProviderAdapter, ProviderAttempt};
         use serde_json::{Value, json};
 
         struct ToolThenAnswer;
@@ -46521,6 +46455,61 @@ mod scheduler_tests {
                     Ok(ModelEvent::Complete { calls, usage: None }),
                 ])
                 .boxed())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderAdapter for ToolThenAnswer {
+            fn id(&self) -> &str {
+                "provenance-test"
+            }
+
+            fn supports_durable_tool_blocks(&self) -> bool {
+                true
+            }
+
+            async fn prepare(
+                &self,
+                _: &ProviderAttempt,
+                _: &ModelRequest,
+            ) -> pi_rs_core::Result<Value> {
+                Ok(json!({}))
+            }
+
+            fn validate(
+                &self,
+                _: &ProviderAttempt,
+                _: &ModelRequest,
+                _: &Value,
+            ) -> pi_rs_core::Result<()> {
+                Ok(())
+            }
+
+            async fn prepare_with_tool_blocks(
+                &self,
+                _: &ProviderAttempt,
+                request: &DurableToolRequest,
+            ) -> pi_rs_core::Result<Value> {
+                request.validate_bindings()?;
+                Ok(json!({}))
+            }
+
+            fn validate_with_tool_blocks(
+                &self,
+                _: &ProviderAttempt,
+                request: &DurableToolRequest,
+                _: &Value,
+            ) -> pi_rs_core::Result<()> {
+                request.validate_bindings()
+            }
+
+            async fn dispatch(
+                &self,
+                _: &ProviderAttempt,
+                request: &ModelRequest,
+                _: Value,
+            ) -> pi_rs_core::Result<ModelStream> {
+                self.stream(request.clone()).await
             }
         }
 
@@ -46565,8 +46554,13 @@ mod scheduler_tests {
         enum Edit {
             Project(u64),
             ProjectText(u64),
+            ProjectAfterLegacy(u64),
             PublishMetadata(u64),
             PublishBlockMetadata(u64),
+            ProjectBlocks(u64),
+            AppendBlock,
+            RewritePlainText,
+            LegacyNote,
             ReplaceWithSameText,
             ReplaceWithSameBlocks,
             MarkFailed,
@@ -46581,16 +46575,33 @@ mod scheduler_tests {
             })
         }
 
+        fn attachments(value: u64) -> Vec<pi_rs_core::AttachmentRef> {
+            vec![pi_rs_core::AttachmentRef {
+                id: format!("ref-{value}"),
+                media_type: "image/png".into(),
+            }]
+        }
+
         fn projection(value: u64) -> String {
             Outcome::Structured {
                 data: data(value),
-                attachments: vec![],
+                attachments: attachments(value),
             }
             .tool_content()
         }
 
         #[async_trait::async_trait]
         impl Hook for Edit {
+            async fn after_tool(
+                &self,
+                _: &crate::extension::ToolCall,
+                result: &Value,
+                _: &Context<'_>,
+            ) -> Result<Option<Value>, String> {
+                Ok(matches!(self, Self::LegacyNote)
+                    .then(|| json!(format!("{} (legacy)", result.as_str().unwrap()))))
+            }
+
             async fn after_tool_result_with_provenance(
                 &self,
                 _: &crate::extension::ToolCall,
@@ -46599,9 +46610,18 @@ mod scheduler_tests {
             ) -> Result<Option<(ToolResult, OutputProvenance)>, String> {
                 let mut result = result.clone();
                 let provenance = match *self {
-                    Self::Project(value) => {
+                    Self::Project(value) | Self::ProjectAfterLegacy(value) => {
+                        if matches!(self, Self::ProjectAfterLegacy(_)) {
+                            assert_eq!(result.output, "plain (legacy)");
+                        }
+                        if value == 2 {
+                            assert_eq!(result.output, projection(1));
+                            assert_eq!(result.structured_output, Some(data(1)));
+                            assert_eq!(result.attachments, attachments(1));
+                        }
                         result.output = projection(value);
                         result.structured_output = Some(data(value));
+                        result.attachments = attachments(value);
                         OutputProvenance::Replaced
                     }
                     Self::ProjectText(value) => {
@@ -46613,6 +46633,11 @@ mod scheduler_tests {
                         assert_eq!(result.output, projection(value));
                         assert!(!result.is_error);
                         result.structured_output = Some(data(value));
+                        result.attachments = attachments(value);
+                        OutputProvenance::Replaced
+                    }
+                    Self::RewritePlainText => {
+                        result.output = "a text-only hook ran after multiple blocks".into();
                         OutputProvenance::Replaced
                     }
                     Self::ReplaceWithSameText => OutputProvenance::Replaced,
@@ -46624,7 +46649,12 @@ mod scheduler_tests {
                         result.output.push_str("\r\nnote");
                         OutputProvenance::Infer
                     }
-                    Self::PublishBlockMetadata(_) | Self::ReplaceWithSameBlocks | Self::Keep => {
+                    Self::PublishBlockMetadata(_)
+                    | Self::ProjectBlocks(_)
+                    | Self::AppendBlock
+                    | Self::LegacyNote
+                    | Self::ReplaceWithSameBlocks
+                    | Self::Keep => {
                         return Ok(None);
                     }
                 };
@@ -46632,30 +46662,66 @@ mod scheduler_tests {
             }
 
             fn supports_runtime_tool_blocks(&self) -> bool {
-                matches!(self, Self::ReplaceWithSameBlocks)
+                matches!(
+                    self,
+                    Self::PublishBlockMetadata(_)
+                        | Self::ProjectBlocks(_)
+                        | Self::AppendBlock
+                        | Self::LegacyNote
+                        | Self::ReplaceWithSameBlocks
+                )
+            }
+
+            fn supports_runtime_tool_block_metadata(&self) -> bool {
+                matches!(self, Self::PublishBlockMetadata(_) | Self::ProjectBlocks(_))
             }
 
             async fn after_tool_blocks_with_provenance(
                 &self,
-                _: &crate::extension::ToolCall,
+                call: &crate::extension::ToolCall,
                 result: &ToolBlockResult,
-                _: bool,
-                _: &Context<'_>,
+                nested: bool,
+                context: &Context<'_>,
             ) -> Result<Option<(ToolBlockResult, OutputProvenance)>, String> {
-                let mut result = result.clone();
-                match *self {
-                    Self::ReplaceWithSameBlocks => (),
-                    Self::PublishBlockMetadata(value) => {
-                        assert_eq!(
-                            result.output,
-                            vec![json!({"type": "text", "text": projection(value)})]
-                        );
-                        assert_eq!(result.extra.get("isError"), Some(&Value::Bool(false)));
-                        result.extra.insert("structuredOutput".into(), data(value));
-                    }
-                    _ => return Ok(None),
-                }
-                Ok(Some((result, OutputProvenance::Replaced)))
+                let mut rewritten = result.clone();
+                let provenance =
+                    match *self {
+                        Self::ReplaceWithSameBlocks => OutputProvenance::Replaced,
+                        Self::PublishBlockMetadata(value) | Self::ProjectBlocks(value) => {
+                            let block = json!({"type": "text", "text": projection(value)});
+                            if matches!(self, Self::PublishBlockMetadata(_)) {
+                                assert_eq!(result.output.as_slice(), std::slice::from_ref(&block));
+                                assert_eq!(result.extra.get("isError"), Some(&Value::Bool(false)));
+                            }
+                            if value == 2 {
+                                assert_eq!(result.output[0]["text"], projection(1));
+                                assert!(!result.extra.contains_key("structuredOutput"));
+                                assert!(result.extra.get("attachments").is_none_or(|refs| {
+                                    refs.as_array().is_some_and(Vec::is_empty)
+                                }));
+                            }
+                            rewritten.output = vec![block];
+                            rewritten
+                                .extra
+                                .insert("structuredOutput".into(), data(value));
+                            rewritten
+                                .extra
+                                .insert("attachments".into(), json!(attachments(value)));
+                            OutputProvenance::Replaced
+                        }
+                        Self::AppendBlock => {
+                            rewritten.output.push(json!({"type":"text", "text":"note"}));
+                            OutputProvenance::Retained
+                        }
+                        Self::LegacyNote => {
+                            return self
+                                .after_tool_blocks(call, result, nested, context)
+                                .await
+                                .map(|value| value.map(|value| (value, OutputProvenance::Infer)));
+                        }
+                        _ => return Ok(None),
+                    };
+                Ok(Some((rewritten, provenance)))
             }
         }
 
@@ -46666,7 +46732,7 @@ mod scheduler_tests {
             initial_error: bool,
             final_error: bool,
             schema_rejects: bool,
-            checkpointable_only: bool,
+            block_backed: bool,
             projected_value: Option<u64>,
             is_structured: bool,
         }
@@ -46677,7 +46743,7 @@ mod scheduler_tests {
             initial_error: false,
             final_error: false,
             schema_rejects: false,
-            checkpointable_only: false,
+            block_backed: false,
             projected_value: Some(1),
             is_structured: true,
         };
@@ -46715,6 +46781,24 @@ mod scheduler_tests {
                 ..projected
             },
             Case {
+                name: "provenance_reverse_equal_blocks",
+                edits: &[
+                    Edit::ReplaceWithSameBlocks,
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_legacy_once",
+                edits: &[
+                    Edit::LegacyNote,
+                    Edit::ProjectAfterLegacy(1),
+                    Edit::AppendNote,
+                ],
+                ..projected
+            },
+            Case {
                 name: "provenance_new",
                 edits: &[Edit::Project(1), Edit::Project(2), Edit::AppendNote],
                 projected_value: Some(2),
@@ -46728,9 +46812,38 @@ mod scheduler_tests {
                     Edit::PublishBlockMetadata(1),
                     Edit::AppendNote,
                 ],
-                // Ordinary runtime block hooks must retain the metadata they receive.
-                checkpointable_only: true,
                 ..repaired
+            },
+            Case {
+                name: "provenance_final_block",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ProjectBlocks(2),
+                    Edit::AppendBlock,
+                    Edit::RewritePlainText,
+                ],
+                block_backed: true,
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_final_text_after_block",
+                edits: &[
+                    Edit::ProjectBlocks(1),
+                    Edit::Project(2),
+                    Edit::AppendBlock,
+                    Edit::RewritePlainText,
+                ],
+                block_backed: true,
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_final_block_invalid",
+                edits: &[Edit::ProjectBlocks(1), Edit::AppendNote],
+                schema_rejects: true,
+                is_structured: false,
+                ..projected
             },
             Case {
                 name: "provenance_repair_invalid",
@@ -46756,9 +46869,6 @@ mod scheduler_tests {
         ] {
             let name = case.name;
             for (checkpointable, reopen) in [(false, false), (true, false), (true, true)] {
-                if case.checkpointable_only && !checkpointable {
-                    continue;
-                }
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("db");
                 let release = Arc::new(Semaphore::new(0));
@@ -46818,7 +46928,7 @@ mod scheduler_tests {
                     }
                 };
                 let open = || {
-                    Harness::open_paused_with_extensions(
+                    let mut h = Harness::open_paused_with_extensions(
                         &path,
                         Options {
                             model: Arc::new(ToolThenAnswer),
@@ -46829,15 +46939,25 @@ mod scheduler_tests {
                         },
                         extensions.clone(),
                     )
-                    .unwrap()
+                    .unwrap();
+                    if case.block_backed {
+                        h.install_provider_adapter(Arc::new(ToolThenAnswer))
+                            .unwrap();
+                    }
+                    h
                 };
                 let mut h = open();
                 let id = h.create_conversation(config()).unwrap();
+                if case.block_backed {
+                    h.select_provider_adapter(id, true).unwrap();
+                }
                 h.select_extensions(id, selection.to_vec()).unwrap();
-                let value_schema = if case.schema_rejects {
-                    json!({"const": 0})
-                } else {
-                    json!({"type": "integer"})
+                let value_schema = match (case.schema_rejects, case.projected_value) {
+                    (true, _) => json!({"const": 0}),
+                    // The first replacement is intentionally invalid in the
+                    // two-value cases. Only the final value must pass.
+                    (false, Some(2)) => json!({"const": 2}),
+                    _ => json!({"type": "integer"}),
                 };
                 h.set_tool_output_schema(
                     id,
@@ -46890,24 +47010,41 @@ mod scheduler_tests {
                 let results: Vec<_> = conversation
                     .messages
                     .iter()
-                    .filter_map(|message| match message {
+                    .enumerate()
+                    .filter_map(|(index, message)| match message {
                         Message::Tool {
                             content,
                             is_structured,
                             ..
-                        } => Some((content, *is_structured)),
+                        } => Some((index, content, *is_structured)),
                         _ => None,
                     })
                     .collect();
                 let context = format!("{name}, checkpointable={checkpointable}, reopen={reopen}");
                 assert_eq!(results.len(), 1, "{context}");
-                let (text, is_structured) = results[0];
+                let (index, text, is_structured) = results[0];
                 assert_eq!(is_structured, Some(case.is_structured), "{context}");
                 let expected_text = match case.projected_value {
                     Some(value) => format!("{}\r\nnote", projection(value)),
                     None => outcome.tool_content(),
                 };
-                if case.final_error || case.schema_rejects {
+                if case.block_backed {
+                    assert!(text.is_empty(), "{context}");
+                    let binding = &conversation.content_blocks[&index];
+                    assert_eq!(
+                        binding.blocks,
+                        [
+                            json!({"type":"text", "text":projection(case.projected_value.unwrap())}),
+                            json!({"type":"text", "text":"note"}),
+                        ],
+                        "{context}",
+                    );
+                    assert_eq!(
+                        conversation.tool_results[0].content_block_id,
+                        Some(binding.message_id),
+                        "{context}",
+                    );
+                } else if case.final_error || case.schema_rejects {
                     assert!(text.starts_with(&expected_text), "{context}: {text}");
                 } else {
                     assert_eq!(text, &expected_text, "{context}");
@@ -46920,6 +47057,12 @@ mod scheduler_tests {
                     .filter(|_| !case.schema_rejects)
                     .map(data);
                 assert_eq!(result.structured_output, expected_data, "{context}");
+                let expected_attachments = case
+                    .projected_value
+                    .filter(|_| !case.schema_rejects)
+                    .map(attachments)
+                    .unwrap_or_default();
+                assert_eq!(result.attachments, expected_attachments, "{context}");
                 assert_eq!(
                     result
                         .diagnostics
