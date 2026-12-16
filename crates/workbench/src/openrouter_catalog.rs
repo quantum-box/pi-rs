@@ -180,12 +180,11 @@ fn shared_sources(
     };
     let endpoint = profiles.endpoint(provider);
     let from_auth = account.source == CredentialSource::Auth;
-    if !from_auth
-        && !(account.source == CredentialSource::Models
-            && profiles
-                .configured_api_key(provider, endpoint)
-                .is_some_and(|raw| raw == literal && !raw.contains('$')))
-    {
+    let from_models = account.source == CredentialSource::Models
+        && profiles
+            .configured_api_key(provider, endpoint)
+            .is_some_and(|raw| raw == literal && !raw.contains('$'));
+    if !(from_auth || from_models) {
         // Environment variables and credential commands may change independently
         // of any file. A later process cannot verify their catalog.
         return Ok(None);

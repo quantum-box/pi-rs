@@ -844,7 +844,7 @@ struct OpenRouterRefresh {
 }
 
 enum OpenRouterRefreshResult {
-    Ready(Option<openrouter_catalog::Update>),
+    Ready(Option<Box<openrouter_catalog::Update>>),
     Failed,
     TimedOut,
 }
@@ -869,7 +869,7 @@ impl OpenRouterRefresh {
                     result = tokio::time::timeout(Duration::from_secs(15), openrouter_catalog::fetch(&args)) => result,
                 };
                 let _ = sender.send(match result {
-                    Ok(Ok(update)) => OpenRouterRefreshResult::Ready(update),
+                    Ok(Ok(update)) => OpenRouterRefreshResult::Ready(update.map(Box::new)),
                     Ok(Err(_)) => OpenRouterRefreshResult::Failed,
                     Err(_) => OpenRouterRefreshResult::TimedOut,
                 });
@@ -1959,7 +1959,7 @@ impl View {
         }
         match result {
             OpenRouterRefreshResult::Ready(Some(update)) => {
-                if self.publish_openrouter(args, update) && picker_active {
+                if self.publish_openrouter(args, *update) && picker_active {
                     self.show_status(args.tui_mode, "Model catalogs refreshed.".into());
                 }
             }
