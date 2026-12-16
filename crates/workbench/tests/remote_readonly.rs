@@ -629,6 +629,9 @@ async fn remote_searches_report_non_missing_errors_even_with_one_resolved_path()
     use std::io::{Error as IoError, ErrorKind};
 
     let resolved = search_root().join("parent").join("child");
+    // Also exercise a slash-separated drive path on Windows. The failed
+    // probe and the full diagnostic must agree on its native spelling.
+    let absolute = resolved.to_str().unwrap().replace('\\', "/");
     let backend = Arc::new(SearchBackend {
         entries: [(
             resolved.clone(),
@@ -638,7 +641,11 @@ async fn remote_searches_report_non_missing_errors_even_with_one_resolved_path()
         ..SearchBackend::default()
     });
     for name in SEARCH_TOOLS {
-        for input in ["parent/child", "ignored AM.txt/../parent/child"] {
+        for input in [
+            "parent/child",
+            "ignored AM.txt/../parent/child",
+            absolute.as_str(),
+        ] {
             let (outcome, calls) = invoke_search(name, input, &backend, context()).await;
             assert!(
                 matches!(outcome, Outcome::Failed(ref text)
