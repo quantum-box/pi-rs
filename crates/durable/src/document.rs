@@ -2981,6 +2981,11 @@ impl<'a> TaskDocuments<'a> {
         self.signals.batch.mutations.push(mutation);
         Ok(())
     }
+
+    pub(crate) fn stage_after_subject_checks(&mut self, checks: Vec<Check>) {
+        self.signals.batch.checks.extend(checks);
+    }
+
     pub(crate) fn stage_nested_tool_subject(&mut self, subject: pi_rs_core::NestedToolSubject) {
         debug_assert!(matches!(self.task.owner(), crate::task::TaskOwner::Task(_)));
         self.signals.nested_tool_subject = Some(subject);

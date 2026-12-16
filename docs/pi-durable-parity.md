@@ -681,9 +681,13 @@ including after reopening. The terminal transaction stores the warning
 independently of the observer's index. Ordinary cancellation similarly retains
 the subject of an owned child whose exact execution attempt recorded validated
 final arguments, including while its parent drains children after failure or
-cancels them on successful completion. If cancellation wins during the after
-phase, the saved tool outcome supplies the validated arguments. If a
-replay-safe child is interrupted during its initial execution, recovery binds
+cancels them on successful completion. In the after phase, a conversation
+child's subject comes from the original execution reservation. For a replay-safe
+child, the dispatch must match the validated argument record and the result
+that committed the after transition. An executed invalid park saves its
+host-generated after checkpoint as that result evidence. A missing or replaced
+record leaves the subject absent on ordinary completion and on cancellation.
+If a replay-safe child is interrupted during its initial execution, recovery binds
 the verified argument record before releasing the execution reservation.
 Cancellation can use that record while the child is ready or has a new
 reservation. A newer verified execution caught by cancellation takes
@@ -734,11 +738,12 @@ chance to save its subject from verified execution arguments. An undispatched
 retry can use the argument record that recovery verified before returning the
 initial execution to Ready. After wake, the saved park attempt must match the
 committed park result and its arguments, or the verified wake dispatch from that
-same park. A child interrupted before its first verified dispatch has no
-subject. An interrupted subject callback consumes the chance, and the Tool
-does not execute again at the limit. pi-rs conversation registrations keep
-restart-limit `afterTool` disabled.
-[Upstream runs `afterTool` and derives the subject at the limit](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L429-L456).
+same park. An interruption in the after phase uses the same execution
+evidence as cancellation. A child interrupted before its first verified
+dispatch has no subject. An interrupted subject callback consumes the chance,
+and the Tool does not execute again at the limit. pi-rs conversation registrations
+keep restart-limit `afterTool` disabled.
+[Upstream runs `afterTool` and derives the subject at the limit](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/durable/src/harness/tool.ts#L429-L456).
 A standalone nested tool also retains its subject at the restart limit
 when cleanup runs and a verified execution intent has matching validated
 arguments. If the final reservation stopped before recording intent, recovery

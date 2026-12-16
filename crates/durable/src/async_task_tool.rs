@@ -10,7 +10,9 @@ use std::{collections::BTreeMap, sync::Arc};
 mod replay_safe;
 pub(crate) use replay_safe::invalid_raw_checkpoint;
 pub(crate) use replay_safe::validate_content_hook_result;
-pub(crate) use replay_safe::{after_checkpoint_evidence, after_checkpoint_has_execution};
+pub(crate) use replay_safe::{
+    after_checkpoint_evidence, after_checkpoint_has_execution, replay_safe_after_result_matches,
+};
 pub(crate) mod unsafe_park_proof;
 pub use replay_safe::{
     AbortAfterAuthorization, ReplaySafeAuthorization, RestartAfterAuthorization,

@@ -1579,6 +1579,78 @@ fn parked_subject_checks(
     Ok(Some(checks))
 }
 
+/// Bind an after checkpoint to the executed reservation before deriving metadata.
+fn after_subject_arguments(
+    store: &durable_store::Store,
+    task: &Task,
+) -> Result<Option<(Value, Vec<durable_store::Check>)>, Error> {
+    use crate::async_task_tool::{
+        after_checkpoint_has_execution, replay_safe_after_result_matches, unsafe_park_proof,
+    };
+
+    if task.checkpoint().phase != "replay-safe-async-after" {
+        return Ok(None);
+    }
+    let Some(arguments) = task.checkpoint().data.get("arguments") else {
+        return Ok(None);
+    };
+    if !task.replay_safe() {
+        if !after_checkpoint_has_execution(task) {
+            return Ok(None);
+        }
+        return Ok(unsafe_park_proof::after_checks(store, task)
+            .ok()
+            .map(|checks| (arguments.clone(), checks)));
+    }
+
+    let arguments_key = cancel_subject_intent_key(task.id());
+    let Some(entry) = store.get(&arguments_key).map_err(task_store::Error::from)? else {
+        return Ok(None);
+    };
+    let Ok(intent) = serde_json::from_slice::<CancelSubjectIntent>(&entry.value) else {
+        return Ok(None);
+    };
+    if &intent.arguments != arguments || task.attempt_id() == Some(intent.attempt) {
+        return Ok(None);
+    }
+    let Some(execution) = intent.execution_evidence(store, task, entry.version)? else {
+        return Ok(None);
+    };
+    let mut result_key = replay_safe_dispatch_key(task.id(), intent.attempt);
+    result_key.extend_from_slice(b"/result");
+    let Some(result) = store.get(&result_key).map_err(task_store::Error::from)? else {
+        return Ok(None);
+    };
+    let Some(result_commit) = store
+        .commit_for_version(&result_key, result.version)
+        .map_err(task_store::Error::from)?
+    else {
+        return Ok(None);
+    };
+    if !execution.task.is_task_tool()
+        || !replay_safe_after_result_matches(task, &result.value)
+        || execution.dispatch_commit >= result_commit
+        || store
+            .next_commit_for_key(&task_store::key(task.id()), execution.intent_commit)
+            .map_err(task_store::Error::from)?
+            != Some(result_commit)
+    {
+        return Ok(None);
+    }
+    let mut checks = Vec::from(execution.checks);
+    checks.extend([
+        durable_store::Check {
+            key: arguments_key,
+            expected: durable_store::Expected::Version(entry.version),
+        },
+        durable_store::Check {
+            key: result_key,
+            expected: durable_store::Expected::Version(result.version),
+        },
+    ]);
+    Ok(Some((intent.arguments, checks)))
+}
+
 struct NestedCutoffSubject {
     value: pi_rs_core::NestedToolSubject,
     conversation: Uuid,
@@ -8329,6 +8401,13 @@ impl AdmissionHandle<'_> {
             .map_err(|e| e.to_string())?;
         Ok(None)
     }
+    pub(crate) fn after_subject_arguments(
+        &self,
+    ) -> Result<Option<(Value, Vec<durable_store::Check>)>, HookFenceError> {
+        after_subject_arguments(self.owner_store(), &self.running.task)
+            .map_err(|error| error.to_string().into())
+    }
+
     pub(crate) fn restart_subject_dispatch(&self) -> Option<Task> {
         restart_subject_dispatch(self.owner_store(), &self.running.task).map(|proof| proof.task)
     }
@@ -14711,23 +14790,16 @@ impl Scheduler {
             && matches!(task.owner(), TaskOwner::Task(_))
             && task.restarts().checked_add(1) == Some(task.restart_limit())
             && (task.tracks_initial_subject_recovery()
+                || task.checkpoint().phase == "replay-safe-async-after"
                 || (task.checkpoint().phase == "replay-safe-async-wait"
                     && task.waking_park_attempt().is_some()))
     }
 
-    fn recover_interrupted_nested_subject(
+    fn interrupted_execution_subject_evidence(
         &self,
-        item: &task_store::StoredTask,
+        task: &Task,
         graph_version: u64,
-        reason: &str,
-    ) -> Result<Option<bool>, Error> {
-        let task = &item.task;
-        let Some(harness) = self.validator.as_ref() else {
-            return Ok(None);
-        };
-        if !Self::can_recover_interrupted_nested_subject(task) {
-            return Ok(None);
-        }
+    ) -> Result<Option<(Value, Vec<durable_store::Check>)>, Error> {
         let tasks = self.ts();
         let store = tasks.store();
         let arguments_key = cancel_subject_intent_key(task.id());
@@ -14827,6 +14899,44 @@ impl Scheduler {
             };
             Some((prefix, receipt_checks))
         };
+        let mut checks = evidence_checks;
+        if let Some((prefix, receipt_checks)) = unsafe_checks {
+            checks.extend(receipt_checks.into_iter().flatten());
+            checks.push(durable_store::Check {
+                key: prefix,
+                expected: durable_store::Expected::PrefixUnchangedSince(graph_version),
+            });
+        }
+        checks.push(durable_store::Check {
+            key: arguments_key,
+            expected: durable_store::Expected::Version(entry.version),
+        });
+        Ok(Some((intent.arguments, checks)))
+    }
+
+    fn recover_interrupted_nested_subject(
+        &self,
+        item: &task_store::StoredTask,
+        graph_version: u64,
+        reason: &str,
+    ) -> Result<Option<bool>, Error> {
+        let task = &item.task;
+        let Some(harness) = self.validator.as_ref() else {
+            return Ok(None);
+        };
+        if !Self::can_recover_interrupted_nested_subject(task) {
+            return Ok(None);
+        }
+        let tasks = self.ts();
+        let store = tasks.store();
+        let evidence = if task.checkpoint().phase == "replay-safe-async-after" {
+            after_subject_arguments(store, task)?
+        } else {
+            self.interrupted_execution_subject_evidence(task, graph_version)?
+        };
+        let Some((arguments, evidence_checks)) = evidence else {
+            return Ok(None);
+        };
         let selection_gate = harness.checkpointable_extension_gate();
         let _selection = selection_gate.lock().map_err(|_| Error::Poisoned)?;
         let Ok(reg) = self.registered(task) else {
@@ -14847,18 +14957,10 @@ impl Scheduler {
         if self.has_prior_outcome(&owner, task) || !self.separate_from_failures(&owner, task) {
             return Ok(Some(false));
         }
-        if let Some((prefix, receipt_checks)) = unsafe_checks {
-            checks.extend(receipt_checks.into_iter().flatten());
-            checks.push(durable_store::Check {
-                key: prefix,
-                expected: durable_store::Expected::PrefixUnchangedSince(graph_version),
-            });
-        }
         checks.extend(evidence_checks);
-        checks.push(durable_store::Check {
-            key: arguments_key,
-            expected: durable_store::Expected::Version(entry.version),
-        });
+        let Some(attempt) = task.attempt_id() else {
+            return Ok(None);
+        };
         // Persist the attempt before calling subject() so a crash cannot reset
         // the budget. The execution and its receipt keep their original versions.
         let budget_key = format!(
@@ -14906,7 +15008,7 @@ impl Scheduler {
             Err(error) => return Err(task_store::Error::from(error).into()),
         }
 
-        let Some(subject) = reg.handler.nested_cutoff_subject(task, &intent.arguments) else {
+        let Some(subject) = reg.handler.nested_cutoff_subject(task, &arguments) else {
             return Ok(None);
         };
         if !self.registry.is_conversation_checkpointable_task(task) {
@@ -15662,23 +15764,13 @@ impl Scheduler {
         {
             evidence
         } else if task.checkpoint().phase == "replay-safe-async-after" {
-            use crate::async_task_tool::{after_checkpoint_has_execution, unsafe_park_proof};
-
-            // The committed after checkpoint carries the execution's validated
-            // arguments across the change of reservation.
-            let checkpoint = &task.checkpoint().data;
-            if !reg.checkpointable_hooks || !after_checkpoint_has_execution(task) {
+            if !reg.checkpointable_hooks {
                 return Ok(None);
             }
-            let checks = if task.replay_safe() {
-                Vec::new()
-            } else {
-                let Ok(checks) = unsafe_park_proof::after_checks(store, task) else {
-                    return Ok(None);
-                };
-                checks
+            let Some(evidence) = after_subject_arguments(store, task)? else {
+                return Ok(None);
             };
-            (checkpoint["arguments"].clone(), checks)
+            evidence
         } else {
             let aborted = aborted_subject_intent_key(task.id());
             let marker = store.get(&aborted).map_err(task_store::Error::from)?;

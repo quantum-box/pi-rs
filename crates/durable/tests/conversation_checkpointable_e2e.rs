@@ -36,6 +36,7 @@ enum LiveChildrenControl {
     ExpectUnsafeReceipt,
     FailParent,
     FailParentDuringAfter,
+    ObserveAfterSubject,
     FinishParentWithCancellation,
     ParkGrandchildren,
     ParkChildren {
@@ -222,6 +223,39 @@ impl DurableAsyncTool for LiveChildrenTool {
             return Ok(DurableToolStep::Complete(Outcome::Succeeded(
                 args["value"].as_str().unwrap().into(),
             )));
+        }
+        if matches!(self.control, LiveChildrenControl::ObserveAfterSubject) {
+            if let Some(checkpoint) = resume.checkpoint {
+                let child: AsyncTaskCall =
+                    serde_json::from_value(checkpoint).map_err(|error| error.to_string())?;
+                let result = match host.child_result(&child).await? {
+                    Some(AsyncTaskResult::Rich(result)) if result.extra["isError"] == false => {
+                        "succeeded".into()
+                    }
+                    Some(AsyncTaskResult::Failed(reason)) => reason,
+                    Some(AsyncTaskResult::Cancelled) => "cancelled".into(),
+                    other => panic!("unexpected child result: {other:?}"),
+                };
+                let observation = json!({
+                    "result": result,
+                    "subject": host.child_subject(&child).await?,
+                });
+                std::fs::write(
+                    self.journal.as_ref().unwrap().join("parent-observation"),
+                    serde_json::to_vec(&observation).unwrap(),
+                )
+                .unwrap();
+                return Ok(DurableToolStep::Complete(Outcome::Succeeded(
+                    "observed".into(),
+                )));
+            }
+            let child = host
+                .start_child("right", "leaf", json!({"value":"right"}))
+                .await?;
+            return Ok(DurableToolStep::Park {
+                checkpoint: serde_json::to_value(&child).unwrap(),
+                wait: DurableWait::All(vec![child]),
+            });
         }
         if self.name == "middle" {
             let left = host
@@ -428,6 +462,7 @@ enum LiveChildrenParent {
     Ordinary { unsafe_parent: bool },
     Controlled(LiveChildrenControl),
     FailDuringAfter(extension::Snapshot),
+    ObserveAfterSubject(extension::Snapshot),
 }
 
 const AFTER_GATE_EXTENSION: &str = "child-after-gate";
@@ -477,6 +512,9 @@ fn live_children_setup(
             LiveChildrenControl::FailParentDuringAfter,
             Some(hooks),
         ),
+        LiveChildrenParent::ObserveAfterSubject(hooks) => {
+            (false, LiveChildrenControl::ObserveAfterSubject, Some(hooks))
+        }
     };
     let mut registry = Registry::default();
     let mut adapters = Vec::new();
@@ -1451,6 +1489,295 @@ async fn exercise_parent_cancellation_subjects(control: LiveChildrenControl) {
     assert_eq!(warning.batch.reports[0].error, "leaf subject unavailable");
     driver.shutdown().unwrap();
     scheduler.shutdown().await.unwrap();
+}
+
+struct ObserveChildAfter {
+    dir: std::path::PathBuf,
+    pause: bool,
+}
+
+#[async_trait]
+impl Hook for ObserveChildAfter {
+    async fn after_tool_blocks(
+        &self,
+        call: &extension::ToolCall,
+        _: &ToolBlockResult,
+        nested: bool,
+        _: &Context<'_>,
+    ) -> Result<Option<ToolBlockResult>, String> {
+        if nested && call.name == "leaf" {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("after-entered"))
+                .unwrap()
+                .write_all(b"x")
+                .unwrap();
+            if self.pause {
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn after_subject_setup(
+    dir: &std::path::Path,
+    pause: bool,
+    restart_limit: u32,
+) -> (Options, Registry, extension::Registry) {
+    let mut extensions = extension::Registry::default();
+    extensions
+        .install_identified(
+            Extension {
+                name: AFTER_GATE_EXTENSION.into(),
+                hooks: vec![Arc::new(ObserveChildAfter {
+                    dir: dir.to_path_buf(),
+                    pause,
+                })],
+                ..Default::default()
+            },
+            ExtensionIdentity::new(1, "observe-after-subject-v1".into(), vec!["hook-v1".into()])
+                .unwrap(),
+        )
+        .unwrap();
+    let (mut options, registry) = live_children_setup(
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        Some(dir.to_path_buf()),
+        false,
+        false,
+        LiveChildrenParent::ObserveAfterSubject(extensions.snapshot()),
+        false,
+    );
+    options.restart_limit = restart_limit;
+    (options, registry, extensions)
+}
+
+fn submit_after_subject_call(scheduler: &mut Scheduler) -> uuid::Uuid {
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler
+        .select_extensions(conversation, vec![AFTER_GATE_EXTENSION.into()])
+        .unwrap();
+    scheduler.submit(conversation, None, "work".into()).unwrap();
+    conversation
+}
+
+fn assert_after_subject_observation(dir: &std::path::Path, result: &str, has_subject: bool) {
+    let observation: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("parent-observation")).unwrap()).unwrap();
+    let subject = if has_subject {
+        json!({"Ok":{"path":"normalized/path"}})
+    } else {
+        Value::Null
+    };
+    assert_eq!(observation, json!({"result":result, "subject":subject}));
+    assert_eq!(std::fs::read(dir.join("right")).unwrap(), b"x");
+}
+
+#[tokio::test]
+async fn normal_after_subject_is_visible_to_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (options, registry, extensions) = after_subject_setup(dir.path(), false, 1);
+    let mut scheduler =
+        Scheduler::open_with_extensions(dir.path().join("db"), options, extensions).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let conversation = submit_after_subject_call(&mut scheduler);
+    tokio::time::timeout(Duration::from_secs(15), scheduler.wait(conversation))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_after_subject_observation(dir.path(), "succeeded", true);
+    assert_eq!(
+        std::fs::read(dir.path().join("after-entered")).unwrap(),
+        b"x"
+    );
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_after_subject_worker() {
+    let Some(dir) = std::env::var_os("PI_AFTER_SUBJECT_CRASH_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let restart_limit = std::env::var("PI_AFTER_SUBJECT_RESTART_LIMIT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (options, registry, extensions) = after_subject_setup(&dir, true, restart_limit);
+    let mut scheduler =
+        Scheduler::open_with_extensions(dir.join("db"), options, extensions).unwrap();
+    let _driver = scheduler.start_tasks(registry).unwrap();
+    let conversation = submit_after_subject_call(&mut scheduler);
+    std::fs::write(dir.join("conversation"), conversation.to_string()).unwrap();
+    std::future::pending::<()>().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AfterSubjectRewrite {
+    None,
+    Checkpoint,
+    Result,
+    MissingDispatch,
+}
+
+#[tokio::test]
+async fn interrupted_after_subject_requires_the_original_execution() {
+    use durable_store::{Check, Expected, Mutation};
+    use pi_rs_durable::{runtime::Harness, task::TaskOwner, task_store::TaskStore};
+
+    for (result, rewrite) in [
+        ("cancelled", AfterSubjectRewrite::None),
+        ("cancelled", AfterSubjectRewrite::Checkpoint),
+        ("restart limit", AfterSubjectRewrite::None),
+        ("restart limit", AfterSubjectRewrite::Result),
+        ("restart limit", AfterSubjectRewrite::MissingDispatch),
+        ("succeeded", AfterSubjectRewrite::MissingDispatch),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let restart_limit = if result == "restart limit" { 1 } else { 2 };
+        let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "interrupted_after_subject_worker"])
+            .env("PI_AFTER_SUBJECT_CRASH_DIR", dir.path())
+            .env("PI_AFTER_SUBJECT_RESTART_LIMIT", restart_limit.to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !dir.path().join("conversation").exists()
+                || !std::fs::metadata(dir.path().join("after-entered"))
+                    .is_ok_and(|marker| marker.len() == 1)
+            {
+                assert!(worker.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.kill().await.unwrap();
+
+        let store = durable_store::Store::open(&path).unwrap();
+        let tasks = TaskStore::new(&store);
+        let child = tasks
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|row| matches!(row.task.owner(), TaskOwner::Task(_)))
+            .unwrap()
+            .task;
+        assert_eq!(child.state(), &TaskState::Running);
+        assert_eq!(child.checkpoint().phase, "replay-safe-async-after");
+        let id = child.id();
+        let arguments = store
+            .get(format!("durable/checkpointable-cancel-subject/{id}/arguments").as_bytes())
+            .unwrap()
+            .unwrap();
+        let arguments: Value = serde_json::from_slice(&arguments.value).unwrap();
+        let execution = arguments["attempt"].as_str().unwrap();
+        let reservation = serde_json::to_value(&child).unwrap();
+        assert_ne!(reservation["attempt_id"], arguments["attempt"]);
+
+        let (options, registry, extensions) = after_subject_setup(dir.path(), false, restart_limit);
+        if result == "cancelled" {
+            let mut harness =
+                Harness::open_paused_with_extensions(&path, options.clone(), extensions.clone())
+                    .unwrap();
+            let attached = harness.attach_tasks(registry.clone()).unwrap();
+            let ready = tasks.load(id).unwrap().unwrap().task;
+            assert_eq!(ready.state(), &TaskState::Ready);
+            assert_eq!(ready.checkpoint(), child.checkpoint());
+            if matches!(rewrite, AfterSubjectRewrite::Checkpoint) {
+                let mut key = b"durable/task/".to_vec();
+                key.extend_from_slice(id.as_bytes());
+                let entry = store.get(&key).unwrap().unwrap();
+                let mut record: Value = serde_json::from_slice(&entry.value).unwrap();
+                record["checkpoint"]["data"]["arguments"]["path"] = json!("forged");
+                store
+                    .commit(
+                        &[Check {
+                            key: key.clone(),
+                            expected: Expected::Version(entry.version),
+                        }],
+                        &[Mutation::Put {
+                            key,
+                            value: serde_json::to_vec(&record).unwrap(),
+                        }],
+                    )
+                    .unwrap();
+            }
+            harness.request_abort_task(id).unwrap();
+            drop(attached);
+        } else if matches!(
+            rewrite,
+            AfterSubjectRewrite::Result | AfterSubjectRewrite::MissingDispatch
+        ) {
+            let key = if matches!(rewrite, AfterSubjectRewrite::Result) {
+                format!("durable/replay-safe-async/{id}/{execution}/intent/result")
+            } else {
+                format!("durable/checkpointable-cancel-subject/{id}/{execution}/dispatch")
+            }
+            .into_bytes();
+            let entry = store.get(&key).unwrap().unwrap();
+            let mutation = if matches!(rewrite, AfterSubjectRewrite::Result) {
+                Mutation::Put {
+                    key: key.clone(),
+                    value: entry.value,
+                }
+            } else {
+                Mutation::Delete { key: key.clone() }
+            };
+            store
+                .commit(
+                    &[Check {
+                        key,
+                        expected: Expected::Version(entry.version),
+                    }],
+                    &[mutation],
+                )
+                .unwrap();
+        }
+
+        let conversation = std::fs::read_to_string(dir.path().join("conversation"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut scheduler = Scheduler::open_with_extensions(&path, options, extensions).unwrap();
+        let driver = scheduler.start_tasks(registry).unwrap();
+        scheduler.schedule(conversation);
+        tokio::time::timeout(Duration::from_secs(15), scheduler.wait(conversation))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_after_subject_observation(
+            dir.path(),
+            result,
+            matches!(rewrite, AfterSubjectRewrite::None),
+        );
+        // The ordinary after may resume below the limit. Cancellation and
+        // restart-limit metadata recovery never enter afterTool again.
+        let calls = std::fs::read(dir.path().join("after-entered")).unwrap();
+        assert_eq!(
+            calls,
+            if result == "succeeded" {
+                &b"xx"[..]
+            } else {
+                &b"x"[..]
+            },
+            "{rewrite:?}"
+        );
+        driver.shutdown().unwrap();
+        scheduler.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

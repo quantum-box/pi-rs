@@ -818,6 +818,23 @@ pub(crate) fn after_checkpoint_has_execution(task: &Task) -> bool {
     )
 }
 
+/// Match the result saved in the transaction that advanced the execution to after.
+pub(crate) fn replay_safe_after_result_matches(task: &Task, result: &[u8]) -> bool {
+    match checked_after_checkpoint_evidence(&task.checkpoint().data) {
+        Ok((super::ReplaySafeAfterEvidence::ToolOutcome(outcome), false)) => matches!(
+            serde_json::from_slice::<DurableToolStep>(result),
+            Ok(DurableToolStep::Complete(saved)) if saved == outcome
+        ),
+        Ok((super::ReplaySafeAfterEvidence::HostError { .. }, true)) => {
+            // A rejected park stores the host checkpoint as evidence. There
+            // is no committed Tool outcome or wait for that execution.
+            serde_json::from_slice::<Checkpoint>(result)
+                .is_ok_and(|saved| saved == *task.checkpoint())
+        }
+        _ => false,
+    }
+}
+
 fn checked_after_checkpoint_evidence(
     data: &serde_json::Value,
 ) -> Result<(super::ReplaySafeAfterEvidence, bool), String> {
@@ -2697,6 +2714,32 @@ impl Executor {
         }
     }
 
+    fn stage_after_subject(
+        &self,
+        task: &Task,
+        docs: &mut crate::document::TaskDocuments<'_>,
+        arguments: &serde_json::Value,
+        admission: &AdmissionHandle<'_>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), HookFenceError> {
+        if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
+            return Ok(());
+        }
+        let verified;
+        let arguments = if self.replay_safe && admission.is_conversation_checkpointable() {
+            let Some((saved, checks)) = admission.after_subject_arguments()? else {
+                return Ok(());
+            };
+            docs.stage_after_subject_checks(checks);
+            verified = saved;
+            &verified
+        } else {
+            arguments
+        };
+        self.stage_nested_subject(task, docs, arguments, admission, cancel);
+        Ok(())
+    }
+
     fn after_blocks(
         &self,
         task: &Task,
@@ -2919,7 +2962,7 @@ impl Executor {
             docs.cancel_children_on_completion = true;
         }
         if host_error.is_none() || invalid_execution_park {
-            self.stage_nested_subject(task, docs, &args, admission, cancel);
+            self.stage_after_subject(task, docs, &args, admission, cancel)?;
         }
         Ok(Step::Succeed(value))
     }
@@ -3052,7 +3095,7 @@ impl Executor {
             return Err("hook result too large".into());
         }
         if stored.host_error.is_none() {
-            self.stage_nested_subject(task, docs, &stored.arguments, admission, cancel);
+            self.stage_after_subject(task, docs, &stored.arguments, admission, cancel)?;
         }
         Ok(Step::Succeed(value))
     }
@@ -4967,12 +5010,13 @@ impl Handler for Executor {
                 if invalid_wait && self.uses_nested_invalid_park_after(task, admission) {
                     // A rejected park cannot commit the effects staged for that park.
                     docs.discard_staged();
-                    return self.host_result_checkpoint_for_phase(
-                        args,
-                        "invalid_park",
-                        &reason,
-                        true,
-                    );
+                    let step =
+                        self.host_result_checkpoint_for_phase(args, "invalid_park", &reason, true)?;
+                    let Step::Continue(checkpoint) = &step else {
+                        return Err("invalid after checkpoint step".into());
+                    };
+                    docs.stage_checkpointable_durable_result(intent, checkpoint)?;
+                    return Ok(step);
                 }
                 // The tool reached intent. Retain its subject with the failure.
                 self.stage_nested_subject(task, docs, &args, admission, cancellation);
