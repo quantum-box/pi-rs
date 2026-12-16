@@ -250,8 +250,11 @@ impl<'a> ResourceMatcher<'a> {
         let Some(glob) = &self.glob else {
             return false;
         };
+        // An external theme can have a package-relative path beginning with
+        // "..". A wildcard must not consume that parent component.
         let matched = glob.is_match(candidate)
-            && (self.directory_roots || matches_hidden_filter_segments(candidate, self.pattern));
+            && ((self.directory_roots && !candidate.starts_with("../"))
+                || matches_hidden_filter_segments(candidate, self.pattern));
         matched != self.negated
             || self
                 .subtree
@@ -304,6 +307,7 @@ fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {
         for (index, component) in components.iter().enumerate().rev() {
             matched[index + 1] = matched[index]
                 && (allows_dot || !component.starts_with('.'))
+                && (*component != ".." || segment == "..")
                 && matcher.is_match(component);
         }
         matched[0] = false;

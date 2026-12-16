@@ -3784,6 +3784,8 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         let cases: &[(&[&str], bool)] = &[
             (&[entry], true),
             (&[entry, exact_exclude], false),
+            (&[entry, "!*/shared/*.json"], true),
+            (&[entry, "!.*/shared/*.json"], true),
             (&[entry, glob_exclude], false),
             (&[entry, force_exclude], false),
             (&[entry, glob_exclude, force_include], true),
