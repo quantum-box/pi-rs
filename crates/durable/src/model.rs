@@ -105,6 +105,11 @@ impl DurableToolRequest {
 /// An opt-in host implementation for one provider. `dispatch` must send exactly
 /// the validated body and enforce its own authorization, budgets and endpoint
 /// restrictions. Preparation must not send a request. Errors fail closed.
+///
+/// Fitted task input settlement reads `image_profile`, `supports_durable_blocks`,
+/// and `supports_durable_tool_blocks` while holding the SQLite writer lock.
+/// These methods may read committed data through the runtime's store. Keep
+/// them fast and avoid writes or operations that wait for settlement.
 #[async_trait::async_trait]
 pub trait ProviderAdapter: Send + Sync {
     /// Check an image admission against the currently known request context.

@@ -21,6 +21,7 @@
 //! This does not make the existing task driver concurrent or supply a coordinator
 //! for blocked settlement, failure publication, or bounded worker admission.
 
+use crate::document::{IMAGE_ADMISSION_INTERRUPTED, TaskImageCancellation};
 use crate::task::{Checkpoint, Task, TaskOwner, TaskState, TransitionError, WaitFor};
 use crate::task_store::{self, Save, Signal, TaskStore, WakeResult};
 use durable_store::owner::{OwnedStore, OwnerError};
@@ -3931,6 +3932,7 @@ pub struct PreparedSettlement {
     )>,
     transaction: crate::document::Transaction,
     notifications: Option<TaskNotificationAssembly>,
+    image_admission: Option<crate::runtime::TaskImageAdmissionGuard>,
     running: task_store::StoredTask,
     candidate: task_store::StoredTask,
     wait_targets: Vec<Uuid>,
@@ -3960,10 +3962,12 @@ pub enum PendingSettlement {
     },
 }
 
-/// A definitively uncommitted document-preparation conflict awaiting abort revalidation.
+/// A definitively uncommitted document-preparation conflict awaiting settlement.
 pub struct PreparationConflict {
     attachment: Arc<Attachment>,
     running: task_store::StoredTask,
+    image_cancellation: TaskImageCancellation,
+    writer_busy: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -4005,7 +4009,7 @@ impl PendingSettlement {
             Self::Unprepared(completed) => completed.writer_busy,
             Self::Prepared { settlement, .. } => settlement.writer_busy,
             Self::Failure { settlement, .. } => settlement.writer_busy,
-            Self::PreparationConflict { .. } => false,
+            Self::PreparationConflict { conflict, .. } => conflict.writer_busy,
         }
     }
     // Distinguish durable ownership uncertainty from a temporarily busy poll
@@ -4357,6 +4361,7 @@ pub struct FailureSettlement {
     check_pending: bool,
     attempt: usize,
     candidate: Option<FailureCandidate>,
+    image_cancellation: TaskImageCancellation,
     writer_busy: bool,
 }
 
@@ -13341,24 +13346,14 @@ impl Scheduler {
                     )? {
                         return Err(Error::PendingAbort(root));
                     }
-                    if (current.task.replay_safe() && self.registered(&current.task)?.replay_safe)
-                        || self.replayable_unsafe_hook_phase(&current.task)
-                    {
-                        self.ts().update(&current, |task| task.yield_ready())?;
+                    let conflict = conflict.as_mut().unwrap();
+                    let resolution =
+                        self.resolve_document_conflict(&current, &conflict.image_cancellation);
+                    conflict.writer_busy = resolution.as_ref().is_err_and(pre_transaction_busy);
+                    failure = resolution?;
+                    if failure.is_none() {
                         return Ok(true);
                     }
-                    failure = Some(FailureSettlement {
-                        attachment: self.attachment.clone(),
-                        running: current,
-                        reason: "document conflict: execution outcome requires reconciliation"
-                            .into(),
-                        subject: None,
-                        completed: false,
-                        check_pending: true,
-                        attempt: 0,
-                        candidate: None,
-                        writer_busy: false,
-                    });
                 }
                 self.commit_failure_settlement(failure.as_mut().unwrap(), || {})?;
                 Ok(true)
@@ -18759,24 +18754,26 @@ impl Scheduler {
                 .store(false, std::sync::atomic::Ordering::Release);
             return Ok(true);
         }
+        let image_cancellation = documents.image_cancellation();
+        if image_cancellation.is_cancelled() {
+            return self.finish_running_failure(
+                &running,
+                IMAGE_ADMISSION_INTERRUPTED.into(),
+                &owner,
+                _gate,
+                nonblocking_abort,
+                deferred,
+            );
+        }
         if documents.task_input_conflict.is_some() {
-            if (running.task.replay_safe() && self.registered(&running.task)?.replay_safe)
-                || self.replayable_unsafe_hook_phase(&running.task)
-            {
-                self.ts().update(&current, |task| task.yield_ready())?;
-            } else {
-                return self.finish_running_conflict(
-                    &current,
-                    "document conflict: execution outcome requires reconciliation".into(),
-                    &owner,
-                    _gate,
-                    nonblocking_abort,
-                    deferred,
-                );
-            }
-            self.poisoned
-                .store(false, std::sync::atomic::Ordering::Release);
-            return Ok(true);
+            return self.finish_preparation_conflict(
+                &current,
+                image_cancellation,
+                &owner,
+                _gate,
+                nonblocking_abort,
+                deferred,
+            );
         }
         let mut staged_start_leases = Vec::new();
         if let Some(conversation) = documents.task_input_conversation() {
@@ -19116,7 +19113,10 @@ impl Scheduler {
         let mut reservation_only = HashMap::<Uuid, Vec<crate::runtime::SubmissionNotify>>::new();
         let mut reservation_destinations = Vec::new();
         let mut reservation_conversations_only = false;
-        let document_result = documents.prepare(&running).and_then(|mut prepared| {
+        use crate::runtime::TaskInputPreparationError;
+        let mut image_admission = None;
+        let document_result = (|| -> Result<_, TaskInputPreparationError> {
+            let mut prepared = documents.prepare(&running)?;
             if let Some(intent) = &prepared.task_input {
                 reservation_conversations_only = !prepared
                     .document_batch
@@ -19151,6 +19151,7 @@ impl Scheduler {
                     )
                 })?;
                 let staged_input = harness.prepare_task_input(intent)?;
+                image_admission = staged_input.image_admission;
                 let mut batch = staged_input.batch;
                 staged_start_leases.extend(staged_input.start_leases);
                 let mut ancestry = crate::task_store::OwnedBatch {
@@ -19171,18 +19172,19 @@ impl Scheduler {
                 prepared.document_batch = combined.into_owned_batch()?;
             }
             Ok(prepared)
-        });
+        })();
         #[cfg(test)]
         if self.inject_preparation_error == 2 {
             return Err(task_store::Error::Store(durable_store::Error::LockPoisoned).into());
         }
         #[cfg(test)]
         let document_result = if self.inject_batch_prepare_conflict {
-            Err(crate::document::Error::Store(
-                durable_store::Error::Conflict {
+            Err(
+                crate::document::Error::Store(durable_store::Error::Conflict {
                     key: b"test/prepare".to_vec(),
-                },
-            ))
+                })
+                .into(),
+            )
         } else {
             document_result
         };
@@ -19192,7 +19194,9 @@ impl Scheduler {
         }
         let prepared_documents = match document_result {
             Ok(prepared) => prepared,
-            Err(crate::document::Error::Store(durable_store::Error::Conflict { .. })) => {
+            Err(TaskInputPreparationError::Document(crate::document::Error::Store(
+                durable_store::Error::Conflict { .. },
+            ))) => {
                 if let Some(root) = pending_abort_root_for_running(
                     &self.ts(),
                     running.task.id(),
@@ -19203,6 +19207,8 @@ impl Scheduler {
                             PreparationConflict {
                                 attachment: self.attachment.clone(),
                                 running: current.clone(),
+                                image_cancellation,
+                                writer_busy: false,
                             },
                         ));
                         return Err(Error::PendingAbort(root));
@@ -19212,27 +19218,36 @@ impl Scheduler {
                         .store(false, std::sync::atomic::Ordering::Release);
                     return Ok(true);
                 }
-                // A staged runtime checkpoint observed a newer root while
-                // preparing; no effects committed. Follow normal replay policy.
-                if (running.task.replay_safe() && self.registered(&running.task)?.replay_safe)
-                    || self.replayable_unsafe_hook_phase(&running.task)
-                {
-                    self.ts().update(&current, |task| task.yield_ready())?;
-                } else {
-                    return self.finish_running_conflict(
-                        &current,
-                        "document conflict: execution outcome requires reconciliation".into(),
-                        &owner,
-                        _gate,
-                        nonblocking_abort,
-                        deferred,
-                    );
-                }
-                self.poisoned
-                    .store(false, std::sync::atomic::Ordering::Release);
-                return Ok(true);
+                return self.finish_preparation_conflict(
+                    &current,
+                    image_cancellation,
+                    &owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
             }
-            Err(error) => return Err(error.into()),
+            Err(TaskInputPreparationError::Cancelled) => {
+                return self.finish_running_failure(
+                    &running,
+                    IMAGE_ADMISSION_INTERRUPTED.into(),
+                    &owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
+            }
+            Err(TaskInputPreparationError::Rejected(reason)) => {
+                return self.finish_running_failure(
+                    &running,
+                    reason,
+                    &owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
+            }
+            Err(TaskInputPreparationError::Document(error)) => return Err(error.into()),
         };
         let has_task_submission = prepared_documents.task_input.is_some();
         let mut transaction = prepared_documents.transaction;
@@ -19314,6 +19329,16 @@ impl Scheduler {
                     // Discard this attempt's staged effects and settle the
                     // task through the checked owned-failure path.
                     drop(_selection);
+                    if image_cancellation.is_cancelled() {
+                        return self.finish_running_failure(
+                            &running,
+                            IMAGE_ADMISSION_INTERRUPTED.into(),
+                            &owner,
+                            _gate,
+                            nonblocking_abort,
+                            deferred,
+                        );
+                    }
                     return self.finish_running_conflict(
                         &running,
                         "checkpointable extension selection changed before task settlement".into(),
@@ -19472,6 +19497,7 @@ impl Scheduler {
             _child_selection_leases: prepared_documents.child_selection_leases,
             transaction,
             notifications,
+            image_admission,
             running,
             candidate: next,
             wait_targets: retry_wait,
@@ -19516,15 +19542,60 @@ impl Scheduler {
         nonblocking_abort: bool,
         deferred: &mut Option<DeferredSettlement>,
     ) -> Result<bool, Error> {
+        use durable_store::{CommitPhase, Error as StoreError};
+
         const GRAPH_RETRIES: usize = 8;
         let mut notification_conflict_exhausted = false;
+        let mut image_profile_conflict = false;
         let committed = loop {
+            // A retry after writer contention or a checked conflict still
+            // has to start a new transaction with valid image admission.
+            if let Some(guard) = &mut prepared.image_admission {
+                match guard.check_capabilities() {
+                    Ok(()) => (),
+                    Err(StoreError::CommitCancelled) => {
+                        return self.finish_running_failure(
+                            &prepared.running,
+                            IMAGE_ADMISSION_INTERRUPTED.into(),
+                            owner,
+                            _gate,
+                            nonblocking_abort,
+                            deferred,
+                        );
+                    }
+                    Err(error) => {
+                        image_profile_conflict = matches!(error, StoreError::Conflict { .. });
+                        break Err(error.into());
+                    }
+                }
+            }
             #[cfg(test)]
             if let Some(hook) = &self.result_commit_hook {
                 hook(prepared.attempts, owner.store());
             }
             #[cfg(feature = "test-hooks")]
             hook_fence_test_hook::run(prepared.running.task.id(), "settlement");
+            #[cfg(feature = "test-hooks")]
+            let task_id = prepared.running.task.id();
+            let profile_conflict = &mut image_profile_conflict;
+            let mut validate = prepared.image_admission.as_mut().map(move |guard| {
+                move |phase| match phase {
+                    CommitPhase::WriterLocked => {
+                        #[cfg(feature = "test-hooks")]
+                        hook_fence_test_hook::run(task_id, "settlement-writer-locked");
+                        guard.check_capabilities().inspect_err(|error| {
+                            *profile_conflict = matches!(error, StoreError::Conflict { .. });
+                        })
+                    }
+                    CommitPhase::BeforeCommit if guard.is_cancelled() => {
+                        Err(StoreError::CommitCancelled)
+                    }
+                    CommitPhase::BeforeCommit => Ok(()),
+                }
+            });
+            let validate = validate
+                .as_mut()
+                .map(|check| check as &mut durable_store::CommitValidator<'_>);
             #[cfg(test)]
             let result = if std::mem::take(&mut self.inject_commit_busy_once) {
                 Err(crate::document::Error::Store(
@@ -19534,14 +19605,18 @@ impl Scheduler {
                     )),
                 ))
             } else {
-                prepared
-                    .transaction
-                    .commit_task_graph(owner.store(), prepared.graph_version)
+                prepared.transaction.commit_task_graph(
+                    owner.store(),
+                    prepared.graph_version,
+                    validate,
+                )
             };
             #[cfg(not(test))]
-            let result = prepared
-                .transaction
-                .commit_task_graph(owner.store(), prepared.graph_version);
+            let result = prepared.transaction.commit_task_graph(
+                owner.store(),
+                prepared.graph_version,
+                validate,
+            );
             if matches!(
                 result,
                 Err(crate::document::Error::Store(
@@ -19557,6 +19632,55 @@ impl Scheduler {
                 return Err(Error::Busy);
             }
             prepared.writer_busy = false;
+            if let Err(crate::document::Error::Store(error)) = &result
+                && error.is_callback_panic()
+                && let Some(guard) = &prepared.image_admission
+            {
+                prepared.commit_uncertain = false;
+                return self.finish_failure_settlement(
+                    FailureSettlement {
+                        attachment: self.attachment.clone(),
+                        running: prepared.running.clone(),
+                        reason: "image admission capability check panicked".into(),
+                        subject: None,
+                        completed: true,
+                        check_pending: true,
+                        attempt: 0,
+                        candidate: None,
+                        image_cancellation: guard.cancellation.clone(),
+                        writer_busy: false,
+                    },
+                    owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
+            }
+            if matches!(
+                result,
+                Err(crate::document::Error::Store(
+                    durable_store::Error::CommitCancelled
+                ))
+            ) || (matches!(
+                result,
+                Err(crate::document::Error::Store(
+                    durable_store::Error::Conflict { .. }
+                ))
+            ) && prepared
+                .image_admission
+                .as_ref()
+                .is_some_and(|guard| guard.is_cancelled()))
+            {
+                prepared.commit_uncertain = false;
+                return self.finish_running_failure(
+                    &prepared.running,
+                    IMAGE_ADMISSION_INTERRUPTED.into(),
+                    owner,
+                    _gate,
+                    nonblocking_abort,
+                    deferred,
+                );
+            }
             let Err(crate::document::Error::Store(durable_store::Error::Conflict { ref key })) =
                 result
             else {
@@ -19564,6 +19688,9 @@ impl Scheduler {
                 break result;
             };
             prepared.commit_uncertain = false;
+            if image_profile_conflict {
+                break result;
+            }
             if key == b"runtime/conversation/"
                 && let Some(assembly) = &mut prepared.notifications
                 && assembly.reservation_conversations_only
@@ -19697,27 +19824,38 @@ impl Scheduler {
                         .into());
                     }
                 } else if notification_conflict_exhausted
+                    || image_profile_conflict
                     || prepared.conflict_keys.contains(&key)
                     || key == task_store::PREFIX
                     || key == crate::ownership_edge::PREFIX
                     || key == b"runtime/conversation/"
+                    || prepared
+                        .image_admission
+                        .as_ref()
+                        .is_some_and(|guard| guard.is_cancelled())
                 {
-                    // The checked batch definitely did not commit. Only registered
-                    // replay-safe invocations may be run again after external effects.
-                    if (prepared.running.task.replay_safe()
-                        && self.registered(&prepared.running.task)?.replay_safe)
-                        || self.replayable_unsafe_hook_phase(&prepared.running.task)
-                    {
-                        self.ts().update(&current, |task| task.yield_ready())?;
-                    } else {
-                        return self.finish_running_conflict(
-                            &current,
-                            "document conflict: execution outcome requires reconciliation".into(),
-                            owner,
-                            _gate,
-                            nonblocking_abort,
-                            deferred,
-                        );
+                    let cancellation = prepared
+                        .image_admission
+                        .as_ref()
+                        .map(|guard| &guard.cancellation);
+                    let no_cancellation = TaskImageCancellation::default();
+                    let cancellation = cancellation.unwrap_or(&no_cancellation);
+                    match self.resolve_document_conflict(&current, cancellation) {
+                        Ok(Some(failure)) => {
+                            return self.finish_failure_settlement(
+                                failure,
+                                owner,
+                                _gate,
+                                nonblocking_abort,
+                                deferred,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(error) if !cancellation.is_empty() && pre_transaction_busy(&error) => {
+                            prepared.writer_busy = true;
+                            return Err(Error::Busy);
+                        }
+                        Err(error) => return Err(error),
                     }
                 } else {
                     return Err(
@@ -19939,6 +20077,91 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Settle a checked conflict without losing a staged image's cancellation
+    /// while the replay transition waits for its own SQLite write lock.
+    fn resolve_document_conflict(
+        &self,
+        current: &task_store::StoredTask,
+        cancellation: &TaskImageCancellation,
+    ) -> Result<Option<FailureSettlement>, Error> {
+        let mut cancelled = cancellation.is_cancelled();
+        if !cancelled
+            && ((current.task.replay_safe() && self.registered(&current.task)?.replay_safe)
+                || self.replayable_unsafe_hook_phase(&current.task))
+        {
+            let check = || cancellation.is_cancelled();
+            let check = (!cancellation.is_empty()).then_some(&check as &dyn Fn() -> bool);
+            match self
+                .ts()
+                .update_with_cancel_check(current, |task| task.yield_ready(), check)
+            {
+                Ok(()) => return Ok(None),
+                Err(task_store::Error::Store(durable_store::Error::CommitCancelled)) => {
+                    cancelled = true;
+                }
+                Err(task_store::Error::Store(durable_store::Error::Conflict { .. }))
+                    if cancellation.is_cancelled() =>
+                {
+                    cancelled = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(Some(FailureSettlement {
+            attachment: self.attachment.clone(),
+            running: current.clone(),
+            reason: if cancelled {
+                IMAGE_ADMISSION_INTERRUPTED.into()
+            } else {
+                "document conflict: execution outcome requires reconciliation".into()
+            },
+            subject: None,
+            completed: cancelled,
+            check_pending: true,
+            attempt: 0,
+            candidate: None,
+            image_cancellation: if cancelled {
+                TaskImageCancellation::default()
+            } else {
+                cancellation.clone()
+            },
+            writer_busy: false,
+        }))
+    }
+
+    fn finish_preparation_conflict(
+        &mut self,
+        current: &task_store::StoredTask,
+        image_cancellation: TaskImageCancellation,
+        owner: &Arc<OwnedStore>,
+        gate: durable_store::controls::PollGateGuard<'_>,
+        nonblocking_abort: bool,
+        deferred: &mut Option<DeferredSettlement>,
+    ) -> Result<bool, Error> {
+        match self.resolve_document_conflict(current, &image_cancellation) {
+            Ok(Some(failure)) => {
+                self.finish_failure_settlement(failure, owner, gate, nonblocking_abort, deferred)
+            }
+            Ok(None) => {
+                self.poisoned
+                    .store(false, std::sync::atomic::Ordering::Release);
+                Ok(true)
+            }
+            Err(error) if !image_cancellation.is_empty() && pre_transaction_busy(&error) => {
+                *deferred = Some(DeferredSettlement::PreparationConflict(
+                    PreparationConflict {
+                        attachment: self.attachment.clone(),
+                        running: current.clone(),
+                        image_cancellation,
+                        writer_busy: true,
+                    },
+                ));
+                Err(Error::Busy)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_running_failure(
         &mut self,
@@ -19993,7 +20216,7 @@ impl Scheduler {
         completed: bool,
         subject: Option<pi_rs_core::NestedToolSubject>,
     ) -> Result<bool, Error> {
-        let mut settlement = FailureSettlement {
+        let settlement = FailureSettlement {
             attachment: self.attachment.clone(),
             running: parent.clone(),
             reason,
@@ -20002,8 +20225,20 @@ impl Scheduler {
             check_pending: true,
             attempt: 0,
             candidate: None,
+            image_cancellation: TaskImageCancellation::default(),
             writer_busy: false,
         };
+        self.finish_failure_settlement(settlement, owner, gate, nonblocking_abort, deferred)
+    }
+
+    fn finish_failure_settlement(
+        &mut self,
+        mut settlement: FailureSettlement,
+        owner: &Arc<OwnedStore>,
+        gate: durable_store::controls::PollGateGuard<'_>,
+        nonblocking_abort: bool,
+        deferred: &mut Option<DeferredSettlement>,
+    ) -> Result<bool, Error> {
         match self.commit_failure_settlement(&mut settlement, || {}) {
             Ok(()) => drop(gate),
             Err(Error::PendingAbort(root)) => {
@@ -20011,7 +20246,7 @@ impl Scheduler {
                     *deferred = Some(DeferredSettlement::Failure(settlement));
                     return Err(Error::PendingAbort(root));
                 }
-                self.abort_failed_running(owner, root, parent.task.id(), gate)?;
+                self.abort_failed_running(owner, root, settlement.running.task.id(), gate)?;
             }
             Err(Error::Busy) => {
                 *deferred = Some(DeferredSettlement::Failure(settlement));
@@ -20084,6 +20319,7 @@ impl Scheduler {
             check_pending,
             attempt: 0,
             candidate: None,
+            image_cancellation: TaskImageCancellation::default(),
             writer_busy: false,
         };
         self.commit_failure_settlement(&mut settlement, before_commit)
@@ -20131,6 +20367,11 @@ impl Scheduler {
             {
                 return Err(Error::PendingAbort(root));
             }
+            if settlement.image_cancellation.is_cancelled() {
+                settlement.reason = IMAGE_ADMISSION_INTERRUPTED.into();
+                settlement.completed = true;
+                settlement.image_cancellation = TaskImageCancellation::default();
+            }
             let records = store.list()?;
             let live = has_owned_work(store.store(), settlement.running.task.id(), &records, true)?;
             let mut next = settlement.running.clone();
@@ -20172,15 +20413,20 @@ impl Scheduler {
             }
             #[cfg(feature = "test-hooks")]
             hook_fence_test_hook::run(settlement.running.task.id(), "failure-settlement");
-            let commit = store.store().commit_with_prefix_put_fence(
+            let check = || settlement.image_cancellation.is_cancelled();
+            let cancel_check =
+                (!settlement.image_cancellation.is_empty()).then_some(&check as &dyn Fn() -> bool);
+            let commit = store.store().commit_task_documents_with_cancel_check(
                 &candidate.batch.checks,
                 &candidate.batch.mutations,
+                &[],
                 &[
                     task_store::PREFIX,
                     crate::ownership_edge::PREFIX,
                     b"runtime/conversation/",
                 ],
                 candidate.graph_version,
+                cancel_check,
             );
             settlement.writer_busy = false;
             #[cfg(test)]
@@ -20194,6 +20440,12 @@ impl Scheduler {
                         hook(settlement.attempt, store.store());
                     }
                     return Ok(());
+                }
+                Err(durable_store::Error::CommitCancelled) => continue,
+                Err(durable_store::Error::Conflict { .. })
+                    if settlement.image_cancellation.is_cancelled() =>
+                {
+                    continue;
                 }
                 Err(durable_store::Error::Conflict { ref key })
                     if settlement.attempt < 31
@@ -25249,6 +25501,7 @@ mod tests {
             _child_selection_leases: Vec::new(),
             transaction: crate::document::Transaction::new(),
             notifications: None,
+            image_admission: None,
             candidate: running.clone(),
             running,
             wait_targets: vec![],
@@ -25760,6 +26013,7 @@ mod tests {
                         check_pending: true,
                         attempt: 0,
                         candidate: None,
+                        image_cancellation: TaskImageCancellation::default(),
                         writer_busy: false,
                     };
                     scheduler.try_resume_pending(PendingSettlement::Failure { lease, settlement })
@@ -27643,6 +27897,7 @@ mod tests {
             check_pending: true,
             attempt: 0,
             candidate: None,
+            image_cancellation: TaskImageCancellation::default(),
             writer_busy: false,
         };
         let result = scheduler.commit_failure_settlement(&mut settlement, || {
@@ -30055,6 +30310,7 @@ mod tests {
                 _child_selection_leases: Vec::new(),
                 transaction,
                 notifications: None,
+                image_admission: None,
                 running: running.clone(),
                 candidate,
                 wait_targets: vec![],
@@ -30088,9 +30344,11 @@ mod tests {
                     .unwrap();
                 external.commit(owner.store()).unwrap();
                 assert!(matches!(
-                    prepared
-                        .transaction
-                        .commit_task_graph(owner.store(), prepared.graph_version),
+                    prepared.transaction.commit_task_graph(
+                        owner.store(),
+                        prepared.graph_version,
+                        None
+                    ),
                     Err(crate::document::Error::Store(
                         durable_store::Error::Conflict { .. }
                     ))
@@ -30196,6 +30454,7 @@ mod tests {
             _child_selection_leases: Vec::new(),
             transaction,
             notifications: None,
+            image_admission: None,
             running,
             candidate,
             wait_targets: vec![],
