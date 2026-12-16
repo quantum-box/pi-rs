@@ -356,13 +356,19 @@ fn authorization(
             .as_ref()
             .filter(|(initial, _)| initial == provider)
             .map(|(_, endpoint)| args.initial_model_endpoint.as_deref().unwrap_or(endpoint));
-        let selected = if let Some(bound) = bound {
+        let bound = bound.map(|endpoint| {
+            (endpoint, session_credential(args, profiles, provider, endpoint))
+        });
+        // The startup route binds CLI overrides. Configured credentials follow
+        // the current provider route when models.json is reloaded.
+        let selected = if let Some((bound, selected)) = bound
+            && (selected.1 == CredentialSource::Inline
+                || args.explicit_endpoint_for(provider).is_some())
+        {
             // Both chat APIs can share a catalog if origin, base path and account agree.
-            if models_url(bound).as_ref() != Some(url) {
-                return None;
-            }
-            let selected = session_credential(args, profiles, provider, bound);
-            if selected.1 != CredentialSource::Inline && selected != configured {
+            if models_url(bound).as_ref() != Some(url)
+                || (selected.1 != CredentialSource::Inline && selected != configured)
+            {
                 return None;
             }
             selected

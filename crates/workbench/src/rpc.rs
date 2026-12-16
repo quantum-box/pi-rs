@@ -2194,7 +2194,7 @@ fn command_cancellable(
                 pi_rs::ModelSelectSource::Cycle,
             )?;
             Ok(Some(
-                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":!args.model_scope.is_empty()}),
+                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":args.has_model_scope()}),
             ))
         }
         "get_available_thinking_levels" => {
@@ -2981,7 +2981,7 @@ fn available_models_at(
     generation: u64,
 ) -> Result<(Vec<super::model_selection::ScopedChoice>, Vec<Value>)> {
     use super::model_selection::ScopedChoice;
-    if !include_details && !args.model_scope.is_empty() {
+    if !include_details && args.has_model_scope() {
         return Ok((args.model_scope.clone(), Vec::new()));
     }
     let args = args.clone();
@@ -5875,6 +5875,40 @@ mod tests {
                 .unwrap()["thinkingLevel"],
             "high"
         );
+    }
+
+    #[test]
+    fn rpc_cycle_model_keeps_an_empty_openrouter_scope() {
+        use crate::model_selection::Catalog;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"apiKey":"fixture"}}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({
+            "openai/gpt-6.2-sol": {},
+            "~openai/gpt-sol-latest": {}
+        })))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = "openai/gpt-6.2-sol".into();
+        let models = args.model_profiles.model_ids(&args.provider);
+        assert_eq!(models.len(), 2);
+        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
+        args.resolve_model_scope(vec!["openrouter/anthropic/*".into()], &catalogs);
+        assert!(args.has_model_scope());
+        assert!(args.model_scope.is_empty());
+
+        assert_eq!(
+            command(&json!({"type":"cycle_model"}), &mut args, &mut None).unwrap(),
+            Some(Value::Null),
+        );
+        assert_eq!(args.model, "openai/gpt-6.2-sol");
+        assert!(!args.session.exists());
     }
 
     #[test]

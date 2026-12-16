@@ -6420,6 +6420,7 @@ including provider-qualified globs and per-model thinking suffixes.
 If the current model is outside the available choices, forward cycling selects
 the first choice and reverse cycling selects the last, even for a single choice.
 RPC returns `null` if the list is empty or its sole entry is already active.
+A configured scope with zero available matches remains active for both controls.
 RPC `get_available_models` returns the available catalogs independently of
 the cycling scope. Account-backed routes use configured and cached catalog
 data and retain models discovered at startup. GitHub Copilot listings reread
@@ -8207,7 +8208,9 @@ The built-in OpenRouter provider accepts its standard and documented
 for chat completions and messages. A key explicitly bound to a single endpoint
 remains bound there. Interactive catalog refreshes use the command-line key
 when its chat endpoint resolves to the same `/models/user` URL, including the
-region and base path. The session applies a completed refresh only when the
+region and base path. When the connection comes from `models.json`, the next
+catalog refresh after a reload uses the reloaded base URL and its applicable
+credential. The session applies a completed refresh only when the
 OpenRouter route still uses the same catalog URL and credential source as
 the request. Command-line keys, environment keys and credential commands
 use session-only catalogs. `pi update --models` can publish OpenRouter results

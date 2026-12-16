@@ -7946,6 +7946,117 @@ fn check_model_argument_enter_after_credential_reload(mode: &str, scope_args: &[
     );
 }
 
+fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
+    use serde_json::{Value, json};
+
+    const OLD_MODEL: &str = "openai/gpt-6.2-sol";
+    const NEW_MODEL: &str = "~openai/gpt-sol-latest";
+    let home = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let models_path = home.path().join("models.json");
+    let cache_path = home.path().join("openrouter-models.json");
+    let write_profiles = |route: &str, key: &str| {
+        let base = format!("http://{}/{route}/v1", listener.local_addr().unwrap());
+        let profiles = json!({"providers":{"openrouter":{"baseUrl":base,"apiKey":key}}});
+        std::fs::write(&models_path, profiles.to_string()).unwrap();
+    };
+    let serve_catalog = |master: &mut File, route: &str, key: &str, model: &str| {
+        let request = format!("GET /{route}/v1/models/user HTTP/1.1");
+        read_terminal_output_until(
+            master,
+            Duration::from_secs(10),
+            &request,
+            &mut Vec::new(),
+            |_| {
+                let (socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
+                    Err(error) => panic!("waiting for {request}: {error}"),
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), request);
+                let mut authorization = None;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("authorization")
+                    {
+                        authorization = Some(value.trim().to_owned());
+                    }
+                }
+                assert_eq!(authorization, Some(format!("Bearer {key}")));
+                let body = json!({"data":[{"id":model}]}).to_string();
+                write!(
+                    reader.into_inner(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                true
+            },
+            String::new,
+        );
+        output_until(master, |_| {
+            std::fs::read(&cache_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|cache| cache["models"] == json!({(model):{}}))
+        });
+    };
+
+    write_profiles("old", "fixture-old");
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env("HTTP_PROXY", "http://127.0.0.1:0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("ALL_PROXY", "http://127.0.0.1:0")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "openrouter",
+                "--model",
+                OLD_MODEL,
+                "--thinking",
+                "off",
+            ]),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
+    serve_catalog(&mut master, "old", "fixture-old", OLD_MODEL);
+
+    write_profiles("new", "fixture-new");
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Provider credentials reloaded")
+    });
+
+    // This model is absent from the old account cache. Its exact selection
+    // must succeed before the new account has returned its catalog.
+    submit_model_query(&mut master, &format!("openrouter/{NEW_MODEL}"));
+    output_until(&mut master, |text| {
+        text.contains(&format!("Model: {NEW_MODEL}"))
+    });
+    serve_catalog(&mut master, "new", "fixture-new", NEW_MODEL);
+}
+
 fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
     use serde_json::json;
 
@@ -8626,6 +8737,33 @@ fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes
     }
 }
 
+fn wait_for_cancelled_autocomplete(
+    master: &mut File,
+    mut socket: std::net::TcpStream,
+    reason: &str,
+) {
+    // The terminal has to finish writing the previous frame before it can handle
+    // the cancelling key. Require EOF from the blocked callback while draining it.
+    socket.set_nonblocking(true).unwrap();
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(5),
+        reason,
+        &mut Vec::new(),
+        |_| match socket.read(&mut [0]) {
+            Ok(0) => true,
+            Ok(n) => panic!("expected EOF from the cancelled callback, received {n} bytes"),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                false
+            }
+            Err(error) => panic!("waiting for callback cancellation: {error}"),
+        },
+        String::new,
+    );
+}
+
 fn editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -8651,10 +8789,9 @@ fn editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes() {
                 text.contains("/model fi") && text.contains("› Model fixture choice")
             });
             master.write_all(b"x").unwrap();
-            let mut refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            let refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
             master.write_all(cancel).unwrap();
-            // The callback is blocked until the terminal cancels its request.
-            assert_eq!(refresh.read(&mut [0]).unwrap(), 0, "{mode}: {cancel:?}");
+            wait_for_cancelled_autocomplete(&mut master, refresh, &format!("{mode}: {cancel:?}"));
             master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
             wait_for_widget_frame(&mut master, |frame| {
                 let text = completion_terminal_text(frame);
@@ -8728,7 +8865,7 @@ fn model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream() {
                 text.contains("/model  fi") && text.contains("› Model fixture choice")
             });
             master.write_all(b"x").unwrap();
-            let mut edit = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            let edit = wait_for_autocomplete_callback(&gate, mode, &mut master);
 
             // Publishing the startup account catalog replaces the outstanding edit lookup.
             let body = json!({"data":[{"id":MODEL}]}).to_string();
@@ -8739,11 +8876,11 @@ fn model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream() {
             )
             .unwrap();
             drop(catalog);
-            let mut refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
-            assert_eq!(edit.read(&mut [0]).unwrap(), 0, "{mode}: edit request");
+            let refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            wait_for_cancelled_autocomplete(&mut master, edit, &format!("{mode}: edit request"));
 
             master.write_all(cancel).unwrap();
-            assert_eq!(refresh.read(&mut [0]).unwrap(), 0, "{mode}: {cancel:?}");
+            wait_for_cancelled_autocomplete(&mut master, refresh, &format!("{mode}: {cancel:?}"));
             master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
             wait_for_widget_frame(&mut master, |frame| {
                 let text = completion_terminal_text(frame);
@@ -12485,14 +12622,19 @@ fn startup_openrouter_refresh_preserves_streaming_queues() {
 
     // The parent commits the cache and updates its profiles in the same loop iteration.
     let cache = home.join("openrouter-models.json");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !cache.is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "startup catalog was not published"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(5),
+        "startup catalog publication",
+        |text| {
+            assert!(
+                !text.contains("cannot redirect controls for an active session"),
+                "{text}"
+            );
+            cache.is_file()
+        },
+        String::new,
+    );
 
     master.write_all(b"queued steering\r").unwrap();
     master.write_all(b"queued follow-up\x11").unwrap();
@@ -17360,6 +17502,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         model_argument_completion_inserts_before_submitting_in_both_modes,
         model_argument_enter_after_credential_reload_keeps_the_draft,
         model_argument_completion_refreshes_while_relay_discovery_finishes,
+        model_catalog_refresh_uses_reloaded_openrouter_route_and_key,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         markdown_show_link_urls_redraws_saved_messages_in_both_modes,
