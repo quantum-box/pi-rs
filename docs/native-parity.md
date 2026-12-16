@@ -559,6 +559,9 @@ Startup and RPC `new_session` prefer the saved model when it matches the scope
 and use the relay's spelling for a case-insensitive catalog match. If the
 advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
+Saving that selection as the default stores the original ID. On the next
+launch, pi-rs resolves the relay's current spelling and applies its settings
+first, with the original ID as the fallback.
 Restoring a session with conversation history in print, interactive, or RPC
 mode checks the relay catalog for a retired model saved in that history when
 the route has no complete catalog and endpoint probes are allowed. If the
@@ -582,14 +585,13 @@ startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
 settings. Model listings show the relay compatibility metadata for advertised
 retired IDs without adding entries.
-An explicit retired model ID on a custom relay keeps the spelling supplied
-on the command line when there is no matching entry in the user catalog.
-A matching ID with a colon suffix takes precedence over a thinking level in
-the configured or advertised catalog. For `--model provider/id:tag`, pi-rs
-first tries `id:tag` on that provider, then tries the entire
-`provider/id:tag` as a literal ID. Both matches use the catalog's spelling.
-This applies to scoped discovery on custom relays, including relays configured
-in `models.json` and invocations with an explicit `--provider`.
+An explicit retired model ID on a custom relay keeps the command-line
+spelling when no configured or discovered ID matches. For scoped discovery
+on a custom Qwen relay, `--model provider/id` first tries an exact match for
+`id` on that provider, then tries the entire `provider/id` as a literal ID.
+The match uses the catalog's spelling. This also applies to IDs with colon
+tags, which take precedence over a thinking suffix, and to invocations
+with an explicit `--provider`.
 User catalog entries keep their configured IDs. The international providers
 default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host

@@ -10,9 +10,9 @@ use pi_rs::JSON_DIAGNOSTIC_RETRY_LIMIT;
 use pi_rs::{Error, Result, Session, json_syntax_diagnostic};
 use serde_json::{Value, json};
 
-use super::{
-    Cli, CompleteCatalog, Provider, SelectionDiscovery, interactive, process::Worker, sessions,
-};
+#[cfg(test)]
+use super::SelectionDiscovery;
+use super::{Cli, CompleteCatalog, Provider, interactive, process::Worker, sessions};
 
 struct PreparedTransition {
     next: Cli,

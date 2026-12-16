@@ -12138,20 +12138,63 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
 
     let international = "qwen-token-plan-individual";
     let china = "qwen-token-plan-individual-cn";
-    let tag = "qwen4-max-preview:high";
-    let base = "qwen4-max-preview";
-    for (provider, route, scope, catalog) in [
-        (international, Route::Inferred, Scope::Flag, Catalog::Full),
-        (china, Route::Inferred, Scope::Settings, Catalog::Both),
-        (international, Route::Endpoint, Scope::Flag, Catalog::Full),
-        (china, Route::Provider, Scope::None, Catalog::Configured),
+    for (provider, route, scope, catalog, suffix) in [
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::Full,
+            ":high",
+        ),
+        (
+            china,
+            Route::Inferred,
+            Scope::Settings,
+            Catalog::Both,
+            ":high",
+        ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::Full,
+            ":high",
+        ),
+        (
+            china,
+            Route::Provider,
+            Scope::None,
+            Catalog::Configured,
+            ":high",
+        ),
         (
             china,
             Route::Inferred,
             Scope::Settings,
             Catalog::ConfiguredAndShort,
+            ":high",
         ),
-        (international, Route::Inferred, Scope::Flag, Catalog::Base),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::ConfiguredAndShort,
+            ":prod",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::ConfiguredAndShort,
+            "",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::Base,
+            ":xhigh",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12159,12 +12202,18 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let full_id = format!("{}/Qwen4-Max-Preview:High", provider.to_ascii_uppercase());
-        let reference = if matches!(catalog, Catalog::Base) {
-            format!("{provider}/{base}:xhigh")
+        let base = if suffix.is_empty() {
+            "relay-custom"
         } else {
-            format!("{provider}/{tag}")
+            "qwen4-max-preview"
         };
+        let tag = format!("{base}{suffix}");
+        let full_id = format!(
+            "{}/{}",
+            provider.to_ascii_uppercase(),
+            tag.to_ascii_uppercase()
+        );
+        let reference = format!("{provider}/{tag}");
         let mut settings = json!({"defaultThinkingLevel":"low"});
         if matches!(scope, Scope::Settings) {
             settings["enabledModels"] = json!([reference]);
@@ -12177,7 +12226,8 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             "compat":{"thinkingFormat":"qwen","supportsReasoningEffort":true},
             "thinkingLevelMap":{"low":"low","high":"high"},
         });
-        let mut profile = json!({"modelOverrides":{(full_id.as_str()):reasoning, (tag):reasoning}});
+        let mut profile =
+            json!({"modelOverrides":{(full_id.as_str()):reasoning, (tag.as_str()):reasoning}});
         if !matches!(route, Route::Endpoint) {
             profile["baseUrl"] = json!(endpoint);
         }
@@ -12265,7 +12315,7 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         }
         let (expected_id, expected_effort) = match catalog {
             Catalog::Full | Catalog::Configured => (full_id.as_str(), "low"),
-            Catalog::Both | Catalog::ConfiguredAndShort => (tag, "low"),
+            Catalog::Both | Catalog::ConfiguredAndShort => (tag.as_str(), "low"),
             Catalog::Base => (base, "xhigh"),
         };
         assert_eq!(request["model"], expected_id, "{command:?}: {request}");

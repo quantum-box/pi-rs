@@ -2008,7 +2008,8 @@ impl Cli {
                 model: self.model.clone(),
                 relay_model_override: None,
             });
-        let configured = self.settings.string("defaultModel");
+        let configured_default = self.settings.string("defaultModel").map(str::to_owned);
+        let configured = configured_default.as_deref();
         let configured_provider = self.settings.string("defaultProvider");
         let qualified = configured
             .filter(|_| configured_provider.is_none())
@@ -2999,16 +3000,6 @@ async fn run_cli(
             && args.endpoint != args.provider.default_endpoint()
             && !builtin_chat::find(args.provider.id())
                 .is_some_and(|builtin| builtin.is_official_endpoint(&args.endpoint));
-        // Scope discovery may supply a better exact match for a colon-tagged
-        // reference. Keep the provider chosen above and defer the thinking suffix.
-        let relay_model_reference = resolved
-            .as_ref()
-            .filter(|_| {
-                model_selection::is_qwen_token_plan(&args.provider)
-                    && args.retirement_requires_relay_catalog(&args.provider)
-                    && model_selection::thinking_suffix(&args.model).is_some()
-            })
-            .map(|model| (args.model.clone(), model.thinking.clone()));
         let selected = match resolved {
             Some(model) => Some(model_selection::Choice {
                 model: model.model,
@@ -3034,6 +3025,18 @@ async fn run_cli(
                 }
             None => None,
         };
+        // Scope discovery can refine any explicit relay ID. Keep the chosen
+        // provider and apply a parsed thinking suffix only without an exact match.
+        let relay_model_reference = (args.model_explicit
+            && !managed_worker
+            && model_selection::is_qwen_token_plan(&args.provider)
+            && args.retirement_requires_relay_catalog(&args.provider))
+        .then(|| {
+            (
+                args.model.clone(),
+                selected.as_ref().and_then(|model| model.thinking.clone()),
+            )
+        });
         if let Some(model) = selected {
             if require_builtin
                 && !args.model_profiles.has_model_definition(&args.provider, &model.model)
@@ -3419,6 +3422,7 @@ async fn execute(
     if let Some((reference, level)) = relay_model_reference {
         if let Some(id) = model_selection::exact(&reference, available, args.provider.id()) {
             args.model.clone_from(id);
+            args.model_is_literal = true;
         } else if !args.thinking_explicit && level.is_some() {
             args.thinking = level;
             args.thinking_explicit = true;
