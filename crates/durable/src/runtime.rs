@@ -7785,13 +7785,17 @@ impl Harness {
             .filter(|name| model_tool_selected(c, name))
             .cloned()
             .collect();
-        advisor.direct_call_error(
-            name,
-            &pi_rs_core::ToolLoadout {
-                declared: &declared,
-                callable: &callable,
-            },
-        )
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            advisor.direct_call_error(
+                name,
+                &pi_rs_core::ToolLoadout {
+                    declared: &declared,
+                    callable: &callable,
+                },
+            )
+        }))
+        .ok()
+        .flatten()
     }
 
     fn record_unavailable_tool(

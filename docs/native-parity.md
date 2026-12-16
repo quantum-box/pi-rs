@@ -3369,11 +3369,13 @@ Native `tool_search` and `codemode.mode = "only"` apply their pure declaration
 changes in registration order. If Codemode runs after search in only mode,
 the discovered tool stays script-only and can still get a script hint. When an
 SDK request hook adds `codemode`, only mode also applies if the addition came
-before Codemode's request hook. The session records which inputs that hook saw
-with the model reply so recovery can use the same ordering. Diagnostics use
-those recorded inputs and the current committed tool selection without
-rerunning SDK hooks. A request-only removal leaves the committed selection
-intact. Direct dispatch uses the declarations from the original request.
+before Codemode's request hook. If SDK hooks remove Codemode before its hook
+and restore it afterward, only mode leaves the other declarations intact.
+The session records the inputs the hook saw with the model reply, including
+an empty set when Codemode was absent. Diagnostics use those recorded inputs
+and the current committed tool selection without rerunning SDK hooks. Replies
+without a recorded input set use the current declaration projection. Direct
+dispatch uses the declarations from the original request.
 [Pinned coding-agent loadout](https://github.com/earendil-works/pi/blob/219c7ed4504087d6fcc0e43ab0a2f56ed4868f86/packages/coding-agent/src/core/agent-session.ts#L746-L770)
 
 Model catalogue search checks provider and ID argument types before dispatch,

@@ -524,8 +524,10 @@ impl Extension for Codemode {
         request_inputs: Option<&BTreeSet<String>>,
     ) -> ExtensionResult<()> {
         if self.only
-            && (tools.iter().any(|tool| tool.name == ID)
-                || request_inputs.is_some_and(|inputs| inputs.contains(ID)))
+            && request_inputs.map_or_else(
+                || tools.iter().any(|tool| tool.name == ID),
+                |inputs| inputs.contains(ID),
+            )
         {
             tools.retain(|tool| matches!(tool.name.as_str(), ID | "tool_search"));
         }

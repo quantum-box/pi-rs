@@ -597,6 +597,126 @@ async fn script_only_diagnostic_is_saved_and_replayed_once() {
     }
 }
 
+struct PanickingCodemodeAdvisor(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Tool for PanickingCodemodeAdvisor {
+    fn spec(&self) -> ToolSpec {
+        UnrelatedToolNamedCodemode.spec()
+    }
+
+    fn direct_call_error(&self, _: &str, _: &pi_rs_core::ToolLoadout<'_>) -> Option<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("codemode advisor failed");
+    }
+
+    async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+        panic!("the advisor tool should not be dispatched");
+    }
+}
+
+struct InterruptAfterToolResult {
+    model: Arc<TestModel>,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Model for InterruptAfterToolResult {
+    async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+        if request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::Tool { call_id, .. } if call_id == "one"))
+        {
+            self.cancel.cancel();
+            return Err(pi_rs_core::Error::Cancelled);
+        }
+        self.model.stream(request).await
+    }
+}
+
+#[tokio::test]
+async fn panicking_codemode_advisor_saves_fallback_once_across_resume() {
+    for with_extension in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = model("report-status");
+        let effects = Arc::new(AtomicUsize::new(0));
+        let advice_attempts = Arc::new(AtomicUsize::new(0));
+        let mut options = script_options(model.clone(), effects.clone());
+        options
+            .tools
+            .iter_mut()
+            .find(|entry| entry.tool.spec().name == "codemode")
+            .unwrap()
+            .tool = Arc::new(PanickingCodemodeAdvisor(advice_attempts.clone()));
+
+        let install_observer = |h: &mut Harness| {
+            if with_extension {
+                h.install_extension(Extension {
+                    name: "observe".into(),
+                    hooks: vec![Arc::new(SnapshotHook(Arc::new(Mutex::new(vec![]))))],
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+        };
+        let id = {
+            let cancel = CancellationToken::new();
+            let mut interrupting = options.clone();
+            interrupting.model = Arc::new(InterruptAfterToolResult {
+                model: model.clone(),
+                cancel: cancel.clone(),
+            });
+            let mut h = Harness::open_paused(&path, interrupting).unwrap();
+            let id = h.create_conversation(config()).unwrap();
+            install_observer(&mut h);
+            if with_extension {
+                h.select_extensions(id, vec!["observe".into()]).unwrap();
+            }
+            h.set_deferred_tools(id, vec!["report-status".into()])
+                .unwrap();
+            assert!(matches!(
+                h.submit_and_run(id, None, "go".into(), &cancel).await,
+                Err(pi_rs_durable::runtime::Error::Interrupted)
+            ));
+            assert_eq!(advice_attempts.load(Ordering::SeqCst), 1);
+            id
+        };
+
+        let mut reopened = Harness::open_paused(&path, options).unwrap();
+        install_observer(&mut reopened);
+        let recorded = reopened.conversation(id).unwrap().tool_results;
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].is_error);
+        assert_eq!(recorded[0].diagnostics.len(), 1);
+        let diagnostic = &recorded[0].diagnostics[0];
+        assert_eq!(diagnostic.code.as_deref(), Some("tool_skipped"));
+        assert_eq!(diagnostic.message, "tool unavailable");
+
+        reopened
+            .resume_conversation(id, &CancellationToken::new())
+            .await
+            .unwrap();
+        let conversation = reopened.conversation(id).unwrap();
+        assert_eq!(conversation.tool_results, recorded);
+        let messages = model.latest_messages.lock().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, Message::Tool { call_id, .. } if call_id == "one")
+                })
+                .count(),
+            1
+        );
+        assert!(tool_message(&messages, "one").contains("tool unavailable"));
+        assert_eq!(model.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(advice_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test]
 async fn unrelated_denials_and_declared_tool_validation_keep_their_diagnostics() {
     for (target, scenario) in [

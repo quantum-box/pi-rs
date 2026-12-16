@@ -925,6 +925,122 @@ mod tests {
         }
     }
 
+    struct RemoveCodemodeFromRequest;
+
+    #[async_trait::async_trait]
+    impl Extension for RemoveCodemodeFromRequest {
+        fn id(&self) -> &str {
+            "remove-codemode-from-request"
+        }
+
+        async fn before_request(
+            &self,
+            request: &mut pi_rs_core::ContextRequest<'_>,
+            _: RequestPurpose,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<pi_rs_core::ContextChange> {
+            let tools = request.tools_mut();
+            let before = tools.len();
+            tools.retain(|tool| tool.name != "codemode");
+            assert_eq!(tools.len() + 1, before);
+            Ok(pi_rs_core::ContextChange::Changed)
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_can_remove_codemode_before_its_hook_and_restore_it_afterward() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let codemode = Arc::new(crate::codemode::Codemode {
+            only: true,
+            ..crate::codemode::Codemode::default()
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let restore = AddCodemodeToRequest {
+            spec: codemode.tools().pop().unwrap().spec(),
+            requests: requests.clone(),
+        };
+        let search = ToolSearch::new(vec![document(
+            "mcp__tickets__read",
+            "Read support tickets",
+        )]);
+        let model = SameReplyDiscoveryModel {
+            real_codemode: true,
+            script_only_after_search: false,
+            existing_tool_script_only: Some(false),
+        };
+        let mut session = pi_rs_core::SessionBuilder::new(Arc::new(model), "fixture")
+            .extension(Arc::new(HiddenExtension))
+            .unwrap()
+            .extension(Arc::new(search))
+            .unwrap()
+            .extension(Arc::new(RemoveCodemodeFromRequest))
+            .unwrap()
+            .extension(codemode)
+            .unwrap()
+            .extension(Arc::new(restore))
+            .unwrap()
+            .in_memory()
+            .unwrap();
+
+        assert_eq!(
+            session.prompt("Find and read tickets").await.unwrap(),
+            "done"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        {
+            let journal = session.journal().unwrap();
+            let reply = journal
+                .records()
+                .iter()
+                .find_map(|record| match &record.event {
+                    pi_rs_core::Event::ModelFinished {
+                        reply: Some(reply), ..
+                    } => Some(reply),
+                    _ => None,
+                })
+                .unwrap();
+            let json = serde_json::to_value(reply).unwrap();
+            assert_eq!(json["request_tool_inputs"]["codemode"], json!([]));
+            let decoded: pi_rs_core::RecordedReply = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                decoded.request_tool_inputs.get("codemode"),
+                Some(&BTreeSet::new())
+            );
+        }
+        session.close().await.unwrap();
+    }
+
+    #[test]
+    fn legacy_reply_without_hook_inputs_uses_projected_declarations() {
+        let reply: pi_rs_core::RecordedReply = serde_json::from_value(json!({
+            "content": "",
+            "invocations": [],
+            "advertised_tools": ["codemode", "tool_search"],
+            "max_output_tokens": 16
+        }))
+        .unwrap();
+        assert!(reply.request_tool_inputs.is_empty());
+
+        let codemode = crate::codemode::Codemode {
+            only: true,
+            ..crate::codemode::Codemode::default()
+        };
+        let mut tools = vec![
+            codemode.tools().pop().unwrap().spec(),
+            document("mcp__tickets__read", "Read support tickets").tool,
+        ];
+        codemode
+            .update_tool_declarations_with_request_inputs(
+                &mut tools,
+                None,
+                reply.request_tool_inputs.get(codemode.id()),
+            )
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "codemode");
+    }
+
     const SDK_HINT_TARGET: &str = "mcp__tickets__read";
     const SECOND_SEARCH_TARGET: &str = "mcp__tickets__list";
     const SDK_HINT: &str = "Retry the ticket lookup on the next request";
