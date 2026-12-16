@@ -10,6 +10,7 @@ use std::{
 use fluent_uri::Iri;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::{Error, Result};
 
@@ -355,6 +356,7 @@ pub trait McpRegistryHost: Send + Sync {
 #[derive(Default)]
 pub(crate) struct McpRuntime {
     state: Mutex<McpRuntimeState>,
+    registration_changes: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -380,6 +382,10 @@ impl McpChange {
 }
 
 impl McpRuntime {
+    pub(crate) fn subscribe_registration_changes(&self) -> watch::Receiver<()> {
+        self.registration_changes.subscribe()
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<RegisteredMcpServer> {
         self.state
             .lock()
@@ -416,6 +422,7 @@ impl McpRuntime {
         }
         Self {
             state: Mutex::new(copy),
+            registration_changes: Default::default(),
         }
     }
 
@@ -432,8 +439,11 @@ impl McpRuntime {
         if publish {
             state.check_capacity()?;
         }
-        if state.registrations.put(registration)? && publish {
-            state.record_change();
+        if state.registrations.put(registration)? {
+            if publish {
+                state.record_change();
+            }
+            self.registration_changes.send_replace(());
         }
         Ok(())
     }
@@ -455,6 +465,7 @@ impl McpRuntime {
         if publish {
             state.record_change();
         }
+        self.registration_changes.send_replace(());
         Ok(true)
     }
 

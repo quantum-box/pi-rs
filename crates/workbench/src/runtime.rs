@@ -2635,6 +2635,8 @@ impl LiveMcpCatalog {
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
+        // Subscribe before reading the declarations so discovery cannot miss a change.
+        let mut registration_changes = current.subscribe_mcp_registration_changes();
         loop {
             let registrations = current.registered_mcp_servers();
             let declarations = mcp_config::effective_registered_configs(
@@ -2708,9 +2710,25 @@ impl LiveMcpCatalog {
                     .first_model_deadline
                     .map(|deadline| (deadline, startups.first_model_readiness(&pending.startups)))
             };
-            if let Some((deadline, ready)) = readiness {
-                let _ = tokio::time::timeout_at(deadline, ready).await;
-            }
+            let retry_registrations = if let Some((deadline, ready)) = readiness {
+                let changed = async {
+                    while registration_changes.changed().await.is_ok() {
+                        if self.declared_configs(current) != declarations {
+                            break;
+                        }
+                    }
+                };
+                tokio::time::timeout_at(deadline, async {
+                    tokio::select! {
+                        () = ready => false,
+                        () = changed => true,
+                    }
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
             {
                 let mut startups = self.startups.lock().expect("MCP startups");
                 for (name, attempt) in std::mem::take(&mut pending.startups) {
@@ -2732,7 +2750,7 @@ impl LiveMcpCatalog {
                 .extend(ready.iter().map(|ready| ready.server.clone()));
             let prepared = self.prepare_refresh(current, &previous, servers, &pending.servers)?;
             let latest = self.declared_configs(current);
-            if latest != declarations {
+            if retry_registrations || latest != declarations {
                 // Restore completed background attempts so the next pass
                 // can publish those whose declarations are still current.
                 pending.servers.truncate(foreground_count);

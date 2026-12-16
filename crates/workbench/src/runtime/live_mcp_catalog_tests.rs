@@ -50,6 +50,7 @@ struct FixtureChanges {
     ineligible: AtomicBool,
     replace_widget: AtomicBool,
     exclusive_session: Option<ExclusiveSession>,
+    old_listing_stalled: Option<CancellationToken>,
 }
 
 #[derive(Default)]
@@ -111,6 +112,15 @@ async fn reply_to_mcp(
     let mut bytes = vec![0; length];
     socket.read_exact(&mut bytes).await?;
     let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if request["method"] == "tools/list"
+        && path == "/old"
+        && let Some(stalled) = &changes.old_listing_stalled
+    {
+        stalled.cancel();
+        // Discovery has to cancel this request before replacing the connection.
+        assert_eq!(socket.read(&mut [0; 1]).await?, 0);
+        return Ok(());
+    }
     if request["method"] == "tools/list" && changes.reject_listing.load(Ordering::SeqCst) {
         initialized
             .lock()
@@ -2399,6 +2409,15 @@ async fn first_model_request_uses_current_direct_mcp_registrations() {
 
 #[tokio::test]
 async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_during_the_wait() {
+    check_first_prompt_replaces_a_startup_during_the_wait(false).await;
+}
+
+#[tokio::test]
+async fn first_prompt_replaces_a_stalled_direct_startup_without_reconnecting_its_peer() {
+    check_first_prompt_replaces_a_startup_during_the_wait(true).await;
+}
+
+async fn check_first_prompt_replaces_a_startup_during_the_wait(stall_old: bool) {
     use pi_rs::{LifecycleEvent, McpServerDeclaration, ModelEvent, ModelRequest, SessionBuilder};
 
     const PLAIN: &str = "mcp__docs__v2__search";
@@ -2459,7 +2478,15 @@ async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_duri
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let peer = serve_mcp_fixture(listener, events.clone(), Default::default());
+    let old_listing_stalled = stall_old.then(CancellationToken::new);
+    let peer = serve_mcp_fixture(
+        listener,
+        events.clone(),
+        Arc::new(FixtureChanges {
+            old_listing_stalled: old_listing_stalled.clone(),
+            ..Default::default()
+        }),
+    );
     let workspace = tempfile::tempdir().unwrap();
     let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
     args.workspace = workspace.path().into();
@@ -2502,12 +2529,12 @@ async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_duri
     };
     let mut old_attempt = attempt(&old.name, old.config.clone());
     old_attempt.declaration = Some(old.config.clone());
-    let pending = [
-        ("docs".into(), attempt("docs", config("docs"))),
-        (old.name.clone(), old_attempt),
-    ]
-    .into_iter()
-    .collect();
+    let docs_attempt = attempt("docs", config("docs"));
+    let docs_ready = docs_attempt.readiness();
+    let old_ready = old_attempt.readiness();
+    let pending = [("docs".into(), docs_attempt), (old.name.clone(), old_attempt)]
+        .into_iter()
+        .collect();
     let catalog = Arc::new(LiveMcpCatalog {
         args,
         builtin_tool_search: false,
@@ -2530,12 +2557,21 @@ async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_duri
 
     let budget = Duration::from_secs(5);
     let scenario = async {
-        catalog.first_model_wait_deadline(budget);
+        // Fail the test before a superseded attempt exhausts the startup deadline.
+        catalog.first_model_wait_deadline(mcp_config::STARTUP_WAIT_LIMIT);
         let mut started = BTreeMap::new();
         let mut refresh =
             Box::pin(catalog.reconcile(&registry, McpRefresh::FirstPrompt(&mut started)));
         // Both direct attempts are gated, so this poll reaches the discovery wait.
         assert!(futures_util::poll!(&mut refresh).is_pending());
+        release.cancel();
+        docs_ready.await;
+        if let Some(stalled) = &old_listing_stalled {
+            stalled.cancelled().await;
+            assert!(futures_util::poll!(&mut refresh).is_pending());
+        } else {
+            old_ready.await;
+        }
         pi_rs::notify_extension_lifecycle_with_outcome(
             &registry,
             LifecycleEvent::ThinkingLevelSelect {
@@ -2552,7 +2588,6 @@ async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_duri
         )
         .await;
         assert_eq!(registry.registered_mcp_servers()[0].server, replacement);
-        release.cancel();
         let update = refresh.await.unwrap().unwrap();
         assert_eq!(
             update.registry.registered_tool(PLAIN).unwrap().extension_id,
@@ -2581,7 +2616,7 @@ async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_duri
     let result = tokio::time::timeout(budget, scenario).await;
     catalog.close().await;
     peer.abort();
-    result.expect("both MCP catalogs should publish within the first prompt budget");
+    result.expect("both MCP catalogs should publish before the test deadline");
 }
 
 #[tokio::test]
