@@ -57,6 +57,8 @@ def stdio(root, mode):
     tool_names = {
         "long-name-first": [DOCS_LONG_MEMBER, DOCS_CASE_VARIANT],
         "long-name-second": [LONG_MCP_MEMBER],
+        "registration-alias": ["_lookup", "look_up"],
+        "registration-owner": ["lookup"],
     }.get(mode, ["hello"])
     gate = {
         "ready": None,
@@ -66,6 +68,8 @@ def stdio(root, mode):
         "exclusive-list": "tools/list",
         "long-name-first": "tools/list",
         "long-name-second": "tools/list",
+        "registration-alias": "tools/list",
+        "registration-owner": None,
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
         "reconnect-success": "tools/list",
@@ -703,6 +707,116 @@ return "only the case variant in the startup catalog";
             finally:
                 (root / "release").touch()
                 (later / "release").touch()
+
+
+def check_codemode_withdraws_model_call(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        later = root / "docs__v2"
+        logical = f"mcp__docs__{DOCS_LONG_MEMBER}"
+        published = shortened_mcp_name("docs", DOCS_LONG_MEMBER)
+        case_key = f"mcp__docs__{DOCS_CASE_VARIANT}"
+        configure(
+            root, mode="long-name-first", server_name="docs",
+            extra_servers=[("docs__v2", "long-name-second")],
+        )
+        config_path = root / "mcp.json"
+        config = json.loads(config_path.read_text())
+        config["mcpServers"]["docs"]["exposure"] = "direct"
+        config_path.write_text(json.dumps(config))
+        (root / "release").touch()
+        calls = [
+            (published, {}),
+            ("codemode", {"code": """
+await tools.write({path: "docs__v2/release", content: "publish competing owner"});
+if (await describeNamespace("mcp__docs__v2") !== undefined) {
+    throw Error("the shared spelling still selects the second tool");
+}
+return "competing owner published";
+"""}),
+            (published, {}),
+            (case_key, {}),
+        ]
+        with model_fixture(root, calls, stdio_gates=[root / "gated", later / "gated"]) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + [
+                "--tools", f"codemode,write,{logical},{case_key}", "--no-session",
+                "-p", "Give a short fixture answer",
+            ]
+            process = subprocess.run(
+                args, cwd=root, env=subprocess_env(), capture_output=True, text=True, timeout=15,
+            )
+            assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                process.stdout, process.stderr,
+            )
+            assert len(requests) == 2, requests
+            first, second = (request for _, request in requests)
+            assert {published, case_key} <= offered(first), first
+            assert published not in offered(second) and case_key in offered(second), second
+            before, publication, withdrawn, case_variant = new_tool_results(second, 0, 4)
+            assert "late MCP greeting" in before, before
+            script = json.loads(publication)["data"]
+            assert script["isError"] is False and "competing owner published" in publication, script
+            assert f"no callable tool named {published}" in withdrawn, withdrawn
+            assert "late MCP greeting" in case_variant, case_variant
+            assert (later / "listed").exists()
+            assert not (later / "called").exists()
+            assert (root / "called").read_text().splitlines() == [
+                DOCS_LONG_MEMBER, DOCS_CASE_VARIANT,
+            ]
+
+
+def check_codemode_registration_alias(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        other = root / "search_"
+        configure(
+            root, mode="registration-alias", server_name="search",
+            extra_servers=[("search_", "registration-owner")],
+        )
+        config_path = root / "mcp.json"
+        config = json.loads(config_path.read_text())
+        config["mcpServers"]["search_"]["exposure"] = "direct"
+        config_path.write_text(json.dumps(config))
+        original = "mcp__search___lookup"
+        published = shortened_mcp_name("search", "_lookup")
+        check = f"""
+const published = {json.dumps(published)};
+const declaration = await api("search._lookup");
+if (!declaration.includes("tools." + published + "(") ||
+    declaration.includes("tools.mcp__search__look_up(")) throw Error(declaration);
+for (const call of [tools.mcp.search._lookup, tools[published], tools[{json.dumps(original)}]]) {{
+    if ((await call({{}})).content[0].text !== "late MCP greeting") throw Error("wrong result");
+}}
+return "scoped alias and exact names called";
+"""
+        first = [("codemode", {"code": f"""
+if (ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("already connected");
+await tools.write({{path: "release", content: "publish search"}});
+{check}
+"""})]
+        second = [("codemode", {"code": f"""
+if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("missing registered tool");
+{check}
+"""})]
+        with model_fixture(root, first, stdio_gates=[root / "gated"], follow_up_calls=second) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + ["--no-session", "-p", "Give a short fixture answer"]
+            process = subprocess.run(
+                args, cwd=root, env=subprocess_env(), capture_output=True, text=True, timeout=15,
+            )
+            assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                process.stdout, process.stderr,
+            )
+            assert len(requests) == 3, requests
+            assert original in offered(requests[0][1]), requests[0][1]
+            for index in range(2):
+                assert_script_results(
+                    requests[index + 1][1], index, ["scoped alias and exact names called"],
+                    stderr=process.stderr,
+                )
+            assert (root / "called").read_text().splitlines() == ["_lookup"] * 4
+            assert (other / "called").read_text().splitlines() == ["lookup"] * 2
 
 
 def check_foreground_deadline(cli):
@@ -1822,6 +1936,134 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"depends-on-foreground","depe
             thread.join()
 
 
+def check_resource_reload_failure_cleanup(cli):
+    listing = threading.Event()
+    deleting = threading.Event()
+    release_delete = threading.Event()
+    session = "fixture-resource-reload"
+
+    class Mcp(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/mcp"
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request["method"]
+            if method == "initialize":
+                body = json.dumps({
+                    "jsonrpc": "2.0", "id": request["id"], "result": {
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fixture", "version": "1"},
+                    },
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Mcp-Session-Id", session)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            assert self.headers["Mcp-Session-Id"] == session
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            assert method == "tools/list", request
+            listing.set()
+            # Keep the listing pending until the client cancels its POST.
+            self.connection.settimeout(15)
+            try:
+                self.connection.recv(1)
+            except (ConnectionResetError, TimeoutError):
+                pass
+
+        def do_GET(self):
+            self.send_response(405)
+            self.end_headers()
+
+        def do_DELETE(self):
+            assert self.path == "/mcp"
+            assert self.headers["Mcp-Session-Id"] == session
+            deleting.set()
+            assert release_delete.wait(4), "the fixture DELETE response was never released"
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), Mcp,
+    ) as mcp:
+        root = Path(directory)
+        base = f"http://127.0.0.1:{mcp.server_port}"
+        (root / "mcp.json").write_text(json.dumps({"mcpServers": {"fixture": {
+            "url": base + "/mcp", "oauth": False, "timeout": 60, "exposure": "direct",
+        }}}))
+        (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
+        extension = root / "resource-reload.py"
+        extension.write_text('''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+import time
+
+request = json.load(sys.stdin)
+if request["type"] == "describe":
+    result = {"id": "resource-reload", "dependencies": [], "tools": [],
+              "commands": [], "resource_discovery_hook": True}
+else:
+    assert request["type"] == "discover_resources", request
+    root = Path(__file__).parent
+    (root / "resource-hook-entered").touch()
+    deadline = time.monotonic() + 15
+    while not (root / "release-resource-hook").exists():
+        assert time.monotonic() < deadline, "the resource hook was never released"
+        time.sleep(0.01)
+    result = {"skillPaths": [], "promptPaths": [], "themePaths": []}
+print(json.dumps({"version": 1, "response": {"Ok": result}}))
+''')
+        extension.chmod(0o755)
+        args = command(cli, root, base + "/v1/chat/completions") + [
+            "--mode", "rpc", "--extension", str(extension),
+            "--session", str(root / "session.jsonl"), "serve",
+        ]
+        thread = threading.Thread(target=mcp.serve_forever, daemon=True)
+        thread.start()
+        stderr_path = root / "stderr"
+        try:
+            with stderr_path.open("w") as stderr, subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=stderr,
+            ) as process:
+                try:
+                    wait_for(root / "resource-hook-entered", 8)
+                    assert listing.wait(5), "startup discovery never reached tools/list"
+                    # The first resource load already succeeded. Fail the reload
+                    # while the MCP session still has its initial listing pending.
+                    (root / "SYSTEM.md").write_bytes(b"x" * (64 * 1024 + 1))
+                    (root / "release-resource-hook").touch()
+                    assert deleting.wait(3), stderr_path.read_text(errors="replace")
+                    try:
+                        process.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        raise AssertionError("worker returned before DELETE settled")
+                    release_delete.set()
+                    assert process.wait(timeout=5) != 0
+                    stderr_text = stderr_path.read_text(errors="replace")
+                    assert "SYSTEM.md exceeds resource size limit" in stderr_text, stderr_text
+                finally:
+                    release_delete.set()
+                    (root / "release-resource-hook").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+        finally:
+            mcp.shutdown()
+            thread.join()
+
+
 def check_replace_after_discovery(cli, scenario):
     list_error = scenario != "enable-while-closing-discovery"
     reconnect = scenario == "reconnect-after-discovery-failure"
@@ -2525,6 +2767,10 @@ if __name__ == "__main__":
             check_foreground_deadline(cli)
         elif scenario in ("codemode-short-name-selected", "codemode-short-name-excluded"):
             check_codemode_pending_short_name(cli, scenario == "codemode-short-name-excluded")
+        elif scenario == "codemode-withdraws-model-call":
+            check_codemode_withdraws_model_call(cli)
+        elif scenario == "codemode-registration-alias":
+            check_codemode_registration_alias(cli)
         elif scenario.startswith("codemode-late-name-collision"):
             check_codemode_late_name_collision(
                 cli,
@@ -2552,6 +2798,8 @@ if __name__ == "__main__":
             check_cancelled_oauth_probe(cli)
         elif scenario == "configuration-failure-cleanup":
             check_configuration_failure_cleanup(cli)
+        elif scenario == "resource-reload-failure-cleanup":
+            check_resource_reload_failure_cleanup(cli)
         elif scenario == "delayed-first-prompt":
             check_late_first_prompt(cli)
         elif scenario.startswith("handled-"):

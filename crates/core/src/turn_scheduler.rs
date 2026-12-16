@@ -2825,6 +2825,8 @@ impl Agent<'_> {
         let mut script_output_schemas = Arc::new(self.registry.script_output_schemas());
         let mut script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
         let mut script_tool_original_names = Arc::new(self.registry.script_tool_original_names());
+        let mut script_tool_pre_registration_names =
+            Arc::new(self.registry.script_tool_pre_registration_names());
         let mut catalog_update: Option<crate::RegistryUpdate> = None;
         let mut first_error = None;
         let mut error_origin = None;
@@ -3384,6 +3386,7 @@ impl Agent<'_> {
                             script_output_schemas = Arc::new(update.registry.script_output_schemas());
                             script_tool_namespaces = Arc::new(update.registry.script_tool_namespaces());
                             script_tool_original_names = Arc::new(update.registry.script_tool_original_names());
+                            script_tool_pre_registration_names = Arc::new(update.registry.script_tool_pre_registration_names());
                             dispatch_registry = Arc::new(update.registry.clone());
                             catalog_update = Some(*update);
                         }
@@ -3409,6 +3412,20 @@ impl Agent<'_> {
                                     calls[index].phase = TurnPhase::NotStarted("turn stopped before dispatch".into());
                                     continue;
                                 }
+                                let registry = call_registry(&calls[index], &dispatch_registry);
+                                // Codemode can withdraw a name after the model's tool list was captured.
+                                let name = &calls[index].invocation.call.name;
+                                let prepared = if calls[index].lane.is_none()
+                                    && matches!(&prepared, TurnPreparation::Ready { .. })
+                                    && name.starts_with("mcp__")
+                                    && registry.refresher().is_some_and(|refresher| {
+                                        refresher.withdrawn_script_mcp_tools(&registry).contains(name)
+                                    })
+                                {
+                                    TurnPreparation::Skipped(format!("no callable tool named {name}"))
+                                } else {
+                                    prepared
+                                };
                                 let ran = matches!(&prepared, TurnPreparation::Ready { .. });
                                 calls[index].argument_rejected = matches!(&prepared, TurnPreparation::ArgumentRejected(_));
                                 if let TurnPreparation::Ready { tool, args, .. } = &prepared {
@@ -3498,16 +3515,43 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let registry = call_registry(&calls[index], &dispatch_registry);
-                                let (specs, script_output_schemas, script_tool_namespaces, script_tool_original_names) = if calls[index].registry.is_some() {
-                                    (Arc::new(registry.tool_specs()), Arc::new(registry.script_output_schemas()), Arc::new(registry.script_tool_namespaces()), Arc::new(registry.script_tool_original_names()))
+                                let (specs, script_output_schemas, script_tool_namespaces, script_tool_original_names, script_tool_pre_registration_names) = if calls[index].registry.is_some() {
+                                    (
+                                        Arc::new(registry.tool_specs()),
+                                        Arc::new(registry.script_output_schemas()),
+                                        Arc::new(registry.script_tool_namespaces()),
+                                        Arc::new(registry.script_tool_original_names()),
+                                        Arc::new(registry.script_tool_pre_registration_names()),
+                                    )
                                 } else {
-                                    (specs.clone(), script_output_schemas.clone(), script_tool_namespaces.clone(), script_tool_original_names.clone())
+                                    (
+                                        specs.clone(),
+                                        script_output_schemas.clone(),
+                                        script_tool_namespaces.clone(),
+                                        script_tool_original_names.clone(),
+                                        script_tool_pre_registration_names.clone(),
+                                    )
                                 };
                                 let classifier = registry.classifier.clone();
                                 let omit = registry.omit_default_tool_timeout;
                                 let pending_tools = PendingToolScope::for_caller(registry, &calls[index].invocation.call.name);
-                                let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier, ui: ui.clone(), requests: requests.clone(), pending_tools, specs, script_output_schemas, script_tool_namespaces, script_tool_original_names, parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost {
+                                    user_messages: user_messages.clone(),
+                                    classifier,
+                                    ui: ui.clone(),
+                                    requests: requests.clone(),
+                                    pending_tools,
+                                    specs,
+                                    script_output_schemas,
+                                    script_tool_namespaces,
+                                    script_tool_original_names,
+                                    script_tool_pre_registration_names,
+                                    parent_operation: calls[index].invocation.operation_id,
+                                    cancellation,
+                                    depth: calls[index].depth,
+                                    call_count: calls[index].call_count.clone(),
+                                    progress: Some(reporter.clone()),
+                                });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;

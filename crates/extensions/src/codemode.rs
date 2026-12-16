@@ -1682,11 +1682,17 @@ fn install_globals(
         ctx.json_parse(serde_json::to_string(&pending_names).unwrap())?,
     )?;
     let search_names = Arc::new(original_names);
+    let pre_registration_names = Arc::new(if live {
+        host.script_tool_pre_registration_names()
+    } else {
+        BTreeMap::new()
+    });
     let mut discovery = discovery::Discovery {
         registered_names: documents.iter().map(|doc| doc.tool.name.clone()).collect(),
         visible: Mutex::new(discovery::Catalog {
             documents: documents.clone(),
             schemas: output_schemas.clone(),
+            original_names: Arc::clone(&pre_registration_names),
             search_names: Arc::clone(&search_names),
             mcp_names: Arc::new(
                 namespaces
@@ -1716,6 +1722,7 @@ fn install_globals(
                     "name": name,
                     "description": document.tool.description,
                     "namespace": namespaces.get(name),
+                    "preRegistrationName": pre_registration_names.get(name),
                 })
             } else {
                 json!({

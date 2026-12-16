@@ -1094,6 +1094,11 @@ pub trait ToolHost: Send + Sync {
             Err(error) => Outcome::Skipped(error),
         }
     }
+    /// Names before registration collision handling, keyed by the published names.
+    #[doc(hidden)]
+    fn script_tool_pre_registration_names(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
     /// Original tool names for search, keyed by the published names exposed to scripts.
     fn script_tool_original_names(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
@@ -3148,6 +3153,7 @@ pub trait RegistryRefresher: Send + Sync {
         Vec::new()
     }
 
+    /// Published names removed by live MCP selection, including from older request snapshots.
     fn withdrawn_script_mcp_tools(&self, _current: &Registry) -> BTreeSet<String> {
         BTreeSet::new()
     }
@@ -4835,6 +4841,18 @@ impl Registry {
                     .tool
                     .script_tool_original_name()
                     .map(|original| (name.clone(), original))
+            })
+            .collect()
+    }
+
+    pub(crate) fn script_tool_pre_registration_names(&self) -> BTreeMap<String, String> {
+        self.tool_snapshot()
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_pre_registration_name()
+                    .map(|original| (name.clone(), original.to_owned()))
             })
             .collect()
     }
