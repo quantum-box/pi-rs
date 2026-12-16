@@ -5159,7 +5159,7 @@ pub(crate) struct TaskImageAdmissionGuard {
     profile: Option<crate::images::ModelImageProfile>,
     pub(crate) cancellation: crate::document::TaskImageCancellation,
     conversation_key: Vec<u8>,
-    profile_changed: bool,
+    adapter_changed: bool,
 }
 
 impl TaskImageAdmissionGuard {
@@ -5172,17 +5172,22 @@ impl TaskImageAdmissionGuard {
             return Err(TaskInputPreparationError::Cancelled);
         }
         // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
-        self.profile_changed |= self.adapter.image_profile(&self.model) != self.profile;
+        self.adapter_changed |= self.adapter.image_profile(&self.model) != self.profile
+            || !self.adapter.supports_durable_blocks();
         if self.is_cancelled() {
             return Err(TaskInputPreparationError::Cancelled);
         }
-        if self.profile_changed {
-            return Err(durable_store::Error::Conflict {
-                key: self.conversation_key.clone(),
-            }
-            .into());
+        if self.adapter_changed {
+            return Err(self.conflict());
         }
         Ok(())
+    }
+
+    fn conflict(&self) -> TaskInputPreparationError {
+        durable_store::Error::Conflict {
+            key: self.conversation_key.clone(),
+        }
+        .into()
     }
 }
 
@@ -6565,6 +6570,7 @@ impl Harness {
     fn validate_task_fitted_candidate(
         &self,
         state: &Conversation,
+        version: u64,
         guard: &mut TaskImageAdmissionGuard,
     ) -> Result<(), TaskInputPreparationError> {
         if guard.is_cancelled() {
@@ -6576,19 +6582,31 @@ impl Harness {
             guard.profile,
             Self::queued_provider_inputs(state),
         );
-        // A changed profile or cancellation takes precedence over rejection
-        // of the candidate built against the old profile.
+        // Cancellation and adapter changes take precedence over rejection.
         guard.revalidate()?;
-        validation.map_err(|error| match error {
-            error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
-            other => task_input_admission_error(other).into(),
-        })
+        match validation {
+            Ok(()) => Ok(()),
+            Err(error @ Error::Model(_)) => {
+                // A rejected candidate never reaches the checked commit. Verify
+                // the conversation version before treating its rejection as final.
+                let current = self.owner.store().get(&guard.conversation_key)?;
+                if guard.is_cancelled() {
+                    return Err(TaskInputPreparationError::Cancelled);
+                }
+                if current.is_none_or(|entry| entry.version != version) {
+                    return Err(guard.conflict());
+                }
+                Err(TaskInputPreparationError::Rejected(error.to_string()))
+            }
+            Err(error) => Err(task_input_admission_error(error).into()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_task_fitted_draft(
         &self,
         conversation: Uuid,
+        version: u64,
         snapshot: &[u8],
         prior: &[crate::document::TaskAdmission],
         cross_conversation: bool,
@@ -6682,9 +6700,9 @@ impl Harness {
             profile,
             cancellation: crate::document::TaskImageCancellation::new(cancel),
             conversation_key: Self::key(conversation),
-            profile_changed: false,
+            adapter_changed: false,
         };
-        self.validate_task_fitted_candidate(&state, &mut guard)
+        self.validate_task_fitted_candidate(&state, version, &mut guard)
             .map_err(|error| match error {
                 TaskInputPreparationError::Cancelled => DError::InvalidSessionAdmission(
                     crate::document::IMAGE_ADMISSION_INTERRUPTED.into(),
@@ -6844,9 +6862,9 @@ impl Harness {
                 profile,
                 cancellation: intent.image_cancellation(),
                 conversation_key: key.clone(),
-                profile_changed: false,
+                adapter_changed: false,
             };
-            self.validate_task_fitted_candidate(&state, &mut guard)?;
+            self.validate_task_fitted_candidate(&state, version, &mut guard)?;
             Some(guard)
         } else {
             None
