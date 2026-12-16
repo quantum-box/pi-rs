@@ -50,8 +50,21 @@ pub struct TreeDecision {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TreeSummary {
     pub summary: String,
+    #[serde(
+        default,
+        deserialize_with = "TreeSummary::deserialize_details",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub details: Option<serde_json::Value>,
     pub usage: Option<Usage>,
+}
+
+impl TreeSummary {
+    fn deserialize_details<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(Some)
+    }
 }
 
 /// Presence marks a branch summary supplied by an extension.
@@ -1799,6 +1812,24 @@ mod wire_tests {
         assert_eq!(value["oldLeafId"], 2);
         assert_eq!(value["fromExtension"], true);
         assert!(value.get("summary_entry").is_none());
+    }
+
+    #[test]
+    fn tree_summary_details_distinguish_explicit_null_from_omission() {
+        for details in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(json!({"files": []})),
+        ] {
+            let mut summary = json!({"summary": "Saved summary", "usage": null});
+            if let Some(details) = &details {
+                summary["details"] = details.clone();
+            }
+            let decision: TreeDecision =
+                serde_json::from_value(json!({"summary": summary})).unwrap();
+            assert_eq!(decision.summary.as_ref().unwrap().details, details);
+            assert_eq!(serde_json::to_value(decision).unwrap()["summary"], summary);
+        }
     }
 
     #[test]

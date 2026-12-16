@@ -56,6 +56,14 @@ impl pi_rs_core::PreparedToolDispatch for PreparedBudgetDispatch<'_> {
         self.inner.reservation_request()
     }
 
+    fn reservation_preserves_message_positions(&self) -> bool {
+        self.inner.reservation_preserves_message_positions()
+    }
+
+    fn estimate_reservation_tokens(&self, model: &dyn Model, indices: Option<&[usize]>) -> u64 {
+        self.inner.estimate_reservation_tokens(model, indices)
+    }
+
     async fn dispatch(self: Box<Self>) -> Result<pi_rs_core::DetailedModelStream> {
         self.budget
             .reserve(self.scope, self.request_id, &self.request)

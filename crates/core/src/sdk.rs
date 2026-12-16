@@ -4,7 +4,7 @@ mod session_switch;
 use crate::journal::CycledModelSelection;
 use crate::runtime::time as platform_time;
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -1549,6 +1549,18 @@ impl crate::ToolHost for ScopedIdleHost {
     fn tools(&self) -> Vec<crate::ToolSpec> {
         self.inner.tools()
     }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        if self.scope.lifetime.is_cancelled() {
+            return BTreeMap::new();
+        }
+        self.inner.script_tool_namespaces()
+    }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        if self.scope.lifetime.is_cancelled() {
+            return BTreeMap::new();
+        }
+        self.inner.script_tool_original_names()
+    }
     fn supports_progress(&self) -> bool {
         self.inner.supports_progress()
     }
@@ -1687,6 +1699,12 @@ impl crate::ToolHost for OwnerBoundHost {
     }
     fn tools(&self) -> Vec<crate::ToolSpec> {
         self.inner.tools()
+    }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.inner.script_tool_namespaces()
+    }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.inner.script_tool_original_names()
     }
     fn supports_progress(&self) -> bool {
         self.inner.supports_progress()
@@ -7970,12 +7988,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_preserves_extension_reader_fields_in_history_and_model_requests() {
+        use crate::Outcome;
+        use serde_json::json;
+
+        const NAME: &str = "mcp__docs__read_resource_05b6ccda";
+        struct ReaderFieldExtension(Outcome);
+
+        #[async_trait::async_trait]
+        impl crate::Extension for ReaderFieldExtension {
+            fn id(&self) -> &str {
+                "reader-field-fixture"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(Self(self.0.clone()))]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Tool for ReaderFieldExtension {
+            fn spec(&self) -> crate::ToolSpec {
+                crate::ToolSpec {
+                    name: NAME.into(),
+                    description: "Return an application result".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: crate::ToolContext) -> Outcome {
+                self.0.clone()
+            }
+        }
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<ModelRequest>>);
+
+        #[async_trait::async_trait]
+        impl Model for Capture {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let mut requests = self.0.lock().unwrap();
+                let events = if requests.is_empty() {
+                    vec![Ok(ModelEvent::Complete {
+                        calls: vec![crate::ToolCall {
+                            id: "read".into(),
+                            name: NAME.into(),
+                            arguments: json!({"uri":"mock://notes"}).to_string(),
+                        }],
+                        usage: Some(crate::Usage {
+                            input_tokens: 1,
+                            output_tokens: 1,
+                        }),
+                    })]
+                } else {
+                    vec![
+                        Ok(ModelEvent::Text("done".into())),
+                        Ok(ModelEvent::Complete {
+                            calls: vec![],
+                            usage: Some(crate::Usage {
+                                input_tokens: 1,
+                                output_tokens: 1,
+                            }),
+                        }),
+                    ]
+                };
+                requests.push(request);
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        for reader_field in [json!(NAME), json!({"piRsMcpProjectionOrigin": NAME})] {
+            let outcome = Outcome::StructuredWithDetails {
+                data: json!({
+                    "contents":[{"uri":"mock://notes","text":"Notes"}],
+                    "piRsResourceReader": reader_field,
+                }),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":"piRsResourceReader","note":"application"}),
+            };
+            let expected = Message::Tool {
+                call_id: "read".into(),
+                content: outcome.tool_content(),
+                is_error: false,
+                is_structured: Some(true),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("reader-field.jsonl");
+            let model = Arc::new(Capture::default());
+            let open = || {
+                SessionBuilder::new(model.clone(), "fixture")
+                    .extension(Arc::new(ReaderFieldExtension(outcome.clone())))
+                    .unwrap()
+                    .open(&path)
+                    .unwrap()
+            };
+            for prompt in ["Read the application result", "Review the earlier result"] {
+                let mut sdk = open();
+                assert_eq!(sdk.prompt(prompt).await.unwrap(), "done");
+                let tools: Vec<_> = sdk
+                    .messages()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|message| matches!(message, Message::Tool { .. }))
+                    .collect();
+                assert_eq!(tools.as_slice(), std::slice::from_ref(&expected));
+                let journal = sdk.journal().unwrap();
+                let result = journal
+                    .records()
+                    .iter()
+                    .find(|record| matches!(&record.event, crate::Event::ToolFinished { .. }))
+                    .unwrap();
+                assert!(
+                    matches!(&result.event, crate::Event::ToolFinished { outcome: saved, .. } if saved == &outcome)
+                );
+                assert_eq!(
+                    journal.record_metadata(result.id).unwrap()["piRsResourceReader"],
+                    false,
+                );
+            }
+            let requests = model.0.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            for request in &requests[1..] {
+                let tools: Vec<_> = request
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message, Message::Tool { .. }))
+                    .collect();
+                assert_eq!(tools, [&expected]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sdk_host_wrappers_forward_prevalidated_batches_and_honor_scope() {
         struct Inner(AtomicUsize);
         #[async_trait::async_trait]
         impl ToolHost for Inner {
             fn tools(&self) -> Vec<crate::ToolSpec> {
-                vec![]
+                vec![crate::ToolSpec {
+                    name: "mcp__docs__v2__read".into(),
+                    description: "Read a fixture".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }]
+            }
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                BTreeMap::from([("mcp__docs__v2__read".into(), "mcp__docs__v2".into())])
             }
             fn supports_prevalidated_call_accounting(&self) -> bool {
                 true
@@ -8017,12 +8174,17 @@ mod tests {
             owner_id: Uuid::new_v4(),
         };
         assert!(!default_owner.supports_prevalidated_call_accounting());
+        assert!(default_owner.script_tool_namespaces().is_empty());
         let inner = Arc::new(Inner(AtomicUsize::new(0)));
         let owner = OwnerBoundHost {
             inner: inner.clone(),
             owner_id: Uuid::new_v4(),
         };
         assert!(owner.supports_prevalidated_call_accounting());
+        assert_eq!(
+            owner.script_tool_namespaces(),
+            inner.script_tool_namespaces()
+        );
         let calls = || {
             vec![
                 ("big".into(), None),
@@ -8070,6 +8232,10 @@ mod tests {
             usage_scope: None,
         };
         assert!(scoped.supports_prevalidated_call_accounting());
+        assert_eq!(
+            scoped.script_tool_namespaces(),
+            inner.script_tool_namespaces()
+        );
         let default_scoped = ScopedIdleHost {
             inner: default_inner.clone(),
             scope: scoped.scope.clone(),
@@ -8090,6 +8256,7 @@ mod tests {
         );
         lifetime.cancel();
         assert!(!scoped.supports_prevalidated_call_accounting());
+        assert!(scoped.script_tool_namespaces().is_empty());
         assert_eq!(
             scoped.call_batch_prevalidated(calls()).await,
             vec![crate::Outcome::Skipped("idle input callback has finished".into()); 2]

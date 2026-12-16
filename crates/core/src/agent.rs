@@ -2,6 +2,7 @@ mod content_order;
 mod display_layout;
 mod tool_items;
 use crate::runtime::time as platform_time;
+use crate::types::ModelResourceReaderOrigins;
 use crate::virtual_model::{self, RoutePlan};
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
@@ -3373,17 +3374,18 @@ impl<'agent> Agent<'agent> {
                     phase: ToolInventoryPhase::RequestPreparation,
                     registry: active.registry,
                 });
-                let (mut request, transformed, transcript, model_prompt_update) = active
-                    .request(
-                        session,
-                        &states,
-                        max_output_tokens,
-                        None,
-                        RequestPurpose::Turn,
-                        cancel,
-                        observer,
-                    )
-                    .await?;
+                let (mut request, transformed, transcript, model_prompt_update, reader_origins) =
+                    active
+                        .request(
+                            session,
+                            &states,
+                            max_output_tokens,
+                            None,
+                            RequestPurpose::Turn,
+                            cancel,
+                            observer,
+                        )
+                        .await?;
                 let selected_agent = &active;
                 let previous_route: Option<RoutePlan> = route_after_compaction.take();
                 let route = if let Some(model) = selected_agent.virtual_model() {
@@ -3438,7 +3440,7 @@ impl<'agent> Agent<'agent> {
                     && active.model.uses_tool_transcript(&request.model)
                 {
                     let branch = session.branch();
-                    let conversation = model_conversation_entries(&branch, session.operations());
+                    let conversation = model_conversation_entries(session, &branch);
                     let sources: Vec<_> = conversation.iter().map(|(source, _)| *source).collect();
                     let inserted = transcript
                         .as_ref()
@@ -3481,9 +3483,10 @@ impl<'agent> Agent<'agent> {
                     _ = cancel.cancelled() => Err(Error::Cancelled),
                     result = platform_time::timeout(
                         active.limits.model_timeout,
-                        crate::provider_hooks::ProviderHooks::scope(
-                            header_hooks.clone(), active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
-                        ),
+                        reader_origins.scope(crate::provider_hooks::ProviderHooks::scope(
+                            header_hooks.clone(),
+                            active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
+                        )),
                     ) => result.unwrap_or_else(|_| Err(Error::RetryableModel("model preparation timed out".into()))),
                 } }).await;
                 if let Some(hooks) = header_hooks {
@@ -3558,16 +3561,16 @@ impl<'agent> Agent<'agent> {
                 };
                 let projected_system = transcript
                     .is_some_and(|transcript| transcript.finish(active.model, &mut request));
-                let mut attempt = match active
-                    .prepare_attempt(
+                let mut attempt = match reader_origins
+                    .scope(active.prepare_attempt(
                         session,
                         request,
                         true,
-                        transformed,
+                        transformed || projected_system,
                         cancel,
                         observer,
                         Some(followups),
-                    )
+                    ))
                     .await
                 {
                     Ok(attempt) => attempt,
@@ -3626,7 +3629,7 @@ impl<'agent> Agent<'agent> {
                     }
                     Err(error) => return Err(error),
                 };
-                attempt.transformed |= projected_system;
+                attempt.known_loadout = !transformed;
                 attempt.model_prompt_update = model_prompt_update;
                 let budget_request = attempt.reservation_request();
                 let capacity = session
@@ -3634,13 +3637,18 @@ impl<'agent> Agent<'agent> {
                     .await?;
                 let input_tokens = capacity.map_or(0, |_| {
                     let estimate = session.context_budget_estimate();
-                    active.request_budget_tokens(
-                        session,
-                        budget_request,
-                        estimate,
-                        attempt.transformed,
-                        attempt.configuration.as_deref(),
-                    )
+                    reader_origins.sync_scope(|| {
+                        active
+                            .measured_request_budget_tokens(
+                                session,
+                                &attempt.request,
+                                attempt.prepared.as_deref(),
+                                estimate,
+                                attempt.transformed,
+                                attempt.configuration.as_deref(),
+                            )
+                            .unwrap_or_else(|| attempt.estimate_input_tokens(active.model))
+                    })
                 });
                 let exceeds = capacity.is_some_and(|window| {
                     input_tokens.saturating_add(u64::from(attempt.request.max_output_tokens))
@@ -3821,8 +3829,8 @@ impl<'agent> Agent<'agent> {
                 let ReplyAttempt {
                     outcome: result,
                     request_id,
-                } = active
-                    .reply(
+                } = reader_origins
+                    .scope(active.reply(
                         session,
                         attempt,
                         true,
@@ -3830,7 +3838,7 @@ impl<'agent> Agent<'agent> {
                         observer,
                         Some(followups),
                         tool_call_sink,
-                    )
+                    ))
                     .await?;
                 failed_route = route.as_ref().and_then(|plan| match &result {
                     Err(Error::Model(message)) => Some(plan.failed(message, ModelFailure::Failed)),
@@ -4796,6 +4804,7 @@ impl<'agent> Agent<'agent> {
         bool,
         Option<crate::journal::SystemTranscriptFallback>,
         Option<String>,
+        ModelResourceReaderOrigins,
     )> {
         let branch = session.branch();
         let summary = branch.iter().rev().find_map(|record| match &record.event {
@@ -4855,7 +4864,7 @@ impl<'agent> Agent<'agent> {
             system_prompt.set_model_section(text.clone());
         }
         let conversation_start = 1 + usize::from(summary.is_some());
-        let mut conversation = model_conversation_entries(&branch, session.operations());
+        let mut conversation = model_conversation_entries(session, &branch);
         if let Some(boundary) = before {
             let mut keep_group = false;
             conversation.retain(|(source, message)| {
@@ -4903,6 +4912,8 @@ impl<'agent> Agent<'agent> {
                 content: format!("Prior conversation summary (context only):\n{summary}"),
             });
         }
+        let reader_origins = ModelResourceReaderOrigins::from_entries(session, &conversation);
+        let mut tool_context_accessed = false;
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
             return Err(Error::Session("there is no conversation to resume".into()));
@@ -4991,6 +5002,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access
@@ -5094,6 +5106,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access.system_content_append_only(request.messages.first(), guarded.first());
@@ -5140,23 +5153,33 @@ impl<'agent> Agent<'agent> {
         if let Some(transcript) = &mut transcript {
             transcript.empty_leading_append_only = empty_leading_append_only;
         }
-        Ok((request, transformed, transcript, model_prompt_update))
+        let reader_origins = if tool_context_accessed {
+            reader_origins.after_context_hooks(&original.messages, &request.messages)
+        } else {
+            reader_origins
+        };
+        Ok((
+            request,
+            transformed,
+            transcript,
+            model_prompt_update,
+            reader_origins,
+        ))
     }
 
-    fn request_budget_tokens(
+    fn measured_request_budget_tokens(
         &self,
         session: &Session,
         request: &ModelRequest,
+        prepared: Option<&dyn crate::PreparedToolDispatch>,
         estimate: crate::ContextUsageEstimate,
         transformed: bool,
         configuration: Option<&str>,
-    ) -> u64 {
-        let Some(anchor) = estimate
+    ) -> Option<u64> {
+        let reservation = prepared.map_or(request, |dispatch| dispatch.reservation_request());
+        let anchor = estimate
             .last_usage_record
-            .filter(|_| !transformed && self.model.can_reuse_measured_context(request))
-        else {
-            return self.model.estimate_request_tokens(request);
-        };
+            .filter(|_| !transformed && self.model.can_reuse_measured_context(reservation))?;
         let branch = session.branch();
         let (request_id, output_tokens) = branch
             .iter()
@@ -5175,9 +5198,31 @@ impl<'agent> Agent<'agent> {
                     if *request_id == id && previous == configuration)))
         });
         if !safe {
-            return self.model.estimate_request_tokens(request);
+            return None;
         }
-        let entries = model_conversation_entries(&branch, session.operations());
+        let entries = model_conversation_entries(session, &branch);
+        // The request may include a summary before the conversation and system
+        // messages between its entries. Pair the remaining messages in order so
+        // identical tool results still refer to their original occurrences.
+        let history_request = match prepared {
+            Some(dispatch) if dispatch.reservation_preserves_message_positions() => request,
+            _ => reservation,
+        };
+        let conversation = history_request
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !matches!(message, Message::System { .. }));
+        let prefix = conversation.clone().count().checked_sub(entries.len())?;
+        let mut trailing_indices = Vec::new();
+        for ((source, saved), (index, message)) in entries.iter().zip(conversation.skip(prefix)) {
+            if saved != message {
+                return None;
+            }
+            if *source > anchor {
+                trailing_indices.push(index);
+            }
+        }
         // The measured output already includes generated reasoning on providers
         // such as Google. Only replay beyond that measurement is additional.
         let anchor_extra =
@@ -5186,18 +5231,23 @@ impl<'agent> Agent<'agent> {
                 .find(|(source, _)| *source == anchor)
                 .map_or(0, |(_, message)| {
                     self.model
-                        .estimate_message_tokens(request, message)
+                        .estimate_message_tokens(reservation, message)
                         .saturating_sub(crate::estimate_message_tokens(message).max(output_tokens))
                 });
-        let trailing = entries
-            .into_iter()
-            .filter(|(source, _)| *source > anchor)
-            .map(|(_, message)| self.model.estimate_message_tokens(request, &message))
-            .fold(0_u64, u64::saturating_add);
-        estimate
-            .usage_tokens
-            .saturating_add(anchor_extra)
-            .saturating_add(trailing)
+        let trailing = match prepared {
+            Some(dispatch) => {
+                dispatch.estimate_reservation_tokens(self.model, Some(&trailing_indices))
+            }
+            None => self
+                .model
+                .estimate_selected_message_tokens(request, &trailing_indices),
+        };
+        Some(
+            estimate
+                .usage_tokens
+                .saturating_add(anchor_extra)
+                .saturating_add(trailing),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5211,28 +5261,11 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<PreparedAttempt<'a>> {
-        if self.model.fit_output_to_context(&request.model)
-            && let Some(window) = self.context_capacity(&request, cancel).await?
-        {
-            let estimated = self.model.estimate_request_tokens(&request);
-            let input = if retain_reply {
-                let configuration = request_configuration_hash(self.model, &request);
-                estimated.max(self.request_budget_tokens(
-                    session,
-                    &request,
-                    session.context_budget_estimate(),
-                    transformed,
-                    configuration.as_deref(),
-                ))
-            } else {
-                estimated
-            };
-            let remaining = u64::from(window).saturating_sub(input) as u32;
-            // A request with no generation room takes the usual compaction path.
-            if remaining >= self.model.minimum_output_tokens().max(1) {
-                request.max_output_tokens = request.max_output_tokens.min(remaining);
-            }
-        }
+        let mut fit_window = if self.model.fit_output_to_context(&request.model) {
+            self.context_capacity(&request, cancel).await?
+        } else {
+            None
+        };
         let declarations = self.registry.declarations_for_request(&request);
         let request_id = Uuid::new_v4();
         let dispatch_context = crate::ToolDispatchContext {
@@ -5247,40 +5280,78 @@ impl<'agent> Agent<'agent> {
                 .as_ref()
                 .is_some_and(|constraint| !matches!(constraint, crate::ToolConstraint::Disabled))
         });
-        let prepared = if constrained {
-            let preparing = platform_time::timeout(
-                self.limits.model_timeout,
-                self.model
-                    .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
-            );
-            tokio::pin!(preparing);
-            let live_model = session.live_model.clone();
-            let prepared = loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
-                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
-                        control.commit_pending(session, observer);
+        let (prepared, configuration) = loop {
+            let prepared = if constrained {
+                let preparing = platform_time::timeout(
+                    self.limits.model_timeout,
+                    self.model
+                        .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
+                );
+                tokio::pin!(preparing);
+                let live_model = session.live_model.clone();
+                let prepared = loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
+                        Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
                     }
-                    Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
+                };
+                if let Some(prepared) = &prepared {
+                    crate::validate_prepared_tool_dispatch(
+                        prepared.as_ref(),
+                        &dispatch_context,
+                        &request,
+                        &declarations,
+                    )?;
+                } else {
+                    crate::validate_legacy_tool_declarations(&request, &declarations)?;
                 }
-            };
-            if let Some(prepared) = &prepared {
-                crate::validate_prepared_tool_dispatch(
-                    prepared.as_ref(),
-                    &dispatch_context,
-                    &request,
-                    &declarations,
-                )?;
+                prepared
             } else {
-                crate::validate_legacy_tool_declarations(&request, &declarations)?;
+                None
+            };
+            let configuration =
+                prepared_configuration_hash(self.model, &request, prepared.as_deref());
+            if let Some(window) = fit_window.take() {
+                let measured = if retain_reply {
+                    self.measured_request_budget_tokens(
+                        session,
+                        &request,
+                        prepared.as_deref(),
+                        session.context_budget_estimate(),
+                        transformed,
+                        configuration.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                let input = match prepared.as_deref() {
+                    Some(dispatch) => measured
+                        .unwrap_or_else(|| dispatch.estimate_reservation_tokens(self.model, None)),
+                    None => self
+                        .model
+                        .estimate_request_tokens(&request)
+                        .max(measured.unwrap_or(0)),
+                };
+                let remaining = u64::from(window).saturating_sub(input) as u32;
+                // Leave requests without generation room to the usual compaction path.
+                if remaining < request.max_output_tokens
+                    && remaining >= self.model.minimum_output_tokens().max(1)
+                {
+                    request.max_output_tokens = remaining;
+                    if prepared.is_some() {
+                        // The dispatch snapshot binds the output allowance. Rebuild it once;
+                        // the regular budget check will use the new reservation and configuration.
+                        continue;
+                    }
+                }
             }
-            prepared
-        } else {
-            None
+            break (prepared, configuration);
         };
-        let configuration = prepared_configuration_hash(self.model, &request, prepared.as_deref());
         Ok(PreparedAttempt {
             request,
             declarations,
@@ -6344,6 +6415,7 @@ impl<'agent> Agent<'agent> {
                 })
                 .flatten();
             let max_output_bytes = self.tool_output_limit(session, &invocation);
+            let origin = ToolResultOrigin::for_tool(prepared.0.tool.as_ref());
             let mut errors = Vec::new();
             let mut collect = |event: Notification<'_>| {
                 if let Notification::ExtensionLifecycleError {
@@ -6380,12 +6452,12 @@ impl<'agent> Agent<'agent> {
                         Some(result_host),
                     )
                     .await;
-                    reply.outcome = bound_tool_outcome(reply.outcome, max_output_bytes)?;
+                    let mut reply = BoundedToolReply::new(reply, max_output_bytes, origin)?;
                     if let Some(mut hooks) = message_hooks
                         && !cancel.is_cancelled()
                     {
-                        reply.outcome = hooks
-                            .tool(&invocation.call.id, reply.outcome, max_output_bytes)
+                        reply.reply.outcome = hooks
+                            .tool(&invocation.call.id, reply.reply.outcome, max_output_bytes)
                             .await;
                         hooks.report_errors(&mut collect);
                     }
@@ -6464,17 +6536,18 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         invocation: &Invocation,
-        reply: ToolReply,
+        bounded: BoundedToolReply,
         states: &mut ExtensionStates,
         observer: &mut Observer<'_>,
         replies: Option<&HashMap<Uuid, ReplySnapshot>>,
         allow_event_metadata: bool,
         duration_ms: Option<u64>,
     ) -> Result<()> {
+        let metadata = bounded.record_metadata(&invocation.call.name, duration_ms);
         let ToolReply {
             outcome,
             state: update,
-        } = reply;
+        } = bounded.reply;
         let max_output_bytes = self.tool_output_limit(session, invocation);
         let operation_id = invocation.operation_id;
         let event_metadata = if allow_event_metadata {
@@ -6504,7 +6577,7 @@ impl<'agent> Agent<'agent> {
                 },
                 observer,
                 replies,
-                duration_ms,
+                metadata,
             )
         })?;
         if let Some(error) = waiting {
@@ -8152,7 +8225,7 @@ impl<'agent> Agent<'agent> {
             return Err(Error::Budget);
         }
         abandon_turn_request_for_summary(session, observer)?;
-        let (mut request, transformed, _, _) = self
+        let (mut request, transformed, _, _, reader_origins) = self
             .request(
                 session,
                 states,
@@ -8215,7 +8288,10 @@ impl<'agent> Agent<'agent> {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::Cancelled),
-                    result = platform_time::timeout(active.limits.model_timeout, active.model.prepare_context(&request)) =>
+                    result = platform_time::timeout(
+                        active.limits.model_timeout,
+                        reader_origins.scope(active.model.prepare_context(&request)),
+                    ) =>
                         result.unwrap_or_else(|_| Err(Error::Config("model preparation timed out".into()))),
                 }
             })
@@ -8239,8 +8315,8 @@ impl<'agent> Agent<'agent> {
         let outcome = async {
             loop {
                 request.max_output_tokens = request.max_output_tokens.min(remaining);
-                let mut attempt = active
-                    .prepare_attempt(
+                let mut attempt = reader_origins
+                    .scope(active.prepare_attempt(
                         session,
                         request.clone(),
                         false,
@@ -8248,18 +8324,24 @@ impl<'agent> Agent<'agent> {
                         cancel,
                         observer,
                         inputs.as_deref_mut(),
-                    )
+                    ))
                     .await?;
                 if let Some(plan) = &route {
                     attempt.set_route(plan);
                 }
-                if session
+                let reservation = attempt.reservation_request();
+                let capacity = session
                     .wait_with_live_model(
                         observer,
-                        active.exceeds_context(attempt.reservation_request(), cancel),
+                        reader_origins.scope(active.context_capacity(reservation, cancel)),
                     )
-                    .await?
-                {
+                    .await?;
+                if capacity.is_some_and(|window| {
+                    reader_origins
+                        .sync_scope(|| attempt.estimate_input_tokens(active.model))
+                        .saturating_add(u64::from(reservation.max_output_tokens))
+                        > u64::from(window)
+                }) {
                     return Err(Error::Model(
                         "older context does not fit the summary request".into(),
                     ));
@@ -8287,8 +8369,8 @@ impl<'agent> Agent<'agent> {
                 let ReplyAttempt {
                     request_id,
                     outcome: reply,
-                } = active
-                    .reply(
+                } = reader_origins
+                    .scope(active.reply(
                         session,
                         attempt,
                         false,
@@ -8296,7 +8378,7 @@ impl<'agent> Agent<'agent> {
                         observer,
                         inputs.as_deref_mut(),
                         None,
-                    )
+                    ))
                     .await
                     .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?;
                 // An observer can abort at ModelFinished, before settlement.
@@ -8472,21 +8554,6 @@ impl<'agent> Agent<'agent> {
             },
         };
         Ok(window)
-    }
-
-    async fn exceeds_context(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancellationToken,
-    ) -> Result<bool> {
-        let Some(window) = self.context_capacity(request, cancel).await? else {
-            return Ok(false);
-        };
-        Ok(self
-            .model
-            .estimate_request_tokens(request)
-            .saturating_add(u64::from(request.max_output_tokens))
-            > u64::from(window))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8729,12 +8796,9 @@ impl<'agent> Agent<'agent> {
     }
 }
 
-fn model_conversation_entries(
-    path: &[&Record],
-    operations: Vec<(Invocation, OperationState)>,
-) -> Vec<(u64, Message)> {
+fn model_conversation_entries(session: &Session, path: &[&Record]) -> Vec<(u64, Message)> {
     let excluded = crate::journal::failed_assistant_records(path);
-    conversation_entries(path, operations)
+    conversation_entries(path, session.operations())
         .into_iter()
         .filter(|(source, _)| !excluded.contains(source))
         .collect()
@@ -10695,6 +10759,8 @@ struct NestedHost {
     requests: mpsc::Sender<Vec<NestedRequest>>,
     specs: Arc<Vec<ToolSpec>>,
     script_output_schemas: Arc<BTreeMap<String, Arc<serde_json::Value>>>,
+    script_tool_namespaces: Arc<BTreeMap<String, String>>,
+    script_tool_original_names: Arc<BTreeMap<String, String>>,
     parent_operation: Uuid,
     cancellation: CancellationToken,
     depth: usize,
@@ -10922,6 +10988,12 @@ impl ToolHost for NestedHost {
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<serde_json::Value>> {
         self.script_output_schemas.as_ref().clone()
     }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.script_tool_namespaces.as_ref().clone()
+    }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.script_tool_original_names.as_ref().clone()
+    }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
     }
@@ -11078,6 +11150,13 @@ impl PreparedAttempt<'_> {
         self.prepared
             .as_ref()
             .map_or(&self.request, |prepared| prepared.reservation_request())
+    }
+
+    fn estimate_input_tokens(&self, model: &dyn Model) -> u64 {
+        match &self.prepared {
+            Some(dispatch) => dispatch.estimate_reservation_tokens(model, None),
+            None => model.estimate_request_tokens(&self.request),
+        }
     }
 }
 
@@ -11897,6 +11976,56 @@ fn is_programmatic_tool(session: &Session, invocation: &Invocation) -> bool {
     })
 }
 
+/// Origin of the tool instance selected for dispatch, independent of its reply.
+#[derive(Clone, Copy, Default)]
+enum ToolResultOrigin {
+    #[default]
+    Application,
+    McpTool,
+    McpResourceReader,
+}
+
+impl ToolResultOrigin {
+    fn for_tool(tool: &dyn crate::Tool) -> Self {
+        if tool.is_mcp_resource_reader() {
+            Self::McpResourceReader
+        } else if tool.is_mcp_tool() {
+            Self::McpTool
+        } else {
+            Self::Application
+        }
+    }
+}
+
+struct BoundedToolReply {
+    reply: ToolReply,
+    origin: ToolResultOrigin,
+}
+
+impl BoundedToolReply {
+    fn new(mut reply: ToolReply, limit: usize, origin: ToolResultOrigin) -> Result<Self> {
+        reply.outcome = bound_tool_outcome(reply.outcome, limit)?;
+        Ok(Self { reply, origin })
+    }
+
+    fn record_metadata(&self, name: &str, duration_ms: Option<u64>) -> Option<serde_json::Value> {
+        let mut metadata = duration_ms.map(|duration| serde_json::json!({"durationMs":duration}));
+        if name.starts_with("mcp__") && self.reply.outcome.is_structured() {
+            let reader = match self.origin {
+                ToolResultOrigin::McpResourceReader => Some(serde_json::json!(name)),
+                ToolResultOrigin::Application => Some(serde_json::Value::Bool(false)),
+                // These calls can carry embedded resources, but never resources/read provenance.
+                ToolResultOrigin::McpTool => None,
+            };
+            if let Some(reader) = reader {
+                metadata.get_or_insert_with(|| serde_json::json!({}))
+                    [crate::types::MCP_RESOURCE_READER] = reader;
+            }
+        }
+        metadata
+    }
+}
+
 fn bound_tool_outcome(outcome: Outcome, max_output_bytes: usize) -> Result<Outcome> {
     Ok(match outcome {
         Outcome::Succeeded(output) if output.len() > max_output_bytes => Outcome::Truncated {
@@ -11958,7 +12087,7 @@ fn commit_with_reply(
     event: Event,
     observer: &mut Observer<'_>,
     replies: Option<&HashMap<Uuid, ReplySnapshot>>,
-    duration_ms: Option<u64>,
+    metadata: Option<serde_json::Value>,
 ) -> Result<()> {
     let reply = match &event {
         Event::ToolFinished {
@@ -11975,7 +12104,6 @@ fn commit_with_reply(
             }),
         _ => None,
     };
-    let metadata = duration_ms.map(|duration| serde_json::json!({"durationMs":duration}));
     let record = if metadata.is_some() {
         session.append_with_advisory_metadata(event, metadata.clone())?
     } else {
@@ -12473,13 +12601,13 @@ fn recover(session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
     ensure_settled(session.operations())
 }
 
-fn bound_structured_tool_outcome(outcome: Outcome, max_bytes: usize) -> Result<Outcome> {
-    let size = if matches!(&outcome, Outcome::StructuredWithDetails { .. }) {
-        serde_json::to_vec(&outcome)?.len()
-    } else {
-        outcome.tool_content().len()
-    };
+fn bound_structured_tool_outcome(mut outcome: Outcome, max_bytes: usize) -> Result<Outcome> {
+    let size = encoded_tool_output_bytes(&outcome)?;
     if size <= max_bytes {
+        return Ok(outcome);
+    }
+    // Drop only a recognized adapter origin and remeasure the retained payload and details.
+    if outcome.drop_embedded_mcp_projection() && encoded_tool_output_bytes(&outcome)? <= max_bytes {
         return Ok(outcome);
     }
     if outcome.is_error() {
@@ -12594,16 +12722,16 @@ mod retention_estimate_tests {
                 system_prompt: "",
                 limits: Limits::default(),
             };
-            let actual = agent.request_budget_tokens(
+            let actual = agent.measured_request_budget_tokens(
                 &session,
                 &request,
+                None,
                 session.context_budget_estimate(),
                 false,
                 Some("same configuration"),
             );
-            let projected = model.estimate_request_tokens(&request);
-            assert!(projected < 9000);
-            assert_eq!(actual, if reuse { 9000 } else { projected });
+            assert!(model.estimate_request_tokens(&request) < 9000);
+            assert_eq!(actual, reuse.then_some(9000));
         }
     }
 
@@ -12892,7 +13020,7 @@ mod tree_tests {
             })
             .unwrap();
         assert_eq!(session.current_message_entries().len(), 2);
-        let messages = model_conversation_entries(&session.branch(), session.operations());
+        let messages = model_conversation_entries(&session, &session.branch());
         assert!(
             matches!(messages.as_slice(), [(_, Message::User { content })] if content == "question")
         );
@@ -18746,6 +18874,325 @@ mod tree_tests {
     }
 
     #[tokio::test]
+    async fn mcp_reader_origin_does_not_count_toward_the_tool_result_limit() {
+        use serde_json::json;
+
+        let name = "mcp__docs__read_resource_05b6ccda";
+        let data =
+            json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
+        let plain = Outcome::Structured {
+            data,
+            attachments: vec![],
+        };
+        let agent = Agent {
+            model: &NoModel,
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "fixture",
+            limits: Limits::default(),
+        };
+        for details in [None, Some(json!({"user":"keep"}))] {
+            let patch = crate::ToolResultPatchV2 {
+                details,
+                ..Default::default()
+            };
+            let expected_outcome = patch.apply(&plain).unwrap();
+            let limit = encoded_tool_output_bytes(&expected_outcome).unwrap();
+            let origin = ToolResultOrigin::McpResourceReader;
+            let too_large =
+                BoundedToolReply::new(expected_outcome.clone().into(), limit - 1, origin).unwrap();
+            assert!(matches!(too_large.reply.outcome, Outcome::Truncated { .. }));
+            assert!(too_large.record_metadata(name, None).is_none());
+            let bounded =
+                BoundedToolReply::new(expected_outcome.clone().into(), limit, origin).unwrap();
+            assert_eq!(bounded.reply.outcome, expected_outcome);
+            let metadata = bounded.record_metadata(name, Some(10));
+            assert_eq!(
+                metadata,
+                Some(json!({"durationMs":10, "piRsResourceReader":name}))
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("reader.jsonl");
+            let mut session = Session::open(&file).unwrap();
+            let operation_id = Uuid::new_v4();
+            session
+                .append(Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: crate::ToolCall {
+                            id: "read".into(),
+                            name: name.into(),
+                            arguments: json!({"uri":"mock://image"}).to_string(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: None,
+                })
+                .unwrap();
+            session
+                .append(Event::ToolStarted {
+                    operation_id,
+                    tool_execution: None,
+                })
+                .unwrap();
+            commit_with_reply(
+                &mut session,
+                Event::ToolFinished {
+                    operation_id,
+                    outcome: bounded.reply.outcome,
+                    states: ExtensionStates::new(),
+                },
+                &mut |_| {},
+                None,
+                metadata,
+            )
+            .unwrap();
+            let source = session.records().last().unwrap().id;
+            for reopen in [false, true] {
+                if reopen {
+                    drop(session);
+                    session = Session::open_existing(&file).unwrap();
+                }
+                let expected = session.current_messages();
+                let Some(Message::Tool {
+                    call_id, content, ..
+                }) = expected.last()
+                else {
+                    panic!("missing tool response")
+                };
+                assert_eq!(content, &expected_outcome.tool_content());
+                assert_eq!(session.model_conversation_at(source).unwrap(), expected);
+                assert_eq!(session.conversation_at(source).unwrap(), expected);
+                assert!(
+                    matches!(&session.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &expected_outcome)
+                );
+                let (request, _, _, _, origins) = agent
+                    .request(
+                        &mut session,
+                        &ExtensionStates::new(),
+                        10,
+                        None,
+                        RequestPurpose::Turn,
+                        &CancellationToken::new(),
+                        &mut |_| {},
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(&request.messages[1..], expected.as_slice());
+                origins.sync_scope(|| {
+                    assert_eq!(
+                        crate::model_resource_reader_origin(call_id, 0, content),
+                        Some(crate::ModelResourceReaderOrigin::Adapter(name.into())),
+                    );
+                    assert_eq!(crate::model_resource_reader_origin(call_id, 0, "{}"), None);
+                });
+                assert_eq!(
+                    crate::model_resource_reader_origin(call_id, 0, content),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extension_reader_fields_are_recorded_as_application_data() {
+        use serde_json::json;
+
+        let name = "mcp__docs__read_resource_05b6ccda";
+        let data = json!({
+            "contents":[{"uri":"mock://notes","text":"Notes"}],
+            "piRsResourceReader":{"piRsMcpProjectionOrigin":name},
+        });
+        for details in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(json!(["extension"])),
+            Some(json!({"piRsMcpProjection":"piRsResourceReader","note":"application"})),
+        ] {
+            let outcome = match details {
+                None => Outcome::Structured {
+                    data: data.clone(),
+                    attachments: vec![],
+                },
+                Some(details) => Outcome::StructuredWithDetails {
+                    data: data.clone(),
+                    attachments: vec![],
+                    details,
+                },
+            };
+            let limit = encoded_tool_output_bytes(&outcome).unwrap();
+            let origin = ToolResultOrigin::Application;
+            let bounded = BoundedToolReply::new(outcome.clone().into(), limit, origin).unwrap();
+            assert_eq!(bounded.reply.outcome, outcome);
+            assert_eq!(
+                bounded.record_metadata(name, None),
+                Some(json!({"piRsResourceReader":false})),
+            );
+
+            let bounded = BoundedToolReply::new(outcome.into(), limit - 1, origin).unwrap();
+            assert!(matches!(bounded.reply.outcome, Outcome::Truncated { .. }));
+            assert!(bounded.record_metadata(name, None).is_none());
+        }
+    }
+
+    #[test]
+    fn oversized_mcp_tool_outcomes_drop_only_embedded_origin_when_the_result_fits() {
+        use serde_json::json;
+
+        let attachments = vec![crate::AttachmentRef {
+            id: "fixture".into(),
+            media_type: "image/png".into(),
+        }];
+        let field = "piRsLinkSource";
+        let origin = json!(["fixture", "lookup"]);
+        let data = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "structuredContent":{"piRsLinkSource":"application data"},
+            "piRsResourceReader":{"piRsMcpProjectionOrigin":"mcp__application__read_resource"}
+        });
+        let other_field = "piRsResourceReader";
+        let details = json!({"piRsMcpProjection":other_field,"status":null});
+        let mut recorded = data.clone();
+        recorded[field] = origin;
+        let legacy = Outcome::StructuredWithDetails {
+            data: recorded.clone(),
+            attachments: attachments.clone(),
+            details: details.clone(),
+        };
+        let patched = crate::ToolResultPatchV2 {
+            details: Some(details.clone()),
+            ..Default::default()
+        }
+        .apply(&Outcome::StructuredWithDetails {
+            data: recorded,
+            attachments: attachments.clone(),
+            details: json!({"piRsMcpProjection":field}),
+        })
+        .unwrap();
+        let legacy_size = serde_json::to_vec(&legacy).unwrap().len();
+        let patched_size = serde_json::to_vec(&patched).unwrap().len();
+        assert!(patched_size > legacy_size);
+        assert_eq!(
+            bound_tool_outcome(patched.clone(), patched_size).unwrap(),
+            patched
+        );
+
+        let expected = Outcome::StructuredWithDetails {
+            data,
+            attachments: attachments.clone(),
+            details: details.clone(),
+        };
+        let saved = bound_tool_outcome(patched.clone(), legacy_size).unwrap();
+        assert_eq!(saved, expected);
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(replay, expected);
+        assert_eq!(saved.mcp_projection_field(), None);
+        assert_eq!(replay.mcp_projection_field(), None);
+        let saved_size = bytes.len();
+        assert!(saved_size <= legacy_size);
+        assert_eq!(
+            bound_tool_outcome(patched, saved_size - 1).unwrap(),
+            Outcome::Truncated {
+                original_bytes: patched_size,
+            }
+        );
+    }
+
+    #[test]
+    fn oversized_hook_result_without_details_keeps_its_structured_payload() {
+        use serde_json::json;
+
+        let mut data = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "piRsLinkSource":["s","t"],
+        });
+        let original = Outcome::StructuredWithDetails {
+            data: data.clone(),
+            attachments: vec![],
+            details: json!({"piRsMcpProjection":"piRsLinkSource"}),
+        };
+        data["structuredContent"] = json!({"text":"hook replacement"});
+        let replacement = data.clone();
+        data.as_object_mut().unwrap().shift_remove("piRsLinkSource");
+
+        let result = |data, details| match details {
+            Some(details) => Outcome::StructuredWithDetails {
+                data,
+                attachments: vec![],
+                details,
+            },
+            None => Outcome::Structured {
+                data,
+                attachments: vec![],
+            },
+        };
+        for details in [None, Some(serde_json::Value::Null)] {
+            let mut updated = result(replacement.clone(), details.clone());
+            let expected = result(data.clone(), details.clone());
+            let max_bytes = if details.is_none() {
+                updated.tool_content().len()
+            } else {
+                encoded_tool_output_bytes(&expected).unwrap()
+            };
+            original.reconcile_mcp_projection_after_hook(&mut updated);
+            assert_eq!(updated.mcp_projection_field(), Some("piRsLinkSource"));
+            assert!(encoded_tool_output_bytes(&updated).unwrap() > max_bytes);
+            let bytes = serde_json::to_vec(&updated).unwrap();
+            let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(replay.mcp_projection_field(), Some("piRsLinkSource"));
+            assert_eq!(bound_tool_outcome(replay, max_bytes).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn oversized_extension_results_keep_their_existing_size_limit_behavior() {
+        use serde_json::json;
+
+        for (field, ineligible_origin, payload) in [
+            (
+                "piRsLinkSource",
+                json!(true),
+                json!({"content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}]}),
+            ),
+            (
+                "piRsResourceReader",
+                json!("mcp__application__lookup"),
+                json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+            ),
+            (
+                "piRsResourceReader",
+                json!("mcp__application__lookup_deadbeef"),
+                json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+            ),
+        ] {
+            for value in [
+                ineligible_origin.clone(),
+                json!({"piRsMcpProjectionOrigin":ineligible_origin}),
+            ] {
+                let mut data = payload.clone();
+                data[field] = value;
+                let outcome = Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!({"piRsMcpProjection":field}),
+                };
+                let size = serde_json::to_vec(&outcome).unwrap().len();
+                assert_eq!(outcome.mcp_projection_field(), None);
+                assert_eq!(bound_tool_outcome(outcome.clone(), size).unwrap(), outcome);
+                assert_eq!(
+                    bound_tool_outcome(outcome, size - 1).unwrap(),
+                    Outcome::Truncated {
+                        original_bytes: size,
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn failed_result_patches_chain_and_preserve_failure() {
         struct Patch(u8);
         #[async_trait::async_trait]
@@ -18996,6 +19443,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: parent.clone(),
             depth: 0,
@@ -19046,6 +19495,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: cancel.clone(),
             depth: 0,
@@ -19084,6 +19535,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -19121,6 +19574,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -20798,7 +21253,7 @@ mod request_privacy_tests {
                     system_prompt: "system",
                     limits: Limits::default(),
                 };
-                let (request, transformed, _, _) = agent
+                let (request, transformed, _, _, _) = agent
                     .request(
                         &mut session,
                         &ExtensionStates::default(),
@@ -20896,7 +21351,7 @@ mod request_privacy_tests {
                     notifications.push(serde_json::to_string(request).unwrap());
                 }
             };
-            let (request, transformed, _, _) = agent
+            let (request, transformed, _, _, _) = agent
                 .request(
                     &mut session,
                     &ExtensionStates::default(),

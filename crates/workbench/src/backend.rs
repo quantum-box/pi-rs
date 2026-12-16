@@ -356,6 +356,7 @@ struct LiveModelRequest {
 type AdoptedModel = (Cli, super::image_policy::WorkbenchModel, bool);
 
 struct LiveModelRun {
+    mcp_catalog: Option<Arc<super::runtime::LiveMcpCatalog>>,
     id: Uuid,
     session_id: Uuid,
     args: Cli,
@@ -369,8 +370,14 @@ struct LiveModelRun {
 }
 
 impl LiveModelRun {
-    fn new(args: &Cli, rpc: bool, session_id: Uuid) -> Self {
+    fn new(
+        args: &Cli,
+        rpc: bool,
+        session_id: Uuid,
+        mcp_catalog: Option<Arc<super::runtime::LiveMcpCatalog>>,
+    ) -> Self {
         Self {
+            mcp_catalog,
             id: Uuid::new_v4(),
             session_id,
             args: args.clone(),
@@ -1937,7 +1944,14 @@ async fn run_worker(
             }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
-            .then(|| LiveModelRun::new(&args, rpc_agent, session_id));
+            .then(|| {
+                LiveModelRun::new(
+                    &args,
+                    rpc_agent,
+                    session_id,
+                    runtime.provider.mcp_catalog.clone(),
+                )
+            });
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
@@ -1962,6 +1976,7 @@ async fn run_worker(
             &args,
             matches!(&request, Request::Prompt { .. }),
             cache.clone(),
+            runtime.provider.mcp_catalog.clone(),
         );
         let extension_input_enabled = matches!(
             &request,
@@ -3978,7 +3993,7 @@ async fn select_live_model(
         reported_reasoning,
         reported_thinking,
     } = request;
-    let mut args = {
+    let (mut args, mcp_catalog) = {
         let state = active.lock().expect("worker control");
         let Some(live) = state.live_model.as_ref().filter(|live| live.id == run_id) else {
             return Ok(false);
@@ -3990,7 +4005,7 @@ async fn select_live_model(
             args.llama_chat_catalog
                 .clone_from(&accepted.llama_chat_catalog);
         }
-        args
+        (args, live.mcp_catalog.clone())
     };
     let provider = args
         .model_profiles
@@ -4010,7 +4025,8 @@ async fn select_live_model(
     if args.uses_llama_chat_router() {
         super::thinking::adjust(&mut args);
     }
-    let adapter = runtime::model_client(&args, reported_thinking, true)?;
+    let mut adapter = runtime::model_client(&args, reported_thinking, true)?;
+    adapter.mcp_catalog = mcp_catalog;
     let selection = Arc::new(pi_rs::LiveModelSelection {
         adapter: Arc::new(adapter.clone()),
         provider: args.recorded_provider().map(str::to_owned),

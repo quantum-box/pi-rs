@@ -84,50 +84,6 @@ pub enum Block {
         detail: Option<String>,
     },
 }
-// Native read stores its text and image inside the Outcome envelope. Only
-// unwrap when the blocks carry the entire payload, including any line note.
-fn ordered_image_payload(outcome: &Value) -> Option<&[Value]> {
-    if !outcome["attachments"].as_array()?.is_empty() || outcome["data"].as_object()?.len() != 1 {
-        return None;
-    }
-    let blocks = outcome["data"]["content"].as_array()?;
-    if !blocks.iter().any(|block| block["type"] == "image")
-        || !blocks.iter().all(|block| {
-            let Some(object) = block.as_object() else {
-                return false;
-            };
-            match block["type"].as_str() {
-                Some("text") => object.len() == 2 && block["text"].is_string(),
-                Some("image") => {
-                    object.len() == 3
-                        && block["data"]
-                            .as_str()
-                            .is_some_and(|data| data.len() <= 8 * 1024 * 1024)
-                        && matches!(
-                            block["mimeType"].as_str(),
-                            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
-                        )
-                }
-                _ => false,
-            }
-        })
-    {
-        return None;
-    }
-    Some(blocks)
-}
-
-pub(crate) fn ordered_image_blocks(outcome: &Value, note: &str) -> Option<Vec<Value>> {
-    let blocks = ordered_image_payload(outcome)?;
-    // A historical envelope that cannot be decoded can still be kept as text.
-    validate_image_blocks(blocks).ok()?;
-    let mut blocks = blocks.to_vec();
-    if !note.is_empty() {
-        blocks.push(json!({"type":"text", "text":note}));
-    }
-    Some(blocks)
-}
-
 fn leading_plain_text(blocks: &[Value]) -> Option<&str> {
     let first = blocks.first()?;
     if first.as_object()?.len() != 2 || first["type"] != "text" {
@@ -141,34 +97,48 @@ pub(crate) fn validate_structured_replacement_images(
     data: &Value,
     attachments: &[Value],
 ) -> Result<()> {
-    if attachments.is_empty()
-        && let Some((outcome, _)) =
-            leading_plain_text(output).and_then(pi_rs_core::tool_output_envelope)
-        && let Some(images_and_text) = ordered_image_payload(&outcome)
-    {
+    if data["content"].is_array() {
         let projection = json!({"data": data, "attachments": attachments}).to_string();
         if crate::runtime::leading_tool_projection_matches(output, &projection) {
-            validate_image_blocks(images_and_text)?;
+            validate_inline_tool_images(data)?;
         }
     }
     Ok(())
 }
 
-fn leading_structured_image_blocks(
-    blocks: &[Value],
-    is_structured: Option<bool>,
-) -> Option<Vec<Value>> {
-    if is_structured != Some(true) {
-        return None;
+pub(crate) fn validate_inline_tool_images(data: &Value) -> Result<()> {
+    if let Some(blocks) = data["content"].as_array() {
+        // A reference has no inline data. Its metadata stays in the envelope.
+        for block in blocks {
+            if block["type"] == "image" && block.get("data").is_some() {
+                decode_image(block)?;
+            }
+        }
     }
-    let (outcome, note) = pi_rs_core::tool_output_envelope(leading_plain_text(blocks)?)?;
-    ordered_image_blocks(&outcome, note)
+    Ok(())
 }
 
+// At publication the leading text still has its original provenance. Native
+// blocks can follow the envelope when a hook appended them. Preserve rich
+// envelope text in storage when readers can project it on demand.
 pub(crate) fn expand_bound_tool_images(blocks: &mut Vec<Value>, is_structured: Option<bool>) {
-    if let Some(leading) = leading_structured_image_blocks(blocks, is_structured) {
-        blocks.splice(..1, leading);
+    if is_structured == Some(true)
+        && let Some(text) = leading_plain_text(blocks)
+        && let Some(projected) = pi_rs_core::project_tool_output_images(text, is_structured)
+        && (!projected.retained_envelope || blocks.iter().any(|block| block["type"] == "image"))
+    {
+        blocks.splice(..1, projected.blocks);
     }
+}
+
+/// Project an inline tool result using the same rules as saved bindings.
+pub fn inline_blocks(content: &str, is_structured: Option<bool>) -> Vec<Block> {
+    if let Some(projected) = pi_rs_core::project_tool_output_images(content, is_structured)
+        && let Ok(blocks) = decode_blocks(&projected.blocks, false)
+    {
+        return blocks;
+    }
+    vec![Block::Text(content.into())]
 }
 
 /// Read exact blocks or the legacy string representation. Unknown metadata is
@@ -177,6 +147,17 @@ pub fn blocks(
     request: &DurableToolRequest,
     index: usize,
     allow_detail: bool,
+) -> Result<Vec<Block>> {
+    blocks_with_bound_image_support(request, index, allow_detail, |_| true)
+}
+
+/// Keep a saved text binding literal when its inferred images cannot be sent.
+/// Native image blocks are still decoded and left to the adapter to validate.
+pub fn blocks_with_bound_image_support(
+    request: &DurableToolRequest,
+    index: usize,
+    allow_detail: bool,
+    supports_image: impl Fn(&str) -> bool,
 ) -> Result<Vec<Block>> {
     let Message::Tool {
         content,
@@ -192,39 +173,24 @@ pub fn blocks(
         return Err(Error::Config("invalid tool result".into()));
     };
     if let Some(binding) = request.tool_blocks.get(&index) {
-        if let Some(leading) = leading_structured_image_blocks(&binding.blocks, *is_structured) {
-            return decode_blocks(leading.iter().chain(&binding.blocks[1..]), allow_detail);
+        if *is_structured == Some(true)
+            && let Some(projected) =
+                pi_rs_core::project_bound_tool_output_images(&binding.blocks, *is_structured)
+        {
+            let expanded = decode_blocks(
+                projected.blocks.iter().chain(&binding.blocks[1..]),
+                allow_detail,
+            )?;
+            if expanded.iter().all(|block| match block {
+                Block::Text(_) => true,
+                Block::Image { image, .. } => supports_image(&image.mime_type),
+            }) {
+                return Ok(expanded);
+            }
         }
         return decode_blocks(&binding.blocks, allow_detail);
     }
-    if *is_structured == Some(false) {
-        return Ok(vec![Block::Text(content.clone())]);
-    }
-    if let Some((outcome, note)) = pi_rs_core::tool_output_envelope(content) {
-        if let Some(blocks) = ordered_image_blocks(&outcome, note) {
-            return decode_blocks(&blocks, allow_detail);
-        }
-    } else if is_structured.is_none() {
-        // An old plain read can contain arbitrary JSON, including data.content.
-        return Ok(vec![Block::Text(content.clone())]);
-    }
-    let (text, images) = pi_rs_core::extract_tool_images(content.clone());
-    let mut result = vec![Block::Text(text)];
-    for image in images {
-        image.validate()?;
-        result.push(Block::Image {
-            image,
-            detail: None,
-        });
-    }
-    Ok(result)
-}
-
-fn validate_image_blocks(blocks: &[Value]) -> Result<()> {
-    for block in blocks.iter().filter(|block| block["type"] == "image") {
-        decode_image(block)?;
-    }
-    Ok(())
+    Ok(inline_blocks(content, *is_structured))
 }
 
 fn decode_image(value: &Value) -> Result<ImageContent> {

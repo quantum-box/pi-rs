@@ -65,6 +65,7 @@ pub struct SessionTransaction<'a> {
     pub(crate) supports_context: bool,
     pub(crate) adapter: Option<std::sync::Arc<dyn crate::model::ProviderAdapter>>,
     pub(crate) image_profile_guard: Option<Option<crate::images::ModelImageProfile>>,
+    pub(crate) task_image_admission: bool,
     pub(crate) after_reset: Option<Uuid>,
     pub(crate) entries_allowed: bool,
     reads: HashMap<Address, Option<Map<String, Value>>>,
@@ -104,6 +105,7 @@ impl<'a> SessionTransaction<'a> {
             supports_context,
             adapter,
             image_profile_guard: None,
+            task_image_admission: false,
             after_reset,
             entries_allowed,
             reads: HashMap::new(),
@@ -972,6 +974,16 @@ impl<'a> SessionTransaction<'a> {
         Ok(id)
     }
 
+    pub(crate) fn image_profile_change_error(&self, message: &'static str) -> Error {
+        if self.task_image_admission {
+            Error::Store(durable_store::Error::Conflict {
+                key: crate::runtime::Harness::key(self.state.id),
+            })
+        } else {
+            Error::InvalidSessionAdmission(message.into())
+        }
+    }
+
     pub(crate) fn into_parts(mut self) -> Result<SessionParts, Error> {
         self.writes.retain(|address, candidate| {
             !self.drafts.contains(address) || self.reads.get(address) != Some(candidate)
@@ -1006,14 +1018,11 @@ impl<'a> SessionTransaction<'a> {
                         && adapter.supports_durable_blocks()
                 })
                 .ok_or_else(|| {
-                    Error::InvalidSessionAdmission(
-                        "block adapter changed during transaction".into(),
-                    )
+                    self.image_profile_change_error("block adapter changed during transaction")
                 })?;
             if adapter.image_profile(&self.state.config.model) != profile {
-                return Err(Error::InvalidSessionAdmission(
-                    "model image profile changed during transaction".into(),
-                ));
+                return Err(self
+                    .image_profile_change_error("model image profile changed during transaction"));
             }
         }
         let mut batch = OwnedBatch {
