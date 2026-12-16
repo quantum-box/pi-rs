@@ -1698,7 +1698,10 @@ fn with_reader_origin(mut data: Value, name: &str, logical: &str) -> Value {
         fields.shift_remove("piRsLinkSource");
         fields.shift_remove("piRsResourceReader");
         if name != logical || name.len() == MAX_MCP_TOOL_NAME_LENGTH {
-            fields.insert("piRsResourceReader".to_owned(), json!(name));
+            fields.insert(
+                "piRsResourceReader".to_owned(),
+                json!({"piRsMcpProjectionOrigin": name}),
+            );
         }
     }
     data
@@ -2126,10 +2129,10 @@ impl McpTool {
                         Err(error) => return Outcome::Failed(error.to_string()),
                     }
                 } else if self.remote_name == "read_resource" {
-                    return mcp_projection_outcome(
-                        with_reader_origin(data, &self.spec.name, &self.logical_name),
-                        "piRsResourceReader",
-                    );
+                    return Outcome::Structured {
+                        data: with_reader_origin(data, &self.spec.name, &self.logical_name),
+                        attachments: vec![],
+                    };
                 } else {
                     data
                 };
@@ -4529,11 +4532,20 @@ for line in sys.stdin:
         );
         let alias = shortened_mcp_tool_name("docs", "read_resource", |_| false);
         let renamed = with_reader_origin(supplied.clone(), &alias, "mcp__docs__read_resource");
-        assert_eq!(renamed["piRsResourceReader"], alias);
-        assert_eq!(recorded["piRsResourceReader"], name);
+        assert_eq!(
+            renamed["piRsResourceReader"]["piRsMcpProjectionOrigin"],
+            alias
+        );
+        assert_eq!(
+            recorded["piRsResourceReader"]["piRsMcpProjectionOrigin"],
+            name
+        );
         assert_eq!(recorded["contents"], body["contents"]);
         assert!(recorded.get("piRsLinkSource").is_none());
-        let reader = mcp_projection_outcome(recorded, "piRsResourceReader");
+        let reader = Outcome::Structured {
+            data: recorded,
+            attachments: vec![],
+        };
         assert_eq!(reader.mcp_projection_field(), Some("piRsResourceReader"));
         assert_eq!(
             with_reader_origin(
