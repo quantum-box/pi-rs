@@ -7043,31 +7043,37 @@ mod tests {
         assert_eq!(args.model, OLD);
         assert_eq!(args.recorded_model(), ORIGINAL);
 
-        let empty_session = home.join("empty.jsonl");
-        let mut session = Session::open(&empty_session).unwrap();
-        session.set_working_directory(&home).unwrap();
-        drop(session);
-        let refreshed_proxy = start_proxy(refreshed_listener, NEW);
-        let response = command(
-            &json!({"type":"switch_session","sessionPath":empty_session}),
-            &mut args,
-            &mut None,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(response["cancelled"], false);
-        assert_eq!(args.provider, provider);
-        assert_eq!(args.model, NEW);
-        assert_eq!(args.recorded_model(), ORIGINAL);
-        assert_eq!(args.advertised_models(&provider).unwrap(), [NEW]);
-        assert_eq!(
-            args.model_endpoint_for(&provider, Some(&args.model)),
-            format!("{BASE}/chat/completions")
-        );
-        assert_eq!(args.model_scope.len(), 1);
-        assert_eq!(args.model_scope[0].provider, Provider::Ollama);
-        assert_eq!(args.model_scope[0].model, "fixture");
-        refreshed_proxy.join().unwrap();
+        // First change the proxy. Then change the workspace without changing the proxy.
+        let other = home.join("another");
+        std::fs::create_dir(&other).unwrap();
+        for (workspace, id) in [(&home, NEW), (&other, OLD)] {
+            let empty_session = workspace.join("empty.jsonl");
+            let mut session = Session::open(&empty_session).unwrap();
+            session.set_working_directory(workspace).unwrap();
+            drop(session);
+            let refreshed_proxy = start_proxy(refreshed_listener.try_clone().unwrap(), id);
+            let response = command(
+                &json!({"type":"switch_session","sessionPath":empty_session}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(response["cancelled"], false);
+            assert_eq!(args.workspace, *workspace);
+            assert_eq!(args.provider, provider);
+            assert_eq!(args.model, id);
+            assert_eq!(args.recorded_model(), ORIGINAL);
+            assert_eq!(args.advertised_models(&provider).unwrap(), [id]);
+            assert_eq!(
+                args.model_endpoint_for(&provider, Some(&args.model)),
+                format!("{BASE}/chat/completions")
+            );
+            assert_eq!(args.model_scope.len(), 1);
+            assert_eq!(args.model_scope[0].provider, Provider::Ollama);
+            assert_eq!(args.model_scope[0].model, "fixture");
+            refreshed_proxy.join().unwrap();
+        }
     }
 
     #[test]

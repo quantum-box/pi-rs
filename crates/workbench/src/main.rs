@@ -2731,9 +2731,8 @@ impl Cli {
             retry => retry,
         };
         // The explicit model can use a separate provider from the cycling scope.
-        let explicit_relay_provider = (proxy_changed || discovery == SelectionDiscovery::Proxy)
-            .then(|| self.explicit_qwen_relay_selection())
-            .flatten()
+        let explicit_relay_provider = self
+            .explicit_qwen_relay_selection()
             .filter(|(selection, model)| {
                 patterns.iter().any(|pattern| !pattern.trim().is_empty())
                     && self.saved_qwen_model_needs_catalog(&selection.provider, model)

@@ -7189,7 +7189,9 @@ the first choice and reverse cycling selects the last, even for a single choice.
 RPC returns `null` if the list is empty or its sole entry is already active.
 A configured scope with zero available matches remains active for both controls.
 RPC `get_available_models` returns the available catalogs independently of
-the cycling scope. A listing still running when its workspace or model
+the cycling scope. An explicit Qwen relay model outside that scope also
+refreshes its advertised spelling on a workspace or proxy change, provided
+its configured route still matches. A listing still running when its workspace or model
 configuration changes is retried against the current configuration under the
 same request ID. An idle session transition can wait for a pending listing
 before running its `session_before_switch` hook and resolving its model
@@ -9982,13 +9984,16 @@ steering and follow-up inputs.
 
 New RPC and TUI prompt images are prepared before the worker accepts
 them, using the active model. At queue delivery the worker checks those
-attachments against the delivery model's configured limits again. Input
+attachments against the delivery model's limits again, including Pi's
+default size limits when there is no per-model resize configuration. Input
 hooks can attach images after admission, and a model switch can tighten
 the limits. In-budget bytes and previously delivered messages stay
 unchanged. A more permissive model cannot recover pixels removed at
 admission. Disabling `images.autoResize` also disables the delivery check.
 The worker uses one applied profile throughout a delivery batch even if
-another model is selected while a message hook runs. Tests cover images
+another model is selected while a message hook runs. A terminal run that
+starts with queued images uses that same model for its first request. Later
+requests can pick up a newer selection. Tests cover images
 queued by RPC and by a terminal input hook, a live switch and the bytes
 in the provider request and the journal.
 [Pi's queued input handling](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/coding-agent/src/core/agent-session.ts#L1245-L1262)

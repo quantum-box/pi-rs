@@ -2512,6 +2512,7 @@ async fn run_worker(
                             "resume the pending run preflight before submitting a prompt".into(),
                         ));
                     }
+                    let mut queued_start_model = None;
                     if queued_only {
                         begin_prompt_preparation()?;
                         let mut observe_delivery = |event: pi_rs::Notification<'_>| {
@@ -2537,6 +2538,13 @@ async fn run_worker(
                             agent
                                 .apply_rpc_queued_inputs(session, &cancel, &mut observe_delivery)
                                 .await?
+                        } else if live_model.is_some() && args.settings.resize_model_images()
+                        {
+                            let (delivered, model) = agent
+                                .apply_worker_queued_inputs(session, &cancel, &mut observe_delivery)
+                                .await?;
+                            queued_start_model = model;
+                            delivered
                         } else {
                             agent
                                 .apply_queued_inputs_with_lifecycle(
@@ -2733,11 +2741,12 @@ async fn run_worker(
                         // A cancelled image preflight can still commit this input.
                         rpc_preflight_input_id = Some(run_id);
                     }
-                    let answer = Box::pin(agent.run_correlated_for_worker(
+                    let answer = Box::pin(agent.run_correlated_for_worker_with_queue(
                         session,
                         run_id,
                         input,
                         extension_image,
+                        queued_start_model,
                         &mut queued,
                         &cancel,
                         &mut on_started,
@@ -2983,9 +2992,7 @@ async fn run_worker(
                 async move {
                     // RPC and terminal attachments already passed the admission
                     // checks. A model switch or input hook can change their fit.
-                    if profile.is_some() {
-                        resize_extension_images(&mut text, &mut images, profile, auto_resize).await?;
-                    }
+                    resize_extension_images(&mut text, &mut images, profile, auto_resize).await?;
                     Ok((text, images))
                 }
             },
@@ -6801,18 +6808,57 @@ mod message_host_tests {
 
     #[tokio::test]
     async fn queued_image_batch_uses_the_applied_model_during_a_live_switch() {
+        check_queued_image_batch_model(QueuedImageBatch::InRun).await;
+    }
+
+    #[tokio::test]
+    async fn queued_worker_start_uses_the_model_applied_before_the_batch() {
+        check_queued_image_batch_model(QueuedImageBatch::WorkerFollowUp).await;
+    }
+
+    #[tokio::test]
+    async fn queued_worker_start_uses_the_initial_model_and_allows_a_live_switch_on_retry() {
+        check_queued_image_batch_model(QueuedImageBatch::WorkerRetry).await;
+    }
+
+    enum QueuedImageBatch {
+        InRun,
+        WorkerFollowUp,
+        WorkerRetry,
+    }
+
+    async fn check_queued_image_batch_model(case: QueuedImageBatch) {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use clap::Parser;
         use pi_rs::{Event, ImageContent, Message, Model, ModelEvent, ModelRequest, ModelStream};
         use tokio::sync::Notify;
 
+        let queued_only = !matches!(case, QueuedImageBatch::InRun);
+        let retry_first_request = matches!(case, QueuedImageBatch::WorkerRetry);
+
         #[derive(Default)]
-        struct Capture(Mutex<Vec<ModelRequest>>);
+        struct Capture {
+            requests: Mutex<Vec<ModelRequest>>,
+            first_request: Notify,
+            release_first_request: Notify,
+            retry_first_request: bool,
+        }
 
         #[async_trait::async_trait]
         impl Model for Capture {
             async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
-                self.0.lock().unwrap().push(request);
+                let first = {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push(request);
+                    requests.len() == 1
+                };
+                if first {
+                    self.first_request.notify_one();
+                    self.release_first_request.notified().await;
+                    if self.retry_first_request {
+                        return Err(Error::RetryableModel("fixture retry".into()));
+                    }
+                }
                 Ok(Box::pin(futures_util::stream::iter([
                     Ok(ModelEvent::Text("done".into())),
                     Ok(ModelEvent::Complete {
@@ -6825,6 +6871,13 @@ mod message_host_tests {
 
         let root = tempfile::tempdir().unwrap();
         let mut session = Session::open(root.path().join("session.jsonl")).unwrap();
+        if retry_first_request {
+            session.retry_control().configure(pi_rs::RetrySettings {
+                base_delay_ms: 0,
+                max_retries: 1,
+                ..pi_rs::RetrySettings::pi_defaults()
+            });
+        }
         session
             .set_queue_mode(InputKind::Steer, QueueMode::All)
             .unwrap();
@@ -6837,17 +6890,25 @@ mod message_host_tests {
             mime_type: "image/png".into(),
         };
         let (sender, mut inputs) = mpsc::channel(2);
+        let image_input = |text: &str, kind| {
+            AgentInput::Message(QueuedMessage {
+                input: pi_rs::QueuedInput {
+                    id: Uuid::new_v4(),
+                    kind,
+                    content: text.into(),
+                },
+                images: vec![original.clone()],
+            })
+        };
         for text in ["first", "second"] {
-            sender
-                .try_send(AgentInput::Message(QueuedMessage {
-                    input: pi_rs::QueuedInput {
-                        id: Uuid::new_v4(),
-                        kind: InputKind::Steer,
-                        content: text.into(),
-                    },
-                    images: vec![original.clone()],
-                }))
-                .unwrap_or_else(|_| panic!("fixture queue should have space"));
+            let input = image_input(text, InputKind::Steer);
+            if queued_only {
+                input.apply(&mut session, &mut |_| {}).unwrap();
+            } else {
+                sender
+                    .try_send(input)
+                    .unwrap_or_else(|_| panic!("fixture queue should have space"));
+            }
         }
 
         let mut args = Cli::parse_from(["pi", "--offline", "--model", "initial"]);
@@ -6855,7 +6916,8 @@ mod message_host_tests {
             "providers": {"ollama": {"models": [
                 {"id": "initial", "inputLimits": {"images": {"resize": {"maxWidth": 40}}}},
                 {"id": "delivery", "inputLimits": {"images": {"resize": {"maxWidth": 24}}}},
-                {"id": "next", "inputLimits": {"images": {"resize": {"maxWidth": 16}}}}
+                {"id": "next", "inputLimits": {"images": {"resize": {"maxWidth": 16}}}},
+                {"id": "last", "inputLimits": {"images": {"resize": {"maxWidth": 12}}}}
             ]}}
         }))
         .unwrap();
@@ -6869,7 +6931,10 @@ mod message_host_tests {
             live_model: Some(live),
             ..Default::default()
         }));
-        let model = Arc::new(Capture::default());
+        let model = Arc::new(Capture {
+            retry_first_request,
+            ..Capture::default()
+        });
         let stage = |name: &str| {
             let mut selected = args.clone();
             selected.model = name.into();
@@ -6889,7 +6954,9 @@ mod message_host_tests {
                 .unwrap()
                 .stage_selection(selected, selection, adapter.clone(), false);
         };
-        stage("delivery");
+        if !retry_first_request {
+            stage("delivery");
+        }
 
         let first_prepared = Arc::new(Notify::new());
         let release_first = Arc::new(Notify::new());
@@ -6920,24 +6987,58 @@ mod message_host_tests {
             limits: Default::default(),
         };
         let cancel = CancellationToken::new();
-        let mut observe = |_: pi_rs::Notification<'_>| {};
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(
-                pi_rs::with_admitted_queue_image_preparer(
-                    prepare,
-                    Box::pin(agent.run_correlated(
+        let operation = Box::pin(async {
+            let mut observe = |_: pi_rs::Notification<'_>| {};
+            let run_id = Uuid::new_v4();
+            if queued_only {
+                let (delivered, model) = agent
+                    .apply_worker_queued_inputs(&mut session, &cancel, &mut observe)
+                    .await?;
+                assert!(delivered);
+                agent
+                    .run_correlated_for_worker_with_queue(
                         &mut session,
-                        Uuid::new_v4(),
+                        run_id,
+                        None,
+                        false,
+                        model,
+                        &mut inputs,
+                        &cancel,
+                        &mut |_| Ok(()),
+                        &mut |_| {},
+                    )
+                    .await
+            } else {
+                agent
+                    .run_correlated(
+                        &mut session,
+                        run_id,
                         Some("start".into()),
                         &mut inputs,
                         &cancel,
                         &mut observe,
-                    )),
-                ),
+                    )
+                    .await
+            }
+        });
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                pi_rs::with_admitted_queue_image_preparer(prepare, operation),
                 async {
                     first_prepared.notified().await;
                     stage("next");
                     release_first.notify_one();
+
+                    model.first_request.notified().await;
+                    if queued_only {
+                        stage("last");
+                        if !retry_first_request {
+                            sender
+                                .try_send(image_input("follow-up", InputKind::FollowUp))
+                                .unwrap_or_else(|_| panic!("fixture queue should have space"));
+                        }
+                    }
+                    model.release_first_request.notify_one();
                 },
             )
         })
@@ -6945,32 +7046,54 @@ mod message_host_tests {
         .expect("queued delivery and model switch should complete");
         assert_eq!(result.unwrap(), "done");
 
-        let requests = model.0.lock().unwrap();
-        let [request] = requests.as_slice() else {
-            panic!("expected one request");
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), if queued_only { 2 } else { 1 });
+        let (first_model, first_width) = if retry_first_request {
+            ("initial", 40)
+        } else {
+            ("delivery", 24)
         };
-        assert_eq!(request.model, "delivery");
-        let sent: Vec<_> = request
+        assert_eq!(requests[0].model, first_model);
+        let expected = [
+            ("first", first_width),
+            ("second", first_width),
+            ("follow-up", 12),
+        ];
+        let assert_images = |request: &ModelRequest, expected: &[(&str, u32)]| {
+            let images: Vec<_> = request
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::UserWithImages { content, images } => Some((content, images)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(images.len(), expected.len());
+            for ((content, images), (text, width)) in images.into_iter().zip(expected) {
+                assert_eq!(content.as_str(), *text);
+                let [image] = images.as_slice() else {
+                    panic!("expected one attachment");
+                };
+                let bytes = STANDARD.decode(&image.data).unwrap();
+                assert_eq!(image::load_from_memory(&bytes).unwrap().width(), *width);
+            }
+        };
+        assert_images(&requests[0], &expected[..2]);
+        if queued_only {
+            assert_eq!(requests[1].model, "last");
+            let count = if retry_first_request { 2 } else { 3 };
+            assert_images(&requests[1], &expected[..count]);
+        }
+
+        let sent = requests
+            .last()
+            .unwrap()
             .messages
             .iter()
             .filter_map(|message| match message {
                 Message::UserWithImages { content, images } => Some((content, images)),
                 _ => None,
-            })
-            .collect();
-        assert_eq!(
-            sent.iter()
-                .map(|(text, _)| text.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        for (_, images) in &sent {
-            let [image] = images.as_slice() else {
-                panic!("expected one attachment");
-            };
-            let bytes = STANDARD.decode(&image.data).unwrap();
-            assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 24);
-        }
+            });
         let recorded = session
             .records()
             .iter()
