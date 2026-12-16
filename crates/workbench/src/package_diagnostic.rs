@@ -110,6 +110,7 @@ pub(super) fn candidates(root: &Path, kind: Kind) -> Result<Option<Vec<PathBuf>>
         let filter = ResourceFilter {
             patterns: Some(overrides),
             autoload: true,
+            is_theme: false,
             cargo_directory: None,
         };
         paths = filter

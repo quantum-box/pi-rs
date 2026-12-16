@@ -878,9 +878,10 @@ extension source, temporary scope, resolved file path, and executable base
 directory. Resource provenance in other surfaces remains in progress.
 Discovered resources identify inline and built-in extensions separately as
 `extension:inline:<id>` and `extension:builtin:<id>`.
-Extension-provided relative paths resolve from the session working directory;
-home-relative paths and local file URLs are accepted. A missing resource is
-reported without preventing other discovered resources from loading.
+Extension-provided relative paths resolve from the session working directory.
+The loader accepts home-relative paths and local file URLs and resolves dot
+segments before checking whether a resource exists. A missing resource is reported
+without preventing other discovered resources from loading.
 
 Completed tool arguments repair invalid string escapes and unescaped control
 characters as Pi does. For local coding tools, malformed JSON (including
@@ -2029,8 +2030,9 @@ Native hosts can inject asynchronous `ReadOperations` through
 model-facing tool with `create_read_tool`. Access, optional image detection,
 and file bytes come from the backend. Filename variants are probed in order
 only when access returns an `Error::Io` with `NotFound`; other failures stop
-resolution. Model read pagination, image conversion,
-output limits, and cancellation remain host-owned. Backends may provide a
+resolution. When the first selected line exceeds the output byte limit, the
+shell hint uses the selected candidate's spelling. Model read pagination, image
+conversion, output limits, and cancellation remain host-owned. Backends may provide a
 seekable reader through `open_file` to avoid buffering the complete file; the
 local operations adapter uses this path and checks image size before decoding.
 Backends that provide only `read_file` still return a complete in-memory buffer.
@@ -2091,9 +2093,17 @@ and preserves permissions, but cannot provide atomic comparison. The default
 built-in local edit retains its existing behavior.
 Local adapters bind operations to the canonical target used for their shared
 filesystem lock, so retargeting the original symlink while waiting cannot redirect
-the mutation. Remote edits and writes share a lock only when both trait objects use the same
-backend `Arc` allocation and resolve aliases to the same resource identity.
-Distinct backend objects have separate locks. Locks remain held until in-flight
+the mutation. For missing files, native also queues possible case aliases on local
+volumes and remote backends. Each path component is compared independently,
+so an opaque parent directory does not change filename matching. Case folding
+is only for scheduling. The backend still selects the actual file.
+Remote edits reserve candidate paths and any available resource
+identities before checking access. If identity lookup fails for an alternative
+spelling, the edit still reserves its path and checks backend access in turn.
+A later write to a reserved path or identity waits for the edit.
+The operations must use the same backend `Arc` allocation and map aliases to
+the same resource identity. Unrelated identities can proceed after the edit
+has registered its candidates. Distinct backend objects have separate queues. Locks remain held until in-flight
 operations settle, including after a caller drops its future. The backend must
 enforce its own access policy, and scoped profiles reject custom operations.
 
@@ -2120,8 +2130,9 @@ When both operations are installed on one `CodingTools`, its read tool can page
 the host-side full-output transcripts produced by its shell tool. Independent
 factories can share a session-scoped `ShellOutputStore` via
 `create_bash_tool_with_shell_outputs` and `create_read_tool_with_shell_outputs`.
-Only paths produced by that store bypass the read backend; do not share a store
-across trust boundaries. The transcript path is not a file on the remote machine.
+A candidate can bypass the read backend when it matches a published host path
+before the backend's lexical path resolution. Keep the store within one trust
+boundary.
 Shell progress checks that the spill name still identifies the open file and
 that its size matches the output received so far. Final results perform the
 same check after syncing the file. These checks describe the name at the time
@@ -2676,6 +2687,47 @@ packages indexed by older versions gain their declared themes without a build.
 An explicit Pi `package.json` resource list contributes themes only and prevents
 previously cached native resources from being loaded. Unreadable local manifests
 are skipped instead of falling back to cached resources.
+Positive package prompt and theme path globs resolve parents in their literal
+prefix before matching. For theme filesystem paths containing an asterisk or
+question mark, bracket classes, brace alternatives and extglobs can also start
+the pattern portion. A parent component in that portion prevents theme
+discovery for that entry. Positive theme path globs also collapse dot
+components and repeated separators. On Windows, a path rooted without its own
+volume uses the package's drive or share. Theme matching expands home-relative
+paths and file URLs. For file URLs, glob detection and the parent check use the
+decoded path segments before URL normalization. The query and fragment do not
+participate in matching. An unusable positive file-URL glob is skipped on its
+own. Native filesystem-pattern validation still applies to other entries.
+A positive theme glob starting with `~/` uses a
+literal `~` directory at the package root when present and expands against
+the home directory otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
+Cygwin, and WSL drive spellings before detecting volume-relative paths.
+Theme glob scans stay inside the package and honor its ignore rules. A positive
+theme glob skips files with a dot-prefixed component below the package root.
+An explicit file entry can name a hidden file, including a file named `.json`,
+or a file under a hidden path, subject to manifest exclusions and exact
+overrides. Directory discovery skips dot-prefixed descendants even when an
+ignore rule would re-include them. Name a hidden child directly to include it.
+An explicit directory can itself be hidden. For names containing literal
+bracket, brace or extglob punctuation, native discovery starts applying ignore
+rules at the named directory, so an ignore rule above it does not block the walk.
+In native and SDK theme manifests, source entries without an asterisk or
+question mark treat extglob, bracket and brace punctuation as part of the
+literal path, as in Pi. Literal delimiters may be unpaired. Manifest exclusions
+and settings filters still use glob matching.
+Explicit theme file paths resolve dot components against the package root before
+file lookup and override matching, without resolving symlink targets during
+normalization. Named theme directories also resolve dot components before
+discovery. Explicit directories with literal glob punctuation are enumerated
+using filesystem lookup. On Windows, a named directory selects only the
+directory resolved by filesystem lookup, including on case-sensitive volumes.
+Manifest overrides and package settings filters can match an explicitly listed
+external theme by its package-relative path on the same filesystem root. On
+Windows, the common ancestor is compared without case. UNC share comparison
+accepts both ordinary and verbatim prefixes and preserves the relative suffix.
+Across drives or shares, use an absolute path for a path-specific filter.
+Prompt path globs retain bounded traversal, and a parent after an unresolved
+glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination
 of its process group (or Windows job) while the direct child is still owned. The
 host retains the child identity until inherited output pipes close, including when
@@ -3494,7 +3546,16 @@ their declared resources, and filters remain limited to that declared set.
 Settings filter globs require an explicit leading dot to match a hidden path
 component. A visible basename can still match independently of its hidden
 parent path. Native manifest discovery and brace combinations outside the
-bounded expansion retain native glob matching.
+bounded expansion retain native glob matching. For a theme with a relative
+path outside its package, the relative path, absolute path and basename use
+the same bounded brace expansion and segment matching. Braces and commas in
+balanced dollar-prefixed groups are literal. Each expanded pattern resolves
+ordinary segments followed by `/..` before matching. Supported extglobs are
+matched within their own components, including after leading parent components
+and inside brace alternatives. Matching a hidden component requires a literal
+leading dot in the matching branch. A parent component can match `..` and its
+literal bracket or extglob spellings. Windows drive and UNC roots in absolute
+external globs are compared without case, including equivalent verbatim roots.
 Settings filters treat an unclosed character class as literal text and ignore
 ordinary glob patterns that start with `#`. Exact overrides can select a path
 containing `#`.
@@ -3506,10 +3567,31 @@ basenames, as in Pi.
 
 Native executable extensions are discovered in user and trusted-project
 extension directories, and configured files or directories resolve from their
-own settings directory. CLI resource paths resolve from the working directory.
-Skills, prompt templates and themes use the same scoped discovery. Explicit
-CLI paths take precedence, followed by project resources and user resources.
-Canonical paths prevent duplicate loading through aliases.
+own settings directory. Settings entries are trimmed before literal lookup.
+A configured skill path that exists after lexical resolution takes precedence
+over glob expansion, including when a missing component with brackets is
+removed by a parent segment. CLI and configured skill globs expand the
+pattern that remains after resolving parent segments.
+CLI and settings positive globs resolve parent segments in the literal prefix before
+walking the filesystem. This applies to relative and absolute paths, including
+Windows paths rooted on the base directory's volume. The suffix beginning at
+the first unresolved glob component keeps its spelling. During expansion a
+pattern component matches directory names even when a directory exists with
+the pattern's literal spelling. Glob expansion treats an expanded home
+directory as a literal prefix. If a path climbs above that directory,
+the remaining home components are still literal. On Windows, resource paths
+also accept absolute paths with a verbatim prefix.
+Explicit CLI skill globs use the literal-prefix precedence described below.
+Explicit CLI prompt globs resolve `..` lexically before
+following symlinks. Resolution can pass through missing literal directories
+and through existing directories whose names contain glob metacharacters.
+Surviving pattern components still match as globs. The first unresolved
+pattern and the rest of its suffix keep their original spelling.
+CLI resource paths resolve from the working directory and expand home-relative
+paths such as `~//path` from the home directory. Skills, prompt templates and
+themes use the same scoped discovery. Explicit CLI paths take precedence,
+followed by project resources and user resources. Canonical paths prevent
+duplicate loading through aliases.
 
 Resource exclusions and exact inclusion overrides apply to configured roots
 and discovered paths. Built-in extension overrides retain separate user and
@@ -4174,7 +4256,8 @@ Arrays, single objects,
 JSON-encoded edits and legacy oldText/newText arguments use the same normalization
 as execution. A readable, read-only file can therefore show a diff before execution
 reports the permissions error. Fully formed calls with match errors show the
-diagnostic in the call panel.
+diagnostic in the call panel. When local lookup selects an alternate spelling,
+the preview and execution report that spelling in their diagnostics.
 
 The bounded diff appears with either `expandTools` setting in regular and
 fullscreen terminal modes, including new edits in an OSC 7577-restored session.
@@ -4372,8 +4455,9 @@ line endings, unchanged lines and failure atomicity through real tool calls.
 
 ### Resource glob checkpoint
 
-Explicit skill, prompt, theme and executable-extension paths accept glob and
-brace patterns. Matching directories contribute their supported resources.
+Pi-rs extends Pi's explicit CLI resource paths with glob and brace patterns
+for skills, prompts, themes and executable extensions. Matching directories
+contribute their supported resources.
 Configured positive patterns expand from their settings directory and coexist
 with exact paths and exclusion overrides. Configured theme paths resolve dot
 components before following symlinks. Overrides match the resulting alias path,
@@ -4383,7 +4467,9 @@ automatic discovery is disabled.
 A CLI fixture combines a relative workspace, `--project`, explicit skill and
 native-extension globs, prompt brace expansion and settings-based patterns.
 Legacy named project skills remain distinct from explicit skill paths. Empty
-required patterns report an error before starting a model request.
+required patterns report an error before starting a model request. Missing
+literal CLI prompt templates, including local file URLs, report the resolved
+path as a warning and leave other templates available.
 
 ### Argument preparation checkpoint
 
@@ -5602,21 +5688,54 @@ Unrestricted local tools pass failures to the model and JSON/RPC clients
 as error-marked text with the tool's diagnostic. Direct and programmatic calls
 keep their native outcome representation.
 
-The file tools preserve a leading `@` and share Pi-style normalization for
-home-directory paths, file URLs and Unicode space variants. Windows input also accepts drive
-paths written in Git Bash, Cygwin and WSL form, with case-insensitive `mnt` and
-`cygdrive` prefixes as in Pi. Dot segments resolve before file
-lookup. Existing canonical-path checks and parent traversal restrictions remain
-in the workspace-scoped profile.
+The file tools preserve a leading `@`, spaces and the spelling of new names.
+They expand home-directory paths and file URLs. On Unix, local file tools use
+the home directory of the process's effective user ID when both `HOME` and
+`USERPROFILE` are unset, using the same account lookup as package resolution.
+Windows input also accepts drive paths written in Git Bash, Cygwin and WSL form,
+with case-insensitive `mnt` and `cygdrive` prefixes as in Pi. Dot segments resolve
+before file lookup. The workspace-scoped profile retains its canonical-path and
+parent traversal checks.
 
-Only reads try the reference's filename alternatives when the exact path is
-missing: screenshot AM/PM spacing, NFD Unicode, curly apostrophes and the combined
-NFD/apostrophe variant. Writes and edits use the requested normalized name.
-CLI attachments share the read resolver, so early canonicalization no longer
-prevents these alternatives from working.
+As in [Pi's path resolver](https://github.com/earendil-works/pi/blob/ffb491c4f7041999b8d01fed3483b2e57d4e5835/packages/coding-agent/src/core/tools/path-utils.ts),
+`read`, `edit`, `ls`, `grep`, `find` and CLI attachments try the spelling as
+written first. The next candidates use screenshot AM/PM spacing, NFD accents,
+curly apostrophes and the combined NFD/apostrophe spelling. The same sequence
+with Unicode spaces changed to plain spaces comes last. Only the supplied name
+varies, including the path of a file URL. The home and workspace directories
+do not vary. Multiple spellings of the same resolved path are checked once.
+A missing entry permits a fallback. An inaccessible entry, an invalid parent
+or a dangling local symlink stops the search. The tool reports the selected
+name or the original spelling if none exists. `write` uses the supplied name.
+Local `edit` checks for cancellation during candidate registration and lookup.
+A filesystem probe already in progress can finish before the registration lock
+or mutation reservation is released. Cancellation stops further candidate probes.
+Local edits reserve all candidates before lookup. On Unix, edits to distinct
+existing names can check their exact candidates in parallel when only the
+folded keys for unresolved alternates overlap. Trying an alternate waits for
+the full reservation.
 
-Tests cover normalization, file URLs, Windows drive forms, read-alternative
-precedence, attachment resolution and the distinction between read and edit.
+Remote edits reserve candidate names before choosing a target. While a
+backend cannot yet supply a resource identity, case variants on that backend
+wait for each other. Aliases with different names require a shared identity.
+A published shell log is readable by its exact path. If the injected reader
+denies access to another spelling, the denial stops the search.
+
+Plain settings paths and configured package sources trim surrounding
+ECMAScript whitespace before resolving paths, including lexical parent segments.
+The CLI resolves local resource paths, including extension package paths, before
+trimming the resulting absolute paths. Leading whitespace in relative filenames
+is preserved, and trailing whitespace decoded from CLI file URLs is trimmed.
+Settings file URLs retain whitespace decoded from their path. Paths returned
+by extension resource discovery trim ECMAScript whitespace. Project checks and
+resource loading cover the same settings literal. Native resource globs
+preserve their spelling when no literal exists.
+Explicit SDK grants and significant trailing spaces in Windows verbatim SDK
+package sources retain their spelling. Resources and package manifests do
+not use the tools' fallback search.
+
+Tests cover exact and alternate names, file URLs, Windows drive forms,
+attachment resolution, injected operations and overlapping edits and writes.
 A five-call CLI tool round trip matched the pinned Pi read tool for the same
 mention, file URL, screenshot-spacing, apostrophe and NFD inputs. Workspace
 tests and all-target Clippy passed. Windows path conversion is unit-tested; interactive Windows acceptance remains
@@ -8823,6 +8942,13 @@ introduce a token such as `mode=@file`. Pi-rs also supports literal equals
 signs after an explicit file trigger, as in `mode=@cfg=value/child`, within
 the same token. Directory completions continue inside double quotes.
 Quoted Unix paths escape literal double quotes and backslashes.
+Relative path completion resolves parent segments lexically before listing the
+directory, including when a canceled component is missing. A shortened path
+that would start with a literal tilde component gains a leading `./` so it
+continues to refer to the workspace path. An explicit `~/` prefix lists the home
+directory and remains home-relative in the draft. On Unix, completion uses the
+home directory of the process's effective user ID when both `HOME` and
+`USERPROFILE` are unset.
 A directory symlink keeps its link name and gains a trailing slash, so
 completion continues through it. File symlinks and links whose target cannot
 be resolved use file completion. A file adds a separating space. A path such as
@@ -8912,8 +9038,11 @@ files. A declared root takes precedence over nested skills. Name and
 description diagnostics preserve otherwise loadable skills. Malformed
 prompt templates report their path while other templates remain usable.
 Prompt descriptions without frontmatter use a bounded first-line preview.
-Missing explicit prompt template paths are silently skipped, while native glob
-patterns that match no files remain errors.
+A missing literal path supplied with `--prompt-template` produces a warning
+once per resolved path. Other templates remain available. In RPC mode, the
+host writes resource warnings to stderr and keeps them out of JSON responses.
+This includes paths reported by extension resource discovery at startup.
+Native glob patterns that match no files remain errors.
 
 Native `grep` now applies inclusion and exclusion globs with the same
 walker semantics as ripgrep, including workspace-relative patterns. Explicit
@@ -10306,8 +10435,15 @@ the remaining skills continue loading. The check uses the supplied filename
 before following symlinks, matching Pi.
 Missing explicit skill paths also warn and leave other resources available.
 Unmatched explicit glob patterns remain errors as a native extension.
-For missing paths, glob metacharacters outside the working-directory prefix are
-interpreted as patterns; this preserves native glob precedence for ambiguous paths.
+An explicit CLI skill path that exists after lexical resolution takes precedence
+over glob expansion, even if a canceled component with glob metacharacters
+is missing. When the resolved CLI skill path still contains a pattern,
+pi-rs expands it after resolving parent segments, before following symlinks.
+If a parent segment removes an unresolved pattern and the resolved path is
+missing, the original unmatched glob still produces a diagnostic. Glob expansion
+treats the working-directory prefix as literal. Existing leading directories
+take precedence. If they yield no skills, an explicit CLI skill glob expands the
+innermost patterned directory first and keeps the longest matching prefix.
 
 ### Google Generative AI constrained tools
 

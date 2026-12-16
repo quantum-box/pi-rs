@@ -22,6 +22,9 @@ pub mod coding_factories;
 mod coding_paths;
 #[doc(hidden)]
 pub use coding_paths::resolve as resolve_local_path;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use coding_paths::unix_account_home;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use coding_paths::windows_shell_path;

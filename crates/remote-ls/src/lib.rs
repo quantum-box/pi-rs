@@ -17,6 +17,7 @@ pub struct LsStat {
 /// access policy and stops work when an operation future is dropped.
 #[async_trait::async_trait]
 pub trait LsOperations: Send + Sync {
+    /// A missing entry can be reported as false or an I/O NotFound error.
     async fn exists(&self, path: &Path) -> Result<bool>;
     async fn stat(&self, path: &Path) -> Result<LsStat>;
     /// Return entry names, not absolute or relative paths.
@@ -93,14 +94,6 @@ struct RemoteLs {
 }
 
 fn normalize(value: &str, remote_home: Option<&Path>) -> Result<PathBuf> {
-    let value: String = value
-        .chars()
-        .map(|ch| match ch {
-            '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
-            ch => ch,
-        })
-        .collect();
-    let value = value.as_str();
     #[cfg(windows)]
     let windows_value = windows_shell_path(value);
     #[cfg(windows)]
@@ -312,23 +305,59 @@ impl Tool for RemoteLs {
                         Error::Config("limit must be an integer between 1 and 100000".into())
                     })? as usize,
             };
-            let path = checked_resolve(
-                &self.root,
-                &normalize(requested, self.options.remote_home.as_deref())?,
-            )?;
-            if !self.operations.exists(&path).await? {
-                return Err(Error::Config(format!("Path not found: {}", path.display())));
+            let mut candidates = Vec::new();
+            for spelling in pi_rs_file_url::tool_spellings(requested) {
+                let path = checked_resolve(
+                    &self.root,
+                    &normalize(&spelling, self.options.remote_home.as_deref())?,
+                )?;
+                if !candidates.contains(&path) {
+                    candidates.push(path);
+                }
             }
-            if !self.operations.stat(&path).await?.is_directory {
+            let mut found = None;
+            for candidate in &candidates {
+                if cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let exists = self.operations.exists(candidate).await;
+                if cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match exists {
+                    Ok(true) => {
+                        found = Some(candidate.clone());
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => {
+                        return Err(Error::Config(format!(
+                            "Could not check {}: {error}",
+                            candidate.display()
+                        )));
+                    }
+                }
+            }
+            let path = found.ok_or_else(|| {
+                Error::Config(format!("Path not found: {}", candidates[0].display()))
+            })?;
+            let stat = self.operations.stat(&path).await;
+            if cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !stat?.is_directory {
                 return Err(Error::Config(format!(
                     "Not a directory: {}",
                     path.display()
                 )));
             }
-            let entries = self
-                .operations
-                .readdir(&path)
-                .await
+            let entries = self.operations.readdir(&path).await;
+            if cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let entries = entries
                 .map_err(|error| Error::Config(format!("Cannot read directory: {error}")))?;
             let sort_token = cancellation.clone();
             let entries = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
