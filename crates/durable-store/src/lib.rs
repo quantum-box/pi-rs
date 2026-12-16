@@ -144,8 +144,10 @@ pub enum Error {
         key: Vec<u8>,
     },
     Storage(rusqlite::Error),
-    /// The SQLite writer lock was unavailable before a transaction began.
+    /// The writer was unavailable before a transaction began.
     WriteLockBusy(rusqlite::Error),
+    /// The guarded transaction was cancelled and rolled back before commit.
+    CommitCancelled,
     LockPoisoned,
     VersionExhausted,
     InvalidSnapshot,
@@ -154,12 +156,20 @@ pub enum Error {
     DocumentFrameTooLarge,
     InvalidDocumentLifecycle,
 }
+impl Error {
+    /// A callback panicked while SQLite was executing a guarded operation.
+    pub fn is_callback_panic(&self) -> bool {
+        matches!(self, Self::Storage(rusqlite::Error::UnwindingPanic))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Conflict { key } => write!(f, "condition failed for key {key:?}"),
             Self::Storage(e) => write!(f, "storage error: {e}"),
             Self::WriteLockBusy(e) => write!(f, "writer lock unavailable before transaction: {e}"),
+            Self::CommitCancelled => write!(f, "commit cancelled before persistence"),
             Self::LockPoisoned => write!(f, "store lock poisoned"),
             Self::VersionExhausted => write!(f, "store version exhausted"),
             Self::MigrationOwnerUnavailable(reason) => write!(
@@ -196,6 +206,23 @@ impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         Self::Storage(e)
     }
+}
+
+/// Stages at which a guarded commit can roll back before persistence.
+#[derive(Clone, Copy)]
+pub enum CommitPhase {
+    /// SQLite granted the writer lock. Store checks and mutations are pending.
+    WriterLocked,
+    /// The store completed its checks and applied the uncommitted mutations.
+    BeforeCommit,
+}
+
+/// A synchronous check that runs inside the SQLite transaction.
+pub type CommitValidator<'a> = dyn FnMut(CommitPhase) -> Result<(), Error> + 'a;
+
+enum CommitValidation<'check, 'callback> {
+    Cancellation(&'check dyn Fn() -> bool),
+    Callback(&'check mut CommitValidator<'callback>),
 }
 
 /// Explicit acquisition of an exact document key in the same transaction as
@@ -1131,10 +1158,17 @@ mod owned_reservation_validation_tests {
     }
 }
 
-/// A single connection, safe to share between threads. Different instances
-/// opening the same database coordinate through SQLite's write lock.
+struct OwnedWriter {
+    connection: Mutex<Connection>,
+    #[cfg(feature = "experimental-graph-revision")]
+    graph_protocol_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A thread-safe store. Connections opening the same database coordinate
+/// through SQLite's write lock.
 pub struct Store {
     connection: Mutex<Connection>,
+    writer: Option<OwnedWriter>,
     #[cfg(feature = "experimental-graph-revision")]
     graph_protocol_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     commits: tokio::sync::watch::Sender<u64>,
@@ -1401,25 +1435,48 @@ impl Store {
     }
     #[cfg(unix)]
     pub(crate) fn open_owned(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::initialize(Connection::open(path)?, true, true)
+        let path = path.as_ref();
+        let mut store = Self::initialize(Connection::open(path)?, true, true)?;
+        // Serialize writes on a dedicated connection so readers can proceed
+        // even when a writer is waiting for SQLite or validating a commit.
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA synchronous=FULL;")?;
+        #[cfg(feature = "experimental-graph-revision")]
+        let graph_protocol_active = Self::install_graph_protocol_function(&connection)?;
+        store.writer = Some(OwnedWriter {
+            connection: Mutex::new(connection),
+            #[cfg(feature = "experimental-graph-revision")]
+            graph_protocol_active,
+        });
+        Ok(store)
     }
+
+    #[cfg(feature = "experimental-graph-revision")]
+    fn install_graph_protocol_function(
+        conn: &Connection,
+    ) -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>, Error> {
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = active.clone();
+        conn.create_scalar_function(
+            "pi_graph_protocol_v4",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(i64::from(flag.load(std::sync::atomic::Ordering::Acquire))),
+        )?;
+        Ok(active)
+    }
+
     fn initialize(
         conn: Connection,
         disk: bool,
         _migration_authorized: bool,
     ) -> Result<Self, Error> {
         #[cfg(feature = "experimental-graph-revision")]
-        let graph_protocol_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(feature = "experimental-graph-revision")]
-        {
-            let active = graph_protocol_active.clone();
-            conn.create_scalar_function(
-                "pi_graph_protocol_v4",
-                0,
-                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-                move |_| Ok(i64::from(active.load(std::sync::atomic::Ordering::Acquire))),
-            )?;
-        }
+        let graph_protocol_active = Self::install_graph_protocol_function(&conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let protected: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='durable_graph_protocol')", [], |row| row.get(0))?;
         #[cfg(not(feature = "experimental-graph-revision"))]
@@ -1475,21 +1532,40 @@ impl Store {
             ")?;
             // A pre-existing table or trigger with this name must implement the exact fence.
             let history_schema: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='durable_graph_mutation_history'", [], |row| row.get(0)).optional()?;
-            if history_schema.as_deref() != Some("CREATE TABLE durable_graph_mutation_history (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL)") {
-            conn.execute_batch("ROLLBACK;")?;
-            return Err(Error::InvalidSnapshot);
-        }
-            for (name, expected) in [
-            ("durable_graph_mutation_insert", "CREATE TRIGGER durable_graph_mutation_insert AFTER INSERT ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END"),
-            ("durable_graph_mutation_update", "CREATE TRIGGER durable_graph_mutation_update AFTER UPDATE ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END"),
-            ("durable_graph_mutation_delete", "CREATE TRIGGER durable_graph_mutation_delete AFTER DELETE ON durable_store_entries WHEN substr(OLD.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(OLD.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(OLD.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(OLD.key); END"),
-        ] {
-            let actual: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [name], |row| row.get(0)).optional()?;
-            if actual.as_deref() != Some(expected) {
+            if history_schema.as_deref()
+                != Some(
+                    "CREATE TABLE durable_graph_mutation_history (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL)",
+                )
+            {
                 conn.execute_batch("ROLLBACK;")?;
                 return Err(Error::InvalidSnapshot);
             }
-        }
+            for (name, expected) in [
+                (
+                    "durable_graph_mutation_insert",
+                    "CREATE TRIGGER durable_graph_mutation_insert AFTER INSERT ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END",
+                ),
+                (
+                    "durable_graph_mutation_update",
+                    "CREATE TRIGGER durable_graph_mutation_update AFTER UPDATE ON durable_store_entries WHEN substr(NEW.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(NEW.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(NEW.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(NEW.key); END",
+                ),
+                (
+                    "durable_graph_mutation_delete",
+                    "CREATE TRIGGER durable_graph_mutation_delete AFTER DELETE ON durable_store_entries WHEN substr(OLD.key,1,13)=CAST('durable/task/' AS BLOB) OR substr(OLD.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr(OLD.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_mutation_history(key) VALUES(OLD.key); END",
+                ),
+            ] {
+                let actual: Option<String> = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if actual.as_deref() != Some(expected) {
+                    conn.execute_batch("ROLLBACK;")?;
+                    return Err(Error::InvalidSnapshot);
+                }
+            }
             conn.execute_batch("COMMIT;")?;
         }
         #[cfg(any(test, feature = "experimental-graph-scope"))]
@@ -1499,7 +1575,14 @@ impl Store {
             conn.execute_batch("CREATE TABLE IF NOT EXISTS durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB);
             CREATE INDEX IF NOT EXISTS durable_graph_history_v2_revision ON durable_graph_history_v2(revision);")?;
             let table: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='durable_graph_history_v2'", [], |r| r.get(0)).optional()?;
-            if table.as_deref() != Some("CREATE TABLE durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB)") { conn.execute_batch("ROLLBACK;")?; return Err(Error::InvalidSnapshot); }
+            if table.as_deref()
+                != Some(
+                    "CREATE TABLE durable_graph_history_v2 (revision INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, before_value BLOB, after_value BLOB)",
+                )
+            {
+                conn.execute_batch("ROLLBACK;")?;
+                return Err(Error::InvalidSnapshot);
+            }
             for (name, timing, action, row, before, after) in [
                 (
                     "durable_graph_history_v2_insert",
@@ -1526,7 +1609,9 @@ impl Store {
                     "NULL",
                 ),
             ] {
-                let definition = format!("CREATE TRIGGER {name} {timing} {action} ON durable_store_entries WHEN substr({row}.key,1,13)=CAST('durable/task/' AS BLOB) OR substr({row}.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr({row}.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_history_v2(key,before_value,after_value) VALUES(CASE WHEN length({row}.key)>512 THEN X'' ELSE {row}.key END,CASE WHEN length({before})>16384 THEN X'' ELSE {before} END,CASE WHEN length({after})>16384 THEN X'' ELSE {after} END); END");
+                let definition = format!(
+                    "CREATE TRIGGER {name} {timing} {action} ON durable_store_entries WHEN substr({row}.key,1,13)=CAST('durable/task/' AS BLOB) OR substr({row}.key,1,27)=CAST('durable/conversation-owner/' AS BLOB) OR substr({row}.key,1,21)=CAST('runtime/conversation/' AS BLOB) BEGIN INSERT INTO durable_graph_history_v2(key,before_value,after_value) VALUES(CASE WHEN length({row}.key)>512 THEN X'' ELSE {row}.key END,CASE WHEN length({before})>16384 THEN X'' ELSE {before} END,CASE WHEN length({after})>16384 THEN X'' ELSE {after} END); END"
+                );
                 let existing: Option<String> = conn
                     .query_row(
                         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
@@ -1673,11 +1758,36 @@ impl Store {
         let (commits, _) = tokio::sync::watch::channel(sequence);
         Ok(Self {
             connection: Mutex::new(conn),
+            writer: None,
             #[cfg(feature = "experimental-graph-revision")]
             graph_protocol_active,
             commits,
         })
     }
+    fn writer_connection(&self) -> &Mutex<Connection> {
+        self.writer
+            .as_ref()
+            .map_or(&self.connection, |writer| &writer.connection)
+    }
+
+    // Guarded commits can report contention on the owned writer before
+    // reaching SQLite. Other writes wait here without holding the read connection.
+    fn lock_writer(&self, try_owned: bool) -> Result<std::sync::MutexGuard<'_, Connection>, Error> {
+        let connection = self.writer_connection();
+        if try_owned && self.writer.is_some() {
+            return connection.try_lock().map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    Error::WriteLockBusy(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    ))
+                }
+                std::sync::TryLockError::Poisoned(_) => Error::LockPoisoned,
+            });
+        }
+        connection.lock().map_err(|_| Error::LockPoisoned)
+    }
+
     /// Read explicit ownership metadata; ordinary byte keys are not interpreted.
     pub fn task_document_owner(&self, document_key: &[u8]) -> Result<Option<uuid::Uuid>, Error> {
         let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
@@ -1703,7 +1813,7 @@ impl Store {
         if acquisitions.is_empty() {
             return Ok(());
         }
-        let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut conn = self.lock_writer(false)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seen = std::collections::HashSet::new();
         for item in acquisitions {
@@ -1772,12 +1882,12 @@ impl Store {
             [sequence],
         )?;
         tx.commit()?;
-        self.commits.send_replace(sequence as u64);
+        self.publish_commit(sequence as u64);
         Ok(())
     }
 
     /// Subscribe at a store sequence without racing a commit on this instance.
-    /// Writes through another connection do not generate notifications here.
+    /// Writes through another Store instance do not publish notifications here.
     pub fn subscribe_commits(&self) -> Result<CommitUpdates, Error> {
         let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
         let sequence = conn.query_row(
@@ -1785,14 +1895,22 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let previous = *self.commits.borrow();
-        if previous != sequence {
-            self.commits.send_replace(sequence);
-        }
+        self.publish_commit(sequence);
         Ok(CommitUpdates {
             receiver: self.commits.subscribe(),
         })
     }
+    fn publish_commit(&self, sequence: u64) {
+        // A subscriber can read the committed sequence before the writer publishes it.
+        self.commits.send_if_modified(|latest| {
+            if sequence <= *latest {
+                return false;
+            }
+            *latest = sequence;
+            true
+        });
+    }
+
     /// Current store-wide sequence. Zero is the migration boundary; only
     /// successful commits containing mutations advance it, once per batch.
     pub fn commit_sequence(&self) -> Result<u64, Error> {
@@ -3135,7 +3253,25 @@ impl Store {
     /// All checks are evaluated against the pre-commit state; mutations apply
     /// in order. A failed check rolls back the complete batch.
     pub fn commit(&self, checks: &[Check], mutations: &[Mutation]) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], None, None)
+        self.commit_with_cancel_check(checks, mutations, None)
+    }
+
+    /// The cancellation check must be nonblocking and must not call into the store.
+    /// It runs under the connection lock after BEGIN IMMEDIATE and before COMMIT.
+    pub fn commit_with_cancel_check(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error> {
+        self.commit_inner(
+            checks,
+            mutations,
+            &[],
+            None,
+            None,
+            is_cancelled.map(CommitValidation::Cancellation),
+        )
     }
 
     /// Replace an eligible inline running model partial with its expiration
@@ -3371,6 +3507,7 @@ impl Store {
                 terminal,
                 replacement,
             }),
+            None,
         )
     }
 
@@ -3384,7 +3521,14 @@ impl Store {
         prefixes: &[&[u8]],
         boundary: u64,
     ) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], Some((prefixes, boundary)), None)
+        self.commit_inner(
+            checks,
+            mutations,
+            &[],
+            Some((prefixes, boundary)),
+            None,
+            None,
+        )
     }
 
     /// Commit explicit document acquisitions with ordinary checked mutations.
@@ -3394,7 +3538,7 @@ impl Store {
         mutations: &[Mutation],
         acquisitions: &[TaskDocumentAcquisition],
     ) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, acquisitions, None, None)
+        self.commit_inner(checks, mutations, acquisitions, None, None, None)
     }
     /// As above, with a graph put fence for scheduler finalization.
     pub fn commit_task_documents_with_prefix_put_fence(
@@ -3405,28 +3549,81 @@ impl Store {
         prefixes: &[&[u8]],
         boundary: u64,
     ) -> Result<(), Error> {
+        self.commit_task_documents_with_cancel_check(
+            checks,
+            mutations,
+            acquisitions,
+            prefixes,
+            boundary,
+            None,
+        )
+    }
+
+    /// Check cancellation after SQLite grants the writer lock and again
+    /// immediately before COMMIT. The callback runs under the connection lock
+    /// and must not call back into the store.
+    pub fn commit_task_documents_with_cancel_check(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        acquisitions: &[TaskDocumentAcquisition],
+        prefixes: &[&[u8]],
+        boundary: u64,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error> {
         self.commit_inner(
             checks,
             mutations,
             acquisitions,
             Some((prefixes, boundary)),
             None,
+            is_cancelled.map(CommitValidation::Cancellation),
         )
     }
 
-    // Use only while holding the connection mutex. This authorizes writes on
-    // this Store connection and resets the flag before returning it.
+    /// Validate immediately after BEGIN IMMEDIATE and again before COMMIT.
+    /// Checked deadlines must also hold after the final validation.
+    /// An error or panic rolls back the transaction. A caught panic returns
+    /// `Error::Storage(rusqlite::Error::UnwindingPanic)`. On an owned store,
+    /// the validator can read committed state through the main connection.
+    /// Other stores use their single connection and require a non-reentrant
+    /// validator. Validators must not write or wait for the active writer.
+    pub fn commit_task_documents_with_validation(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        acquisitions: &[TaskDocumentAcquisition],
+        prefixes: &[&[u8]],
+        boundary: u64,
+        validate: Option<&mut CommitValidator<'_>>,
+    ) -> Result<(), Error> {
+        self.commit_inner(
+            checks,
+            mutations,
+            acquisitions,
+            Some((prefixes, boundary)),
+            None,
+            validate.map(CommitValidation::Callback),
+        )
+    }
+
+    // Use only while holding the writer connection mutex.
     #[cfg(feature = "experimental-graph-revision")]
     fn graph_protocol_write_scope(&self) -> impl Drop + '_ {
+        let active = self
+            .writer
+            .as_ref()
+            .map_or(self.graph_protocol_active.as_ref(), |writer| {
+                writer.graph_protocol_active.as_ref()
+            });
         struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
                 self.0.store(false, std::sync::atomic::Ordering::Release);
             }
         }
-        self.graph_protocol_active
-            .store(true, std::sync::atomic::Ordering::Release);
-        Reset(&self.graph_protocol_active)
+        active.store(true, std::sync::atomic::Ordering::Release);
+        Reset(active)
     }
 
     fn commit_inner(
@@ -3436,10 +3633,12 @@ impl Store {
         acquisitions: &[TaskDocumentAcquisition],
         prefix_fence: Option<(&[&[u8]], u64)>,
         inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
+        mut validate: Option<CommitValidation<'_, '_>>,
     ) -> Result<(), Error> {
-        let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let has_validator = validate.is_some();
+        let mut conn = self.lock_writer(matches!(validate, Some(CommitValidation::Callback(_))))?;
         #[cfg(feature = "experimental-graph-revision")]
-        let _protocol = self.graph_protocol_write_scope();
+        let protocol = self.graph_protocol_write_scope();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| match &error {
@@ -3453,6 +3652,64 @@ impl Store {
                 }
                 _ => Error::Storage(error),
             })?;
+        let mut panic_payload = None;
+        let mut check = |phase| match validate.as_mut() {
+            Some(CommitValidation::Cancellation(cancel)) if cancel() => Err(Error::CommitCancelled),
+            Some(CommitValidation::Callback(callback)) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(phase))) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        panic_payload = Some(payload);
+                        Err(Error::Storage(rusqlite::Error::UnwindingPanic))
+                    }
+                }
+            }
+            _ => Ok(()),
+        };
+        let result = Self::commit_transaction(
+            tx,
+            checks,
+            mutations,
+            acquisitions,
+            prefix_fence,
+            inline_progress_expiry,
+            has_validator.then_some(&mut check as &mut CommitValidator<'_>),
+        );
+        if let Ok(Some(sequence)) = result {
+            self.publish_commit(sequence);
+        }
+        #[cfg(feature = "experimental-graph-revision")]
+        drop(protocol);
+        drop(conn);
+
+        // A custom panic payload can run host code when dropped. Run it only
+        // after rollback and after releasing the connection.
+        if let Some(payload) = panic_payload {
+            if let Err(secondary) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+            {
+                std::mem::forget(secondary);
+            }
+        }
+        result.map(|_| ())
+    }
+
+    fn commit_transaction(
+        tx: rusqlite::Transaction<'_>,
+        checks: &[Check],
+        mutations: &[Mutation],
+        acquisitions: &[TaskDocumentAcquisition],
+        prefix_fence: Option<(&[&[u8]], u64)>,
+        inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
+        mut validate: Option<&mut CommitValidator<'_>>,
+    ) -> Result<Option<u64>, Error> {
+        if let Err(error) = validate
+            .as_mut()
+            .map_or(Ok(()), |check| check(CommitPhase::WriterLocked))
+        {
+            tx.rollback()?;
+            return Err(error);
+        }
         #[cfg(feature = "experimental-graph-revision")]
         validate_owned_reservation(&tx, mutations)?;
         if let Some((prefixes, boundary)) = prefix_fence {
@@ -4031,23 +4288,43 @@ impl Store {
         }
         // Recheck time after assembling writes, while still holding the write lock.
         // A failure drops the transaction and rolls back every mutation.
-        for check in checks {
-            if let Expected::VersionBefore(_, deadline)
-            | Expected::MissingBefore(deadline)
-            | Expected::MissingUnchangedSinceBefore(_, deadline) = check.expected
-            {
-                if Instant::now() >= deadline {
-                    return Err(Error::Conflict {
-                        key: check.key.clone(),
-                    });
+        // Scan the batch before the final cancellation check. After it
+        // succeeds, the only remaining check before COMMIT is one clock read.
+        let deadline_checks = || {
+            checks.iter().filter_map(|check| match check.expected {
+                Expected::VersionBefore(_, deadline)
+                | Expected::MissingBefore(deadline)
+                | Expected::MissingUnchangedSinceBefore(_, deadline) => {
+                    Some((deadline, &check.key))
                 }
+                _ => None,
+            })
+        };
+        let earliest_deadline = deadline_checks().min_by_key(|(deadline, _)| *deadline);
+        let check_deadlines = || {
+            let Some((deadline, earliest_key)) = earliest_deadline else {
+                return Ok(());
+            };
+            let now = Instant::now();
+            if now < deadline {
+                return Ok(());
             }
+            // Keep reporting the first failed check in batch order.
+            let key = deadline_checks()
+                .find_map(|(deadline, key)| (now >= deadline).then_some(key))
+                .unwrap_or(earliest_key);
+            Err(Error::Conflict { key: key.clone() })
+        };
+        check_deadlines()?;
+        if let Some(check) = validate {
+            if let Err(error) = check(CommitPhase::BeforeCommit) {
+                tx.rollback()?;
+                return Err(error);
+            }
+            check_deadlines()?;
         }
         tx.commit()?;
-        if let Some(sequence) = sequence {
-            self.commits.send_replace(sequence as u64);
-        }
-        Ok(())
+        Ok(sequence.map(|sequence| sequence as u64))
     }
 }
 
@@ -4065,6 +4342,400 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod document_history_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_commit_validator_can_read_committed_state_under_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let owner = owner::OwnedStore::open(&path).unwrap();
+        let store = owner.store();
+        store
+            .commit(
+                &[],
+                &[Mutation::Put {
+                    key: b"guarded/profile".to_vec(),
+                    value: b"committed".to_vec(),
+                }],
+            )
+            .unwrap();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let contender = Connection::open(&path).unwrap();
+        contender.busy_timeout(Duration::ZERO).unwrap();
+        let mut phases = Vec::new();
+        let mut validate = |phase| {
+            assert!(matches!(
+                contender.execute_batch("BEGIN IMMEDIATE"),
+                Err(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::DatabaseBusy
+            ));
+            // Check before the blocking read so the regression fails without hanging.
+            assert!(store.connection.try_lock().is_ok());
+            assert_eq!(store.get(b"guarded/profile")?.unwrap().value, b"committed");
+            assert!(store.get(b"guarded/candidate")?.is_none());
+            phases.push(phase);
+            Ok(())
+        };
+        store
+            .commit_task_documents_with_validation(
+                &[],
+                &[Mutation::Put {
+                    key: b"guarded/candidate".to_vec(),
+                    value: b"value".to_vec(),
+                }],
+                &[],
+                &[b"guarded/"],
+                before,
+                Some(&mut validate),
+            )
+            .unwrap();
+        assert!(matches!(
+            phases.as_slice(),
+            [CommitPhase::WriterLocked, CommitPhase::BeforeCommit]
+        ));
+        assert_eq!(
+            store.get(b"guarded/candidate").unwrap().unwrap().value,
+            b"value"
+        );
+        assert_eq!(updates.current(), sequence + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_writers_wait_for_sqlite_without_blocking_reads() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        const WAIT_LIMIT: Duration = Duration::from_secs(5);
+        type WriterWait = (mpsc::Sender<()>, mpsc::Receiver<()>);
+        thread_local! {
+            static WRITER_WAIT: RefCell<Option<WriterWait>> = const { RefCell::new(None) };
+        }
+
+        fn wait_for_release(_: i32) -> bool {
+            WRITER_WAIT.with(|state| {
+                state.borrow_mut().take().is_some_and(|(entered, release)| {
+                    entered.send(()).is_ok() && release.recv_timeout(WAIT_LIMIT).is_ok()
+                })
+            })
+        }
+
+        fn check_writer(write: impl FnOnce(&Store) -> Result<(), Error> + Send) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let owner = owner::OwnedStore::open(&path).unwrap();
+            let store = owner.store();
+            store
+                .commit(
+                    &[],
+                    &[Mutation::Put {
+                        key: b"guarded/profile".to_vec(),
+                        value: b"committed".to_vec(),
+                    }],
+                )
+                .unwrap();
+            let before = store.put_version().unwrap();
+            let external_writer = Connection::open(&path).unwrap();
+            external_writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            store
+                .lock_writer(false)
+                .unwrap()
+                .busy_handler(Some(wait_for_release))
+                .unwrap();
+
+            std::thread::scope(|scope| {
+                let (waiting, entered) = mpsc::channel();
+                let (release, released) = mpsc::channel();
+                let writer = scope.spawn(move || {
+                    WRITER_WAIT.with(|state| *state.borrow_mut() = Some((waiting, released)));
+                    write(store)
+                });
+
+                // The writer is inside SQLite's busy handler with its connection locked.
+                entered.recv_timeout(WAIT_LIMIT).unwrap();
+                assert!(store.connection.try_lock().is_ok());
+                assert_eq!(
+                    store.get(b"guarded/profile").unwrap().unwrap().value,
+                    b"committed"
+                );
+                let mut validated = false;
+                let mut validate = |_| {
+                    validated = true;
+                    Ok(())
+                };
+                assert!(matches!(
+                    store.commit_task_documents_with_validation(
+                        &[],
+                        &[],
+                        &[],
+                        &[b"guarded/"],
+                        before,
+                        Some(&mut validate),
+                    ),
+                    Err(Error::WriteLockBusy(_))
+                ));
+                assert!(!validated);
+
+                external_writer.execute_batch("ROLLBACK").unwrap();
+                release.send(()).unwrap();
+                writer.join().unwrap().unwrap();
+            });
+        }
+
+        check_writer(|store| {
+            store.commit(
+                &[],
+                &[Mutation::Put {
+                    key: b"guarded/other".to_vec(),
+                    value: b"written".to_vec(),
+                }],
+            )?;
+            assert!(store.get(b"guarded/other")?.is_some());
+            Ok(())
+        });
+        check_writer(|store| {
+            let candidates = store.packing_candidates(
+                b"durable/transcript/entry/",
+                0,
+                store.put_version()?,
+                None,
+                1,
+            )?;
+            assert!(candidates.is_empty());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn missing_before_deadline_is_checked_after_commit_validator() {
+        let store = Store::memory().unwrap();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let key = b"guarded/candidate".to_vec();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut reached_before_commit = false;
+        let mut validate = |phase| {
+            if matches!(phase, CommitPhase::BeforeCommit) {
+                assert!(Instant::now() < deadline);
+                reached_before_commit = true;
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            Ok(())
+        };
+        // The earliest deadline need not be the first or last check.
+        let later = deadline + Duration::from_secs(60);
+        let result = store.commit_task_documents_with_validation(
+            &[
+                Check {
+                    key: b"guarded/earlier".to_vec(),
+                    expected: Expected::MissingBefore(later),
+                },
+                Check {
+                    key: key.clone(),
+                    expected: Expected::MissingBefore(deadline),
+                },
+                Check {
+                    key: b"guarded/later".to_vec(),
+                    expected: Expected::MissingBefore(later),
+                },
+            ],
+            &[Mutation::Put {
+                key: key.clone(),
+                value: b"value".to_vec(),
+            }],
+            &[],
+            &[b"guarded/"],
+            before,
+            Some(&mut validate),
+        );
+
+        assert!(reached_before_commit);
+        assert!(matches!(result, Err(Error::Conflict { key: conflict }) if conflict == key));
+        assert_eq!(store.put_version().unwrap(), before);
+        assert_eq!(updates.current(), sequence);
+        assert!(store.get(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_commit_deadlines_report_first_failed_check_in_batch_order() {
+        let store = Store::memory().unwrap();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let first_key = b"guarded/first".to_vec();
+        let earlier_deadline = Instant::now() + Duration::from_millis(500);
+        let later_deadline = earlier_deadline + Duration::from_millis(10);
+        let mut reached_before_commit = false;
+        let mut validate = |phase| {
+            if matches!(phase, CommitPhase::BeforeCommit) {
+                assert!(Instant::now() < earlier_deadline);
+                reached_before_commit = true;
+                std::thread::sleep(later_deadline.saturating_duration_since(Instant::now()));
+            }
+            Ok(())
+        };
+
+        let result = store.commit_task_documents_with_validation(
+            &[
+                Check {
+                    key: first_key.clone(),
+                    expected: Expected::MissingBefore(later_deadline),
+                },
+                Check {
+                    key: b"guarded/second".to_vec(),
+                    expected: Expected::MissingUnchangedSinceBefore(before, earlier_deadline),
+                },
+            ],
+            &[Mutation::Put {
+                key: first_key.clone(),
+                value: b"value".to_vec(),
+            }],
+            &[],
+            &[b"guarded/"],
+            before,
+            Some(&mut validate),
+        );
+
+        assert!(reached_before_commit);
+        assert!(matches!(result, Err(Error::Conflict { key }) if key == first_key));
+        assert_eq!(store.put_version().unwrap(), before);
+        assert_eq!(updates.current(), sequence);
+        assert!(store.get(&first_key).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_commit_validator_panic_rolls_back_and_leaves_both_connections_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = owner::OwnedStore::open(dir.path().join("db")).unwrap();
+        let store = owner.store();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let mutation = Mutation::Put {
+            key: b"guarded/candidate".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let mut validate = |phase| {
+            if matches!(phase, CommitPhase::BeforeCommit) {
+                panic!("injected validator panic after staging mutations");
+            }
+            Ok(())
+        };
+        assert!(matches!(
+            store.commit_task_documents_with_validation(
+                &[],
+                std::slice::from_ref(&mutation),
+                &[],
+                &[b"guarded/"],
+                before,
+                Some(&mut validate),
+            ),
+            Err(Error::Storage(rusqlite::Error::UnwindingPanic))
+        ));
+        assert_eq!(store.put_version().unwrap(), before);
+        assert_eq!(updates.current(), sequence);
+        assert!(store.get(b"guarded/candidate").unwrap().is_none());
+
+        store
+            .commit_task_documents_with_validation(
+                &[],
+                &[mutation],
+                &[],
+                &[b"guarded/"],
+                before,
+                Some(&mut |_| Ok(())),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get(b"guarded/candidate").unwrap().unwrap().value,
+            b"value"
+        );
+        assert_eq!(updates.current(), sequence + 1);
+    }
+
+    #[test]
+    fn cancellation_during_sqlite_writer_wait_prevents_commit() {
+        // SQLite calls this on the thread inside BEGIN IMMEDIATE. Releasing the
+        // competing writer here makes the original BEGIN succeed after waiting.
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Connection>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn release_writer(_: i32) -> bool {
+            WRITER.with(|writer| {
+                writer
+                    .borrow_mut()
+                    .take()
+                    .is_some_and(|connection| connection.execute_batch("ROLLBACK").is_ok())
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let before = store.put_version().unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        WRITER.with(|slot| *slot.borrow_mut() = Some(writer));
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .busy_handler(Some(release_writer))
+            .unwrap();
+        let is_cancelled = || WRITER.with(|writer| writer.borrow().is_none());
+        assert!(!is_cancelled());
+        assert!(matches!(
+            store.commit_with_cancel_check(
+                &[],
+                &[Mutation::Put {
+                    key: b"cancelled".to_vec(),
+                    value: b"value".to_vec(),
+                }],
+                Some(&is_cancelled),
+            ),
+            Err(Error::CommitCancelled)
+        ));
+        assert!(is_cancelled());
+        assert_eq!(store.put_version().unwrap(), before);
+        assert!(store.get(b"cancelled").unwrap().is_none());
+    }
+
+    #[test]
+    fn cancellation_before_commit_rolls_back_writes_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let before = store.put_version().unwrap();
+        let mutation = Mutation::Put {
+            key: b"cancelled".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let checks = std::cell::Cell::new(0);
+        let cancel_at_commit = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        assert!(matches!(
+            store.commit_task_documents_with_cancel_check(
+                &[],
+                std::slice::from_ref(&mutation),
+                &[],
+                &[b"cancelled"],
+                before,
+                Some(&cancel_at_commit),
+            ),
+            Err(Error::CommitCancelled)
+        ));
+        assert_eq!(checks.get(), 2);
+        assert_eq!(store.put_version().unwrap(), before);
+        assert!(store.get(b"cancelled").unwrap().is_none());
+        store.commit(&[], &[mutation]).unwrap();
+        assert_eq!(store.get(b"cancelled").unwrap().unwrap().value, b"value");
+    }
 
     #[test]
     fn snapshot_stages_results_and_reads_live_key_at_same_boundary() {

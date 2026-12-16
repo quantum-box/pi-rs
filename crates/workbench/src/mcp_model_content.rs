@@ -10,7 +10,8 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use pi_rs::{ImageContent, Message, ModelRequest};
+use pi_rs::{ImageContent, Message, ModelRequest, ModelResourceReaderOrigin, Outcome};
+use pi_rs_workbench::mcp::McpToolNames;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -107,50 +108,135 @@ impl FileReaders {
     }
 }
 
-pub(super) fn project_tool_results(request: &mut ModelRequest) {
+#[derive(Clone, Copy)]
+struct ToolOrigin<'a> {
+    server: &'a str,
+    member: &'a str,
+    resource_read: bool,
+}
+
+pub(super) fn project_tool_results<'a>(
+    request: &mut ModelRequest,
+    registered: impl IntoIterator<Item = (&'a str, &'a str, &'a str, bool)>,
+    assigned: &McpToolNames,
+) {
     let files = FileReaders::from_request(request);
-    let readable = request
+    let owners: BTreeMap<_, _> = registered
+        .into_iter()
+        .map(|(name, server, member, resource_read)| {
+            (
+                name,
+                ToolOrigin {
+                    server,
+                    member,
+                    resource_read,
+                },
+            )
+        })
+        .collect();
+    let readable: BTreeMap<_, _> = request
         .tools
         .iter()
-        .filter(|spec| spec.description == pi_rs_workbench::mcp::READ_RESOURCE_DESCRIPTION)
         .filter_map(|spec| {
-            let (prefix, name) = spec.name.rsplit_once("__")?;
-            is_resource_read(name).then_some((prefix, spec.name.as_str()))
+            let owner = owners.get(spec.name.as_str())?;
+            owner
+                .resource_read
+                .then_some((owner.server, spec.name.as_str()))
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect();
     let mut calls = BTreeMap::new();
+    let mut occurrences = BTreeMap::new();
     for message in &mut request.messages {
         match message {
             Message::Assistant { calls: items, .. } => {
-                for call in items.iter().filter(|call| call.name.starts_with("mcp__")) {
-                    calls.insert(call.id.as_str(), call.name.as_str());
-                }
+                calls.clear();
+                calls.extend(items.iter().map(|call| (call.id.as_str(), call)));
             }
             Message::Tool {
                 call_id,
                 content,
                 is_structured,
                 ..
-            } if *is_structured != Some(false) => {
-                let Some((prefix, tool)) = calls
-                    .remove(call_id.as_str())
-                    .and_then(|name| mcp_tool_name(name, &readable))
+            } => {
+                let next = occurrences.entry(call_id.as_str()).or_insert(0);
+                let occurrence = *next;
+                *next += 1;
+                let Some(call) = calls.remove(call_id.as_str()) else {
+                    continue;
+                };
+                if *is_structured == Some(false) || !call.name.starts_with("mcp__") {
+                    continue;
+                }
+                let origin = pi_rs::model_resource_reader_origin(call_id, occurrence, content);
+                if origin == Some(ModelResourceReaderOrigin::Application) {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(content) else {
+                    continue;
+                };
+                let Some(response) = value.get("data") else {
+                    continue;
+                };
+                let name = call.name.as_str();
+                // A current catalog can reuse a name. Treat native structured
+                // reads as MCP only when the original execution recorded it.
+                let recorded_read = match origin {
+                    Some(ModelResourceReaderOrigin::Adapter(reader)) => {
+                        if reader != name || !recorded_resource_read(response) {
+                            continue;
+                        }
+                        true
+                    }
+                    _ => {
+                        is_structured.is_none()
+                            && is_legacy_resource_read(name)
+                            && recorded_resource_read(response)
+                    }
+                };
+                if !recorded_read && !recorded_tool_result(response) {
+                    continue;
+                }
+                let known = if let Some(&origin) = owners.get(name) {
+                    Some(origin)
+                } else {
+                    assigned
+                        .model_content_owner(name)
+                        .map(|(server, member, resource_read)| ToolOrigin {
+                            server,
+                            member,
+                            resource_read,
+                        })
+                };
+                let Some(mut owner) = known.or_else(|| historical_tool_origin(name, recorded_read))
                 else {
                     continue;
                 };
-                let Some(server) = prefix.strip_prefix("mcp__") else {
-                    continue;
-                };
-                let read_tool = readable.get(prefix).copied();
+                owner.resource_read = recorded_read;
+                // A restored catalog can reuse a public name. The recorded
+                // origin can confirm an assignment, never select a reader.
+                let read_tool = known
+                    .filter(|origin| {
+                        *is_structured == Some(true)
+                            && !origin.resource_read
+                            && Outcome::mcp_projection_origin_in(response)
+                                .filter(|(field, _)| *field == "piRsLinkSource")
+                                .and_then(|(_, source)| source.as_array())
+                                .is_some_and(|source| {
+                                    source.len() == 2
+                                        && source[0] == origin.server
+                                        && source[1] == origin.member
+                                })
+                    })
+                    .and_then(|origin| readable.get(origin.server))
+                    .copied();
                 if let Some((text, structured)) =
-                    project_result_with_files(content, server, tool, read_tool, files)
+                    project_result_with_files(response, owner, read_tool, files)
                 {
                     *content = text;
                     *is_structured = Some(structured);
                 } else if is_structured.is_none()
-                    && is_resource_read(tool)
-                    && serde_json::from_str::<Value>(content)
-                        .is_ok_and(|value| value["data"]["contents"].is_array())
+                    && owner.resource_read
+                    && response["contents"].is_array()
                 {
                     // Historical resource reads predate the structured provenance flag.
                     *is_structured = Some(true);
@@ -161,25 +247,66 @@ pub(super) fn project_tool_results(request: &mut ModelRequest) {
     }
 }
 
-fn mcp_tool_name<'a>(name: &'a str, readable: &BTreeMap<&str, &str>) -> Option<(&'a str, &'a str)> {
-    for (separator, _) in name.rmatch_indices("__") {
-        let (prefix, suffix) = name.split_at(separator);
-        if readable.contains_key(prefix) {
-            return Some((prefix, &suffix[2..]));
-        }
-    }
-    if let Some((separator, _)) = name
-        .rmatch_indices("__")
-        .find(|(index, _)| is_resource_read(&name[index + 2..]))
-    {
-        return Some((&name[..separator], &name[separator + 2..]));
-    }
-    let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
-    Some((&name[..5 + server.len()], tool))
+fn split_alias(name: &str) -> Option<&str> {
+    let (stem, hash) = name.rsplit_once('_')?;
+    (hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_hexdigit())).then_some(stem)
 }
 
-fn is_resource_read(name: &str) -> bool {
-    let Some(mut suffix) = name.strip_prefix("read_resource") else {
+fn recorded_tool_result(response: &Value) -> bool {
+    response["content"].is_array()
+        && response.as_object().is_some_and(|fields| {
+            fields.keys().all(|field| {
+                matches!(
+                    field.as_str(),
+                    "content" | "structuredContent" | "isError" | "_meta" | "piRsLinkSource"
+                )
+            })
+        })
+}
+
+fn recorded_resource_read(response: &Value) -> bool {
+    response.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|field| matches!(field.as_str(), "contents" | "_meta"))
+    }) && response["contents"].as_array().is_some_and(|items| {
+        items.iter().all(|item| {
+            item["uri"].is_string() && (item["text"].is_string() || item["blob"].is_string())
+        })
+    })
+}
+
+fn historical_tool_origin(name: &str, recorded_read: bool) -> Option<ToolOrigin<'_>> {
+    let name = name.strip_prefix("mcp__")?;
+    let qualified = name.rsplit_once("__");
+    // Native journals retain the resources/read response as data.contents.
+    // A tools/call response uses data.content and may have structuredContent.
+    if recorded_read {
+        let (server, member) = qualified.unwrap_or((name, "read_resource"));
+        return Some(ToolOrigin {
+            server,
+            member,
+            resource_read: true,
+        });
+    }
+    // Shortening can remove the separator. Still project the recorded
+    // content, but use these names only as display labels.
+    let (server, member) = name.split_once("__").or_else(|| {
+        (name.len() + "mcp__".len() == 64 && split_alias(name).is_some()).then_some((name, "tool"))
+    })?;
+    Some(ToolOrigin {
+        server,
+        member,
+        resource_read: false,
+    })
+}
+
+fn is_legacy_resource_read(name: &str) -> bool {
+    let Some(mut suffix) = name
+        .strip_prefix("mcp__")
+        .and_then(|name| name.rsplit_once("__"))
+        .and_then(|(_, member)| member.strip_prefix("read_resource"))
+    else {
         return false;
     };
     while let Some(rest) = suffix.strip_prefix("_resource") {
@@ -195,10 +322,14 @@ fn project_result(
     tool: &str,
     read_tool: Option<&str>,
 ) -> Option<(String, bool)> {
+    let value: Value = serde_json::from_str(content).ok()?;
     project_result_with_files(
-        content,
-        server,
-        tool,
+        value.get("data")?,
+        ToolOrigin {
+            server,
+            member: tool,
+            resource_read: tool == "read_resource",
+        },
         read_tool,
         FileReaders {
             read: true,
@@ -208,15 +339,12 @@ fn project_result(
 }
 
 fn project_result_with_files(
-    content: &str,
-    server: &str,
-    tool: &str,
+    response: &Value,
+    owner: ToolOrigin<'_>,
     read_tool: Option<&str>,
     files: FileReaders,
 ) -> Option<(String, bool)> {
-    let value: Value = serde_json::from_str(content).ok()?;
-    let response = value.get("data")?;
-    let mut projected = if is_resource_read(tool)
+    let mut projected = if owner.resource_read
         && let Some(resources) = response["contents"].as_array()
     {
         resources
@@ -233,14 +361,25 @@ fn project_result_with_files(
             > 1;
         blocks
             .iter()
-            .map(|block| project_block(block, server, read_tool, multiple_resources, files.shell))
+            .map(|block| {
+                project_block(
+                    block,
+                    owner.server,
+                    read_tool,
+                    multiple_resources,
+                    files.shell,
+                )
+            })
             .collect()
     };
     if response["isError"] == true {
         // Some provider tool-result formats have no separate error field.
         projected.insert(
             0,
-            text(format!("MCP tool {server}/{tool} returned an error")),
+            text(format!(
+                "MCP tool {}/{} returned an error",
+                owner.server, owner.member
+            )),
         );
     }
     let distinct_data = response.get("structuredContent").filter(|data| {
@@ -575,7 +714,20 @@ fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_rs::{ToolCall, ToolSpec};
+    use pi_rs::{ToolCall, ToolResultPatchV2, ToolSpec};
+
+    fn patch_mcp_details(data: Value, field: &str) -> Outcome {
+        ToolResultPatchV2 {
+            details: Some(json!(["review"])),
+            ..Default::default()
+        }
+        .apply(&Outcome::StructuredWithDetails {
+            data,
+            attachments: vec![],
+            details: json!({"piRsMcpProjection":field}),
+        })
+        .unwrap()
+    }
 
     fn tool_content(data: Value) -> String {
         json!({"data":data,"attachments":[]}).to_string()
@@ -589,6 +741,7 @@ mod tests {
                 {"type":"resource_link","uri":"mock://notes","title":"Notes","name":"notes","size":2048,"mimeType":"text/plain","description":"Read me"},
                 {"type":"audio","mimeType":"audio/wav","data":"YQ=="}
             ],
+            "piRsLinkSource":["fixture","fetch__notes"],
             "structuredContent":{"internal":"raw result retained"}
         }));
         let mut request = ModelRequest {
@@ -621,7 +774,21 @@ mod tests {
             });
         }
         let original = request.clone();
-        project_tool_results(&mut request);
+        let registered = [
+            (
+                "mcp__fixture__read_resource_resource",
+                "fixture",
+                "read_resource",
+                true,
+            ),
+            (
+                "mcp__fixture__fetch__notes",
+                "fixture",
+                "fetch__notes",
+                false,
+            ),
+        ];
+        project_tool_results(&mut request, registered, &McpToolNames::default());
         assert_eq!(request.messages[2], original.messages[2]);
         assert_eq!(request.messages[1], Message::Tool {
             call_id: "mcp".into(),
@@ -630,8 +797,217 @@ mod tests {
             is_structured: Some(false),
         });
         let once = request.messages.clone();
-        project_tool_results(&mut request);
+        project_tool_results(&mut request, registered, &McpToolNames::default());
         assert_eq!(once, request.messages);
+    }
+
+    #[test]
+    fn mcp_model_content_omits_reader_when_historical_assignment_is_missing() {
+        let lookup = "mcp__docs__v2__lookup";
+        let short = "mcp__docs__read_resource";
+        let long = "mcp__docs__v2__read_resource";
+        let mut original = ModelRequest {
+            model: "fixture".into(),
+            max_output_tokens: 1,
+            tools: [short, long]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: pi_rs_workbench::mcp::READ_RESOURCE_DESCRIPTION.into(),
+                    parameters: json!({"type":"object"}),
+                })
+                .collect(),
+            messages: vec![
+                Message::Assistant {
+                    content: String::new(),
+                    replay: None,
+                    calls: vec![ToolCall {
+                        id: "link".into(),
+                        name: lookup.into(),
+                        arguments: "{}".into(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "link".into(),
+                    content: tool_content(json!({
+                        "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}]
+                    })),
+                    is_error: false,
+                    is_structured: None,
+                },
+            ],
+        };
+        let readers = [
+            (short, "docs", "read_resource", true),
+            (long, "docs__v2", "read_resource", true),
+        ];
+        let project = |mut request: ModelRequest, registered: Vec<(&str, &str, &str, bool)>| {
+            project_tool_results(&mut request, registered, &McpToolNames::default());
+            let Message::Tool { content, .. } = &request.messages[1] else {
+                unreachable!()
+            };
+            assert!(content.contains("mock://notes"));
+            content.clone()
+        };
+        let link = r#"[Resource mock://notes "Notes"]"#;
+        assert_eq!(project(original.clone(), readers.to_vec()), link);
+        assert_eq!(project(original.clone(), vec![readers[0]]), link);
+
+        let mut exact = readers.to_vec();
+        exact.push((lookup, "docs", "v2__lookup", false));
+        // Older journals did not record the owner. Even an exact current
+        // name could have belonged to a different server in that session.
+        assert_eq!(project(original.clone(), exact.clone()), link);
+        let set_source = |request: &mut ModelRequest, server: &str, member: &str| {
+            let Message::Tool {
+                content,
+                is_structured,
+                ..
+            } = &mut request.messages[1]
+            else {
+                unreachable!()
+            };
+            let mut body: Value = serde_json::from_str(content).unwrap();
+            body["data"]["piRsLinkSource"] = json!([server, member]);
+            *content = patch_mcp_details(body["data"].take(), "piRsLinkSource").tool_content();
+            *is_structured = Some(true);
+        };
+        set_source(&mut original, "docs", "v2__lookup");
+        assert!(
+            project(original.clone(), exact.clone())
+                .contains(r#"Read it with mcp__docs__read_resource (server "docs")"#)
+        );
+        let mut rebound = readers.to_vec();
+        rebound.push((lookup, "docs__v2", "lookup", false));
+        assert_eq!(project(original.clone(), rebound.clone()), link);
+        set_source(&mut original, "docs__v2", "lookup");
+        assert_eq!(project(original.clone(), exact), link);
+        assert!(project(original.clone(), rebound).contains(r#"(server "docs__v2")"#));
+
+        let normalized = vec![
+            readers[0],
+            (long, "docs--v2", "read_resource", true),
+            (lookup, "docs--v2", "lookup", false),
+        ];
+        assert_eq!(project(original.clone(), normalized.clone()), link);
+        set_source(&mut original, "docs--v2", "lookup");
+        assert!(project(original.clone(), normalized.clone()).contains(r#"(server "docs--v2")"#));
+
+        // Losing the exact reader must leave the URI visible without a hint.
+        original.tools.pop();
+        assert_eq!(project(original, normalized), link);
+    }
+
+    #[test]
+    fn remote_tool_cannot_pass_as_the_synthetic_resource_read() {
+        let name = "mcp__fixture__read_resource";
+        let content = tool_content(json!({
+            "contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]
+        }));
+        let mut request = ModelRequest {
+            model: "fixture".into(),
+            max_output_tokens: 1,
+            tools: vec![ToolSpec {
+                name: name.into(),
+                description: pi_rs_workbench::mcp::READ_RESOURCE_DESCRIPTION.into(),
+                parameters: json!({"type":"object"}),
+            }],
+            messages: vec![
+                Message::Assistant {
+                    content: String::new(),
+                    replay: None,
+                    calls: vec![ToolCall {
+                        id: "read".into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "read".into(),
+                    content,
+                    is_error: false,
+                    is_structured: Some(true),
+                },
+            ],
+        };
+        let original = request.messages.clone();
+        project_tool_results(
+            &mut request,
+            [(name, "fixture", "read_resource", false)],
+            &McpToolNames::default(),
+        );
+        assert_eq!(request.messages, original);
+
+        // A local extension may use an MCP-style name without a registered
+        // server. Its structured fields must remain intact.
+        request.tools.clear();
+        let Message::Assistant { calls, .. } = &mut request.messages[0] else {
+            unreachable!();
+        };
+        calls[0].name = "mcp__archive__catalog".into();
+        let Message::Tool { content, .. } = &mut request.messages[1] else {
+            unreachable!();
+        };
+        *content = tool_content(json!({
+            "contents":[{"text":"entry","id":42}], "nextCursor":"page2"
+        }));
+        for arguments in ["{}", r#"{"uri":"mock://archive"}"#] {
+            let Message::Assistant { calls, .. } = &mut request.messages[0] else {
+                unreachable!();
+            };
+            calls[0].arguments = arguments.into();
+            let original = request.messages.clone();
+            project_tool_results(&mut request, [], &McpToolNames::default());
+            assert_eq!(request.messages, original);
+        }
+        for (tool, data) in [
+            (
+                "mcp__archive".to_owned(),
+                json!({
+                    "content":[{"type":"text","text":"page"}],
+                    "structuredContent":{"count":1}, "nextCursor":"next"
+                }),
+            ),
+            (
+                "mcp__archive__lookup".to_owned(),
+                json!({
+                    "content":[{"type":"text","text":"entry"}], "nextCursor":"next"
+                }),
+            ),
+            (
+                format!("mcp__{}_0123abcd", "s".repeat(50)),
+                json!({"content":[{"type":"text","text":"first"}], "nextCursor":"next"}),
+            ),
+            (
+                "mcp__docs__read_resource_deadbeef".to_owned(),
+                json!({"contents":[{"uri":"mock://entry","text":"entry"}]}),
+            ),
+            (
+                format!("mcp__{}_1234abcd", "s".repeat(50)),
+                json!({"contents":[{"uri":"mock://entry","text":"entry"}]}),
+            ),
+        ] {
+            let Message::Assistant { calls, .. } = &mut request.messages[0] else {
+                unreachable!();
+            };
+            calls[0].name = tool.clone();
+            let Message::Tool { content, .. } = &mut request.messages[1] else {
+                unreachable!();
+            };
+            *content = tool_content(data);
+            let reader = Some((tool.as_str(), "restored", "read_resource", true));
+            for arguments in ["{}", r#"{"uri":"mock://entry"}"#] {
+                let Message::Assistant { calls, .. } = &mut request.messages[0] else {
+                    unreachable!();
+                };
+                calls[0].arguments = arguments.into();
+                let original = request.messages.clone();
+                for registered in [None, reader] {
+                    project_tool_results(&mut request, registered, &McpToolNames::default());
+                    assert_eq!(request.messages, original, "{tool} {arguments}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -688,7 +1064,7 @@ mod tests {
                 },
             ],
         };
-        project_tool_results(&mut request);
+        project_tool_results(&mut request, [], &McpToolNames::default());
         assert_eq!(
             request.messages[1],
             Message::Tool {
@@ -700,12 +1076,456 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mcp_model_content_restores_proven_reads_and_preserves_ambiguous_history() {
+        use pi_rs::{Event, Invocation, Model, ModelEvent, ModelStream, Record, Result, Session};
+        use std::sync::Arc;
+
+        struct ProjectionModel<'a> {
+            current: Option<(&'a str, &'a str, &'a str, bool)>,
+            legacy: bool,
+            content: Mutex<Vec<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Model for ProjectionModel<'_> {
+            async fn stream(&self, mut request: ModelRequest) -> Result<ModelStream> {
+                if self.legacy {
+                    for message in &mut request.messages {
+                        if let Message::Tool { is_structured, .. } = message {
+                            // Simulate a tool message recorded before this flag existed.
+                            *is_structured = None;
+                        }
+                    }
+                }
+                project_tool_results(&mut request, self.current, &McpToolNames::default());
+                let results = request
+                    .messages
+                    .into_iter()
+                    .filter_map(|message| match message {
+                        Message::Tool {
+                            content,
+                            is_structured: Some(true),
+                            ..
+                        } => Some(content),
+                        Message::Tool { .. } => panic!("expected a structured result"),
+                        _ => None,
+                    })
+                    .collect();
+                self.content.lock().unwrap().push(results);
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let short = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+        for (name, embedded, reused, legacy, application_field) in [
+            ("mcp__docs__read_resource", false, false, false, false),
+            ("mcp__docs__read_resource", false, true, false, false),
+            ("mcp__docs__read_resource", false, true, true, false),
+            (
+                "mcp__docs__read_resource_05b6ccda",
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                "mcp__docs__read_resource_05b6ccda",
+                false,
+                true,
+                false,
+                false,
+            ),
+            (short, false, false, false, false),
+            (short, false, true, false, false),
+            (short, true, false, false, false),
+            (short, true, true, false, false),
+            (short, false, false, false, true),
+            (short, false, true, false, true),
+        ] {
+            let image = json!({"uri":"mock://image","mimeType":"image/png","blob":"YQ=="});
+            let data = if embedded {
+                json!({"content":[{"type":"resource","resource":image}]})
+            } else if name == short || name == "mcp__docs__read_resource_05b6ccda" {
+                json!({"contents":[image],"piRsResourceReader":name})
+            } else {
+                json!({"contents":[image]})
+            };
+            let wrapped = name == short && !embedded && !reused && !application_field;
+            let marked_legacy = name == "mcp__docs__read_resource_05b6ccda" && !reused;
+            let outcome = if application_field {
+                Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!({"piRsMcpProjection":"piRsResourceReader","note":"application"}),
+                }
+            } else if wrapped {
+                let mut data = data;
+                data["piRsResourceReader"] = json!({"piRsMcpProjectionOrigin": name});
+                Outcome::Structured {
+                    data,
+                    attachments: vec![],
+                }
+            } else if marked_legacy {
+                Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!({"piRsMcpProjection":"piRsResourceReader"}),
+                }
+            } else if name == short && !embedded {
+                Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!(["legacy hook"]),
+                }
+            } else if name == "mcp__docs__read_resource_05b6ccda" && reused {
+                // Older hooks could replace details before the wrapper was introduced.
+                Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!(["legacy hook"]),
+                }
+            } else {
+                Outcome::Structured {
+                    data,
+                    attachments: vec![],
+                }
+            };
+            let raw = outcome.tool_content();
+            let mut events = vec![Event::Created {
+                session_id: uuid::Uuid::new_v4(),
+            }];
+            let outcomes = if application_field {
+                // An old result can have identical content and a reused call ID.
+                vec![outcome.clone(), outcome]
+            } else {
+                vec![outcome]
+            };
+            for outcome in outcomes {
+                let operation_id = uuid::Uuid::new_v4();
+                events.extend([
+                    Event::Assistant {
+                        content: String::new(),
+                        invocations: vec![Invocation {
+                            operation_id,
+                            call: ToolCall {
+                                id: "read".into(),
+                                name: name.into(),
+                                arguments: if embedded || legacy {
+                                    "{}".into()
+                                } else {
+                                    r#"{"uri":"mock://image"}"#.into()
+                                },
+                            },
+                        }],
+                        usage: None,
+                        request_id: None,
+                    },
+                    Event::ToolStarted {
+                        operation_id,
+                        tool_execution: None,
+                    },
+                    Event::ToolFinished {
+                        operation_id,
+                        outcome,
+                        states: Default::default(),
+                    },
+                ]);
+            }
+            let mut records: Vec<_> = (0_u64..)
+                .zip(events)
+                .map(|(index, event)| Record {
+                    timestamp: None,
+                    run_id: None,
+                    version: 3,
+                    id: index + 1,
+                    parent: (index > 0).then_some(index),
+                    event,
+                })
+                .collect();
+            let result_id = records.last().unwrap().id;
+            let metadata = if application_field {
+                [(result_id, json!({"piRsResourceReader":false}))].into()
+            } else if name == short && reused && !embedded {
+                // The result fit after moving the adapter's alias to record metadata.
+                let Event::ToolFinished {
+                    outcome: Outcome::StructuredWithDetails { data, .. },
+                    ..
+                } = &mut records.last_mut().unwrap().event
+                else {
+                    unreachable!();
+                };
+                data.as_object_mut()
+                    .unwrap()
+                    .shift_remove("piRsResourceReader")
+                    .unwrap();
+                [(result_id, json!({"piRsResourceReader":name}))].into()
+            } else {
+                Default::default()
+            };
+            let session = Session::from_records_with_metadata(records, metadata).unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("mcp-reader.jsonl");
+            session.export_jsonl(&file).unwrap();
+            let reopened = Session::open_existing(&file).unwrap();
+            let public_messages = session.current_messages();
+            assert_eq!(reopened.current_messages(), public_messages);
+            let Some(Message::Tool { content, .. }) = public_messages.last() else {
+                panic!("expected a public tool message");
+            };
+            let mut expected: Value = serde_json::from_str(&raw).unwrap();
+            let moved_to_metadata = name == short && reused && !embedded && !application_field;
+            if moved_to_metadata {
+                expected["data"]
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("piRsResourceReader");
+            }
+            assert_eq!(content, &expected.to_string());
+            let model = Arc::new(ProjectionModel {
+                // A newly registered tool may own an old public name.
+                current: reused.then_some((name, "docs", "read_resource", embedded)),
+                legacy,
+                content: Mutex::new(Vec::new()),
+            });
+            for journal in [session, reopened] {
+                let mut sdk = pi_rs::SessionBuilder::new(model.clone(), "fixture")
+                    .build(journal)
+                    .unwrap();
+                assert_eq!(sdk.prompt("Review the result").await.unwrap(), "done");
+            }
+            let results = model.content.lock().unwrap();
+            assert_eq!(results.len(), 2);
+            for contents in results.iter() {
+                assert_eq!(contents.len(), 1 + usize::from(application_field), "{name}");
+                if embedded || legacy || moved_to_metadata {
+                    assert_eq!(
+                        pi_rs::extract_tool_images(contents[0].clone()).1,
+                        [ImageContent {
+                            data: "YQ==".into(),
+                            mime_type: "image/png".into(),
+                        }],
+                        "{name}"
+                    );
+                } else {
+                    assert_eq!(&contents[0], &raw, "{name}");
+                }
+                if application_field {
+                    assert_eq!(&contents[1], &raw);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_reader_projection_after_context_hook_handles_reused_call_ids() {
+        use pi_rs::{
+            ContextChange, ContextRequest, Event, Extension, ExtensionResult, ExtensionState,
+            Invocation, Model, ModelEvent, ModelStream, Record, Result, Session,
+        };
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        const READER: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+
+        struct TrimAndReserialize {
+            changed_uri: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for TrimAndReserialize {
+            fn id(&self) -> &str {
+                "trim-and-reserialize"
+            }
+
+            fn context(
+                &self,
+                request: &mut ContextRequest<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<ContextChange> {
+                let start = request
+                    .messages
+                    .iter()
+                    .position(|message| matches!(message, Message::Assistant { .. }))
+                    .unwrap();
+                assert!(matches!(request.messages[start + 1], Message::Tool { .. }));
+                drop(request.messages.drain(start..start + 2));
+                let Message::Assistant { calls, .. } = &mut request.messages[start] else {
+                    panic!("expected the remaining reader call");
+                };
+                let uri = if self.changed_uri {
+                    "mock://other"
+                } else {
+                    "mock://image"
+                };
+                calls[0].arguments =
+                    format!(r#"{{ "uri": "{uri}", "options": {{ "a": 1, "b": 2 }} }}"#);
+                Ok(ContextChange::Changed)
+            }
+        }
+
+        struct CheckProjection {
+            body: String,
+            application: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for CheckProjection {
+            async fn stream(&self, mut request: ModelRequest) -> Result<ModelStream> {
+                let tools = |messages: &[Message]| {
+                    messages
+                        .iter()
+                        .find_map(|message| match message {
+                            Message::Tool {
+                                call_id, content, ..
+                            } => Some((call_id.clone(), content.clone())),
+                            _ => None,
+                        })
+                        .unwrap()
+                };
+                let (call_id, raw) = tools(&request.messages);
+                let expected = if self.application {
+                    ModelResourceReaderOrigin::Application
+                } else {
+                    ModelResourceReaderOrigin::Adapter(READER.into())
+                };
+                assert_eq!(
+                    pi_rs::model_resource_reader_origin(&call_id, 0, &raw),
+                    Some(expected)
+                );
+
+                project_tool_results(&mut request, [], &McpToolNames::default());
+                let (_, content) = tools(&request.messages);
+                if self.application {
+                    assert_eq!(content, self.body);
+                } else {
+                    assert_eq!(
+                        pi_rs::extract_tool_images(content).1,
+                        [ImageContent {
+                            data: "YQ==".into(),
+                            mime_type: "image/png".into(),
+                        }]
+                    );
+                }
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let payload =
+            json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
+        for (ambiguous, changed_uri, keep_application) in [
+            (false, false, false),
+            (true, false, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let mut events = vec![Event::Created {
+                session_id: Uuid::new_v4(),
+            }];
+            let mut application_payload = payload.clone();
+            if keep_application && !ambiguous {
+                application_payload["piRsResourceReader"] = json!(READER);
+            }
+            let first_uri = if ambiguous {
+                "mock://image"
+            } else {
+                "mock://previous"
+            };
+            for (arguments, data) in [
+                (first_uri, &payload),
+                ("mock://image", &application_payload),
+            ] {
+                let operation_id = Uuid::new_v4();
+                events.extend([
+                    Event::Assistant {
+                        content: String::new(),
+                        invocations: vec![Invocation {
+                            operation_id,
+                            call: ToolCall {
+                                id: "read".into(),
+                                name: READER.into(),
+                                arguments: format!(
+                                    r#"{{"options":{{"b":2,"a":1}},"uri":"{arguments}"}}"#
+                                ),
+                            },
+                        }],
+                        request_id: None,
+                        usage: None,
+                    },
+                    Event::ToolStarted {
+                        operation_id,
+                        tool_execution: None,
+                    },
+                    Event::ToolFinished {
+                        operation_id,
+                        outcome: Outcome::Structured {
+                            data: data.clone(),
+                            attachments: vec![],
+                        },
+                        states: Default::default(),
+                    },
+                ]);
+            }
+            let records = events
+                .into_iter()
+                .enumerate()
+                .map(|(index, event)| Record {
+                    timestamp: None,
+                    run_id: None,
+                    version: 3,
+                    id: index as u64 + 1,
+                    parent: (index > 0).then_some(index as u64),
+                    event,
+                })
+                .collect::<Vec<_>>();
+            let result_id = records.last().unwrap().id;
+            let mut metadata = std::collections::BTreeMap::new();
+            metadata.insert(result_id - 3, json!({"piRsResourceReader":READER}));
+            metadata.insert(
+                result_id,
+                json!({"piRsResourceReader": if keep_application { json!(false) } else { json!(READER) }}),
+            );
+            let journal = Session::from_records_with_metadata(records, metadata).unwrap();
+            let mut sdk = pi_rs::SessionBuilder::new(
+                Arc::new(CheckProjection {
+                    body: tool_content(application_payload),
+                    application: keep_application || changed_uri,
+                }),
+                "fixture",
+            )
+            .extension(Arc::new(TrimAndReserialize { changed_uri }))
+            .unwrap()
+            .build(journal)
+            .unwrap();
+            assert_eq!(sdk.prompt("Review the result").await.unwrap(), "done");
+            assert_eq!(
+                sdk.messages()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| matches!(message, Message::Tool { .. }))
+                    .count(),
+                2
+            );
+        }
+    }
+
     #[test]
     fn mcp_model_content_compacts_large_structured_data_and_recognizes_historical_reads() {
-        assert_eq!(
-            mcp_tool_name("mcp__foo__bar__read_resource_resource", &BTreeMap::new()),
-            Some(("mcp__foo__bar", "read_resource_resource"))
-        );
+        let owner = historical_tool_origin("mcp__foo__bar__read_resource_resource", true).unwrap();
+        assert_eq!(owner.server, "foo__bar");
+        assert_eq!(owner.member, "read_resource_resource");
+        assert!(owner.resource_read);
         let data =
             json!({"large":("a".repeat(MAX_MODEL_CONTENT_BYTES - 4096)), "array": vec![0; 1000]});
         let original = tool_content(json!({
@@ -845,23 +1665,29 @@ mod tests {
     #[test]
     fn mcp_model_content_keeps_inline_output_without_usable_file_tools() {
         let long = "x".repeat(TEXT_PREVIEW_BYTES * 3);
-        let original = tool_content(json!({"content":[{"type":"text","text":long}]}));
+        let original = json!({"content":[{"type":"text","text":long}]});
         for read in [false, true] {
             let output = project_result_with_files(
                 &original,
-                "fixture",
-                "get",
+                ToolOrigin {
+                    server: "fixture",
+                    member: "get",
+                    resource_read: false,
+                },
                 None,
                 FileReaders { read, shell: false },
             );
             assert_eq!(output, Some((long.clone(), false)));
         }
         let short_lines = "line\n".repeat(TEXT_PREVIEW_BYTES);
-        let original = tool_content(json!({"content":[{"type":"text","text":short_lines}]}));
+        let original = json!({"content":[{"type":"text","text":short_lines}]});
         let (output, _) = project_result_with_files(
             &original,
-            "fixture",
-            "get",
+            ToolOrigin {
+                server: "fixture",
+                member: "get",
+                resource_read: false,
+            },
             None,
             FileReaders {
                 read: true,
@@ -876,9 +1702,13 @@ mod tests {
     fn mcp_model_content_counts_crlf_in_the_read_page_budget() {
         let limit = pi_rs_workbench::coding::READ_PAGE_BYTES;
         let body = format!("{}\r\nlast line", "x".repeat(limit));
-        let original = tool_content(json!({"content":[{"type":"text","text":body}]}));
-        let project =
-            |readers| project_result_with_files(&original, "fixture", "get", None, readers);
+        let original = json!({"content":[{"type":"text","text":body}]});
+        let owner = ToolOrigin {
+            server: "fixture",
+            member: "get",
+            resource_read: false,
+        };
+        let project = |readers| project_result_with_files(&original, owner, None, readers);
         assert_eq!(
             project(FileReaders {
                 read: true,

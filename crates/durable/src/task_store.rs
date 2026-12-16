@@ -598,8 +598,19 @@ impl<'a> TaskStore<'a> {
     /// untouched. Versions are not returned: a subsequent read may observe a
     /// later writer, so it must not be used as proof of an exclusive reservation.
     pub fn save(&self, tasks: &[Save<'_>]) -> Result<(), Error> {
+        self.save_with_cancel_check(tasks, None)
+    }
+
+    fn save_with_cancel_check(
+        &self,
+        tasks: &[Save<'_>],
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error> {
         let batch = self.prepare_save(tasks)?;
-        match self.store.commit(&batch.checks, &batch.mutations) {
+        match self
+            .store
+            .commit_with_cancel_check(&batch.checks, &batch.mutations, is_cancelled)
+        {
             Ok(()) => Ok(()),
             Err(error @ durable_store::Error::Conflict { .. }) => {
                 for save in tasks {
@@ -922,9 +933,21 @@ impl<'a> TaskStore<'a> {
     where
         F: FnOnce(&mut Task) -> Result<(), TransitionError>,
     {
+        self.update_with_cancel_check(snapshot, f, None)
+    }
+
+    pub(crate) fn update_with_cancel_check<F>(
+        &self,
+        snapshot: &StoredTask,
+        f: F,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(&mut Task) -> Result<(), TransitionError>,
+    {
         let mut next = snapshot.clone();
         f(&mut next.task).map_err(Error::Transition)?;
-        self.save(&[Save::Update(&next)])
+        self.save_with_cancel_check(&[Save::Update(&next)], is_cancelled)
     }
 
     // Fence a foreground submission's exclusive destination against any
