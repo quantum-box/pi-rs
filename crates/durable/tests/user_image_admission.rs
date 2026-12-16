@@ -10,7 +10,7 @@ use pi_rs_durable::{
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use uuid::Uuid;
 
@@ -26,7 +26,7 @@ struct Adapter {
     dispatched: Mutex<Vec<Value>>,
     cancel_on_image_admission: Option<CancellationToken>,
     cancel_on_context_validation: Option<CancellationToken>,
-    image_admission_validated: AtomicBool,
+    context_checks_until_cancel: AtomicUsize,
 }
 #[async_trait]
 impl ProviderAdapter for Adapter {
@@ -35,7 +35,9 @@ impl ProviderAdapter for Adapter {
             cancel.cancel();
         }
         if self.cancel_on_context_validation.is_some() {
-            self.image_admission_validated.store(true, Ordering::SeqCst);
+            // The first check revalidates the adapter and the second checks
+            // the saved conversation context immediately before staging.
+            self.context_checks_until_cancel.store(2, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -45,7 +47,11 @@ impl ProviderAdapter for Adapter {
     }
     fn supports_durable_blocks(&self) -> bool {
         if let Some(cancel) = &self.cancel_on_context_validation
-            && self.image_admission_validated.swap(false, Ordering::SeqCst)
+            && self.context_checks_until_cancel.fetch_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |checks| checks.checked_sub(1),
+            ) == Ok(1)
         {
             cancel.cancel();
         }
@@ -4127,13 +4133,24 @@ async fn transaction_fitted_duplicate_preserves_notes_and_skips_processing() {
 enum FinalImageAdmissionChange {
     Cancel(CancellationToken),
     CancelAndShrink(CancellationToken),
-    ShrinkProfile { reject: bool },
+    ShrinkProfile {
+        reject: bool,
+    },
+    LoseBlockSupport {
+        reject: bool,
+        cancel: Option<CancellationToken>,
+    },
+    RejectQueuedInput {
+        validating: std::sync::mpsc::Sender<()>,
+        withdrawn: Mutex<std::sync::mpsc::Receiver<()>>,
+    },
 }
 
 struct MutableProfileAdapter {
     width: std::sync::atomic::AtomicU32,
     reads_until_change: std::sync::atomic::AtomicU32,
     image_admissions: std::sync::atomic::AtomicUsize,
+    block_support: AtomicBool,
     admission_change: Option<(usize, FinalImageAdmissionChange)>,
 }
 
@@ -4143,13 +4160,14 @@ impl MutableProfileAdapter {
             width: width.into(),
             reads_until_change: 0.into(),
             image_admissions: 0.into(),
+            block_support: true.into(),
             admission_change: None,
         }
     }
 }
 #[async_trait]
 impl ProviderAdapter for MutableProfileAdapter {
-    fn validate_image_admission(&self, _: &ProviderResultRequest) -> Result<(), Error> {
+    fn validate_image_admission(&self, request: &ProviderResultRequest) -> Result<(), Error> {
         use std::sync::atomic::Ordering::SeqCst;
         let call = self.image_admissions.fetch_add(1, SeqCst);
         if let Some((change_at, change)) = &self.admission_change
@@ -4168,6 +4186,35 @@ impl ProviderAdapter for MutableProfileAdapter {
                         return Err(Error::Config("image fitted to the old profile".into()));
                     }
                 }
+                FinalImageAdmissionChange::LoseBlockSupport { reject, cancel } => {
+                    self.block_support.store(false, SeqCst);
+                    if let Some(cancel) = cancel {
+                        cancel.cancel();
+                    }
+                    if *reject {
+                        return Err(Error::Config(
+                            "adapter no longer accepts block input".into(),
+                        ));
+                    }
+                }
+                FinalImageAdmissionChange::RejectQueuedInput {
+                    validating,
+                    withdrawn,
+                } => {
+                    assert!(request.request.request.messages.iter().any(|message| matches!(
+                        message,
+                        pi_rs_core::Message::User { content } if content == "queued input to withdraw"
+                    )));
+                    validating.send(()).unwrap();
+                    withdrawn
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("queued input was not withdrawn during validation");
+                    return Err(Error::Config(
+                        "candidate includes the withdrawn input".into(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -4177,7 +4224,7 @@ impl ProviderAdapter for MutableProfileAdapter {
         "mutable-profile/v1"
     }
     fn supports_durable_blocks(&self) -> bool {
-        true
+        self.block_support.load(Ordering::SeqCst)
     }
     fn image_profile(&self, _: &str) -> Option<ModelImageProfile> {
         use std::sync::atomic::Ordering::SeqCst;
@@ -4284,6 +4331,173 @@ fn task_image_rejected_after_profile_change_follows_replay_policy() {
     }
 }
 
+#[test]
+fn task_image_rechecks_block_support_after_provider_validation() {
+    for replay_safe in [true, false] {
+        for reject in [false, true] {
+            for timing in [
+                ImageSettlementTiming::InitialValidation,
+                ImageSettlementTiming::FinalValidation,
+            ] {
+                check_task_image_settlement(
+                    FinalImageAdmissionChange::LoseBlockSupport {
+                        reject,
+                        cancel: None,
+                    },
+                    replay_safe,
+                    timing,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn task_image_cancellation_precedes_loss_of_block_support() {
+    check_task_image_settlement(
+        FinalImageAdmissionChange::LoseBlockSupport {
+            reject: true,
+            cancel: Some(CancellationToken::new()),
+        },
+        true,
+        ImageSettlementTiming::FinalValidation,
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn task_image_rechecks_block_support_when_retrying_a_busy_writer() {
+    check_task_image_settlement(
+        FinalImageAdmissionChange::LoseBlockSupport {
+            reject: false,
+            cancel: None,
+        },
+        true,
+        ImageSettlementTiming::WriterBusy,
+    );
+}
+
+#[test]
+fn task_image_rejection_after_concurrent_withdrawal_follows_replay_policy() {
+    use durable_store::Store;
+    use pi_rs_durable::{
+        document::{Address, Documents},
+        runtime::WithdrawResult,
+        task::{Checkpoint, Task, TaskOwner, TaskState, scheduler::Registry},
+        task_store::TaskStore,
+    };
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    for reject_at in [0, 1] {
+        for replay_safe in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let (validating, validation_started) = mpsc::channel();
+            let (withdrawn, resume_validation) = mpsc::channel();
+            let mut adapter = MutableProfileAdapter::new(12);
+            adapter.admission_change = Some((
+                reject_at,
+                FinalImageAdmissionChange::RejectQueuedInput {
+                    validating,
+                    withdrawn: Mutex::new(resume_validation),
+                },
+            ));
+            let adapter = Arc::new(adapter);
+            let mut h = Harness::open_paused(&path, options()).unwrap();
+            h.install_provider_adapter(adapter.clone()).unwrap();
+            let id = h.create_conversation(config("first")).unwrap();
+            h.select_provider_adapter(id, true).unwrap();
+            h.submit(id, None, "keep this turn active".into()).unwrap();
+            let queued = h
+                .submit(id, None, "queued input to withdraw".into())
+                .unwrap();
+
+            let processor = Arc::new(Processor::default());
+            let mut registry = Registry::default();
+            registry.register(
+                "image-after-withdrawal",
+                replay_safe,
+                StagedImageTask {
+                    admission: Arc::new(UserImageAdmission::new(processor.clone())),
+                    fail: false,
+                    profile_after: None,
+                    target: None,
+                    entry: None,
+                },
+            );
+            let driver = h.start_tasks(registry).unwrap();
+            let task = Task::new(
+                Uuid::new_v4(),
+                TaskOwner::Conversation(id),
+                Checkpoint {
+                    phase: "start".into(),
+                    data: json!(null),
+                },
+                3,
+            )
+            .unwrap()
+            .registered("image-after-withdrawal".into(), replay_safe);
+            driver.submit(&task).unwrap();
+            validation_started
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let withdrawal = h.withdraw_submission(id, queued);
+            withdrawn.send(()).unwrap();
+            assert!(matches!(withdrawal.unwrap(), WithdrawResult::Aborted));
+
+            let store = Store::open(&path).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let state = loop {
+                let task = TaskStore::new(&store).load(task.id()).unwrap().unwrap();
+                if matches!(
+                    task.task.state(),
+                    TaskState::Waiting(_) | TaskState::Failed(_)
+                ) {
+                    break task.task;
+                }
+                assert!(Instant::now() < deadline, "image task did not settle");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let address = Address {
+                scope: "test".into(),
+                name: "image-effect".into(),
+                key: "".into(),
+            };
+            let document = Documents::new(&store).get(&address).unwrap();
+            let conversation = h.conversation(id).unwrap();
+            let images = conversation
+                .submissions
+                .iter()
+                .filter(|item| item.input_blocks.is_some());
+            let validations = adapter.image_admissions.load(Ordering::SeqCst);
+            let widths = processor.0.lock().unwrap().clone();
+
+            if replay_safe {
+                assert!(
+                    matches!(state.state(), TaskState::Waiting(_)),
+                    "{:?}",
+                    state.state()
+                );
+                assert_eq!(images.count(), 1);
+                assert!(document.is_some());
+                assert_eq!(widths, [12, 12]);
+                assert_eq!(validations, reject_at + 3);
+            } else {
+                assert!(matches!(state.state(), TaskState::Failed(reason)
+                    if reason.contains("execution outcome requires reconciliation")));
+                assert_eq!(images.count(), 0);
+                assert!(document.is_none());
+                assert_eq!(widths, [12]);
+                assert_eq!(validations, reject_at + 1);
+            }
+            driver.shutdown().unwrap();
+        }
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn task_image_cancelled_after_sqlite_acquires_writer_rolls_back_the_step() {
@@ -4373,8 +4587,18 @@ fn check_task_image_settlement(
     let cancel = match &change {
         FinalImageAdmissionChange::Cancel(cancel)
         | FinalImageAdmissionChange::CancelAndShrink(cancel) => cancel.clone(),
-        FinalImageAdmissionChange::ShrinkProfile { .. } => CancellationToken::new(),
+        FinalImageAdmissionChange::LoseBlockSupport {
+            cancel: Some(cancel),
+            ..
+        } => cancel.clone(),
+        FinalImageAdmissionChange::ShrinkProfile { .. }
+        | FinalImageAdmissionChange::LoseBlockSupport { cancel: None, .. } => {
+            CancellationToken::new()
+        }
+        FinalImageAdmissionChange::RejectQueuedInput { .. } => unreachable!(),
     };
+    let block_support_changes =
+        matches!(change, FinalImageAdmissionChange::LoseBlockSupport { .. });
     let initial_validation = matches!(timing, ImageSettlementTiming::InitialValidation);
     let expected_initial_validations = if initial_validation { 1 } else { 2 };
     let writer_change: Option<FinalImageAdmissionChange> = match timing {
@@ -4465,6 +4689,10 @@ fn check_task_image_settlement(
                     FinalImageAdmissionChange::ShrinkProfile { .. } => {
                         adapter.width.store(6, SeqCst)
                     }
+                    FinalImageAdmissionChange::LoseBlockSupport { .. } => {
+                        adapter.block_support.store(false, SeqCst);
+                    }
+                    FinalImageAdmissionChange::RejectQueuedInput { .. } => unreachable!(),
                 }
                 writer.execute_batch("ROLLBACK").unwrap();
                 assert!(tasks.try_resume_pending(*pending).unwrap());
@@ -4498,6 +4726,9 @@ fn check_task_image_settlement(
         );
     } else if replay_safe {
         assert!(matches!(state.state(), TaskState::Ready));
+        if block_support_changes {
+            adapter.block_support.store(true, SeqCst);
+        }
         assert!(tasks.tick(0).unwrap());
         assert!(matches!(
             tasks.get(task.id()).unwrap().unwrap().state(),
@@ -4507,7 +4738,8 @@ fn check_task_image_settlement(
             adapter.image_admissions.load(SeqCst),
             expected_initial_validations + 2,
         );
-        assert_eq!(processor.0.lock().unwrap().as_slice(), &[12, 6]);
+        let replay_width = if block_support_changes { 12 } else { 6 };
+        assert_eq!(processor.0.lock().unwrap().as_slice(), &[12, replay_width]);
         let committed = h.conversation(id).unwrap();
         assert_eq!(committed.submissions.len(), 1);
         assert!(committed.submissions[0].input_blocks.is_some());

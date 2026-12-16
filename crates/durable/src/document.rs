@@ -3553,7 +3553,7 @@ impl<'a> TaskDocuments<'a> {
         if request_id.as_ref().is_some_and(String::is_empty) {
             return Err(Error::InvalidSessionAdmission("request ID required".into()));
         }
-        let (conversation, snapshot, prior, cross, captured) =
+        let (conversation, version, snapshot, prior, cross, captured) =
             if let Some(intent) = &self.task_input {
                 if target.is_some() != intent.cross_conversation
                     || target.is_some_and(|target| target != intent.conversation)
@@ -3569,6 +3569,7 @@ impl<'a> TaskDocuments<'a> {
                 }
                 (
                     intent.conversation,
+                    intent.version,
                     intent.snapshot.clone(),
                     intent.admissions.clone(),
                     intent.cross_conversation,
@@ -3579,6 +3580,7 @@ impl<'a> TaskDocuments<'a> {
                 let captured = self.track_fitted_input_conflict(captured, cancel)?;
                 (
                     captured.0,
+                    captured.1.version,
                     captured.1.value.clone(),
                     Vec::new(),
                     captured.3,
@@ -3591,6 +3593,7 @@ impl<'a> TaskDocuments<'a> {
         let result = validator
             .prepare_task_fitted_draft(
                 conversation,
+                version,
                 &snapshot,
                 &prior,
                 cross,

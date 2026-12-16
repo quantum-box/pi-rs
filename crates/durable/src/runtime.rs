@@ -5159,7 +5159,7 @@ pub(crate) struct TaskImageAdmissionGuard {
     profile: Option<crate::images::ModelImageProfile>,
     pub(crate) cancellation: crate::document::TaskImageCancellation,
     conversation_key: Vec<u8>,
-    profile_changed: bool,
+    adapter_changed: bool,
 }
 
 impl TaskImageAdmissionGuard {
@@ -5172,17 +5172,22 @@ impl TaskImageAdmissionGuard {
             return Err(TaskInputPreparationError::Cancelled);
         }
         // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
-        self.profile_changed |= self.adapter.image_profile(&self.model) != self.profile;
+        self.adapter_changed |= self.adapter.image_profile(&self.model) != self.profile
+            || !self.adapter.supports_durable_blocks();
         if self.is_cancelled() {
             return Err(TaskInputPreparationError::Cancelled);
         }
-        if self.profile_changed {
-            return Err(durable_store::Error::Conflict {
-                key: self.conversation_key.clone(),
-            }
-            .into());
+        if self.adapter_changed {
+            return Err(self.conflict());
         }
         Ok(())
+    }
+
+    fn conflict(&self) -> TaskInputPreparationError {
+        durable_store::Error::Conflict {
+            key: self.conversation_key.clone(),
+        }
+        .into()
     }
 }
 
@@ -6565,6 +6570,7 @@ impl Harness {
     fn validate_task_fitted_candidate(
         &self,
         state: &Conversation,
+        version: u64,
         guard: &mut TaskImageAdmissionGuard,
     ) -> Result<(), TaskInputPreparationError> {
         if guard.is_cancelled() {
@@ -6576,19 +6582,31 @@ impl Harness {
             guard.profile,
             Self::queued_provider_inputs(state),
         );
-        // A changed profile or cancellation takes precedence over rejection
-        // of the candidate built against the old profile.
+        // Cancellation and adapter changes take precedence over rejection.
         guard.revalidate()?;
-        validation.map_err(|error| match error {
-            error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
-            other => task_input_admission_error(other).into(),
-        })
+        match validation {
+            Ok(()) => Ok(()),
+            Err(error @ Error::Model(_)) => {
+                // A rejected candidate never reaches the checked commit. Verify
+                // the conversation version before treating its rejection as final.
+                let current = self.owner.store().get(&guard.conversation_key)?;
+                if guard.is_cancelled() {
+                    return Err(TaskInputPreparationError::Cancelled);
+                }
+                if current.is_none_or(|entry| entry.version != version) {
+                    return Err(guard.conflict());
+                }
+                Err(TaskInputPreparationError::Rejected(error.to_string()))
+            }
+            Err(error) => Err(task_input_admission_error(error).into()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_task_fitted_draft(
         &self,
         conversation: Uuid,
+        version: u64,
         snapshot: &[u8],
         prior: &[crate::document::TaskAdmission],
         cross_conversation: bool,
@@ -6682,9 +6700,9 @@ impl Harness {
             profile,
             cancellation: crate::document::TaskImageCancellation::new(cancel),
             conversation_key: Self::key(conversation),
-            profile_changed: false,
+            adapter_changed: false,
         };
-        self.validate_task_fitted_candidate(&state, &mut guard)
+        self.validate_task_fitted_candidate(&state, version, &mut guard)
             .map_err(|error| match error {
                 TaskInputPreparationError::Cancelled => DError::InvalidSessionAdmission(
                     crate::document::IMAGE_ADMISSION_INTERRUPTED.into(),
@@ -6844,9 +6862,9 @@ impl Harness {
                 profile,
                 cancellation: intent.image_cancellation(),
                 conversation_key: key.clone(),
-                profile_changed: false,
+                adapter_changed: false,
             };
-            self.validate_task_fitted_candidate(&state, &mut guard)?;
+            self.validate_task_fitted_candidate(&state, version, &mut guard)?;
             Some(guard)
         } else {
             None
@@ -9576,12 +9594,21 @@ impl Harness {
                 _ => Some(TranscriptChange::Replace(state.messages.clone())),
             }
         };
+        let legacy_entry_migration =
+            create && old.is_some() && !state.pending_input_entry_ids.is_empty();
+        if legacy_entry_migration
+            && (checkout.is_some()
+                || !state.messages.starts_with(&old.unwrap().messages)
+                || state.resets != old.unwrap().resets)
+        {
+            return Err(crate::transcript::Error::UnsupportedContentBlocks.into());
+        }
         // An interior cut is provable only when every forked state field is
         // unchanged across the entire atomic append. Never infer this for old
         // batches or replacement snapshots.
         let stable_prefix = old
             .filter(|previous| {
-                !create
+                (!create || legacy_entry_migration)
                     && state.messages.starts_with(&previous.messages)
                     && matches!((serde_json::to_value((
                         &state.config,
@@ -9618,7 +9645,7 @@ impl Harness {
         // Upstream forks use the final state of the entry's commit. Excluding
         // tool-bearing batches avoids copying effects from beyond the cut.
         let config_prefix = old.filter(|previous| {
-            !create && state.messages.starts_with(&previous.messages)
+            (!create || legacy_entry_migration) && state.messages.starts_with(&previous.messages)
                 && state.messages[previous.messages.len()..].iter().all(|message| match message {
                     Message::Tool { .. } => false,
                     Message::Assistant { calls, .. } => calls.is_empty(),
@@ -9634,28 +9661,14 @@ impl Harness {
         }).map(|previous| previous.messages.len());
         // Inline legacy messages predate this commit; their original identities and
         // state cannot be reconstructed. Keep the migration batch unannotated.
-        let legacy_entry_migration =
-            create && old.is_some() && !state.pending_input_entry_ids.is_empty();
-        if legacy_entry_migration
-            && (checkout.is_some()
-                || !state.messages.starts_with(&old.unwrap().messages)
-                || state.resets != old.unwrap().resets)
-        {
-            return Err(crate::transcript::Error::UnsupportedContentBlocks.into());
-        }
         let change = change.map(|change| {
-            if create && old.is_some() {
-                if legacy_entry_migration {
-                    let messages = state.messages[old_len..].to_vec();
-                    return TranscriptChange::AppendV2 {
-                        ids: messages.iter().map(|_| Uuid::new_v4()).collect(),
-                        messages,
-                        commit,
-                        origin: state.id,
-                    };
-                }
+            let change = if legacy_entry_migration {
+                TranscriptChange::Append(state.messages[old_len..].to_vec())
+            } else if create && old.is_some() {
                 return change;
-            }
+            } else {
+                change
+            };
             match change {
                 TranscriptChange::Append(messages) if stable_prefix.is_some() => {
                     TranscriptChange::AppendV3 {
@@ -10140,21 +10153,25 @@ impl Harness {
                 .into_iter()
                 .filter(|(index, _)| *index < len)
                 .collect();
-            if len == 0
-                || len >= messages.len()
+            let retained = occurrences
+                .get(..len)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let legacy = retained.iter().any(|(_, history)| history.is_none());
+            if len >= messages.len()
                 || messages.get(..len) != Some(state.messages.as_slice())
                 || expected_blocks != state.content_blocks
-                || occurrences.len() != messages.len()
-                || (block_source
-                    && (!state.occurrence_epoch_proven
-                        || occurrences[..len].iter().any(|(_, h)| h.is_none())))
-                || occurrences[len - 1].1.is_none()
+                || occurrences.iter().map(|(message, _)| message).ne(&messages)
+                || (block_source && !legacy && !state.occurrence_epoch_proven)
+                || retained.last().is_none_or(|(_, history)| history.is_none())
+                || expected_blocks.iter().any(|(&index, binding)| {
+                    retained[index].1.as_ref().map(|history| history.id) != Some(binding.message_id)
+                })
             {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
             let cut = TranscriptChange::ForkCut {
                 messages: state.messages.clone(),
-                histories: occurrences[..len]
+                histories: retained
                     .iter()
                     .map(|(_, history)| history.clone())
                     .collect(),
@@ -11544,32 +11561,36 @@ impl Harness {
             if messages.len() != expected_len || len > messages.len() {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
-            messages.truncate(len);
-            if blocks.is_empty() {
-                let source = transcript
-                    .as_ref()
-                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
-                let occurrences = self.resolved_occurrences(id, source.clone())?;
-                let retained = occurrences
-                    .get(..len)
-                    .ok_or(crate::fork::Error::InvalidSnapshot)?;
-                if retained.iter().any(|(_, history)| history.is_none()) {
-                    // Share the checked projection so the unnumbered messages
-                    // keep their original positions without acquiring seed IDs.
-                    let anchor = self.fork_anchor_checks(id, cursor.0)?;
-                    let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
-                    source_checks.extend(self.legacy_transcript_checks(
-                        &transcript,
-                        source,
-                        key.as_bytes(),
-                    )?);
-                    source_checks.extend(anchor);
-                    fork_projection_len = Some(len);
+            let source = transcript
+                .as_ref()
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let occurrences = self.resolved_occurrences(id, source.clone())?;
+            let retained = occurrences
+                .get(..len)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let legacy = retained.iter().any(|(_, history)| history.is_none());
+            if legacy {
+                // Anchor the source append and every predecessor before publishing
+                // a projection with unnumbered context, even when it retains blocks.
+                let anchor = self.fork_anchor_checks(id, cursor.0)?;
+                let previous_anchor = self.fork_anchor_checks(id, cursor.0 - 1)?;
+                if self.session_observation_transcript(id, cursor.0)?.as_ref() != Some(source) {
+                    return Err(crate::fork::Error::InvalidSnapshot.into());
                 }
-            } else {
-                blocks.retain(|index, _| *index < len);
+                let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
+                source_checks.extend(self.legacy_transcript_checks(
+                    &transcript,
+                    source,
+                    &anchor[1].key,
+                )?);
+                source_checks.extend(anchor);
+                source_checks.extend(previous_anchor);
+            }
+            if legacy || !blocks.is_empty() {
                 fork_projection_len = Some(len);
             }
+            messages.truncate(len);
+            blocks.retain(|index, _| *index < len);
         }
         let record = crate::observer::Record { cursor, value };
         let point = crate::fork::extract_cut(id, &record)?;
@@ -12907,7 +12928,8 @@ impl Harness {
     }
 
     /// Move to a recorded entry, or to the parent of a user input and return
-    /// that input as a draft. Selecting a root user input starts an empty path.
+    /// that input as a draft. A root user input retains any authenticated
+    /// unnumbered predecessor.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
@@ -13320,12 +13342,18 @@ impl Harness {
         let prefix_histories = if let Some((_, Some(count))) = position {
             let batch = self.checkout_batch(&source, observation.0, &mut checks)?;
             let (retain, batch_len) = batch.prefix_lengths(count)?;
-            if batch_len != messages.len()
-                || occurrences[..retain]
-                    .iter()
-                    .any(|(_, history)| history.is_none())
-            {
+            if batch_len != messages.len() {
                 return Err(InvalidSnapshot.into());
+            }
+            let retained = &occurrences[..retain];
+            if retained.last().is_none_or(|(_, history)| history.is_none()) {
+                return Err(InvalidSnapshot.into());
+            }
+            if retained.iter().any(|(_, history)| history.is_none()) {
+                if !matches!(batch, CheckoutBatch::Append { .. }) {
+                    return Err(InvalidSnapshot.into());
+                }
+                self.check_legacy_transcript_versions(&checks, &anchor[1].key)?;
             }
             let previous = observation.0.checked_sub(1).ok_or(InvalidSnapshot)?;
             let previous_anchor = self.fork_anchor_checks(origin, previous)?;
@@ -15177,9 +15205,19 @@ impl Harness {
                     return Err(crate::fork::Error::InvalidSnapshot.into());
                 }
                 if histories.iter().any(Option::is_none) {
-                    let anchor = format!("runtime/fork/{origin}/{commit:020}");
-                    let checks =
-                        self.legacy_transcript_checks(&transcript, &position, anchor.as_bytes())?;
+                    let anchor = self.fork_anchor_checks(origin, commit)?;
+                    let source_anchor = self.fork_anchor_checks(source_origin, source_commit)?;
+                    let previous_anchor = self.fork_anchor_checks(source_origin, previous)?;
+                    let mut checks =
+                        self.legacy_transcript_checks(&transcript, &position, &anchor[1].key)?;
+                    self.check_legacy_transcript_versions(&checks[1..], &source_anchor[1].key)?;
+                    merge_reset_proof_checks(
+                        &mut checks,
+                        anchor
+                            .into_iter()
+                            .chain(source_anchor)
+                            .chain(previous_anchor),
+                    );
                     self.owner.store().commit(&checks, &[])?;
                 }
                 active.truncate(messages.len());
@@ -16378,10 +16416,19 @@ impl Harness {
         source: &crate::transcript::Cursor,
         anchor: &[u8],
     ) -> Result<Vec<Check>, Error> {
+        let checks = transcript.fork_source_checks(source)?;
+        self.check_legacy_transcript_versions(&checks, anchor)?;
+        Ok(checks)
+    }
+
+    fn check_legacy_transcript_versions(
+        &self,
+        checks: &[Check],
+        anchor: &[u8],
+    ) -> Result<(), Error> {
         use crate::fork::Error::InvalidSnapshot;
 
         let store = self.owner.store();
-        let checks = transcript.fork_source_checks(source)?;
         if checks.is_empty() {
             return Err(InvalidSnapshot.into());
         }
@@ -16403,7 +16450,7 @@ impl Harness {
                 return Err(InvalidSnapshot.into());
             }
         }
-        Ok(checks)
+        Ok(())
     }
 
     fn verify_occurrence_origin(
@@ -46809,8 +46856,8 @@ mod scheduler_tests {
         assert_eq!(h.conversation(id).unwrap().messages, original_messages);
     }
 
-    #[test]
-    fn legacy_root_survives_repeated_forks_from_an_interior_input() {
+    #[tokio::test]
+    async fn legacy_root_survives_repeated_forks_from_an_interior_input() {
         let dir = tempfile::tempdir().unwrap();
         let mut scheduler =
             Scheduler::open_paused(dir.path().join("db"), options(placement_model())).unwrap();
@@ -46950,6 +46997,239 @@ mod scheduler_tests {
             h.view_positioned(child, limit),
             Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
         ));
+    }
+
+    struct ProjectionImageProcessor;
+
+    #[async_trait::async_trait]
+    impl crate::images::ImageProcessor for ProjectionImageProcessor {
+        async fn prepare(
+            &self,
+            bytes: &[u8],
+            mime_type: &str,
+            _: crate::images::ImageLimits,
+        ) -> Result<Option<crate::images::PreparedImage>, String> {
+            use base64::Engine as _;
+            Ok(Some(crate::images::PreparedImage {
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                mime_type: mime_type.into(),
+                resized: None,
+                converted_from: None,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn same_commit_inputs_can_be_reedited_and_reforked_with_legacy_context_and_images() {
+        use crate::images::UserImageAdmission;
+        use crate::input_entry::InputEntry;
+        use serde_json::json;
+        use std::num::NonZeroUsize;
+
+        let cancel = CancellationToken::new();
+        let admission = UserImageAdmission::new(Arc::new(ProjectionImageProcessor));
+        let prompt_blocks = vec![
+            json!({"type":"text","text":"prompt"}),
+            json!({"type":"image","data":"aGk=","mimeType":"image/png"}),
+        ];
+        let steer_blocks = vec![
+            json!({"type":"text","text":"steer"}),
+            json!({"type":"image","data":"Ynll","mimeType":"image/png"}),
+        ];
+        let prompt_metadata = InputEntry {
+            kind: "app.prompt".into(),
+            data: None,
+        };
+        let steer_metadata = InputEntry {
+            kind: "app.steer".into(),
+            data: Some(json!(null)),
+        };
+
+        for (legacy, migrate_on_placement) in [(false, false), (true, false), (true, true)] {
+            for (prompt_image, steer_image) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let model = Arc::new(AutoBlockModel {
+                    window: None,
+                    summaries: Default::default(),
+                });
+                let mut scheduler =
+                    Scheduler::open_paused(dir.path().join("db"), auto_options(model)).unwrap();
+                scheduler
+                    .harness
+                    .install_provider_adapter(Arc::new(AutoBlockAdapter {
+                        calls: AtomicUsize::new(0),
+                        overflow: false,
+                        requests: Default::default(),
+                    }))
+                    .unwrap();
+                let id = scheduler.harness.create_conversation(config()).unwrap();
+                scheduler.harness.select_provider_adapter(id, true).unwrap();
+                if legacy && !migrate_on_placement {
+                    install_inline_legacy_root(&scheduler.harness, id, "legacy context");
+                }
+                if steer_image {
+                    let cancelled = CancellationToken::new();
+                    cancelled.cancel();
+                    assert!(matches!(
+                        scheduler
+                            .stage_fitted_user_blocks_with_entry(
+                                id,
+                                steer_blocks.clone(),
+                                &admission,
+                                InputMode::Steer,
+                                steer_metadata.clone(),
+                                &cancelled,
+                            )
+                            .await,
+                        Err(Error::Interrupted)
+                    ));
+                    assert!(
+                        scheduler
+                            .harness
+                            .conversation(id)
+                            .unwrap()
+                            .submissions
+                            .is_empty()
+                    );
+                    scheduler
+                        .stage_fitted_user_blocks_with_entry(
+                            id,
+                            steer_blocks.clone(),
+                            &admission,
+                            InputMode::Steer,
+                            steer_metadata.clone(),
+                            &cancel,
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    scheduler
+                        .stage_input_with_entry(
+                            id,
+                            "steer".into(),
+                            InputMode::Steer,
+                            steer_metadata.clone(),
+                        )
+                        .unwrap();
+                }
+                let h = &mut scheduler.harness;
+                if migrate_on_placement {
+                    install_inline_legacy_root(h, id, "legacy context");
+                }
+                if prompt_image {
+                    h.submit_fitted_user_blocks_with_entry(
+                        id,
+                        None,
+                        prompt_blocks.clone(),
+                        &admission,
+                        AdmissionOptions::default(),
+                        prompt_metadata.clone(),
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    h.submit_with_entry(
+                        id,
+                        None,
+                        "prompt".into(),
+                        AdmissionOptions::default(),
+                        prompt_metadata.clone(),
+                    )
+                    .unwrap();
+                }
+                h.resume_conversation(id, &cancel).await.unwrap();
+
+                let limit = NonZeroUsize::new(16).unwrap();
+                let page = h
+                    .session_messages(&h.session_messages_start(id).unwrap(), limit)
+                    .unwrap();
+                let prompt = page
+                    .entries
+                    .iter()
+                    .find(|entry| entry.input_entry.as_ref() == Some(&prompt_metadata))
+                    .unwrap();
+                let steer = page
+                    .entries
+                    .iter()
+                    .find(|entry| entry.input_entry.as_ref() == Some(&steer_metadata))
+                    .unwrap();
+                let prompt_id = prompt.history.id;
+                assert_eq!(prompt.history.commit, steer.history.commit);
+                assert!(!prompt.history.commit_boundary);
+                assert_eq!(
+                    prompt.blocks.as_ref(),
+                    prompt_image.then_some(&prompt_blocks)
+                );
+                assert_eq!(steer.blocks.as_ref(), steer_image.then_some(&steer_blocks));
+
+                let original = h.conversation(id).unwrap();
+                assert_eq!(original.submissions.len(), 2);
+                for entry in [prompt, steer] {
+                    let submission = original
+                        .submissions
+                        .iter()
+                        .find(|submission| {
+                            submission
+                                .input_entry
+                                .as_ref()
+                                .map(|binding| binding.message_id)
+                                == Some(entry.history.id)
+                        })
+                        .unwrap();
+                    if let Some(blocks) = &submission.input_blocks {
+                        assert_eq!(blocks.message_id, entry.history.id);
+                    }
+                }
+                let retain = usize::from(legacy) + 1;
+                let expected_messages = &original.messages[..retain];
+                let mut expected_blocks = original.content_blocks.clone();
+                expected_blocks.retain(|&index, _| index < retain);
+                assert_eq!(expected_blocks.len(), usize::from(prompt_image));
+                if prompt_image {
+                    assert_eq!(expected_blocks[&(retain - 1)].message_id, prompt_id);
+                }
+
+                let child = h.fork_by_entry_id(id, prompt_id).unwrap();
+                let grandchild = h.fork_by_entry_id(child, prompt_id).unwrap();
+                for fork in [child, grandchild] {
+                    let state = h.conversation(fork).unwrap();
+                    assert_eq!(state.messages.as_slice(), expected_messages);
+                    assert_eq!(state.content_blocks, expected_blocks);
+                    let entries = h
+                        .session_messages(&h.session_messages_start(fork).unwrap(), limit)
+                        .unwrap()
+                        .entries;
+                    assert_eq!(entries.as_slice(), std::slice::from_ref(prompt));
+                    if legacy {
+                        let view = h.view_positioned(fork, limit).unwrap();
+                        assert_eq!(view.entries[0].history.as_ref(), Some(&prompt.history));
+                        assert!(view.entries[1].history.is_none());
+                    }
+                }
+
+                let draft = h
+                    .navigate_session_entry(id, steer.history.id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&draft, steer);
+                let checked_out = h.conversation(id).unwrap();
+                assert_eq!(checked_out.messages.as_slice(), expected_messages);
+                assert_eq!(checked_out.content_blocks, expected_blocks);
+                let tree = h
+                    .session_tree(&h.session_entries_start(id).unwrap())
+                    .unwrap();
+                assert_eq!(tree.leaf_id, Some(prompt_id));
+
+                let draft = h.navigate_session_entry(id, prompt_id).unwrap().unwrap();
+                assert_eq!(&draft, prompt);
+                let root = h.conversation(id).unwrap();
+                assert_eq!(root.messages.as_slice(), &expected_messages[..retain - 1]);
+                assert!(root.content_blocks.is_empty());
+            }
+        }
     }
 
     #[test]
