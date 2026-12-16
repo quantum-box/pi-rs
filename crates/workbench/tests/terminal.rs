@@ -3171,25 +3171,115 @@ fn llama_model_changes_require_confirmation_and_wait_for_the_selected_model() {
     server.join().unwrap();
 }
 
+// A download starts a stream and a mutation concurrently. A connection may
+// arrive before its request, so waiting for its first byte here would block
+// another complete request. Keep idle connections for the next call.
+#[cfg(debug_assertions)]
+fn ready_llama_request(
+    listener: &std::net::TcpListener,
+    pending: &mut Vec<std::net::TcpStream>,
+) -> std::net::TcpStream {
+    llama_request_until(listener, pending, || false).expect("fixture request")
+}
+
+#[cfg(debug_assertions)]
+fn llama_request_until(
+    listener: &std::net::TcpListener,
+    pending: &mut Vec<std::net::TcpStream>,
+    finished: impl Fn() -> bool,
+) -> Option<std::net::TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if finished() {
+            return None;
+        }
+        let accepted = match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(true).unwrap();
+                pending.push(socket);
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => panic!("Waiting for llama.cpp fixture connection: {error}"),
+        };
+        let mut index = 0;
+        while index < pending.len() {
+            match pending[index].peek(&mut [0]) {
+                Ok(0) => {
+                    pending.remove(index);
+                }
+                Ok(_) => {
+                    let socket = pending.remove(index);
+                    prepare_gate(&socket);
+                    return Some(socket);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => index += 1,
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {
+                    pending.remove(index);
+                }
+                Err(error) => panic!("Reading llama.cpp fixture request: {error}"),
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Waiting for llama.cpp fixture request"
+        );
+        if !accepted {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn llama_fixture_keeps_idle_connections_without_blocking_requests() {
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut first = TcpStream::connect(address).unwrap();
+    let mut second = TcpStream::connect(address).unwrap();
+    second.write_all(b"second\r\n").unwrap();
+    let mut pending = Vec::new();
+    let mut read = || {
+        let socket = ready_llama_request(&listener, &mut pending);
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).unwrap();
+        line
+    };
+    assert_eq!(read(), "second\r\n");
+    first.write_all(b"first\r\n").unwrap();
+    assert_eq!(read(), "first\r\n");
+
+    let (done, observed) = std::sync::mpsc::channel();
+    let finished = || observed.try_recv().is_ok();
+    let mut extra = TcpStream::connect(address).unwrap();
+    extra.write_all(b"final catalog\r\n").unwrap();
+    let socket = llama_request_until(&listener, &mut pending, finished).unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    assert_eq!(line, "final catalog\r\n");
+    done.send(()).unwrap();
+    assert!(llama_request_until(&listener, &mut pending, finished).is_none());
+}
+
 #[cfg(debug_assertions)]
 fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target() {
     use serde_json::{Value, json};
     use std::net::{TcpListener, TcpStream};
 
-    fn next(listener: &TcpListener) -> (TcpStream, String, Option<Value>) {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error)
-                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("Waiting for llama.cpp fixture request: {error}"),
-            }
-        };
-        prepare_gate(&socket);
+    const COMPLETED_DOWNLOAD: &str = "org/public-model:Q4_K_M";
+    const POLL_STOP: &str = "org/stop-poll";
+    const SSE_STOP: &str = "org/stop-sse";
+
+    fn next(
+        listener: &TcpListener,
+        pending: &mut Vec<TcpStream>,
+    ) -> (TcpStream, String, Option<Value>) {
+        request(ready_llama_request(listener, pending))
+    }
+
+    fn request(socket: TcpStream) -> (TcpStream, String, Option<Value>) {
         let mut socket = BufReader::new(socket);
         let mut line = String::new();
         socket.read_line(&mut line).unwrap();
@@ -3224,7 +3314,11 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     }
 
     fn catalog(socket: TcpStream, target: Option<(&str, &str)>) {
-        let mut rows = vec![json!({"id":"other-live","status":{"value":"loaded"}})];
+        catalog_with_live_model(socket, target, "other-live");
+    }
+
+    fn catalog_with_live_model(socket: TcpStream, target: Option<(&str, &str)>, live_model: &str) {
+        let mut rows = vec![json!({"id":live_model,"status":{"value":"loaded"}})];
         if let Some((model, status)) = target {
             rows.push(json!({"id":model,"status":{"value":status}}));
         }
@@ -3251,20 +3345,22 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
     .unwrap();
 
     let (finish, ready) = std::sync::mpsc::channel();
+    let (rendered, complete_frame) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
+        let mut pending = Vec::new();
         let get = "GET /router/models HTTP/1.1";
         let reload = "GET /router/models?reload=1 HTTP/1.1";
         let sse = "GET /router/models/sse HTTP/1.1";
         let start = "POST /router/models HTTP/1.1";
         let stop = "POST /router/models/unload HTTP/1.1";
 
-        let (socket, route, body) = next(&listener);
+        let (socket, route, body) = next(&listener, &mut pending);
         assert_eq!((route.as_str(), body), (get, None));
         catalog(socket, None);
 
         // The first staged download was declined. The next HTTP request is
         // a public Hub search with neither the router key nor the Hub token.
-        let (socket, route, body) = next(&listener);
+        let (socket, route, body) = next(&listener, &mut pending);
         assert_eq!(
             route,
             "GET /hub/api/models?search=public+model&filter=gguf&sort=downloads&direction=-1&limit=20 HTTP/1.1"
@@ -3276,15 +3372,16 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
             r#"[{"id":"org/public-model"},{"id":"org/private-model","private":true},{"id":"bad/../repo"}]"#,
         );
 
-        for (model, complete) in [("org/public-model:Q4_K_M", true), ("org/stop-model", false)] {
-            let (socket, route, body) = next(&listener);
+        for model in [COMPLETED_DOWNLOAD, POLL_STOP, SSE_STOP] {
+            let complete = model == COMPLETED_DOWNLOAD;
+            let (socket, route, body) = next(&listener, &mut pending);
             assert_eq!((route.as_str(), body), (get, None));
             catalog(
                 socket,
-                (!complete).then_some(("org/public-model:Q4_K_M", "unloaded")),
+                (!complete).then_some((COMPLETED_DOWNLOAD, "unloaded")),
             );
-            let mut watcher = next(&listener);
-            let mut mutation = next(&listener);
+            let mut watcher = next(&listener, &mut pending);
+            let mut mutation = next(&listener, &mut pending);
             if watcher.1 == start {
                 std::mem::swap(&mut watcher, &mut mutation);
             }
@@ -3311,7 +3408,7 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
             }
             let mut published = false;
             loop {
-                let (socket, route, body) = next(&listener);
+                let (socket, route, body) = next(&listener, &mut pending);
                 if complete && !published && ready.try_recv().is_ok() {
                     write!(
                         stream,
@@ -3336,17 +3433,57 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
                     }
                     path if path == stop && !complete => {
                         assert_eq!(body, Some(json!({"model":model})));
-                        write!(
-                            stream,
-                            "data: {}\n\n",
-                            json!({"event":"download_failed","model":model,"data":{"stopped":true}})
-                        )
-                        .unwrap();
+                        let sse_first = model == SSE_STOP;
+                        let (status, refreshed_row) = if sse_first {
+                            write!(
+                                stream,
+                                "data: {}\n\n",
+                                json!({"event":"download_failed","model":model,"data":{"stopped":true}})
+                            )
+                            .unwrap();
+                            ("downloading", "sse-live")
+                        } else {
+                            // Leave the stream open without a terminal event through the refresh.
+                            ("incomplete", "poll-live")
+                        };
                         reply(socket, "application/json", "{}");
-                        for status in ["downloading", "incomplete"] {
-                            let (socket, route, body) = next(&listener);
+
+                        if !sse_first {
+                            // A successful unload request does not confirm the stop.
+                            // Require another poll before advertising the new status.
+                            let (socket, route, body) = next(&listener, &mut pending);
                             assert_eq!((route.as_str(), body), (get, None));
-                            catalog(socket, Some((model, status)));
+                            catalog(socket, Some((model, "downloading")));
+                        }
+                        let (socket, route, body) = next(&listener, &mut pending);
+                        assert_eq!((route.as_str(), body), (get, None));
+                        catalog(socket, Some((model, status)));
+
+                        if sse_first {
+                            // Keep the catalog stale so only SSE can confirm the stop.
+                            // The watcher may need another poll to observe the event.
+                            while let Some(socket) =
+                                llama_request_until(&listener, &mut pending, || {
+                                    !matches!(
+                                        complete_frame.try_recv(),
+                                        Err(std::sync::mpsc::TryRecvError::Empty)
+                                    )
+                                })
+                            {
+                                let (socket, route, body) = request(socket);
+                                assert_eq!((route.as_str(), body), (get, None));
+                                catalog_with_live_model(
+                                    socket,
+                                    Some((model, status)),
+                                    refreshed_row,
+                                );
+                            }
+                        } else {
+                            // The incomplete poll settles the stop. The next read is
+                            // the catalog refresh, with a row absent from the poll.
+                            let (socket, route, body) = next(&listener, &mut pending);
+                            assert_eq!((route.as_str(), body), (get, None));
+                            catalog_with_live_model(socket, Some((model, status)), refreshed_row);
                         }
                         break;
                     }
@@ -3423,34 +3560,37 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
         frame.contains("Downloaded org/public-model:Q4_K_M") && frame.contains("other-live")
     });
 
-    master.write_all(b"Download GGUF by repository\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Hugging Face GGUF repository")
-    });
-    master.write_all(b"org/stop-model\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Download GGUF? · org/stop-model")
-    });
-    master.write_all(b"\x1b[B\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
-    master.write_all(b"\x1b[27u").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Stop download? · org/stop-model")
-    });
-    master.write_all(b"\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Downloading org/stop-model")
-    });
-    master.write_all(b"\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Stop download? · org/stop-model")
-    });
-    master.write_all(b"\x1b[B\r").unwrap();
-    wait_for_widget_frame(&mut master, |frame| {
-        frame.contains("Paused download of org/stop-model")
-            && frame.contains("incomplete")
-            && frame.contains("other-live")
-    });
+    for (model, refreshed_row) in [(POLL_STOP, "poll-live"), (SSE_STOP, "sse-live")] {
+        master.write_all(b"Download GGUF by repository\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains("Hugging Face GGUF repository")
+        });
+        write!(master, "{model}\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Download GGUF? · {model}"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| frame.contains("39% · 39 / 100 bytes"));
+        master.write_all(b"\x1b[27u").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Stop download? · {model}"))
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Downloading {model}"))
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Stop download? · {model}"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            frame.contains(&format!("Paused download of {model}"))
+                && frame.contains(refreshed_row)
+                && (model == SSE_STOP || frame.contains("incomplete"))
+        });
+    }
+    rendered.send(()).unwrap();
     server.join().unwrap();
 }
 
@@ -17062,6 +17202,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         package_config_picker_identifies_selection_without_group_headings,
         llama_status_picker_reads_configured_router_and_cancels_in_flight,
         llama_model_changes_require_confirmation_and_wait_for_the_selected_model,
+        #[cfg(debug_assertions)]
+        llama_fixture_keeps_idle_connections_without_blocking_requests,
         #[cfg(debug_assertions)]
         llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target,
         auth_login_uses_a_hidden_prompt_and_saves_the_selected_endpoint,
