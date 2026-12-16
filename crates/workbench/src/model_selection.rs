@@ -11,7 +11,7 @@ pub struct Choice {
     pub thinking: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScopedChoice {
     pub provider: Provider,
     pub model: String,

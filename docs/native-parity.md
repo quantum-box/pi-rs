@@ -3706,10 +3706,15 @@ caret and selected row take precedence over error feedback and key hints. Confir
 row uses its exact provider and model ID, including tags that resemble
 thinking levels. Tab after `/model ` completes provider-qualified IDs from
 the current scope or, when unrestricted, the available catalog, including IDs
-discovered at startup. Completion uses the current snapshot and does not
-trigger discovery. Native model
-suggestions are also available when an extension delegates to the combined
-autocomplete provider.
+discovered at startup. Typing filters search text prepared from the current
+snapshot without triggering discovery. Argument ranking includes the bare
+model ID, provider, name and label, with Pi's rank penalty. Enter in the
+argument menu inserts the selected ID. A subsequent Enter submits the
+command. Pasting a full command leaves it ready to submit as written.
+Native model suggestions are also available when an extension delegates to
+the combined autocomplete provider.
+[Pi model argument completion](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L885-L905)
+· [Pi autocomplete confirmation](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/tui/src/components/editor.ts#L2525-L2550)
 [Pi cached model picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L157-L162)
 · [Pi row confirmation](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L410-L428)
 · [Pi model scope toggle](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L96-L112)

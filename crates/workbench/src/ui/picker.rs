@@ -606,33 +606,6 @@ impl Picker {
         }
     }
 
-    pub(crate) fn model_completion_items(&self) -> Vec<pi_rs::UiAutocompleteItem> {
-        self.matches()
-            .into_iter()
-            .filter_map(|item| {
-                let Selection::Model(reference) = &item.selection else {
-                    return None;
-                };
-                let (provider, model) = self.model_parts(reference);
-                let description = self
-                    .model_presentation
-                    .as_ref()
-                    .and_then(|items| items.get(reference))
-                    .and_then(|metadata| metadata.label.as_deref())
-                    .filter(|label| !label.is_empty())
-                    .map_or_else(
-                        || provider.to_owned(),
-                        |label| format!("{provider} · {label}"),
-                    );
-                Some(pi_rs::UiAutocompleteItem {
-                    value: reference.clone(),
-                    label: Some(model.to_owned()),
-                    description: Some(description),
-                })
-            })
-            .collect()
-    }
-
     pub(crate) fn with_model_picker_scope(
         mut self,
         models: Option<Vec<String>>,

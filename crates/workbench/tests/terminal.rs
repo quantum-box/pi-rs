@@ -140,6 +140,14 @@ fn output_until(master: &mut File, predicate: impl Fn(&str) -> bool) {
     output_until_with_timeout(master, Duration::from_secs(10), predicate);
 }
 
+// Submit the literal model query without accepting an argument suggestion.
+#[track_caller]
+fn submit_model_query(master: &mut File, query: &str) {
+    master
+        .write_all(format!("\x1b[200~/model {query}\x1b[201~\r").as_bytes())
+        .unwrap();
+}
+
 fn prestart_compaction_command(root: &std::path::Path, endpoint: &str) -> Command {
     let session_path = root.join("session.jsonl");
     let mut events = vec![pi_rs::Event::Created {
@@ -5373,10 +5381,11 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
     let _process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .env("ANTHROPIC_API_KEY", "fixture-builtin-key")
-            .env_remove("PI_RS_MODEL_TOKEN")
             .args([
                 "--offline",
                 "--no-trust",
@@ -5419,74 +5428,66 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
         }
     });
     std::fs::write(&models, profiles.to_string()).unwrap();
-    master.write_all(b"/model company/cold:high\r").unwrap();
+    submit_model_query(&mut master, "company/cold:high");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/cold:high" is ambiguous"#)
     });
 
-    master.write_all(b"/model qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
     server.join().unwrap();
 
-    master
-        .write_all(b"/model company/ambiguous:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "company/ambiguous:high");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/ambiguous:high" is ambiguous"#)
     });
-    master
-        .write_all(b"/model ollama/company/ambiguous:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "ollama/company/ambiguous:high");
     output_until(&mut master, |text| {
         text.contains("Model: company/ambiguous:high")
     });
 
-    master.write_all(b"/model company/shared\r").unwrap();
+    submit_model_query(&mut master, "company/shared");
     output_until(&mut master, |text| text.contains("Model: company/shared"));
     profiles["providers"]["anthropic"]["models"]
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!({"id": "company/shared"}));
     std::fs::write(&models, profiles.to_string()).unwrap();
-    master.write_all(b"/model company/shared\r").unwrap();
+    submit_model_query(&mut master, "company/shared");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/shared" is ambiguous"#)
     });
 
-    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    submit_model_query(&mut master, "inactive/stale-model");
     output_until(&mut master, |text| {
         text.contains("Model: inactive/stale-model")
     });
     // The exact literal belongs to Anthropic even when Ollama is active.
-    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "ollama/qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
-    master.write_all(b"/model COMPANY/LITERAL:HIGH\r").unwrap();
+    submit_model_query(&mut master, "COMPANY/LITERAL:HIGH");
     output_until(&mut master, |text| {
         text.contains("Model: company/literal:high")
     });
-    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "ollama/qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
 
     std::fs::write(&models, "{,}").unwrap();
-    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    submit_model_query(&mut master, "inactive/stale-model");
     output_until(&mut master, |text| {
         text.contains(r#"unknown model provider "inactive""#)
     });
-    master.write_all(b"/model company/private-model\r").unwrap();
+    submit_model_query(&mut master, "company/private-model");
     output_until(&mut master, |text| {
         text.contains("Model: company/private-model")
     });
-    master
-        .write_all(b"/model anthropic/claude-opus-4-6\r")
-        .unwrap();
+    submit_model_query(&mut master, "anthropic/claude-opus-4-6");
     output_until(&mut master, |text| text.contains("Model: claude-opus-4-6"));
-    master
-        .write_all(b"/model company/private-model:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "company/private-model:high");
     output_until(&mut master, |text| {
         text.contains("Model: company/private-model:high")
     });
-    master.write_all(b"/model company/private\r").unwrap();
+    submit_model_query(&mut master, "company/private");
     output_until(&mut master, |text| {
         text.contains(r#"unknown model provider "company""#)
     });
@@ -7044,7 +7045,12 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     std::fs::create_dir_all(root.path().join(".pi")).unwrap();
     std::fs::write(
         home.join("models.json"),
-        r#"{"providers":{"openai":{"models":[{"id":"second"}]}}}"#,
+        r#"{"providers":{
+            "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+            "openai":{
+                "baseUrl":"http://127.0.0.1:0/v1","apiKey":"test-key","models":[{"id":"second"}]
+            }
+        }}"#,
     )
     .unwrap();
     std::fs::write(
@@ -7087,13 +7093,16 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     let _process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
             .env("PI_RS_HOME", &home)
-            .env("OPENAI_API_KEY", "test-key")
             .env("TERM", "xterm-256color")
             .args([
                 "--trust",
                 "--no-mcp",
                 "--offline",
+                "--provider",
+                "ollama",
                 "--model",
                 "fixture",
                 "--context-window",
@@ -7137,7 +7146,7 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
         master.write_all(b"\x1b").unwrap();
         output_until(&mut master, |text| text.contains("Enter to send"));
     }
-    master.write_all(b"/model openai/second\r").unwrap();
+    submit_model_query(&mut master, "openai/second");
     output_until(&mut master, |text| text.contains("Model: second"));
     master.write_all(b"test worker restart\r").unwrap();
     output_until(&mut master, |text| {
@@ -7632,21 +7641,26 @@ else:
 
 fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
     let home = tempfile::tempdir().unwrap();
-    let profiles = serde_json::json!({"providers":{"fixture":{
-        "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
-        "models":[
-            {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
-            {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
-            {"id":"vendor/literal:high", "name":"Literal"}
-        ]
-    }}});
+    // Exercise the configured rows with a local, unavailable discovery endpoint.
+    let profiles = serde_json::json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1", "apiKey":"fixture",
+            "models":[
+                {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
+                {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
+                {"id":"vendor/literal:high", "name":"Literal"}
+            ]
+        }
+    }});
     std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
     let (mut master, _slave, _process) = spawn_child_pty(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
             .env("PI_RS_HOME", home.path())
             .env("TERM", "xterm-256color")
-            .env_remove("PI_RS_MODEL_TOKEN")
             .args([
                 "--offline",
                 "--no-trust",
@@ -7662,23 +7676,21 @@ fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
             ]),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
-    master.write_all(b"/model fixture/lagn\r").unwrap();
+    submit_model_query(&mut master, "fixture/lagn");
     output_until(&mut master, |text| {
         text.contains("Select model") && text.contains("Orchard") && text.contains("remote lagoon")
     });
     master.write_all(b"\r").unwrap();
     output_until(&mut master, |text| text.contains("Model: zeta"));
 
-    master.write_all(b"/model fixture/beta\r").unwrap();
+    submit_model_query(&mut master, "fixture/beta");
     output_until(&mut master, |text| text.contains("Model: beta"));
-    master
-        .write_all(b"/model fixture/vendor/literal:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "fixture/vendor/literal:high");
     output_until(&mut master, |text| {
         text.contains("Model: vendor/literal:high")
     });
 
-    master.write_all(b"/model fixture/uncatalogued\r").unwrap();
+    submit_model_query(&mut master, "fixture/uncatalogued");
     output_until(&mut master, |text| text.contains("Model: uncatalogued"));
 }
 
@@ -7686,12 +7698,13 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
     let home = tempfile::tempdir().unwrap();
     let session_path = home.path().join("session.jsonl");
     let profiles = serde_json::json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
         "fixture":{
-            "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1", "apiKey":"fixture",
             "models":[{"id":"beta"}, {"id":"fixture/free"}, {"id":"fixture/free:high"}]
         },
         "fixture-alt":{
-            "api":"openai-completions", "baseUrl":"https://other.invalid/v1", "apiKey":"fixture",
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/other/v1", "apiKey":"fixture",
             "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"},
                 {"id":"fixture/colliding-model"}]
         }
@@ -7727,13 +7740,82 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
         ("fixture/new-model", "new-model"),
         ("fixture/colliding-model", "colliding-model"),
     ] {
-        master
-            .write_all(format!("/model {query}\r").as_bytes())
-            .unwrap();
+        submit_model_query(&mut master, query);
         output_until(&mut master, |text| text.contains(&format!("Model: {id}")));
         let session = pi_rs::Session::snapshot(&session_path).unwrap();
         assert_eq!(session.model_provider(), Some("fixture"), "{query}");
         assert_eq!(session.model_selection().unwrap().0, id, "{query}");
+    }
+}
+
+fn model_argument_completion_inserts_before_submitting_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let home = tempfile::tempdir().unwrap();
+        let journal = home.path().join("session.jsonl");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let profiles = serde_json::json!({"providers":{"fixture":{
+            "api":"openai-completions", "baseUrl": endpoint, "apiKey":"fixture",
+            "models":[{"id":"initial"}, {
+                "id":"vendor/switch:high", "label":"router97-completion"
+            }]
+        }}});
+        std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(home.path())
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PI_RS_HOME", home.path())
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--tui-mode",
+                    mode,
+                    "--provider",
+                    "fixture",
+                    "--model",
+                    "initial",
+                    "--session",
+                ])
+                .arg(&journal),
+        );
+        wait_for_fixture_frame(&mut master, home.path(), mode, "Enter to send");
+        let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+        master.write_all(b"/model router97-complet").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model router97-complet")
+                && text.contains("Autocomplete")
+                && text.contains("fixture/vendor/switch:high")
+        });
+        master.write_all(b"i").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model router97-completi")
+                && text.contains("Autocomplete")
+                && text.contains("fixture/vendor/switch:high")
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model fixture/vendor/switch:high") && !text.contains("Autocomplete")
+        });
+        assert_eq!(
+            pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+            initial,
+            "{mode}: selecting an argument should only edit the draft",
+        );
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        master.write_all(b"\r").unwrap();
+        wait_for_fixture_frame(&mut master, home.path(), mode, "Model: vendor/switch:high");
+        let session = pi_rs::Session::snapshot(&journal).unwrap();
+        assert_eq!(session.model_provider(), Some("fixture"));
+        assert_eq!(session.model_selection().unwrap().0, "vendor/switch:high");
     }
 }
 
@@ -9677,7 +9759,7 @@ elif event['type'] == 'model_select':
         serde_json::from_slice(&std::fs::read(root.path().join("home/settings.json")).unwrap())
             .unwrap();
     assert_eq!(settings["theme"], "light");
-    master.write_all(b"/model ollama/alternate\r").unwrap();
+    submit_model_query(&mut master, "ollama/alternate");
     output_until_with_timeout(&mut master, Duration::from_secs(5), |text| {
         assert!(!text.contains("timed out"), "{text}");
         text.contains("Model callback finished with dark theme")
@@ -9994,7 +10076,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 })
             );
             assert!(received.try_recv().is_err());
-            master.write_all(b"/model ollama/wide\r").unwrap();
+            submit_model_query(&mut master, "ollama/wide");
             wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
             std::fs::write(root.path().join("release-before-agent-start"), b"").unwrap();
         }
@@ -10117,7 +10199,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             || "stream is held open by the model fixture".into(),
         );
         if model_switch == ImageModelSwitch::FollowUp {
-            master.write_all(b"/model ollama/wide\r").unwrap();
+            submit_model_query(&mut master, "ollama/wide");
             wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
         }
         if switch_model {
@@ -10669,7 +10751,7 @@ elif event['type'] == 'model_select':
         output_until(&mut master, |text| {
             text.contains("Widget progress 76 light")
         });
-        master.write_all(b"/model ollama/alternate\r").unwrap();
+        submit_model_query(&mut master, "ollama/alternate");
         output_until(&mut master, |text| text.contains("Static replacement"));
     }
 }
@@ -16825,6 +16907,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         malformed_models_json_warns_at_terminal_startup_and_reload,
         model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
         model_command_preserves_qualified_literal_and_unlisted_routes,
+        model_argument_completion_inserts_before_submitting_in_both_modes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         markdown_show_link_urls_redraws_saved_messages_in_both_modes,

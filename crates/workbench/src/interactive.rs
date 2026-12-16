@@ -1750,6 +1750,7 @@ struct View {
     widgets: Vec<(String, WidgetContent, pi_rs::WidgetPlacement)>,
     autocomplete_providers: Vec<(String, pi_rs::UiAutocompleteProvider)>,
     dynamic_autocomplete: autocomplete::DynamicAutocomplete,
+    model_argument_catalog: RefCell<Option<autocomplete::ModelArgumentCatalog>>,
     extension_chrome: ExtensionChrome,
     footer_data: footer::FooterData,
     lines: Vec<Entry>,
@@ -2066,11 +2067,12 @@ impl View {
             discovery.rebase_openrouter = true;
         }
         self.refresh_catalog_picker(args, Some("openrouter"));
+        self.close_model_argument_completion();
+    }
+
+    fn close_model_argument_completion(&mut self) {
         if autocomplete::model_argument_range(&self.editor, false).is_some() {
-            self.dynamic_autocomplete.invalidate();
-            if self.picker.as_ref().is_some_and(Picker::is_completion) {
-                self.picker = None;
-            }
+            self.close_completion_menu();
         }
     }
 
@@ -2178,6 +2180,7 @@ impl View {
     fn update_available_models(&mut self, args: &mut Cli, models: Vec<String>) {
         self.available_models = models;
         self.refresh_catalog_picker(args, None);
+        self.close_model_argument_completion();
     }
 
     fn accept_discovered_picker_models(
@@ -2211,6 +2214,8 @@ impl View {
 
     fn invalidate_model_catalog(&mut self) {
         self.available_models.clear();
+        *self.model_argument_catalog.get_mut() = None;
+        self.close_model_argument_completion();
         self.footer_data.catalog_provider_count = None;
         self.cancel_model_discovery();
         self.openrouter_refresh = None;
@@ -14563,34 +14568,10 @@ fn complete_extension_input(args: &Cli, view: &mut View, explicit: bool) -> bool
     true
 }
 
-fn model_argument_items(args: &Cli, view: &View, query: &str) -> Vec<pi_rs::UiAutocompleteItem> {
-    let models = if args.has_model_scope() {
-        args.model_scope
-            .iter()
-            .filter(|choice| choice.in_openrouter_catalog(args))
-            .map(super::model_selection::ScopedChoice::qualified)
-            .collect()
-    } else if view.available_models.is_empty() {
-        super::model_selection::cached_catalogs(args)
-            .into_iter()
-            .flat_map(|catalog| {
-                catalog
-                    .models
-                    .into_iter()
-                    .map(move |id| format!("{}/{id}", catalog.provider.id()))
-            })
-            .collect()
-    } else {
-        view.available_models.clone()
-    };
-    let presentation = model_picker_presentation(args, &models);
-    Picker::select_models(models, presentation, query.to_owned()).model_completion_items()
-}
-
 fn native_editor_candidates(args: &Cli, view: &View, explicit: bool) -> Option<EditorCandidates> {
     if let Some(range) = autocomplete::model_argument_range(&view.editor, false) {
         let draft = view.autocomplete_draft();
-        let items = model_argument_items(args, view, &draft.text[range.clone()]);
+        let items = view.model_argument_items(args, &draft.text[range.clone()]);
         return (!items.is_empty()).then_some((range, items));
     }
     if explicit || autocomplete::natural_builtin(view) {

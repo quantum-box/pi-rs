@@ -12,11 +12,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    BUILTIN_SLASH_COMPLETIONS, Cli, Editor, Picker, TuiMode, View, Worker, builtin_candidates,
-    catalog_candidates,
+    BUILTIN_SLASH_COMPLETIONS, Cli, Editor, Picker, Provider, TuiMode, View, Worker,
+    builtin_candidates, catalog_candidates, model_picker_presentation,
 };
 use crate::backend::AutocompleteSuggestionFiles;
+use crate::model_selection::{ScopedChoice, cached_catalogs, compare_rank};
 use crate::ui::editor::{completion_quotes, completion_separator};
+use crate::ui::session_search::fuzzy_score_units;
 
 fn token_separator(ch: char) -> bool {
     pi_whitespace(ch) || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
@@ -137,6 +139,154 @@ pub(super) fn model_argument_range(editor: &Editor, delegated: bool) -> Option<R
     let query = arguments.trim_start_matches(pi_whitespace);
     let end = boundary + line.len();
     Some(end - query.len()..end)
+}
+
+enum ModelArgumentSource {
+    Scoped(Vec<ScopedChoice>),
+    Available(Vec<String>),
+    Startup(Vec<(String, String)>),
+}
+
+pub(super) struct ModelArgumentCatalog {
+    profiles_revision: String,
+    keys_revision: String,
+    provider: Provider,
+    endpoint: String,
+    proxy: Option<String>,
+    source: ModelArgumentSource,
+    rows: Vec<ModelArgumentRow>,
+}
+
+struct ModelArgumentRow {
+    item: UiAutocompleteItem,
+    search: Vec<u16>,
+    rank: f64,
+}
+
+impl ModelArgumentCatalog {
+    fn new(args: &Cli, available: &[String]) -> Self {
+        let (source, references) = if args.has_model_scope() {
+            let references = args
+                .model_scope
+                .iter()
+                .filter(|choice| choice.in_openrouter_catalog(args))
+                .map(ScopedChoice::qualified)
+                .collect();
+            (
+                ModelArgumentSource::Scoped(args.model_scope.clone()),
+                references,
+            )
+        } else if available.is_empty() {
+            let references = cached_catalogs(args)
+                .into_iter()
+                .flat_map(|catalog| {
+                    catalog
+                        .models
+                        .into_iter()
+                        .map(move |id| format!("{}/{id}", catalog.provider.id()))
+                })
+                .collect();
+            (
+                ModelArgumentSource::Startup(args.discovered_models.clone()),
+                references,
+            )
+        } else {
+            (
+                ModelArgumentSource::Available(available.to_vec()),
+                available.to_vec(),
+            )
+        };
+        let presentation = model_picker_presentation(args, &references);
+        let rows = references
+            .into_iter()
+            .map(|reference| {
+                let (provider, id) = reference.split_once('/').unwrap_or(("", &reference));
+                let metadata = presentation.get(&reference);
+                // Match Pi's argument search text, including the leading bare ID.
+                let mut search = format!("{id} {provider} {provider}/{id} {provider} {id}");
+                if let Some(metadata) = metadata {
+                    for text in [&metadata.name, &metadata.label].into_iter().flatten() {
+                        search.push(' ');
+                        search.push_str(text);
+                    }
+                }
+                let label = Some(id.to_owned());
+                let description = metadata
+                    .and_then(|metadata| metadata.label.as_deref())
+                    .filter(|label| !label.is_empty())
+                    .map_or_else(
+                        || provider.to_owned(),
+                        |label| format!("{provider} · {label}"),
+                    );
+                ModelArgumentRow {
+                    item: UiAutocompleteItem {
+                        value: reference,
+                        label,
+                        description: Some(description),
+                    },
+                    search: search.to_lowercase().encode_utf16().collect(),
+                    rank: metadata.map_or(0.0, |metadata| metadata.rank),
+                }
+            })
+            .collect();
+        Self {
+            profiles_revision: args.model_profiles.revision().into(),
+            keys_revision: args.model_keys.revision().into(),
+            provider: args.provider.clone(),
+            endpoint: args.endpoint.clone(),
+            proxy: args.settings.string("httpProxy").map(str::to_owned),
+            source,
+            rows,
+        }
+    }
+
+    fn is_current(&self, args: &Cli, available: &[String]) -> bool {
+        if self.profiles_revision != args.model_profiles.revision()
+            || self.keys_revision != args.model_keys.revision()
+            || self.provider != args.provider
+            || self.endpoint != args.endpoint
+            || self.proxy.as_deref() != args.settings.string("httpProxy")
+        {
+            return false;
+        }
+        match &self.source {
+            ModelArgumentSource::Scoped(scope) => {
+                args.has_model_scope() && scope == &args.model_scope
+            }
+            ModelArgumentSource::Available(models) => {
+                !args.has_model_scope() && models.as_slice() == available
+            }
+            ModelArgumentSource::Startup(discovered) => {
+                !args.has_model_scope()
+                    && available.is_empty()
+                    && discovered == &args.discovered_models
+            }
+        }
+    }
+
+    fn suggestions(&self, query: &str) -> Vec<UiAutocompleteItem> {
+        let query = query.to_lowercase();
+        let tokens: Vec<Vec<u16>> = query
+            .split(|ch| ch == '/' || pi_whitespace(ch))
+            .filter(|token| !token.is_empty())
+            .map(|token| token.encode_utf16().collect())
+            .collect();
+        if tokens.is_empty() {
+            return self.rows.iter().map(|row| row.item.clone()).collect();
+        }
+        let mut matches: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let score = tokens.iter().try_fold(0.0, |total, token| {
+                    fuzzy_score_units(token, &row.search).map(|score| total + score)
+                })?;
+                Some((&row.item, score + row.rank * 5.0))
+            })
+            .collect();
+        matches.sort_by(|(_, left), (_, right)| compare_rank(*left, *right));
+        matches.into_iter().map(|(item, _)| item.clone()).collect()
+    }
 }
 
 /// Return the command name and the normalized command text for terminal submission.
@@ -685,6 +835,19 @@ impl DynamicAutocomplete {
 }
 
 impl View {
+    pub(super) fn model_argument_items(&self, args: &Cli, query: &str) -> Vec<UiAutocompleteItem> {
+        let mut cache = self.model_argument_catalog.borrow_mut();
+        if cache
+            .as_ref()
+            .is_some_and(|catalog| !catalog.is_current(args, &self.available_models))
+        {
+            *cache = None;
+        }
+        cache
+            .get_or_insert_with(|| ModelArgumentCatalog::new(args, &self.available_models))
+            .suggestions(query)
+    }
+
     pub(super) fn autocomplete_draft(&self) -> AutocompleteDraft {
         let mut draft = AutocompleteDraft {
             text: self.editor.text.clone(),
@@ -1015,7 +1178,7 @@ impl View {
         }
         if let Some(range) = model_argument_range(editor, delegated) {
             let prefix = draft_text[range].to_owned();
-            let items = super::model_argument_items(args, self, &prefix);
+            let items = self.model_argument_items(args, &prefix);
             return (!items.is_empty()).then_some(SuggestionFallback {
                 reply: AutocompleteReply::Suggestions { prefix, items },
                 slash: SlashCompletion::None,
@@ -1442,6 +1605,40 @@ mod tests {
         assert_eq!(items[0].value, "ollama/startup-only-fixture");
         super::super::complete_input(&args, &mut view);
         assert_eq!(view.editor.text, "/model ollama/startup-only-fixture");
+        assert!(view.model_list.is_none());
+    }
+
+    #[test]
+    fn model_argument_completion_rebuilds_after_discovery_and_keeps_ranked_literal_ids() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View {
+            available_models: vec![
+                "ollama/vendor/alpha:high".into(),
+                "ollama/alpha:high".into(),
+            ],
+            ..Default::default()
+        };
+        view.editor.replace("/model alpha:high".into());
+        super::super::complete_natural_input(&args, &mut view);
+        assert!(view.picker.as_ref().is_some_and(Picker::is_completion));
+        let items = view.model_argument_items(&args, "alpha:high");
+        assert_eq!(items[0].value, "ollama/alpha:high");
+        assert_eq!(items[1].value, "ollama/vendor/alpha:high");
+
+        view.update_available_models(
+            &mut args,
+            vec![
+                "ollama/vendor/bravo:high".into(),
+                "ollama/bravo:high".into(),
+            ],
+        );
+        assert!(view.picker.is_none());
+        assert!(view.model_argument_items(&args, "alpha:high").is_empty());
+        view.editor.replace("/model vendor/bravo:high".into());
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/model ollama/vendor/bravo:high");
         assert!(view.model_list.is_none());
     }
 
