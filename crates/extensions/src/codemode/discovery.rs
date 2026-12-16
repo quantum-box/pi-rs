@@ -6,7 +6,10 @@ use super::{
     render_api, script_tool_by_name,
 };
 use futures_util::future::join_all;
-use pi_rs_core::{CancellationToken, ExtensionResult, PendingToolNamespace, ToolHost};
+use pi_rs_core::{
+    CancellationToken, ExtensionResult, PendingToolNamespace, ToolHost,
+    resolve_script_tool_member,
+};
 use std::sync::{Arc, Mutex};
 
 type Schemas = BTreeMap<String, Arc<Value>>;
@@ -180,6 +183,7 @@ impl Discovery {
         };
         let mut registered_owner = None;
         let mut matching_owners = 0;
+        let mut folded_match = false;
         for (&owner, catalog) in owners.iter().zip(catalogs) {
             let catalog = catalog?;
             let exact = catalog.tools.iter().any(|tool| tool.name == name);
@@ -198,12 +202,27 @@ impl Discovery {
             if exact {
                 registered_owner = Some(owner);
             }
+            if matching_owners == 0
+                && !folded_match
+                && let Some(member) = tool_member(name, &owner.name)
+            {
+                // Folded matches explain a rejection at this boundary.
+                // Only an exact registered name can authorize a route.
+                let tools = catalog.tools.iter().filter_map(|tool| {
+                    tool_member(&tool.name, &owner.name)?;
+                    Some((tool.name.as_str(), None, tool))
+                });
+                folded_match = !matches!(
+                    resolve_script_tool_member(&owner.name, member, tools),
+                    Ok(None)
+                );
+            }
         }
         registered_owner.ok_or_else(|| {
-            if matching_owners == 0 {
-                format!("no callable tool named {name}")
-            } else {
+            if matching_owners > 0 || folded_match {
                 format!("ambiguous namespace for {name}: use an exact flat tool name")
+            } else {
+                format!("no callable tool named {name}")
             }
         })
     }
@@ -1594,22 +1613,36 @@ mod tests {
         host.run(
             r#"
             const key = "mcp__docs__v2__up_date";
+            const longer = "mcp__docs__v2__update";
+            const folded = "mcp__docs__v2__upDate";
+            const rejects = async (name, expected) => {
+                let error;
+                try { await tools[name](); } catch (caught) { error = caught; }
+                if (!error?.message.includes(expected)) {
+                    throw Error(name + ": expected " + expected + ", got " + error);
+                }
+            };
+
+            await rejects(folded, "ambiguous namespace for " + folded);
+            if (await tools[key]({source:0}) !== "arrived") throw Error("undiscovered shorter owner");
             const entry = await describeTool(key);
             if (entry?.name !== key) throw Error("wrong declaration");
             if (await tools[key]({source:1}) !== "arrived") throw Error("shorter owner");
-            let error;
-            try { await tools.mcp__docs__v2__upDate(); } catch (caught) {error = caught}
-            if (!error?.message.includes("ambiguous namespace")) throw Error("guessed a route");
+            await rejects(folded, "ambiguous namespace for " + folded);
+            if (await tools[longer]({source:2}) !== "arrived") throw Error("longer owner");
+
+            const missing = "mcp__docs__v2__missing";
+            await rejects(missing, "no callable tool named " + missing);
         "#,
         )
         .await;
         assert_eq!(
             *host.calls.lock().unwrap(),
-            [(
-                "mcp__docs".into(),
-                "v2__up_date".into(),
-                json!({"source":1})
-            )]
+            [
+                ("mcp__docs".into(), "v2__up_date".into(), json!({"source":0})),
+                ("mcp__docs".into(), "v2__up_date".into(), json!({"source":1})),
+                ("mcp__docs__v2".into(), "update".into(), json!({"source":2})),
+            ]
         );
         assert!(
             !host

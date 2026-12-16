@@ -1987,8 +1987,12 @@ during registration cannot turn an ambiguous pending call into a unique one.
 A registered alias that matches another server's original declaration is also
 ambiguous until the script discovers its published owner.
 Native rejects incomplete or ambiguous matches. Unresolved dotted
-members appended to a flat tool prefix use the same comparison. Crossing an
-embedded `__` in a server name this way requires its exact spelling.
+members appended to a flat tool prefix use the same comparison. A folded
+member match across competing pending server boundaries requires an exact
+flat key. If `docs` exposes `v2__up_date` and `docs__v2` exposes `update`,
+`tools.mcp__docs__v2__upDate()` reports an ambiguous namespace. Each exact
+flat key calls its registered owner. Crossing an embedded `__` in a server
+name through a flat tool prefix requires the server's exact spelling.
 When `docs__v2` is the only candidate,
 `tools.mcp__docs__v2.update()` can call its
 `update` tool while the server is connecting or after it has published.
