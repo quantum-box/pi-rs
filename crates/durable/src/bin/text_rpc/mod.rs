@@ -1605,12 +1605,54 @@ fn foreground_subagent_view(
     let child_view = scheduler
         .foreground_subagent_view(parent, child, limit)
         .map_err(|error| error.to_string())?;
+    let metadata_by_block: HashMap<_, _> = child_view
+        .state
+        .tool_results
+        .iter()
+        .filter_map(|result| result.content_block_id.map(|id| (id, result)))
+        .collect();
+    let mut entry_blocks = child_view.entry_blocks;
+    let messages: Vec<_> = child_view
+        .entries
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(index, message)| {
+            let mut message = json!(message);
+            if let Some(binding) = entry_blocks.remove(&index) {
+                // Status-aware adapters can store a native structured outcome
+                // in a text block. Use metadata from the same saved occurrence.
+                if let Some(result) = metadata_by_block.get(&binding.message_id)
+                    && !result.metadata_truncated
+                {
+                    let is_structured = !result.redacted
+                        && result.structured_output.as_ref().is_some_and(|data| {
+                            let envelope = json!({"data": data, "attachments": result.attachments});
+                            binding.blocks.first().is_some_and(|block| {
+                                block["type"] == "text"
+                                    && block["text"].as_str().is_some_and(|text| {
+                                        text.strip_prefix(envelope.to_string().as_str())
+                                            .is_some_and(|suffix| {
+                                                suffix.is_empty() || suffix.starts_with('\n')
+                                            })
+                                    })
+                            })
+                        });
+                    message["is_structured"] = json!(is_structured);
+                }
+                message["contentBlocks"] = Value::Array(binding.blocks);
+            }
+            message
+        })
+        .collect();
+    let active_tool = child_view.state.running_tool_call();
     Ok(json!({
         "conversationId": child,
-        "messages": child_view.entries.into_iter().rev().collect::<Vec<_>>(),
+        "messages": messages,
         "live": child_view.live,
         "isRunning": child_view.state.has_runnable_input(),
-        "activeTool": child_view.state.running_tool_call().map(|call| call.name.as_str()),
+        "activeTool": active_tool.map(|call| call.name.as_str()),
+        "activeToolCallId": active_tool.map(|call| call.id.as_str()),
         "toolProgress": child_view.tool_progress,
     }))
 }

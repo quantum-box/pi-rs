@@ -1,6 +1,6 @@
 //! The terminal view over the Durable companion's line-delimited RPC.
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
     io::{BufRead, BufReader, Read},
@@ -2595,7 +2595,10 @@ fn foreground_line(text: &str, color: &'static str) -> TranscriptLine {
     }
 }
 
-fn foreground_tool_image_blocks(content: &str) -> Option<(Vec<Value>, &str)> {
+fn foreground_tool_image_blocks(
+    content: &str,
+    require_envelope: bool,
+) -> Option<(Vec<Value>, &str)> {
     let content = content.trim_start();
     if !content.starts_with('{') {
         return None;
@@ -2603,6 +2606,12 @@ fn foreground_tool_image_blocks(content: &str) -> Option<(Vec<Value>, &str)> {
     // The runtime can append diagnostics after the structured outcome.
     let mut stream = serde_json::Deserializer::from_str(content).into_iter::<Value>();
     let mut outcome = stream.next()?.ok()?;
+    if require_envelope
+        && !(outcome.as_object().is_some_and(|object| object.len() == 2)
+            && outcome["attachments"].is_array())
+    {
+        return None;
+    }
     let suffix = &content[stream.byte_offset()..];
     let blocks = outcome.pointer_mut("/data/content")?.take();
     let Value::Array(blocks) = blocks else {
@@ -2647,9 +2656,93 @@ fn foreground_image_line(
     }
 }
 
+fn foreground_block_lines(
+    blocks: &[Value],
+    color: &'static str,
+    previous_images: &[ForegroundImage],
+    images: &mut Vec<ForegroundImage>,
+    lines: &mut Vec<TranscriptLine>,
+) {
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("image") => lines.push(foreground_image_line(block, previous_images, images)),
+            Some("text") => {
+                if let Some(text) = block["text"].as_str() {
+                    foreground_text_lines(text, color, lines);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn foreground_text_lines(text: &str, color: &'static str, lines: &mut Vec<TranscriptLine>) {
+    let cleaned;
+    let text = if color == "toolOutput" {
+        cleaned = crate::ui::render::strip_shell_ansi(text);
+        cleaned.as_str()
+    } else {
+        text
+    };
+    lines.extend(text.lines().map(|line| foreground_line(line, color)));
+}
+
+fn foreground_content_lines(
+    message: &Value,
+    color: &'static str,
+    previous_images: &[ForegroundImage],
+    images: &mut Vec<ForegroundImage>,
+) -> Vec<TranscriptLine> {
+    let mut lines = Vec::new();
+    let blocks = message["contentBlocks"].as_array();
+    let content = message["content"].as_str().unwrap_or_default();
+    let structured_text = match blocks {
+        Some(blocks) if color == "toolOutput" && message["is_structured"] != false => blocks
+            .first()
+            .filter(|block| block["type"] == "text")
+            .and_then(|block| block["text"].as_str()),
+        None if color == "toolOutput" && message["is_structured"] != false => Some(content),
+        _ => None,
+    };
+    if let Some((images_and_text, diagnostics)) = structured_text.and_then(|text| {
+        foreground_tool_image_blocks(text, blocks.is_some() && message["is_structured"] != true)
+    }) {
+        foreground_block_lines(&images_and_text, color, previous_images, images, &mut lines);
+        foreground_text_lines(diagnostics, color, &mut lines);
+        if let Some(blocks) = blocks {
+            foreground_block_lines(&blocks[1..], color, previous_images, images, &mut lines);
+        }
+    } else if let Some(blocks) = blocks {
+        foreground_block_lines(blocks, color, previous_images, images, &mut lines);
+    } else {
+        foreground_text_lines(content, color, &mut lines);
+    }
+    lines
+}
+
+fn foreground_call_title(call: &Value, name: &str) -> String {
+    let arguments = call["arguments"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let detail = arguments.as_ref().and_then(|args| {
+        args.get("path")
+            .or_else(|| args.get("command"))
+            .or_else(|| args.get("pattern"))
+            .and_then(Value::as_str)
+    });
+    match detail.filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!(
+            "Tool · {name} {}",
+            crate::ui::render::strip_shell_ansi(detail)
+        ),
+        None => format!("Tool · {name}"),
+    }
+}
+
 fn foreground_transcript(data: &Value, images: &mut Vec<ForegroundImage>) -> Vec<TranscriptLine> {
     let previous_images = std::mem::take(images);
-    let mut lines = Vec::new();
+    let mut groups: Vec<Vec<TranscriptLine>> = Vec::new();
+    let mut pending: HashMap<&str, VecDeque<usize>> = HashMap::new();
     for message in data["messages"].as_array().into_iter().flatten() {
         let (label, color) = match message["role"].as_str() {
             Some("user" | "user_with_images") => ("User", "userMessageText"),
@@ -2657,76 +2750,74 @@ fn foreground_transcript(data: &Value, images: &mut Vec<ForegroundImage>) -> Vec
             Some("tool") => ("Tool", "toolOutput"),
             _ => continue,
         };
-        let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) else {
-            continue;
-        };
-        lines.push(foreground_line(label, "muted"));
-        if label == "Tool"
-            && message["is_structured"] != false
-            && let Some((blocks, diagnostics)) = foreground_tool_image_blocks(text)
-        {
-            for block in blocks {
-                match block["type"].as_str() {
-                    Some("image") => {
-                        lines.push(foreground_image_line(&block, &previous_images, images));
-                    }
-                    Some("text") => {
-                        if let Some(text) = block["text"].as_str() {
-                            lines.extend(
-                                crate::ui::render::strip_shell_ansi(text)
-                                    .lines()
-                                    .map(|line| foreground_line(line, color)),
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            lines.extend(
-                crate::ui::render::strip_shell_ansi(diagnostics)
-                    .lines()
-                    .map(|line| foreground_line(line, color)),
-            );
-            continue;
+        let mut content = foreground_content_lines(message, color, &previous_images, images);
+        let call_group = message["call_id"]
+            .as_str()
+            .filter(|_| label == "Tool")
+            .and_then(|id| pending.get_mut(id))
+            .and_then(VecDeque::pop_front);
+        if let Some(index) = call_group {
+            groups[index].append(&mut content);
+        } else if !content.is_empty() {
+            let mut group = vec![foreground_line(label, "muted")];
+            group.append(&mut content);
+            groups.push(group);
         }
-        let cleaned;
-        let text = if label == "Tool" {
-            cleaned = crate::ui::render::strip_shell_ansi(text);
-            cleaned.as_str()
-        } else {
-            text
-        };
-        lines.extend(text.lines().map(|line| foreground_line(line, color)));
+        if label == "Assistant" {
+            for call in message["calls"].as_array().into_iter().flatten() {
+                let Some(name) = call["name"].as_str().filter(|name| !name.is_empty()) else {
+                    continue;
+                };
+                if let Some(id) = call["id"].as_str() {
+                    pending.entry(id).or_default().push_back(groups.len());
+                }
+                groups.push(vec![foreground_line(
+                    &foreground_call_title(call, name),
+                    "toolTitle",
+                )]);
+            }
+        }
     }
     if let Some(text) = data
         .pointer("/live/partial/text")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
     {
-        lines.push(foreground_line("Assistant", "muted"));
-        lines.extend(text.lines().map(|line| foreground_line(line, "text")));
+        let mut group = vec![foreground_line("Assistant", "muted")];
+        foreground_text_lines(text, "text", &mut group);
+        groups.push(group);
     }
     let tool_partial = &data["toolProgress"]["partial"];
     let tool_output = tool_partial["text"]
         .as_str()
         .filter(|text| !text.is_empty())
         .map_or_else(|| message_text(tool_partial), str::to_owned);
-    let tool_output = crate::ui::render::strip_shell_ansi(&tool_output);
-    if let Some(name) = data["activeTool"].as_str().filter(|name| !name.is_empty()) {
-        lines.push(foreground_line(
-            &format!("Tool · {name} (running)"),
-            "toolTitle",
-        ));
-    } else if data["toolProgress"]["state"] == "running" {
-        lines.push(foreground_line("Tool running", "muted"));
-    } else if !tool_output.is_empty() {
-        lines.push(foreground_line("Tool", "muted"));
+    let active_group = data["activeToolCallId"]
+        .as_str()
+        .and_then(|id| pending.get(id))
+        .and_then(|indices| indices.front().copied());
+    if let Some(index) = active_group {
+        let group = &mut groups[index];
+        if let TranscriptLine::Text { text, .. } = &mut group[0] {
+            text.push_str(" (running)");
+        }
+        foreground_text_lines(&tool_output, "toolOutput", group);
+    } else {
+        let mut group = Vec::new();
+        if let Some(name) = data["activeTool"].as_str().filter(|name| !name.is_empty()) {
+            group.push(foreground_line(
+                &format!("Tool · {name} (running)"),
+                "toolTitle",
+            ));
+        } else if data["toolProgress"]["state"] == "running" {
+            group.push(foreground_line("Tool running", "muted"));
+        } else if !tool_output.is_empty() {
+            group.push(foreground_line("Tool", "muted"));
+        }
+        foreground_text_lines(&tool_output, "toolOutput", &mut group);
+        groups.push(group);
     }
-    lines.extend(
-        tool_output
-            .lines()
-            .map(|line| foreground_line(line, "toolOutput")),
-    );
+    let mut lines: Vec<_> = groups.into_iter().flatten().collect();
     if lines.is_empty() {
         lines.push(foreground_line("Waiting for output", "muted"));
     }
@@ -6688,6 +6779,115 @@ for line in sys.stdin:
             lines.last(),
             Some(TranscriptLine::Text { text, color: "toolTitle" })
                 if text == "Tool · bash (running)"
+        ));
+    }
+
+    #[test]
+    fn foreground_transcript_restores_quiet_calls_and_pairs_each_saved_result() {
+        let png = foreground_test_png();
+        let plain_json =
+            r#"{"data":{"content":[{"type":"image","data":"AA=="}]},"attachments":[]}"#;
+        let mut images = Vec::new();
+        let lines = foreground_transcript(
+            &json!({
+                "messages": [
+                    {"role":"assistant","content":"","calls":[
+                        {"id":"reused","name":"read","arguments":"{\"path\":\"empty.txt\"}"},
+                        {"id":"image","name":"read","arguments":"{\"path\":\"sample.png\"}"}
+                    ]},
+                    {"role":"tool","call_id":"reused","content":"","is_structured":false},
+                    {"role":"tool","call_id":"image","content":"","contentBlocks":[
+                        {"type":"text","text":"before image"},
+                        {"type":"image","data":png,"mimeType":"image/png"},
+                        {"type":"text","text":"after image"}
+                    ]},
+                    {"role":"assistant","content":"","calls":[
+                        {"id":"reused","name":"read","arguments":"{\"path\":\"plain.json\"}"}
+                    ]},
+                    {"role":"tool","call_id":"reused","content":"","is_structured":false,"contentBlocks":[
+                        {"type":"text","text":plain_json}
+                    ]},
+                    {"role":"assistant","content":"saved answer"}
+                ],
+                "activeTool":null, "toolProgress":null,
+            }),
+            &mut images,
+        );
+        let rendered: Vec<_> = lines
+            .iter()
+            .map(|line| match line {
+                TranscriptLine::Text { text, .. } => text.as_str(),
+                TranscriptLine::Image { placeholder, .. } => placeholder.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                "Tool · read empty.txt",
+                "Tool · read sample.png",
+                "before image",
+                "[image · image/png]",
+                "after image",
+                "Tool · read plain.json",
+                plain_json,
+                "Assistant",
+                "saved answer",
+            ]
+        );
+        assert_eq!(images.len(), 1);
+    }
+
+    #[test]
+    fn foreground_transcript_keeps_wrapped_image_payload_out_of_text() {
+        let png = foreground_test_png();
+        let outcome = pi_rs::Outcome::Structured {
+            data: json!({"content":[{"type":"image","data":png,"mimeType":"image/png"}]}),
+            attachments: vec![],
+        };
+        let body = format!(
+            "{}\n[WARN metadata_truncated] tool result metadata exceeded 65536 bytes",
+            outcome.tool_content()
+        );
+        let lines = foreground_transcript(
+            &json!({
+                "messages":[{"role":"tool","content":"","contentBlocks":[
+                    {"type":"text","text":body},
+                    {"type":"text","text":"after block"}
+                ]}]
+            }),
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            lines.as_slice(),
+            [
+                TranscriptLine::Text { text: label, .. },
+                TranscriptLine::Image { placeholder, .. },
+                TranscriptLine::Text { text: diagnostic, .. },
+                TranscriptLine::Text { text: tail, .. }
+            ] if label == "Tool"
+                && placeholder == "[image · image/png]"
+                && diagnostic.contains("metadata_truncated")
+                && tail == "after block"
+        ));
+    }
+
+    #[test]
+    fn foreground_transcript_marks_the_saved_call_when_progress_is_null() {
+        let lines = foreground_transcript(
+            &json!({
+                "messages":[{"role":"assistant","content":"","calls":[
+                    {"id":"quiet","name":"read","arguments":"{\"path\":\"empty.txt\"}"}
+                ]}],
+                "activeTool":"read",
+                "activeToolCallId":"quiet",
+                "toolProgress":null,
+            }),
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            lines.as_slice(),
+            [TranscriptLine::Text { text, color: "toolTitle" }]
+                if text == "Tool · read empty.txt (running)"
         ));
     }
 
