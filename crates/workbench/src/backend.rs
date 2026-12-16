@@ -1402,12 +1402,16 @@ pub fn run(
 fn worker_run_aborted(
     result: &Result<()>,
     rpc_preflight: bool,
+    admitted_image: bool,
     cancel: &CancellationToken,
 ) -> bool {
-    // A hard compaction budget error takes precedence in the prompt reply.
-    // Keep the simultaneous abort for settlement so RPC can publish a saved input.
+    // Keep the error result and carry the simultaneous abort to settlement.
+    // RPC checks for the committed image before publishing a preflight run.
     matches!(result, Err(Error::Cancelled))
-        || (rpc_preflight && cancel.is_cancelled() && matches!(result, Err(Error::Budget)))
+        || (rpc_preflight
+            && cancel.is_cancelled()
+            && (matches!(result, Err(Error::Budget))
+                || (admitted_image && matches!(result, Err(Error::Extension { .. })))))
 }
 
 async fn run_worker(
@@ -2942,7 +2946,12 @@ async fn run_worker(
         {
             output(json!({"type":"error","message":error.to_string()}));
         }
-        let aborted = worker_run_aborted(&result, agent_preflight && !started, &cancel);
+        let aborted = worker_run_aborted(
+            &result,
+            agent_preflight && !started,
+            rpc_precommitted_input.is_some(),
+            &cancel,
+        );
         let mut settled = json!({
             "type":"agent_settled",
             "success":result.is_ok(),
@@ -5001,16 +5010,29 @@ mod share_context_tests {
     }
 
     #[test]
-    fn rpc_preflight_abort_keeps_the_budget_error_and_the_settlement_signal() {
+    fn rpc_preflight_abort_preserves_the_failure_and_the_settlement_signal() {
         let cancel = CancellationToken::new();
         let result = Err(Error::Budget);
-        assert!(!worker_run_aborted(&result, true, &cancel));
+        assert!(!worker_run_aborted(&result, true, false, &cancel));
         cancel.cancel();
-        assert!(worker_run_aborted(&result, true, &cancel));
+        assert!(worker_run_aborted(&result, true, false, &cancel));
         assert!(matches!(result, Err(Error::Budget)));
-        assert!(!worker_run_aborted(&result, false, &cancel));
-        assert!(!worker_run_aborted(&Ok(()), true, &cancel));
-        assert!(worker_run_aborted(&Err(Error::Cancelled), false, &cancel));
+        assert!(!worker_run_aborted(&result, false, false, &cancel));
+        assert!(!worker_run_aborted(&Ok(()), true, false, &cancel));
+        assert!(worker_run_aborted(
+            &Err(Error::Cancelled),
+            false,
+            false,
+            &cancel
+        ));
+
+        let migration_error = Err(Error::Extension {
+            id: "fixture".into(),
+            message: "migration failed".into(),
+        });
+        assert!(worker_run_aborted(&migration_error, true, true, &cancel));
+        assert!(!worker_run_aborted(&migration_error, true, false, &cancel));
+        assert!(!worker_run_aborted(&migration_error, false, true, &cancel));
     }
 
     #[test]

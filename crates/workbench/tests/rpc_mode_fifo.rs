@@ -4662,6 +4662,12 @@ fn rpc_extension_image_survives_failed_migration_and_retry() {
 }
 
 #[cfg(unix)]
+#[test]
+fn rpc_abort_during_prestart_compaction_migration_publishes_the_admitted_image() {
+    shutdown_during_run_hook("migrate_error_precompact", true);
+}
+
+#[cfg(unix)]
 fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4671,7 +4677,37 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let migrating = hook.starts_with("migrate");
-    let extension_image = hook == "migrate_error_extension";
+    let precompact_abort = hook == "migrate_error_precompact";
+    let extension_image = hook == "migrate_error_extension" || precompact_abort;
+    if precompact_abort {
+        use pi_rs::{Event, Session, Usage};
+
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"compaction":{"enabled":true,"reserveTokens":256,"keepRecentTokens":1}}"#,
+        )
+        .unwrap();
+        let mut session = Session::open(&journal).unwrap();
+        for text in ["earlier context", "recent context"] {
+            session
+                .append(Event::User {
+                    content: text.into(),
+                    input_id: None,
+                })
+                .unwrap();
+            session
+                .append(Event::Assistant {
+                    content: "previous answer".into(),
+                    invocations: Vec::new(),
+                    request_id: None,
+                    usage: Some(Usage {
+                        input_tokens: 3950,
+                        output_tokens: 5,
+                    }),
+                })
+                .unwrap();
+        }
+    }
     let retained_text = migrating && !with_image;
     let edited_text = "redacted text prompt";
     let admitted_start = with_image && hook.starts_with("agent_start");
@@ -4694,14 +4730,17 @@ def wait_for_release(name):
 
 result = None
 if request["type"] == "describe":
-    result = {"id":"gate","dependencies":[],"commands":["ask"] if gate == "migrate_error_extension" else [],
-              "command_effects":gate == "migrate_error_extension","tools":[],
+    image_command = gate in ("migrate_error_extension", "migrate_error_precompact")
+    result = {"id":"gate","dependencies":[],"commands":["ask"] if image_command else [],
+              "command_effects":image_command,"tools":[],
               "before_agent_start_hook":gate == "before_agent_start",
               "lifecycle_hook":gate.startswith(("agent_start", "migrate")),
               "agent_before_settle_hook":gate in ("migrate_error_continue", "migrate_error_extension"),
               "message_lifecycle_hook":gate == "message_end" or gate.startswith(("agent_start", "migrate")),
               "input_hook":True}
 elif request["type"] == "command_effects":
+    if gate == "migrate_error_precompact":
+        (root / "precompact-input").touch()
     result = {"actions":[{"type":"send_user_message","message":{"content":[
         {"type":"text","text":"gated prompt"},
         {"type":"image","mimeType":"image/png","data":request["arguments"]},
@@ -4720,7 +4759,9 @@ elif request["type"] == "lifecycle" and request["event"]["type"] == "agent_start
         (root / "agent-start-returning").touch()
     else:
         wait_for_release("prompt")
-elif request["type"] == "migrate" and gate.startswith("migrate") and (root / "agent-start-returning").exists():
+elif request["type"] == "migrate" and gate.startswith("migrate") and (
+    (root / "agent-start-returning").exists() or (root / "precompact-input").exists()
+):
     wait_for_release("prompt")
     if gate.startswith("migrate_error"):
         if (root / "continuation-requested").exists():
@@ -4758,15 +4799,20 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         "--session",
         journal.to_str().unwrap(),
     ];
-    let mut rpc = Rpc::start_inner(
-        root,
-        false,
-        &[&args[..], &["--extension", script.to_str().unwrap()]].concat(),
-    );
+    let mut fixture_args = [&args[..], &["--extension", script.to_str().unwrap()]].concat();
+    if precompact_abort {
+        fixture_args.extend(["--context-window", "4096"]);
+    }
+    let mut rpc = Rpc::start_inner(root, false, &fixture_args);
     // Synthetic 1x1 RGB PNG.
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+    let image_text = if precompact_abort {
+        "gated prompt"
+    } else {
+        "redacted image prompt"
+    };
     let expected_image = json!([
-        {"type":"text","text":"redacted image prompt"},
+        {"type":"text","text":image_text},
         {"type":"image","mimeType":"image/png","data":PNG}
     ]);
     let mut prompt = json!({"type":"prompt","id":"prompt","message":"gated prompt"});
@@ -4777,7 +4823,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
     rpc.send(prompt);
     wait_for_callback_file(root, hook, "prompt-entered", Duration::from_secs(20));
-    if migrating {
+    if migrating && !precompact_abort {
         let reply = rpc.response("prompt");
         let disposition = if extension_image {
             "handled"
@@ -4798,7 +4844,73 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         }
     }
 
-    if admitted_start {
+    if precompact_abort {
+        rpc.send(json!({"type":"abort","id":"abort"}));
+        rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+        let mut order = Vec::new();
+        loop {
+            let event = rpc.next();
+            let stage = match event["type"].as_str() {
+                Some("request" | "compaction_start") => panic!("unexpected model work: {event}"),
+                Some("response") if event["id"] == "prompt" => {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert_eq!(event["data"]["disposition"], "handled", "{event}");
+                    "handled"
+                }
+                Some("response") if event["id"] == "barrier" => {
+                    assert_eq!(event["success"], true, "{event}");
+                    assert_eq!(order, ["handled"], "{event}");
+                    std::fs::write(root.join("release"), "").unwrap();
+                    "barrier"
+                }
+                Some(kind @ ("agent_start" | "turn_start")) => kind,
+                Some(kind @ ("message_start" | "message_end")) => {
+                    assert_eq!(event["message"]["role"], "user", "{event}");
+                    assert_eq!(event["message"]["content"], expected_image, "{event}");
+                    kind
+                }
+                Some("agent_end") => {
+                    assert_eq!(event["success"], false, "{event}");
+                    let messages = event["messages"].as_array().unwrap();
+                    assert_eq!(messages.len(), 1, "{event}");
+                    assert_eq!(messages[0]["content"], expected_image, "{event}");
+                    "agent_end"
+                }
+                Some("agent_settled") => {
+                    assert_eq!(event["aborted"], true, "{event}");
+                    "agent_settled"
+                }
+                Some("response") if event["id"] == "abort" => {
+                    assert_abort_response(&event, json!("abort"));
+                    break;
+                }
+                _ => continue,
+            };
+            order.push(stage.to_owned());
+        }
+        assert_eq!(
+            order,
+            [
+                "handled",
+                "barrier",
+                "agent_start",
+                "turn_start",
+                "message_start",
+                "message_end",
+                "agent_end",
+                "agent_settled",
+            ]
+        );
+        rpc.send(json!({"type":"get_messages","id":"history"}));
+        let history = rpc.response("history");
+        assert_eq!(history["success"], true, "{history}");
+        let messages = history["data"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5, "{history}");
+        assert_eq!(messages[4]["role"], "user", "{history}");
+        assert_eq!(messages[4]["content"], expected_image, "{history}");
+        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+        assert_eq!(rpc.response("shutdown")["success"], true);
+    } else if admitted_start {
         let abort_run = hook == "agent_start";
         let mut order = Vec::new();
         loop {
@@ -5028,6 +5140,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         model.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    if precompact_abort {
+        return;
+    }
     model.set_nonblocking(false).unwrap();
     if hook == "before_agent_start" {
         let session = pi_rs::Session::snapshot(&journal).unwrap();

@@ -1738,6 +1738,17 @@ impl<'agent> Agent<'agent> {
         };
         self.commit_starting_image_prompt(session, run_id, Some(source), observer)
             .await?;
+        self.retain_preflight_messages_after_migration_failure(session, plan, cancel, observer)
+            .await
+    }
+
+    async fn retain_preflight_messages_after_migration_failure(
+        &self,
+        session: &mut Session,
+        plan: Option<(u64, Plan)>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
         if let Some((queue_cutoff, plan)) = plan
             && !cancel.is_cancelled()
         {
@@ -3521,16 +3532,24 @@ impl<'agent> Agent<'agent> {
                             session, run_id, cancel, observer,
                         )
                         .await?;
-                    } else if let Some((content, images)) = input
-                        && (!images.is_empty() || cancel.is_cancelled())
-                    {
-                        let event = Session::user_input_event(content, images, Some(run_id))?;
-                        let event = if input_finalized {
-                            event
-                        } else {
-                            self.edit_input_event(session, event, observer).await
-                        };
-                        commit(session, event, observer)?;
+                    } else if let Some((content, images)) = input {
+                        let has_images = !images.is_empty();
+                        if has_images || cancel.is_cancelled() {
+                            let event = Session::user_input_event(content, images, Some(run_id))?;
+                            let event = if input_finalized {
+                                event
+                            } else {
+                                self.edit_input_event(session, event, observer).await
+                            };
+                            commit(session, event, observer)?;
+                        }
+                        if has_images {
+                            let plan = crate::before_agent_start::plan(session, run_id)?;
+                            self.retain_preflight_messages_after_migration_failure(
+                                session, plan, cancel, observer,
+                            )
+                            .await?;
+                        }
                     }
                     return Err(error);
                 }

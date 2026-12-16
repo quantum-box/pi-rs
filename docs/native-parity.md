@@ -7170,7 +7170,8 @@ image prompt with its message lifecycle edits. If migration fails before
 automatic pre-start compaction, Workbench prepares the saved original input
 with the current model's resize profile. The preflight hook has yet to run at
 that boundary, so queued next-turn messages remain pending. If a preflight
-plan was already saved, Workbench records that plan's queued next-turn messages
+plan was already saved for an accepted direct RPC image prompt or an
+extension image prompt, Workbench records that plan's queued next-turn messages
 and hook messages in that order after the image prompt. Migration retries and
 session resume reuse those entries by ID. They remain in the conversation for
 `get_messages` and subsequent turns. A later switch
@@ -7179,12 +7180,14 @@ request and transcript keep the prepared images. When a run is cancelled during
 replay of a prior `turn_end`, automatic pre-start compaction, or
 `before_agent_start`, Workbench prepares the admitted images for the selected
 model and records the result. A run-wide abort during pre-start compaction
-still records the admitted input when a hard summary budget error takes
-precedence and the run fails. Cancelling during image preparation takes effect
-after the prepared input is saved and before the first turn request. Cancelling
-during `agent_start` records the prepared extension input or retains the direct
-RPC attachment accepted at the start gate. For these cancelled image prompts, RPC emits
-`agent_start` and `turn_start` before the user message notifications, then sends
+still records the admitted input if a hard summary budget error takes
+precedence or extension migration fails. RPC publishes the aborted preflight
+after verifying that the admitted input was committed. Cancelling during image
+preparation takes effect after the prepared input is saved and before the first
+turn request. Cancelling during `agent_start` records the prepared extension
+input or retains the direct RPC attachment accepted at the start gate. For
+these cancelled image prompts, RPC emits `agent_start` and `turn_start` before
+the user message notifications, then sends
 `agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
 each image that fails preparation and appends the reason to the user text.
 The terminal draws committed user text and images using the same content for

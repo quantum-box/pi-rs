@@ -3697,7 +3697,13 @@ mod tests {
             }
         }
 
-        for (compact, retry_succeeds) in [(false, true), (false, false), (true, false)] {
+        for (compact, retry_succeeds, direct) in [
+            (false, true, false),
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (false, false, true),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("session.jsonl");
             let mut journal = Session::open(&path).unwrap();
@@ -3735,32 +3741,51 @@ mod tests {
             let run_id = Uuid::new_v4();
             let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
             let cancel = CancellationToken::new();
-            let mut prepared_count = 0;
+            let mut committed_count = 0;
+            let mut observe = |event: crate::AgentEvent<'_>| {
+                if let crate::AgentEvent::Notification(Notification::Committed(record)) = event
+                    && matches!(&record.event, Event::UserWithImages { input_id, .. } if *input_id == Some(run_id))
+                {
+                    committed_count += 1;
+                }
+            };
+            let text = "admitted image".to_owned();
+            let images = vec![crate::ImageContent {
+                data: "AA==".into(),
+                mime_type: "image/png".into(),
+            }];
             let result = crate::with_user_image_preparer(
                 |text, mut images, _| async move {
                     assert_eq!(images[0].data, "AA==");
                     images[0].data = "AQ==".into();
                     Ok((format!("{text} prepared"), images))
                 },
-                Box::pin(agent.run_correlated_with_start_and_images(
-                    &mut journal,
-                    run_id,
-                    Some("admitted image".into()),
-                    vec![crate::ImageContent {
-                        data: "AA==".into(),
-                        mime_type: "image/png".into(),
-                    }],
-                    &mut inputs,
-                    &cancel,
-                    &mut |_| assert!(!compact, "compaction failure started a turn"),
-                    &mut |event| {
-                        if let crate::AgentEvent::Notification(Notification::Committed(record)) = event
-                            && matches!(&record.event, Event::UserWithImages { input_id, .. } if *input_id == Some(run_id))
-                        {
-                            prepared_count += 1;
-                        }
-                    },
-                )),
+                async {
+                    if direct {
+                        Box::pin(agent.run_correlated_with_prompt_start(
+                            &mut journal,
+                            run_id,
+                            Some((text, images)),
+                            &mut inputs,
+                            &cancel,
+                            &mut |_| Ok(()),
+                            &mut observe,
+                        ))
+                        .await
+                    } else {
+                        Box::pin(agent.run_correlated_with_start_and_images(
+                            &mut journal,
+                            run_id,
+                            Some(text),
+                            images,
+                            &mut inputs,
+                            &cancel,
+                            &mut |_| assert!(!compact, "compaction failure started a turn"),
+                            &mut observe,
+                        ))
+                        .await
+                    }
+                },
             )
             .await;
             if retry_succeeds {
@@ -3772,7 +3797,7 @@ mod tests {
                     "{result:?}"
                 );
             }
-            assert_eq!(prepared_count, 1);
+            assert_eq!(committed_count, 1);
             assert_eq!(
                 migration.attempts.load(Ordering::SeqCst),
                 if compact { 1 } else { 2 }
@@ -3809,7 +3834,7 @@ mod tests {
                 let mut retained = request.iter().filter_map(|message| match message {
                     Message::UserWithImages { content, images } => {
                         assert_eq!(images.len(), 1);
-                        assert_eq!(images[0].data, "AQ==");
+                        assert_eq!(images[0].data, if direct { "AA==" } else { "AQ==" });
                         Some(content.as_str())
                     }
                     Message::User { content }
@@ -3822,7 +3847,12 @@ mod tests {
                     }
                     _ => None,
                 });
-                assert_eq!(retained.next(), Some("admitted image prepared"));
+                let expected_image_text = if direct {
+                    "admitted image"
+                } else {
+                    "admitted image prepared"
+                };
+                assert_eq!(retained.next(), Some(expected_image_text));
                 if compact {
                     assert_eq!(
                         retained.collect::<Vec<_>>(),
