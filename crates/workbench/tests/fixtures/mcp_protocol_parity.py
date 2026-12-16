@@ -109,6 +109,12 @@ def stdio(case, trace_path):
                 print("stall expired", file=trace)
                 return
         if case == "restart_eof" and initialized:
+            # A shutdown notification larger than the pipe must drain before
+            # the old server can finish releasing its state and exit.
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "notifications/message",
+                "params": {"level": "info", "data": "x" * (2 * 1024 * 1024)},
+            }), flush=True)
             print("stdin-eof", file=trace)
 
 

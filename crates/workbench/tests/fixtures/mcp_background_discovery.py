@@ -1339,7 +1339,7 @@ def check_manager(cli, scenario):
 def check_manager_enable(cli, scenario):
     reenable = scenario == "manager-enable-after-stdio-close"
     with_helper = sys.platform == "linux" and scenario == "manager-enable-disable"
-    if with_helper:
+    if sys.platform == "linux" and (with_helper or reenable):
         use_linux_subreaper()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1396,17 +1396,20 @@ def check_manager_enable(cli, scenario):
                         worker.reply(detail, "toggle")
                         detail = worker.dialog(title)
                         assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
-                        wait_for(root / "closing-stdio", 2)
+                        wait_for(root / "closing-stdio", 3)
+                        # Leave the old process gated and let the bounded close
+                        # stop it. The lock detects overlapping launches without
+                        # racing a negative UI assertion against the EOF grace.
                         worker.reply(detail, "toggle")
                         detail = worker.dialog(title)
-                        assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
-                        worker.assert_dialog_stays_open(detail)
-                        (root / "release").touch()
-                        detail = worker.dialog(title, previous=detail)
                         screen = json.dumps(detail, ensure_ascii=False)
+                        if "Status · connecting" in screen:
+                            detail = worker.dialog(title, previous=detail)
+                            screen = json.dumps(detail, ensure_ascii=False)
                         assert "Status · connected" in screen and "Tools · 1" in screen, detail
                         assert not (root / "overlapping-process").exists()
                         assert int((root / "pid").read_text()) != pid
+                        assert_stopped(pid, time.monotonic() + 3)
                     elif scenario == "manager-enable-disable":
                         worker.reply(detail, "toggle")
                         detail = worker.dialog(title)
