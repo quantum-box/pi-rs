@@ -21609,6 +21609,7 @@ impl Harness {
         operation: Option<Uuid>,
         withdrawal_id: Uuid,
         ordinary: &[WithdrawnInput],
+        single: bool,
     ) -> Result<
         (
             Option<DeferredWithdrawalDraft>,
@@ -21697,15 +21698,15 @@ impl Harness {
                 };
                 bytes += serde_json::to_vec(&saved)?.len() + usize::from(!draft.inputs.is_empty());
                 if bytes > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
-                    break;
+                    return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
                 }
                 checks.push(Check { key: receipt_key, expected: Expected::Version(entry.version) });
                 state.held_inputs.remove(&input.id);
                 input.status = Status::Unanswered { reason: "aborted".into() };
                 draft.inputs.push(saved);
-            }
-            if draft.inputs.is_empty() {
-                return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+                if single {
+                    break;
+                }
             }
             let value = serde_json::to_vec(&draft)?;
             let batch = crate::task_store::OwnedBatch {
@@ -23400,14 +23401,14 @@ impl Harness {
     /// Withdraw all queued inputs in one commit and return them in admission order.
     /// Inputs that have already entered a run remain part of that run.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
-        self.clear_input_queue_with(id, true, |_, _, _| Ok(((), None)))
+        self.clear_input_queue_with(id, |_| true, |_, _, _| Ok(((), None)))
             .map(|(ordinary, _)| ordinary)
     }
 
     fn clear_input_queue_with<T>(
         &mut self,
         id: Uuid,
-        include_activated_deferred: bool,
+        include: impl Fn(&Submission) -> bool,
         prepare_deferred: impl Fn(
             &Self,
             &mut Conversation,
@@ -23421,9 +23422,7 @@ impl Harness {
             let (mut state, version) = self.load(id)?;
             let mut withdrawn = Vec::new();
             for input in &mut state.submissions {
-                if input.status == Status::Queued
-                    && (include_activated_deferred || !input.kind.is_deferred_compaction_input())
-                {
+                if input.status == Status::Queued && include(input) {
                     let mode = state
                         .input_modes
                         .get(&input.id)
@@ -33220,7 +33219,11 @@ impl Scheduler {
     /// Withdraw ordinary queued inputs while preserving activated compaction inputs.
     pub fn clear_ordinary_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
         self.harness
-            .clear_input_queue_with(id, false, |_, _, _| Ok(((), None)))
+            .clear_input_queue_with(
+                id,
+                |input| !input.kind.is_deferred_compaction_input(),
+                |_, _, _| Ok(((), None)),
+            )
             .map(|(ordinary, _)| ordinary)
     }
 
@@ -33233,22 +33236,71 @@ impl Scheduler {
         operation: Option<Uuid>,
         withdrawal_id: Uuid,
     ) -> Result<(Vec<WithdrawnInput>, Option<DeferredWithdrawalDraft>), Error> {
+        self.clear_input_queue_with_parked_compaction_recovery_checked(
+            authority,
+            operation,
+            withdrawal_id,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Validate all restored inputs before committing a parked withdrawal.
+    /// The check must not access the store. It runs again on a commit conflict.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_parked_compaction_recovery_checked(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+        check: impl Fn(&[WithdrawnInput], Option<&DeferredWithdrawalDraft>) -> Result<(), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, Option<DeferredWithdrawalDraft>), Error> {
         if withdrawal_id.is_nil() {
             return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
         }
         self.harness.clear_input_queue_with(
             authority.conversation,
-            false,
+            |input| !input.kind.is_deferred_compaction_input(),
             |harness, state, ordinary| {
-                harness.prepare_parked_compaction_withdrawal(
+                let (draft, batch) = harness.prepare_parked_compaction_withdrawal(
                     state,
                     authority,
                     operation,
                     withdrawal_id,
                     ordinary,
-                )
+                    false,
+                )?;
+                check(ordinary, draft.as_ref())?;
+                Ok((draft, batch))
             },
         )
+    }
+
+    /// Save one parked input for editing without withdrawing any other queued input.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn withdraw_next_parked_compaction_input(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        withdrawal_id: Uuid,
+    ) -> Result<Option<DeferredWithdrawalDraft>, Error> {
+        if withdrawal_id.is_nil() {
+            return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
+        }
+        self.harness
+            .clear_input_queue_with(
+                authority.conversation,
+                |_| false,
+                |harness, state, _| {
+                    harness.prepare_parked_compaction_withdrawal(
+                        state,
+                        authority,
+                        None,
+                        withdrawal_id,
+                        &[],
+                        true,
+                    )
+                },
+            )
+            .map(|(_, draft)| draft)
     }
 
     /// Clear ordinary queued inputs and selectively withdraw pending compaction
@@ -33302,7 +33354,7 @@ impl Scheduler {
         }
         self.harness.clear_input_queue_with(
             authority.conversation,
-            false,
+            |input| !input.kind.is_deferred_compaction_input(),
             |harness, state, ordinary| {
                 harness.prepare_deferred_compaction_withdrawal(
                     state,

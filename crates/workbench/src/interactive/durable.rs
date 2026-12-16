@@ -796,7 +796,14 @@ impl Conversation {
                     if let Some((pending, origin)) = pending {
                         self.restore_draft(view, pending, origin);
                     }
-                    view.append(event["error"].as_str().unwrap_or("Durable request failed"));
+                    let error = event["error"].as_str().unwrap_or("Durable request failed");
+                    view.append(error);
+                    if parked_request
+                        && (error.contains("4 MiB RPC limit")
+                            || error.contains("withdrawal draft exceeds 16 MiB"))
+                    {
+                        view.append("Use /recover-withdrawn next to restore one parked input.");
+                    }
                     return;
                 }
                 match event["command"].as_str() {
@@ -1247,11 +1254,12 @@ impl Conversation {
             send(json!({"type":"clear_queue","includeContent":true}))?;
             return send(json!({"type":"abort"}));
         }
-        self.send_queue_request(json!({"type":"abort","restoreQueue":true}), send)
+        self.send_queue_request(view, json!({"type":"abort","restoreQueue":true}), send)
     }
 
     fn send_queue_request(
         &mut self,
+        view: &View,
         mut request: Value,
         send: impl FnOnce(Value) -> Result<()>,
     ) -> Result<()> {
@@ -1261,6 +1269,10 @@ impl Conversation {
         let id = Uuid::new_v4();
         request["id"] = json!(id);
         request["recoverParkedDeferred"] = json!(1);
+        let (bytes, has_text, has_images) =
+            self.withdrawal_request_size(view, std::iter::empty())?;
+        request["draftRequestSize"] =
+            json!({"bytes":bytes,"hasText":has_text,"hasImages":has_images});
         send(request)?;
         self.parked_queue_requests.insert(id);
         Ok(())
@@ -1312,7 +1324,7 @@ impl Conversation {
         } else if self.compaction_busy() {
             send(request)
         } else {
-            self.send_queue_request(request, send)
+            self.send_queue_request(view, request, send)
         }
     }
 
@@ -1405,8 +1417,12 @@ impl Conversation {
             view.append("Withdrawn draft recovery is already in progress.");
         } else {
             let id = Uuid::new_v4();
-            send(json!({"type":"durable_get_withdrawn_compaction_draft","id":id,
-                "partialAcknowledgement":true}))?;
+            let mut request = json!({"type":"durable_get_withdrawn_compaction_draft","id":id,
+                "partialAcknowledgement":true});
+            if single && self.parked_recovery_capability {
+                request["recoverNextParked"] = json!(1);
+            }
+            send(request)?;
             self.withdrawal_recovery_request = Some(WithdrawalRecoveryRequest {
                 id,
                 deadline: Instant::now() + Duration::from_secs(30),
@@ -6418,6 +6434,9 @@ for line in sys.stdin:
                 }),
             );
             view.editor.replace("unsent draft".into());
+            let (bytes, ..) = c
+                .withdrawal_request_size(&view, std::iter::empty())
+                .unwrap();
             let mut requests = Vec::new();
             let mut send = |request| {
                 requests.push(request);
@@ -6433,6 +6452,10 @@ for line in sys.stdin:
             let request = &requests[0];
             assert_eq!(request["type"], command);
             assert_eq!(request["recoverParkedDeferred"], 1);
+            assert_eq!(
+                request["draftRequestSize"],
+                json!({"bytes":bytes,"hasText":true,"hasImages":false})
+            );
             let withdrawal = entry_id(&request["id"]).unwrap();
             let response = json!({
                 "type":"response","command":command,"id":withdrawal,"success":true,
@@ -6451,6 +6474,24 @@ for line in sys.stdin:
             assert_eq!(view.draft_images[0].data, "YWJj");
             assert!(view.editor.has_session_bound_text());
             assert!(!c.busy());
+
+            c.navigation_pending = true;
+            c.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":"navigate_entry","success":true,
+                    "data":{"sessionId":session,"messages":[{"role":"branchSummary","content":[
+                        {"type":"text","text":"summary after restoring"}
+                    ]}],"editorDraft":{"role":"user","content":[
+                        {"type":"text","text":"historical input"}
+                    ]}}
+                }),
+            );
+            assert_eq!(view.editor.text, "parked follow-up\n\nunsent draft");
+            assert_eq!(view.draft_images.len(), 1);
+            assert!(view.lines.iter().any(|entry| matches!(entry,
+                Entry::Summary { text, .. } if text == "summary after restoring"
+            )));
 
             let mut acknowledgements = Vec::new();
             c.acknowledge_withdrawal_draft(|request| {
@@ -6477,6 +6518,27 @@ for line in sys.stdin:
             assert_eq!(sends[0]["images"][0]["data"], "YWJj");
             assert_eq!(view.editor.text, "");
         }
+    }
+
+    #[test]
+    fn recover_next_can_request_a_single_parked_input() {
+        let mut c = Conversation {
+            withdrawal_recovery_capability: true,
+            parked_recovery_capability: true,
+            ..Default::default()
+        };
+        let mut view = View::default();
+        view.editor.replace("/recover-withdrawn next".into());
+        assert!(
+            c.start_withdrawal_recovery(&mut view, |request| {
+                assert_eq!(request["type"], "durable_get_withdrawn_compaction_draft");
+                assert_eq!(request["partialAcknowledgement"], true);
+                assert_eq!(request["recoverNextParked"], 1);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(view.editor.text.is_empty());
     }
 
     #[test]

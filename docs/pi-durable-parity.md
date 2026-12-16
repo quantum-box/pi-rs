@@ -484,10 +484,19 @@ still-queued inputs. A separate dequeue can restore the newest parked batch in
 the current conversation. Inputs already placed in the transcript and inputs
 eligible for delivery on a live selective run are excluded. The original text
 and images are restored when available. Older receipts can use their saved
-prepared blocks. The companion commits the withdrawal and its recovery draft
+prepared blocks. For a parked withdrawal, the optional top-level
+`draftRequestSize` reports the current editor's serialized submission size
+with its newline and the `hasText` and `hasImages` flags. The companion adds
+the parked and ordinary inputs and rejects an oversized mixed withdrawal before
+committing it. Without the field, the companion checks against an empty draft.
+An oversized withdrawal on abort still stops the run. The companion commits
+the withdrawal and its recovery draft
 together. A reply with `parkedWithdrawal` identifies the draft for
 acknowledgement. If the reply is lost, `/recover-withdrawn` opens the saved
-draft after reconnecting. Restored inputs require an explicit send.
+draft after reconnecting. With `partialAcknowledgement: true` and
+`recoverNextParked: 1` on `durable_get_withdrawn_compaction_draft`, a non-nil
+UUID request ID can also withdraw one parked input when there is no saved draft.
+This leaves the remaining queue intact. Restored inputs require an explicit send.
 `durable_compaction_end` can also carry `deferredInputs`. It precedes the
 start of the deferred turn. A failure of that turn does not change an
 applied compaction into a failed one.

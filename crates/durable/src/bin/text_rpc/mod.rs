@@ -541,7 +541,8 @@ pub(super) async fn run(
     id: Uuid,
     model: &RoutedModel,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_with_input(scheduler, id, model, input_reader(), emit).await
+    let poll = tokio::time::interval(Duration::from_millis(50));
+    run_with_input(scheduler, id, model, input_reader(), poll, emit).await
 }
 
 async fn run_with_input(
@@ -549,6 +550,7 @@ async fn run_with_input(
     mut id: Uuid,
     model: &RoutedModel,
     mut input: tokio::sync::mpsc::Receiver<Result<Value, String>>,
+    mut poll: tokio::time::Interval,
     mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut inputs = RpcInputContext::new(model);
@@ -587,7 +589,6 @@ async fn run_with_input(
     let mut input_open = true;
     let mut queued = VecDeque::new();
     let mut summary: Option<PendingSummary> = None;
-    let mut poll = tokio::time::interval(Duration::from_millis(50));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -680,7 +681,9 @@ async fn run_with_input(
                         if matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                             inputs.prepare(scheduler, id, model)?;
                         }
-                        watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut retries, request, &mut output).await?;
+                        if let Some(next) = respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut retries, request, &mut output).await? {
+                            watching = next;
+                        }
                         None
                     }
                     None => {
@@ -990,16 +993,17 @@ async fn respond(
     retries: &mut RetryEvents,
     request: Result<Value, String>,
     mut output: impl FnMut(&Value) -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     let request = match validate_request(request) {
         Ok(request) => request,
         Err(error) => {
             output(&response(&Value::Null, Err(error)))?;
-            return Ok(false);
+            return Ok(None);
         }
     };
     let command = request["type"].as_str().unwrap_or_default();
     let mut admitted = false;
+    let mut after_abort = None;
     let mut staged_run_start = None;
     let result = match command {
         "prompt" | "steer" | "follow_up" => {
@@ -1040,7 +1044,7 @@ async fn respond(
             Ok(authority) => {
                 let result = defer_compaction_input(scheduler, authority, &request).await;
                 output(&deferred_input_reply(&request, result))?;
-                return Ok(false);
+                return Ok(None);
             }
             Err(error) => Err(error.into()),
         },
@@ -1088,10 +1092,22 @@ async fn respond(
         #[cfg(feature = "experimental-compaction-deferred")]
         "durable_get_withdrawn_compaction_draft" => (|| {
             let authority = inputs.deferred.authority()?;
-            let draft = scheduler.deferred_withdrawal_draft(authority)
+            let mut draft = scheduler.deferred_withdrawal_draft(authority)
                 .map_err(|error| error.to_string())?;
+            let partial = request["partialAcknowledgement"] == true;
+            let mut withdrew_parked = false;
+            if draft.is_none() && partial && request["recoverNextParked"] == 1 {
+                let withdrawal = parse_non_nil_uuid(&request["id"])
+                    .ok_or("withdrawal ID must be a non-nil UUID")?;
+                draft = scheduler.withdraw_next_parked_compaction_input(authority, withdrawal)
+                    .map_err(|error| error.to_string())?;
+                withdrew_parked = draft.is_some();
+            }
             let mut draft = serde_json::to_value(draft).map_err(|error| error.to_string())?;
-            if !draft.is_null() && request["partialAcknowledgement"] == true {
+            if withdrew_parked {
+                seen.extend(parse_non_nil_uuid(&draft["inputs"][0]["submissionId"]));
+            }
+            if !draft.is_null() && partial {
                 draft["partialAcknowledgement"] = json!(true);
             }
             Ok(Some(draft))
@@ -1195,7 +1211,7 @@ async fn respond(
                     }
                     _ => {
                         output(&response(&request, Err("Parked recovery requires opt-in and a non-nil withdrawal ID".into())))?;
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
             } else {
@@ -1209,13 +1225,21 @@ async fn respond(
                         scheduler, &state, inputs, active, seen, tools, retries, None, false,
                         settled.as_ref().err().map(ToString::to_string), &mut output,
                     )?;
+                    if settled.is_ok() {
+                        // The terminal events have already been published. A navigation
+                        // request can arrive before the next polling tick.
+                        after_abort = Some(state.has_runnable_input() || compaction.is_some());
+                    }
                     settled.and_then(|_| {
                         if request["restoreQueue"] == true {
                             // RPC inputs survive abort. Once the scheduler is stopped,
                             // the same RPC handler can withdraw them before another admission.
                             #[cfg(feature = "experimental-compaction-deferred")]
                             if let Some((authority, operation, withdrawal)) = parked {
-                                return recover_parked_queue(scheduler, authority, Some(operation), withdrawal, seen).map(Some);
+                                return recover_parked_queue(
+                                    scheduler, authority, Some(operation), withdrawal,
+                                    request.get("draftRequestSize"), seen,
+                                ).map(Some);
                             }
                             let withdrawn = scheduler.clear_ordinary_input_queue(id)?;
                             Ok(Some(queue_response(withdrawn, seen, true)))
@@ -1352,7 +1376,7 @@ async fn respond(
             *active = Some(Turn::start(input, &mut output)?);
         }
     }
-    Ok(admitted)
+    Ok(after_abort.or(admitted.then_some(true)))
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -1382,8 +1406,15 @@ fn clear_queue(
         let authority = _inputs.deferred.authority()?;
         let withdrawal =
             parse_non_nil_uuid(&request["id"]).ok_or("withdrawal id must be a non-nil UUID")?;
-        return recover_parked_queue(scheduler, authority, None, withdrawal, seen)
-            .map_err(|error| error.to_string());
+        return recover_parked_queue(
+            scheduler,
+            authority,
+            None,
+            withdrawal,
+            request.get("draftRequestSize"),
+            seen,
+        )
+        .map_err(|error| error.to_string());
     }
     #[cfg(feature = "experimental-compaction-deferred")]
     if let Some(scope) = request.get("deferredCompaction") {
@@ -1416,7 +1447,13 @@ fn clear_queue(
                     if size.is_none() && withdrawal.is_none() {
                         return Ok(());
                     }
-                    check_withdrawal_request_size(size, operation, ordinary, draft)
+                    // The scoped client's size already includes its deferred drafts.
+                    check_withdrawal_request_size(
+                        size,
+                        operation,
+                        ordinary,
+                        draft.filter(|_| size.is_none()),
+                    )
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -1441,10 +1478,25 @@ fn recover_parked_queue(
     authority: &pi_rs_durable::runtime::DeferredCompactionAuthority,
     operation: Option<Uuid>,
     withdrawal: Uuid,
+    draft_size: Option<&Value>,
     seen: &mut HashSet<Uuid>,
 ) -> Result<Value, Error> {
-    let (ordinary, parked) = scheduler
-        .clear_input_queue_with_parked_compaction_recovery(authority, operation, withdrawal)?;
+    let (ordinary, parked) = scheduler.clear_input_queue_with_parked_compaction_recovery_checked(
+        authority,
+        operation,
+        withdrawal,
+        |ordinary, draft| {
+            if let Some(draft) = draft {
+                check_withdrawal_request_size(
+                    draft_size,
+                    operation.unwrap_or(Uuid::nil()),
+                    ordinary,
+                    Some(draft),
+                )?;
+            }
+            Ok(())
+        },
+    )?;
     let mut data = queue_response(ordinary, seen, true);
     if let Some(parked) = parked {
         let mut saved = serde_json::to_value(parked)?;
@@ -1544,10 +1596,7 @@ fn check_withdrawal_request_size(
         }
         Ok(())
     };
-    // A supplied size already includes the original deferred inputs and the editor.
-    if size.is_none()
-        && let Some(draft) = draft
-    {
+    if let Some(draft) = draft {
         for blocks in draft.input_blocks() {
             add_blocks(blocks)?;
         }
@@ -3086,7 +3135,7 @@ mod compaction_publication_tests {
                 )
                 .await
                 .unwrap();
-                (watching, frames)
+                (watching.unwrap_or(false), frames)
             };
 
             let (watching, frames) = call(
@@ -3524,8 +3573,8 @@ mod compaction_publication_tests {
         let mut reply = Value::Null;
         let recover = json!({"type":"durable_get_withdrawn_compaction_draft","id":Uuid::new_v4(),
             "partialAcknowledgement":true});
-        assert!(
-            !respond(
+        assert_eq!(
+            respond(
                 &mut scheduler,
                 id,
                 "fixture",
@@ -3541,7 +3590,8 @@ mod compaction_publication_tests {
                 },
             )
             .await
-            .unwrap()
+            .unwrap(),
+            None
         );
         assert_eq!(
             reply["data"],
@@ -3647,6 +3697,233 @@ mod compaction_publication_tests {
     #[tokio::test]
     async fn esc_recovers_only_unplaced_activated_follow_ups() {
         assert_activated_queue_is_preserved(Some(true)).await;
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn oversized_parked_withdrawal_preserves_both_queues() {
+        assert_rpc_parked_withdrawal_and_summary(true).await;
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn rpc_summarizes_immediately_after_abort_restores_the_queue() {
+        assert_rpc_parked_withdrawal_and_summary(false).await;
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    async fn assert_rpc_parked_withdrawal_and_summary(oversized: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ModelStub {
+            pause_deferred: true,
+            ..Default::default()
+        });
+        let mut scheduler = Scheduler::open_paused_with_provider_adapter(
+            dir.path().join("db"),
+            Options {
+                model: client.clone(),
+                tools: vec![],
+                restart_limit: 3,
+                max_turns: 5,
+                uncertain_policy: UncertainPolicy::RequireReconciliation,
+            },
+            client.clone(),
+        )
+        .unwrap();
+        let id = scheduler
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        for text in ["historical prompt", "second turn"] {
+            scheduler.submit(id, None, text.into()).unwrap();
+            scheduler.wait(id).await.unwrap();
+        }
+        let entries = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let target = entries["entries"][0]["id"].clone();
+        assert!(parse_non_nil_uuid(&target).is_some());
+
+        scheduler.select_provider_adapter(id, true).unwrap();
+        let authority = scheduler
+            .deferred_compaction_authority(id, |_| Ok(()))
+            .unwrap();
+        scheduler
+            .arm_foreground_compaction_inputs(authority.clone())
+            .unwrap();
+        let operation = scheduler
+            .request_foreground_manual_compaction(&authority, 0, None, true)
+            .unwrap()
+            .unwrap();
+        let parked_text = "parked follow-up ".repeat(16);
+        let parked_id = Uuid::new_v4();
+        let last_parked_id = Uuid::new_v4();
+        for (submission, text) in [
+            (Uuid::new_v4(), DEFERRED_PROMPT),
+            (parked_id, parked_text.as_str()),
+            (last_parked_id, "next parked input"),
+        ] {
+            scheduler
+                .stage_foreground_compaction_input(
+                    &authority,
+                    operation,
+                    submission,
+                    text.into(),
+                    InputMode::FollowUp,
+                )
+                .unwrap();
+        }
+        let ordinary_id = scheduler
+            .stage_input(id, "queued ordinary".into(), InputMode::Steer)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client.deferred_started.notified())
+            .await
+            .unwrap();
+
+        let model = RoutedModel {
+            client,
+            suffix: String::new(),
+            has_coding_tools: false,
+            has_image_adapter: true,
+            resume_deferred_compaction_inputs: true,
+        };
+        let (requests, input) = tokio::sync::mpsc::channel(REQUEST_QUEUE_CAPACITY);
+        let (output, mut replies) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        // Keep the initial watcher set throughout the test unless abort updates it.
+        let interval = Duration::from_secs(60);
+        let poll = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        let rpc = run_with_input(&mut scheduler, id, &model, input, poll, |frame| {
+            output.send(frame.clone()).map_err(io::Error::other)
+        });
+        let test_client = async move {
+            let mut call = async |mut request: Value| {
+                let id = request
+                    .get("id")
+                    .and_then(parse_non_nil_uuid)
+                    .unwrap_or_else(Uuid::new_v4);
+                request["id"] = json!(id);
+                requests.send(Ok(request)).await.unwrap();
+                loop {
+                    let frame = replies.recv().await.unwrap();
+                    if frame["type"] == "response" && frame["id"] == json!(id) {
+                        break frame;
+                    }
+                }
+            };
+            // The editor already has text. Each queue fits alone. Joined with the
+            // escaped paragraph breaks, the complete request fits exactly or is one byte over.
+            let combined = format!("\n\nqueued ordinary\n\n{parked_text}\n\nnext parked input");
+            let added = (serde_json::to_vec(&combined).unwrap().len() - 2) as u64;
+            let size = json!({
+                "bytes": MAX_REQUEST_BYTES - added + u64::from(oversized),
+                "hasText": true, "hasImages": false
+            });
+            let abort = json!({
+                "type":"abort","restoreQueue":true,"recoverParkedDeferred":1,
+                "draftRequestSize":size.clone()
+            });
+            let interrupted = call(abort).await;
+            let restored = if oversized {
+                assert_eq!(interrupted["success"], false, "{interrupted}");
+                assert!(interrupted["error"].as_str().unwrap().contains("4 MiB"));
+                let state = call(json!({"type":"get_state"})).await;
+                assert_eq!(state["data"]["isStreaming"], false);
+                assert_eq!(state["data"]["pendingMessageCount"], 3);
+                assert_eq!(
+                    state["data"]["durableDeferredCompactionInputs"]["parkedInputs"],
+                    true
+                );
+                let clear = call(json!({
+                    "type":"clear_queue","includeContent":true,"recoverParkedDeferred":1,
+                    "draftRequestSize":size
+                }))
+                .await;
+                assert_eq!(clear["success"], false, "{clear}");
+                assert!(clear["error"].as_str().unwrap().contains("4 MiB"));
+                let saved = call(json!({"type":"durable_get_withdrawn_compaction_draft"})).await;
+                assert_eq!(saved["success"], true, "{saved}");
+                assert!(saved["data"].is_null());
+
+                let recover_one = json!({
+                    "type":"durable_get_withdrawn_compaction_draft","id":Uuid::new_v4(),
+                    "partialAcknowledgement":true,"recoverNextParked":1
+                });
+                let next = call(recover_one.clone()).await;
+                assert_eq!(next["success"], true, "{next}");
+                assert_eq!(
+                    next["data"]["inputs"],
+                    json!([{
+                        "submissionId":parked_id,"followUp":true,
+                        "content":[{"type":"text","text":parked_text}]
+                    }])
+                );
+                assert_eq!(call(recover_one).await, next);
+                let acknowledged = call(json!({
+                    "type":"durable_ack_withdrawn_compaction_input",
+                    "operationId":operation,"withdrawalId":next["data"]["withdrawalId"],
+                    "submissionId":parked_id
+                }))
+                .await;
+                assert_eq!(acknowledged["success"], true, "{acknowledged}");
+                call(json!({"type":"clear_queue","includeContent":true,"recoverParkedDeferred":1}))
+                    .await
+            } else {
+                interrupted
+            };
+            assert_eq!(restored["success"], true, "{restored}");
+            assert_eq!(restored["data"]["steering"], json!(["queued ordinary"]));
+            let expected = if oversized {
+                json!(["next parked input"])
+            } else {
+                json!([parked_text, "next parked input"])
+            };
+            assert_eq!(restored["data"]["followUp"], expected);
+            let withdrawal = parse_non_nil_uuid(&restored["id"]).unwrap();
+
+            let navigated = call(json!({
+                "type":"navigate_entry","entryId":target,"summarize":true,"reserve_tokens":128
+            }))
+            .await;
+            assert_eq!(navigated["success"], true, "{navigated}");
+            assert_eq!(navigated["data"]["sessionId"], json!(id));
+            assert!(
+                navigated["data"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| {
+                        message["role"] == "branchSummary"
+                            && message["content"][0]["text"] == "fixture response"
+                    })
+            );
+            let saved = call(json!({"type":"durable_get_withdrawn_compaction_draft"})).await;
+            assert_eq!(saved["success"], true, "{saved}");
+            assert_eq!(saved["data"]["withdrawalId"], json!(withdrawal));
+            let saved_ids: Vec<_> = saved["data"]["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|input| parse_non_nil_uuid(&input["submissionId"]).unwrap())
+                .collect();
+            let expected_ids = if oversized {
+                vec![ordinary_id, last_parked_id]
+            } else {
+                vec![ordinary_id, parked_id, last_parked_id]
+            };
+            assert_eq!(saved_ids, expected_ids);
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(rpc, test_client)
+        })
+        .await
+        .expect("abort and branch summarization should settle without polling or reconnecting");
+        result.unwrap();
+        scheduler.shutdown().await.unwrap();
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -3895,6 +4172,7 @@ mod compaction_publication_tests {
                     &authority,
                     Some(Uuid::new_v4()),
                     Uuid::new_v4(),
+                    None,
                     &mut seen,
                 )
                 .unwrap();
@@ -4250,7 +4528,7 @@ mod compaction_publication_tests {
         let mut active = None;
         let mut tools = None;
         let mut frames = Vec::new();
-        assert!(
+        assert_eq!(
             respond(
                 &mut scheduler,
                 id,
@@ -4267,7 +4545,8 @@ mod compaction_publication_tests {
                 },
             )
             .await
-            .unwrap()
+            .unwrap(),
+            Some(true)
         );
 
         assert_eq!(
@@ -4928,7 +5207,8 @@ mod occurrence_tests {
         let model = branch_summary_fixture_route();
         let (requests, input) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
         let (output, mut replies) = mpsc::unbounded_channel::<Value>();
-        let rpc = run_with_input(&mut scheduler, id, &model, input, |frame| {
+        let poll = tokio::time::interval(Duration::from_millis(50));
+        let rpc = run_with_input(&mut scheduler, id, &model, input, poll, |frame| {
             output.send(frame.clone()).map_err(io::Error::other)
         });
         let client = async {
