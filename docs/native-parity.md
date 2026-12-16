@@ -571,7 +571,10 @@ Restoring a session with conversation history in print, interactive, or RPC
 mode checks the relay catalog for a retired model saved in that history when
 the route has no complete catalog and endpoint probes are allowed. If the
 saved ID still matches, restoration sends the relay's advertised spelling
-and keeps the saved ID in the session selection. For an imported Pi branch,
+and keeps the saved ID in the session selection. When the relay lists the
+saved spelling and a differently cased configured ID, restoration uses the
+exact saved ID and its settings. A single advertised spelling still allows
+the configured case-insensitive match. For an imported Pi branch,
 pi-rs records the saved ID and thinking level before requesting a reply
 through the relay alias. Later resumes can resolve the current relay spelling
 and reuse the saved ID's overrides. A thinking level change during a request
@@ -592,12 +595,14 @@ also invalidates the previous catalog, including when switching to a session
 in the same directory. The next session selection fetches a fresh list when
 it needs that relay, and earlier lookups cannot publish against the changed
 configuration. Scoped RPC `cycle_model` also skips models absent from the
-latest applicable Qwen relay or Ollama listing. An explicit model definition
-or a separate model route keeps the scoped choice available.
+latest applicable Qwen relay or Ollama listing, including bundled models.
+A model definition in `models.json` or a model-specific endpoint or
+authorization keeps the scoped choice available.
 If the relay confirms retirement, the first available scoped model takes
-precedence over the provider fallback. When discovery remains
-unavailable, RPC `set_model` can return to a retired relay model retained at
-startup or in the scope.
+precedence over the provider fallback. Exact scope matches preserve distinct
+spellings advertised by the relay on the selected route. When discovery
+remains unavailable, RPC `set_model` can return to a retired relay model
+retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
 settings. Model listings show the relay compatibility metadata for advertised
 retired IDs without adding entries.

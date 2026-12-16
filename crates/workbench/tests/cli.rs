@@ -14808,6 +14808,120 @@ fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
 }
 
 #[test]
+fn qwen_relay_resume_keeps_a_distinct_advertised_id_over_a_configured_alias() {
+    let provider = "qwen-token-plan-individual";
+    let saved = "qwen4-max-preview";
+    let configured = "QWEN4-MAX-PREVIEW";
+    for (advertised, expected, max_tokens, thinking) in [
+        (vec![configured, saved], saved, 8192, "xhigh"),
+        (vec![configured], configured, 4096, "off"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        std::fs::write(
+            workspace.join("settings.json"),
+            json!({
+                "defaultProvider":provider, "defaultModel":"qwen4-max", "defaultThinkingLevel":"off",
+                "modelThinkingLevels":{(format!("{provider}/{saved}")):"xhigh"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("models.json"),
+            json!({"providers":{(provider):{
+                "models":[{"id":configured,"maxTokens":4096,"reasoning":false}],
+                "modelOverrides":{(saved):{"maxTokens":8192}},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let path = workspace.join("history.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(provider), saved, None)
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+        drop(session);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = qwen_relay_catalog_fixture(listener, vec![Some(advertised)]);
+        let events = qwen_relay_rpc_events(
+            &workspace,
+            &endpoint,
+            [
+                json!({"id":"switch", "type":"switch_session", "sessionPath":path}),
+                json!({"id":"restored", "type":"get_state"}),
+            ],
+        );
+        let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+        assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
+        let state = &response("restored")["data"];
+        assert_eq!(state["model"]["id"], expected, "{events:?}");
+        assert_eq!(state["model"]["maxTokens"], max_tokens, "{events:?}");
+        assert_eq!(state["thinkingLevel"], thinking, "{events:?}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn qwen_relay_retirement_keeps_distinct_advertised_scope_ids() {
+    let provider = "qwen-token-plan-individual";
+    let lower = "qwen4-max";
+    let upper = "QWEN4-MAX";
+    let scope = format!("{provider}/{lower}");
+    for (advertised, expected, max_tokens) in [
+        (vec![upper, lower], lower, 8192),
+        (vec![upper], upper, 4096),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":provider,"defaultModel":"qwen4-max-preview"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{
+                (lower):{"maxTokens":8192}, (upper):{"maxTokens":4096},
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = qwen_relay_catalog_fixture(listener, vec![Some(advertised)]);
+        let output = saved_model_rpc(
+            root.path(),
+            &[
+                "--endpoint",
+                &endpoint,
+                "--api-key",
+                "fixture",
+                "--models",
+                &scope,
+            ],
+            &[],
+        );
+        for model in saved_model_states(output) {
+            assert_eq!(model["id"], expected, "{model}");
+            assert_eq!(model["maxTokens"], max_tokens, "{model}");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn qwen_relay_startup_scope_prefers_exact_model_spelling() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";

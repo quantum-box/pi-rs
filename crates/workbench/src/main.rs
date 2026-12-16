@@ -1770,13 +1770,21 @@ impl Cli {
             .chain(advertised.iter().map(String::as_str))
             .chain(bundled.iter().map(String::as_str))
         {
-            // A configured spelling owns every case variant for fallback.
-            // Resolve ownership before filtering so a rejected configured ID
-            // cannot reappear from discovery or the bundled catalog.
+            // An advertised Qwen ID is distinct when the relay lists both spellings.
+            // Otherwise the configured spelling owns the case variants for fallback.
+            let distinct = model_selection::is_qwen_token_plan(provider)
+                && model_selection::has_distinct_model_spelling(advertised, id);
+            let same_id = |candidate: &str, id: &str| {
+                if distinct {
+                    candidate == id
+                } else {
+                    candidate.eq_ignore_ascii_case(id)
+                }
+            };
             let mut owners = self
                 .model_profiles
                 .configured_model_ids(provider)
-                .filter(|configured| configured.eq_ignore_ascii_case(id));
+                .filter(|configured| same_id(configured, id));
             let owner = owners.next();
             if owner.is_some_and(|owner| self.model_endpoint_for(provider, Some(owner)) != endpoint)
                 || owners.any(|owner| self.model_endpoint_for(provider, Some(owner)) != endpoint)
@@ -1785,7 +1793,7 @@ impl Cli {
             }
             let id = owner.unwrap_or(id);
             if self.model_endpoint_for(provider, Some(id)) == endpoint
-                && !models.iter().any(|model| model.eq_ignore_ascii_case(id))
+                && !models.iter().any(|model| same_id(model, id))
             {
                 models.push(id.to_owned());
             }
@@ -1834,15 +1842,28 @@ impl Cli {
             .model_profiles
             .provider(provider.unwrap_or("ollama"))
             .is_none_or(|provider| {
-                if let Some(id) = model_selection::configured_retired_model_id(
+                let configured = model_selection::configured_retired_model_id(
                     &self.model_profiles,
                     &provider,
                     &model,
-                ) {
+                );
+                let distinct_relay_id = !self.model_explicit
+                    && configured.is_some_and(|id| id != model.as_str())
+                    && model_selection::is_qwen_token_plan(&provider)
+                    && provider.adapter() == providers::Adapter::ChatCompletions
+                    && self.retirement_requires_relay_catalog(&provider)
+                    && self.advertised_models(&provider).is_some_and(|models| {
+                        model_selection::has_distinct_model_spelling(models, &model)
+                    });
+                if let Some(id) = configured.filter(|_| !distinct_relay_id) {
                     model = id.to_owned();
                 }
                 if !self.model_explicit && !self.saved_model_route_available(&provider, &model) {
                     return true;
+                }
+                if distinct_relay_id {
+                    restored_qwen_relay = true;
+                    return false;
                 }
                 let retired = model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
@@ -1910,9 +1931,18 @@ impl Cli {
         }
         let provider = self.model_profiles.provider(id)?;
         let endpoint = self.endpoint_for(&provider);
+        // A differently cased definition can still shadow a separate advertised ID.
         ((!self.connection_explicit || &provider == connection_provider)
             && self.retirement_requires_relay_catalog(&provider)
-            && self.is_retired_qwen_relay_model(&provider, model)
+            && model_selection::is_qwen_token_plan(&provider)
+            && model_selection::retired_builtin_model_id(&provider, model).is_some()
+            && !self
+                .model_profiles
+                .configured_model_ids(&provider)
+                .any(|id| id == model)
+            && self
+                .model_profiles
+                .has_model_definition_for_endpoint(&provider, model, endpoint)
             && self.model_endpoint_for(&provider, Some(model)) == endpoint
             && self.allow_endpoint_probes(endpoint)
             && self.advertised_models(&provider).is_none())

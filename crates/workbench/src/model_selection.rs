@@ -149,6 +149,13 @@ pub(super) fn is_qwen_token_plan(provider: &Provider) -> bool {
     )
 }
 
+pub(super) fn has_distinct_model_spelling(models: &[String], id: &str) -> bool {
+    models.iter().any(|model| model == id)
+        && models
+            .iter()
+            .any(|model| model != id && model.eq_ignore_ascii_case(id))
+}
+
 pub(super) fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
     let ids: &[_] = match provider.id() {
         "ant-ling" => &["Ling-2.6-flash", "Ling-2.6-1T", "Ring-2.6-1T"],
@@ -2252,6 +2259,46 @@ mod tests {
         let (choices, warnings) = scoped_choices(["widget:bad:high"], &catalogs);
         assert_eq!(choices[0].pattern(), "anthropic/widget-z");
         assert!(warnings[0].contains("Invalid thinking level \"bad\""));
+    }
+
+    #[test]
+    fn qwen_relay_fallback_keeps_configured_route_ownership_for_each_advertised_id() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let name = "qwen-token-plan-individual";
+        let lower = "qwen4-max";
+        let upper = "QWEN4-MAX";
+        let replacement = "relay-replacement";
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers":{(name):{
+                "baseUrl":"https://relay.example/v1",
+                "models":[{"id":upper,"baseUrl":"https://other.example/v1"}],
+            }}
+        }))
+        .unwrap();
+        let provider = args.model_profiles.provider(name).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).to_owned();
+
+        for (generation, (advertised, expected)) in [
+            (vec![lower, replacement], vec![replacement]),
+            (vec![upper, lower, replacement], vec![lower, replacement]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            args.remember_advertised_models(super::super::CompleteCatalog {
+                endpoint: args.endpoint.clone(),
+                provider: provider.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(advertised.into_iter().map(str::to_owned).collect()),
+                generation: generation as u64,
+            });
+            assert_eq!(args.relay_fallback_models(&provider, false).unwrap(), expected);
+        }
     }
 
     #[test]

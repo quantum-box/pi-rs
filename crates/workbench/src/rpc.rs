@@ -3446,7 +3446,12 @@ fn scoped_cycle_choice_available(
         return true;
     };
     let model = &choice.model;
-    if advertised.contains(model) || args.model_profiles.has_model_definition(provider, model) {
+    if advertised.contains(model)
+        || args
+            .model_profiles
+            .configured_model_ids(provider)
+            .any(|id| id == model.as_str())
+    {
         return true;
     }
 
@@ -6146,12 +6151,15 @@ mod tests {
         let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
         let name = "qwen-token-plan-individual";
         let current = "qwen4-max";
+        let bundled = "qwen3.8-max";
         let removed = "qwen4-max-preview";
         let alternate = "relay-alternate";
+        let configured = "relay-configured";
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
             "providers": {(name): {
                 "baseUrl": "https://relay.example/v1",
                 "apiKey": "fixture-default",
+                "models": [{"id":configured}],
                 "modelOverrides": {
                     (alternate): {"headers": {"Authorization": "Bearer fixture-alternate"}}
                 }
@@ -6166,10 +6174,12 @@ mod tests {
         let scope = Catalog::static_models(
             &args,
             provider.clone(),
-            [current, removed, alternate].map(str::to_owned).to_vec(),
+            [current, bundled, removed, alternate, configured]
+                .map(str::to_owned)
+                .to_vec(),
         );
         args.resolve_model_scope(
-            [current, removed, alternate]
+            [current, bundled, removed, alternate, configured]
                 .map(|model| format!("{name}/{model}:low"))
                 .to_vec(),
             &[scope],
@@ -6185,8 +6195,8 @@ mod tests {
             .list_response(args);
         };
 
-        listing(&mut args, &[current, removed]);
-        assert_eq!(available_models(&args, false).unwrap().choices.len(), 3);
+        listing(&mut args, &[current, bundled, removed]);
+        assert_eq!(available_models(&args, false).unwrap().choices.len(), 5);
         listing(&mut args, &[current]);
 
         let cycled = command(&json!({"type": "cycle_model"}), &mut args, &mut None)
@@ -6195,7 +6205,11 @@ mod tests {
         assert_eq!(cycled["model"]["id"], alternate);
         assert_eq!(cycled["thinkingLevel"], "low");
         assert_eq!(cycled["isScoped"], true);
-        assert_eq!(args.model_scope.len(), 3);
+        let cycled = command(&json!({"type": "cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["id"], configured);
+        assert_eq!(args.model_scope.len(), 5);
     }
 
     #[test]
