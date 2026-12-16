@@ -3764,6 +3764,32 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
     }
 
     #[test]
+    fn external_hidden_theme_requires_the_matching_alternative_to_start_with_dot() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("package");
+        let shared = directory.path().join(".shared");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let theme = shared.join("theme.json");
+        std::fs::write(&theme, "{}").unwrap();
+        let paths = [theme];
+        for (exclude, enabled) in [
+            ("!../{..,*}/[t]heme.json", true),
+            ("!../{..,.shared}/[t]heme.json", false),
+            ("!../{..,.other,*}/theme.json", true),
+            ("!../{..,.sh*}/theme.json", false),
+            ("!{..,themes}/.shared/theme{,s}.[j]son", false),
+        ] {
+            let declaration = json!({"themes":["../.shared/theme.json", exclude]});
+            let selected = collect_package_themes(&root, &declaration).unwrap();
+            let expected = if enabled { paths.as_slice() } else { &[] };
+            assert_eq!(selected.as_slice(), expected, "{exclude}");
+            let filter = ResourceFilter::new(&declaration, "themes").unwrap();
+            assert_eq!(filter.states(&paths, &root).unwrap(), [(0, enabled)], "{exclude}");
+        }
+    }
+
+    #[test]
     fn external_theme_manifest_and_settings_match_relative_paths() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("package");

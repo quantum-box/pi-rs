@@ -310,20 +310,27 @@ fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {
             }
             continue;
         }
-        let Ok(glob) = resource_glob(segment, true) else {
-            return false;
-        };
-        let matcher = glob.compile_matcher();
-        let literal_parent = segment == ".."
-            || (segment.contains('{')
-                && expand_braces(segment, true)
-                    .is_some_and(|variants| variants.iter().any(|part| part == "..")));
-        let allows_dot = literal_parent || segment.starts_with('.') || segment.starts_with("[.]");
+        // A pattern with an unsupported or oversized expansion can still
+        // contain a simple brace group in one path segment. Dot matching
+        // and the literal parent rule belong to the matching alternative.
+        let expanded = segment.contains('{').then(|| expand_braces(segment, true)).flatten();
+        let patterns = expanded.as_deref().map_or_else(
+            || vec![segment],
+            |variants| variants.iter().map(String::as_str).collect(),
+        );
+        let matchers = patterns.into_iter().filter_map(|part| {
+            let glob = resource_glob(part, true).ok()?;
+            let dot = part.starts_with('.') || part.starts_with("[.]");
+            Some((part == "..", dot, glob.compile_matcher()))
+        }).collect::<Vec<_>>();
         for (index, component) in components.iter().enumerate().rev() {
-            matched[index + 1] = matched[index]
-                && (allows_dot || !component.starts_with('.'))
-                && (*component != ".." || literal_parent)
-                && matcher.is_match(component);
+            matched[index + 1] = matched[index] && matchers.iter().any(|(parent, dot, matcher)| {
+                if *component == ".." {
+                    *parent
+                } else {
+                    (*dot || !component.starts_with('.')) && matcher.is_match(component)
+                }
+            });
         }
         matched[0] = false;
     }
@@ -507,7 +514,7 @@ fn expand_braces(pattern: &str, allow_empty: bool) -> Option<Vec<String>> {
         }
         Some(())
     }
-    if pattern.contains(['[', ']']) || has_extglob(pattern) {
+    if (!allow_empty && pattern.contains(['[', ']'])) || has_extglob(pattern) {
         return None;
     }
     let mut out = Vec::new();
