@@ -163,6 +163,9 @@ macro_rules! declare_task_schema {
             /// Presentation metadata retained atomically with a nested tool result.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             nested_tool_subject: Option<Result<serde_json::Map<String, Value>, String>>,
+            /// Hook-processed result retained through the nested tool's failure drain.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            nested_tool_failure_result: Option<Value>,
             /// Metadata from a proven cancellation, separate from held success.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             nested_cancel_subject: Option<Result<serde_json::Map<String, Value>, String>>,

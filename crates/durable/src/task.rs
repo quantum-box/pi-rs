@@ -50,6 +50,7 @@ impl Task {
             state: TaskState::Ready,
             attempt_id: None,
             nested_tool_subject: None,
+            nested_tool_failure_result: None,
             nested_cancel_subject: None,
             retired_attempt_id: None,
             waking_park_attempt: None,
@@ -119,6 +120,13 @@ impl Task {
             return None;
         }
         self.nested_tool_subject.as_ref()
+    }
+
+    pub(crate) fn nested_tool_failure_result(&self) -> Option<&Value> {
+        if matches!(self.state, TaskState::Failed(_)) {
+            return self.nested_tool_failure_result.as_ref();
+        }
+        None
     }
 
     /// Execution-intent metadata committed with an aborted or interrupted child.
@@ -234,6 +242,7 @@ impl Task {
             && self.recovered_initial_subject_arguments_version.is_none()
             && self.attempt_id.is_none()
             && self.nested_tool_subject.is_none()
+            && self.nested_tool_failure_result.is_none()
             && self.nested_cancel_subject.is_none()
             && self.retired_attempt_id.is_none()
             && self.waking_park_attempt.is_none()
@@ -854,6 +863,31 @@ impl Task {
         Ok(())
     }
 
+    pub(crate) fn hold_nested_tool_failure(
+        &mut self,
+        reason: String,
+        result: Value,
+    ) -> Result<(), TransitionError> {
+        if !self.task_tool || !self.replay_safe || !matches!(self.owner, TaskOwner::Task(_)) {
+            return Err(TransitionError::InvalidState);
+        }
+        self.hold_failure(reason)?;
+        self.nested_tool_failure_result = Some(result);
+        Ok(())
+    }
+
+    pub(crate) fn recover_held_nested_tool_failure(
+        &mut self,
+        reason: String,
+    ) -> Result<(), TransitionError> {
+        let TaskState::Completing(result) = &mut self.state else {
+            return Err(TransitionError::InvalidState);
+        };
+        self.nested_tool_failure_result = Some(std::mem::take(result));
+        self.state = TaskState::CompletingFailed(reason);
+        Ok(())
+    }
+
     pub(crate) fn finalize(&mut self) -> Result<(), TransitionError> {
         self.state = match &self.state {
             TaskState::Completing(value) => TaskState::Succeeded(value.clone()),
@@ -880,6 +914,7 @@ impl Task {
     pub fn fail(&mut self, reason: String) -> Result<(), TransitionError> {
         self.require_running()?;
         self.nested_tool_subject = None;
+        self.nested_tool_failure_result = None;
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
         self.aborted_execution_attempt = None;
@@ -1006,6 +1041,57 @@ mod tests {
         task.finish_restart_cleanup().unwrap();
         assert_eq!(task.state(), &TaskState::Failed("restart limit".into()));
     }
+    #[test]
+    fn held_invalid_park_recovers_the_saved_hook_result_as_a_failure() {
+        let reason = "Tool returned an invalid park: invalid wait size";
+        let checkpoint = Checkpoint {
+            phase: "replay-safe-async-after".into(),
+            data: json!({
+                "version": 1,
+                "arguments": {},
+                "outcome": pi_rs_core::Outcome::Failed(reason.into()),
+                "host_error": "invalid_park",
+                "invalid_execution_park": true,
+            }),
+        };
+        let mut task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Task(Uuid::new_v4()),
+            checkpoint,
+            3,
+        )
+        .unwrap()
+        .registered("fixture".into(), true)
+        .into_task_tool();
+        task.start_attempt(Uuid::new_v4()).unwrap();
+        let running = task.clone();
+        let result = serde_json::to_value(crate::async_task_tool::DurableTaskResult::Rich {
+            task_content_v1: crate::extension::ToolBlockResult {
+                output: vec![json!({"type": "text", "text": "afterTool result"})],
+                diagnostics: vec![crate::runtime::ToolDiagnostic {
+                    severity: crate::runtime::DiagnosticSeverity::Error,
+                    code: Some("invalid_park".into()),
+                    message: reason.into(),
+                }],
+                extra: [("isError".into(), json!(true))].into_iter().collect(),
+            },
+        })
+        .unwrap();
+        task.hold_success(result.clone()).unwrap();
+        task.record_completed_attempt(&running).unwrap();
+        let stored = serde_json::to_value(task).unwrap();
+        assert!(stored.get("nested_tool_failure_result").is_none());
+        let mut task: Task = serde_json::from_value(stored).unwrap();
+        let recovered = crate::async_task_tool::held_invalid_park_failure_reason(&task).unwrap();
+        assert_eq!(recovered, reason);
+        task.recover_held_nested_tool_failure(recovered).unwrap();
+        assert!(task.nested_tool_failure_result().is_none());
+        task.request_abort().unwrap();
+        task.finalize().unwrap();
+        assert_eq!(task.state(), &TaskState::Failed(reason.into()));
+        assert_eq!(task.nested_tool_failure_result(), Some(&result));
+    }
+
     #[test]
     fn fresh_admission_requires_all_initial_lifecycle_fields() {
         let base = task(3)

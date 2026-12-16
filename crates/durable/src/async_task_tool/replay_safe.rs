@@ -527,6 +527,8 @@ struct ParkCheckpoint {
     checkpoint: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     park_attempt: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_metadata: Option<ReportedMetadata>,
 }
 
 pub(crate) fn park_subject_result_matches(
@@ -790,12 +792,12 @@ struct HookCheckpoint {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     diagnostics: Vec<crate::runtime::ToolDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    invalid_park_progress: Option<InvalidParkProgress>,
+    invalid_park_progress: Option<ReportedMetadata>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InvalidParkProgress {
+struct ReportedMetadata {
     #[serde(
         default,
         deserialize_with = "deserialize_present_details",
@@ -803,6 +805,36 @@ struct InvalidParkProgress {
     )]
     details: Option<serde_json::Value>,
     diagnostics: Vec<crate::runtime::ToolDiagnostic>,
+}
+
+impl ReportedMetadata {
+    fn is_empty(&self) -> bool {
+        self.details.is_none() && self.diagnostics.is_empty()
+    }
+
+    fn with_report(&self, report: &DurableToolProgress) -> Self {
+        Self {
+            details: report.details.as_ref().or(self.details.as_ref()).cloned(),
+            diagnostics: self
+                .diagnostics
+                .iter()
+                .chain(&report.diagnostics)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !valid_reported_diagnostics(&self.diagnostics)
+            || serde_json::to_vec(self)
+                .map_err(|error| error.to_string())?
+                .len()
+                > super::MAX_CHECKPOINTABLE_PROGRESS_BYTES
+        {
+            return Err("invalid checkpointable progress metadata".into());
+        }
+        Ok(())
+    }
 }
 
 fn deserialize_present_details<'de, D: serde::Deserializer<'de>>(
@@ -833,12 +865,7 @@ fn decode_after_checkpoint(data: &serde_json::Value) -> Result<HookCheckpoint, S
         return Err("invalid execution park checkpoint".into());
     }
     if let Some(progress) = &checkpoint.invalid_park_progress
-        && (!checkpoint.invalid_execution_park
-            || !valid_reported_diagnostics(&progress.diagnostics)
-            || serde_json::to_vec(progress)
-                .map_err(|e| e.to_string())?
-                .len()
-                > super::MAX_CHECKPOINTABLE_PROGRESS_BYTES)
+        && (!checkpoint.invalid_execution_park || progress.validate().is_err())
     {
         return Err("invalid execution park progress".into());
     }
@@ -876,6 +903,52 @@ pub(crate) fn after_checkpoint_has_execution(task: &Task) -> bool {
                 || (invalid_execution_park && task.replay_safe())
         },
     )
+}
+
+/// Older schedulers held an executed invalid park as a successful transition.
+pub(crate) fn held_invalid_park_failure_reason(task: &Task) -> Option<String> {
+    use crate::task::{TaskOwner, TaskState};
+
+    let TaskState::Completing(value) = task.state() else {
+        return None;
+    };
+    if !task.is_task_tool()
+        || !task.replay_safe()
+        || !matches!(task.owner(), TaskOwner::Task(_))
+        || task.retains_task_children_on_success()
+        || task.retired_attempt_id().is_none()
+        || task.checkpoint().phase != "replay-safe-async-after"
+        || task
+            .checkpoint()
+            .data
+            .get("invalid_execution_park")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    {
+        return None;
+    }
+    let (
+        super::ReplaySafeAfterEvidence::HostError {
+            code,
+            outcome: Outcome::Failed(reason),
+        },
+        true,
+    ) = checked_after_checkpoint_evidence(&task.checkpoint().data).ok()?
+    else {
+        return None;
+    };
+    let DurableTaskResult::Rich { task_content_v1 } =
+        serde_json::from_value::<DurableTaskResult>(value.clone()).ok()?
+    else {
+        return None;
+    };
+    let diagnostic = crate::runtime::ToolDiagnostic {
+        severity: crate::runtime::DiagnosticSeverity::Error,
+        code: Some(code),
+        message: bounded_diagnostic(&reason),
+    };
+    validate_content_hook_result(&task_content_v1, Some(&diagnostic), false).ok()?;
+    Some(reason)
 }
 
 /// Match the result saved in the transaction that advanced the execution to after.
@@ -1554,6 +1627,7 @@ struct Host<'a, 'b> {
     cancellation: &'a pi_rs_core::CancellationToken,
     admission: &'a AdmissionHandle<'a>,
     progress: Mutex<ReportedProgress>,
+    parked_metadata: ReportedMetadata,
     output_limits: crate::output::OutputLimits,
 }
 
@@ -1742,6 +1816,10 @@ impl DurableTaskHost for Host<'_, '_> {
 
     async fn report_progress(&self, progress: DurableToolProgress) -> Result<(), String> {
         let mut current = self.progress.lock().map_err(|error| error.to_string())?;
+        // A report replaces this attempt's snapshot. Earlier parks contribute once.
+        if !self.parked_metadata.is_empty() {
+            self.parked_metadata.with_report(&progress).validate()?;
+        }
         self.commit_progress(&progress)?;
         *current = ReportedProgress {
             replacement: progress,
@@ -1966,6 +2044,15 @@ impl DurableTaskHost for Host<'_, '_> {
             return Ok(None);
         }
         let task = docs.get_owned_child(child.task_id())?;
+        if let Some(value) = task.nested_tool_failure_result() {
+            let DurableTaskResult::Rich { task_content_v1 } = serde_json::from_value(value.clone())
+                .map_err(|_| "invalid nested failure result")?
+            else {
+                return Err("missing rich nested failure result".into());
+            };
+            validate_content_result(&task_content_v1)?;
+            return Ok(Some(AsyncTaskResult::Rich(task_content_v1)));
+        }
         if !task.replay_safe()
             && task
                 .kind()
@@ -2485,7 +2572,7 @@ impl Executor {
         args: serde_json::Value,
         code: &str,
         reason: &str,
-        invalid_park_progress: Option<DurableToolProgress>,
+        invalid_park_progress: Option<ReportedMetadata>,
     ) -> Result<Step, String> {
         self.bounded_hook_arguments(&args)?;
         let invalid_execution_park = invalid_park_progress.is_some();
@@ -2518,12 +2605,7 @@ impl Executor {
             host_error: Some(code.into()),
             invalid_execution_park,
             diagnostics: Vec::new(),
-            invalid_park_progress: invalid_park_progress
-                .filter(|progress| progress.details.is_some() || !progress.diagnostics.is_empty())
-                .map(|progress| InvalidParkProgress {
-                    details: progress.details,
-                    diagnostics: progress.diagnostics,
-                }),
+            invalid_park_progress: invalid_park_progress.filter(|progress| !progress.is_empty()),
         };
         let limit = checkpoint.size_limit();
         let data = serde_json::to_value(checkpoint).map_err(|e| e.to_string())?;
@@ -3026,11 +3108,14 @@ impl Executor {
             value => value,
         }
         .ok_or("rich result exceeds size limit")?;
-        if invalid_execution_park {
-            docs.cancel_children_on_completion = true;
-        }
         if host_error.is_none() || invalid_execution_park {
             self.stage_after_subject(task, docs, &args, admission, cancel)?;
+        }
+        if invalid_execution_park {
+            let Outcome::Failed(reason) = outcome else {
+                return Err("invalid execution park outcome".into());
+            };
+            docs.stage_nested_tool_failure(reason);
         }
         Ok(Step::Succeed(value))
     }
@@ -4759,6 +4844,8 @@ impl Handler for Executor {
         };
         #[cfg(test)]
         crash_test_boundary(&self.tool.spec().name, task.id(), "intent");
+        let carries_park_metadata = self.uses_nested_invalid_park_after(task, admission);
+        let mut parked_metadata = ReportedMetadata::default();
         let (resume, saved_args) = match task.checkpoint().phase.as_str() {
             "initial" => (
                 DurableToolResume {
@@ -4792,6 +4879,18 @@ impl Handler for Executor {
                     || (stored.version == 2 && stored.park_attempt.is_none())
                 {
                     return Err("unsupported durable checkpoint version".into());
+                }
+                if carries_park_metadata {
+                    if let Some(metadata) = stored.reported_metadata {
+                        metadata.validate()?;
+                        parked_metadata = metadata;
+                    } else if let Some(attempt) = task.waking_park_attempt().or(stored.park_attempt)
+                        && let Some(entry) = admission.read_checkpointable_progress(attempt)?
+                    {
+                        // Older park checkpoints have only the attempt-local report.
+                        parked_metadata =
+                            parked_metadata.with_report(&decode_durable_progress(&entry.value)?);
+                    }
                 }
                 (
                     DurableToolResume {
@@ -4833,6 +4932,7 @@ impl Handler for Executor {
             cancellation,
             admission,
             progress: Mutex::new(ReportedProgress::default()),
+            parked_metadata,
             output_limits,
         };
         let mut pending_state = None;
@@ -5061,6 +5161,7 @@ impl Handler for Executor {
                     } else {
                         None
                     },
+                    reported_metadata: None,
                 };
                 if serde_json::to_vec(&park).map_err(|e| e.to_string())?.len() > 65536 {
                     return Err("durable checkpoint too large".into());
@@ -5072,6 +5173,13 @@ impl Handler for Executor {
                 {
                     park.version = 2;
                     park.park_attempt = Some(task.attempt_id().ok_or("missing park attempt")?);
+                }
+                if carries_park_metadata {
+                    // Persist the bounded metadata with the park, even on a silent wake.
+                    // Its budget is independent of the arguments and tool checkpoint.
+                    let progress = host.progress.lock().map_err(|error| error.to_string())?;
+                    let metadata = host.parked_metadata.with_report(&progress.replacement);
+                    park.reported_metadata = (!metadata.is_empty()).then_some(metadata);
                 }
                 let data = serde_json::to_value(park).map_err(|e| e.to_string())?;
                 Ok(Step::Wait {
@@ -5091,7 +5199,7 @@ impl Handler for Executor {
                     && !cancellation.is_cancelled() =>
             {
                 let docs = host.docs.into_inner()?;
-                if invalid_wait && self.uses_nested_invalid_park_after(task, admission) {
+                if invalid_wait && carries_park_metadata {
                     // A rejected park cannot commit the effects staged for that park.
                     docs.discard_staged();
                     let progress = host
@@ -5103,7 +5211,7 @@ impl Handler for Executor {
                         args,
                         "invalid_park",
                         &reason,
-                        Some(progress),
+                        Some(host.parked_metadata.with_report(&progress)),
                     )?;
                     let Step::Continue(checkpoint) = &step else {
                         return Err("invalid after checkpoint step".into());
@@ -5195,6 +5303,7 @@ mod evidence_tests {
                     arguments: argument,
                     checkpoint,
                     park_attempt: Some(park_attempt),
+                    reported_metadata: None,
                 })
                 .unwrap(),
             })

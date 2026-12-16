@@ -11320,7 +11320,8 @@ impl DetachedInvocation {
                 InvocationResult::Handler(Ok(Step::Succeed(_) | Step::Continue(_)), documents)
                     if running.task.is_task_tool()
                         && (running.task.child_wait_timed_out()
-                            || documents.cancel_children_on_completion) =>
+                            || documents.cancel_children_on_completion
+                            || documents.nested_tool_failure_reason().is_some()) =>
                 {
                     true
                 }
@@ -19487,6 +19488,19 @@ impl Scheduler {
             if unbound_owned.contains(&snapshot.task.id()) || !snapshot.task.is_completing() {
                 continue;
             }
+            if let Some(reason) =
+                crate::async_task_tool::held_invalid_park_failure_reason(&snapshot.task)
+            {
+                match self.ts().update(snapshot, |task| {
+                    task.recover_held_nested_tool_failure(reason)
+                }) {
+                    Ok(_)
+                    | Err(task_store::Error::Store(durable_store::Error::Conflict { .. })) => {
+                        return Ok(TickReservation::Progress(true));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
             if matches!(snapshot.task.state(), TaskState::CompletingFailed(_))
                 && (!snapshot.task.abort_requested()
                     || snapshot.task.holds_restart_cleanup()
@@ -21041,29 +21055,39 @@ impl Scheduler {
                 next.task.wait(condition).map_err(Error::Transition)?;
             }
             Step::Succeed(value) => {
-                next.task
-                    .set_nested_tool_subject(documents.take_nested_tool_subject());
-                // Include children staged in this transaction, which are not
-                // present in the committed graph snapshot yet.
-                let records = self.ts().list()?;
-                if staged.iter().any(|(_, _, p)| !p.mutations.is_empty())
-                    || has_live_owned(owner.store(), next.task.id(), &records)?
-                {
-                    next.task.hold_success(value).map_err(Error::Transition)?;
+                if let Some(reason) = documents.nested_tool_failure_reason() {
+                    // Commit the checked hook result before the failure cascade
+                    // drains the owned graph, including foreground conversations.
+                    next.task
+                        .hold_nested_tool_failure(reason.to_owned(), value)
+                        .map_err(Error::Transition)?;
+                    next.task
+                        .set_nested_tool_subject(documents.take_nested_tool_subject());
                 } else {
-                    if next.task.retains_task_children_on_success() {
-                        let (uncertain, checks) = unsafe_descendant_reconciliation(
-                            owner.store(),
-                            next.task.id(),
-                            &records,
-                            success_graph_version,
-                        )?;
-                        if let Some(child) = uncertain {
-                            return self.finish_running_failure(&running, format!("unsafe descendant {child} requires reconciliation; success was not published"), &owner, _gate, nonblocking_abort, deferred);
+                    next.task
+                        .set_nested_tool_subject(documents.take_nested_tool_subject());
+                    // Include children staged in this transaction, which are not
+                    // present in the committed graph snapshot yet.
+                    let records = self.ts().list()?;
+                    if staged.iter().any(|(_, _, p)| !p.mutations.is_empty())
+                        || has_live_owned(owner.store(), next.task.id(), &records)?
+                    {
+                        next.task.hold_success(value).map_err(Error::Transition)?;
+                    } else {
+                        if next.task.retains_task_children_on_success() {
+                            let (uncertain, checks) = unsafe_descendant_reconciliation(
+                                owner.store(),
+                                next.task.id(),
+                                &records,
+                                success_graph_version,
+                            )?;
+                            if let Some(child) = uncertain {
+                                return self.finish_running_failure(&running, format!("unsafe descendant {child} requires reconciliation; success was not published"), &owner, _gate, nonblocking_abort, deferred);
+                            }
+                            unsafe_evidence_checks = checks;
                         }
-                        unsafe_evidence_checks = checks;
+                        next.task.succeed(value).map_err(Error::Transition)?;
                     }
-                    next.task.succeed(value).map_err(Error::Transition)?;
                 }
             }
             Step::Fail(_) => unreachable!(),

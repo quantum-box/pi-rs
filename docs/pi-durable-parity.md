@@ -650,13 +650,21 @@ commits an after checkpoint with an `invalid_park` error. Both `All` and `Any`
 reject missing tasks and tasks owned elsewhere, matching the
 [upstream tool wait ownership check](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L977-L983).
 Storage and task decoding errors take the host failure path. The invalid park
-checkpoint retains the details and diagnostics reported during the rejected
-attempt. The selected `afterTool` chain receives those details and the reported
-diagnostics followed by `invalid_park`, including when it runs after recovery.
-This follows [upstream result assembly](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L1152-L1173).
+checkpoint retains the latest reported details and diagnostics from committed
+parks and the rejected attempt. A wake starts with the parked metadata, and a
+silent repark preserves it. Diagnostics from each attempt's latest replacement
+snapshot appear once in attempt order, within the checkpointable metadata budget.
+The selected `afterTool` chain receives the details and diagnostics followed by
+`invalid_park`, including when it runs after recovery.
+See [upstream wake initialization](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L752-L777)
+and [upstream result assembly](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L1152-L1173).
 The parent receives the rich result from the hooks with the subject derived
-from the validated execution arguments. pi-rs uses the task result to carry
-that error and cancels outstanding descendants.
+from the validated execution arguments. pi-rs commits the hook result with a
+held task failure so recovery can drain owned work, including foreground
+subagents, without rerunning the Tool or its hooks. The parent can read the
+rich error once the child reaches its failed terminal state. On reopen, a
+previously held completion with a checked executed `invalid_park` result
+enters the same failure drain using the saved hook result.
 An invalid park from a replay-unsafe child still requires outcome
 reconciliation.
 A successful script retains that metadata separately from its model-facing

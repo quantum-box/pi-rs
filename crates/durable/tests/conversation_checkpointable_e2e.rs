@@ -1072,6 +1072,28 @@ async fn empty_nested_wait_preserves_reported_metadata_for_selected_after_and_pa
 }
 
 #[tokio::test]
+async fn empty_nested_wait_after_wake_preserves_parked_metadata() {
+    exercise_failed_nested_child(
+        FailedChildStep::EmptyWaitAfterPark,
+        "validated/target",
+        None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_nested_wait_after_silent_repark_combines_progress_once() {
+    exercise_failed_nested_child(
+        FailedChildStep::EmptyWaitAfterReparkWithProgress,
+        "validated/target",
+        None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn missing_nested_wait_target_runs_selected_after_with_invalid_park() {
     exercise_failed_nested_child(
         FailedChildStep::MissingWaitTarget,
@@ -1104,6 +1126,347 @@ async fn invalid_nested_registry_wait_runs_selected_after_and_keeps_subject_warn
     .await;
 }
 
+#[cfg(unix)]
+fn invalid_park_foreground_fixture(
+    directory: &std::path::Path,
+    pause_abort: bool,
+) -> (Options, Registry, extension::Registry) {
+    use pi_rs_durable::async_task_tool::ForegroundSubagentRequest;
+    use std::path::PathBuf;
+
+    struct ForegroundModel {
+        directory: PathBuf,
+        pause_abort: bool,
+    }
+
+    struct PauseForegroundAbort(PathBuf);
+
+    impl Drop for PauseForegroundAbort {
+        fn drop(&mut self) {
+            std::fs::File::create_new(&self.0).unwrap();
+            // The parent test kills this process while the foreground cancellation drains.
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Model for ForegroundModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, Error> {
+            if request.model == "foreground" {
+                std::fs::File::create_new(self.directory.join("foreground-running")).unwrap();
+                let _pause = self
+                    .pause_abort
+                    .then(|| PauseForegroundAbort(self.directory.join("foreground-aborting")));
+                return std::future::pending().await;
+            }
+            ModelStub {
+                arguments: "{}".into(),
+            }
+            .stream(request)
+            .await
+        }
+    }
+
+    struct InvalidParkHook(PathBuf);
+
+    #[async_trait]
+    impl Hook for InvalidParkHook {
+        async fn after_tool_blocks(
+            &self,
+            call: &extension::ToolCall,
+            result: &ToolBlockResult,
+            nested: bool,
+            _: &Context<'_>,
+        ) -> Result<Option<ToolBlockResult>, String> {
+            if call.name != "leaf" {
+                return Ok(None);
+            }
+            assert!(nested);
+            assert_eq!(result.extra["isError"], true);
+            assert_eq!(result.diagnostics[0].code.as_deref(), Some("invalid_park"));
+            std::fs::File::create_new(self.0.join("leaf-after")).unwrap();
+            let mut result = result.clone();
+            result.output = vec![json!({"type":"text", "text":"invalid park from afterTool"})];
+            Ok(Some(result))
+        }
+    }
+
+    struct InvalidParkTool {
+        name: &'static str,
+        directory: PathBuf,
+    }
+
+    #[async_trait]
+    impl Tool for InvalidParkTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        fn nested_call_subject(
+            &self,
+            arguments: &Value,
+        ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+            Ok(Some(serde_json::Map::from_iter([(
+                "path".into(),
+                arguments["path"].clone(),
+            )])))
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            unreachable!("checkpointable fixture")
+        }
+    }
+
+    #[async_trait]
+    impl DurableAsyncTool for InvalidParkTool {
+        async fn execute_durable(
+            &self,
+            _: Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            if self.name == "leaf" {
+                std::fs::File::create_new(self.directory.join("leaf-ran")).unwrap();
+                let foreground = host
+                    .start_foreground_subagent(ForegroundSubagentRequest {
+                        key: "foreground".into(),
+                        config: Config {
+                            model: "foreground".into(),
+                            system_prompt: String::new(),
+                            max_output_tokens: 100,
+                        },
+                        prompt: "start foreground work".into(),
+                        allowed_tools: vec![],
+                    })
+                    .await?;
+                std::fs::write(
+                    self.directory.join("foreground"),
+                    foreground.child.to_string(),
+                )
+                .unwrap();
+                let running = self.directory.join("foreground-running");
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !running.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("foreground model did not start");
+                return Ok(DurableToolStep::Park {
+                    checkpoint: Value::Null,
+                    wait: DurableWait::All(vec![]),
+                });
+            }
+
+            let Some(checkpoint) = resume.checkpoint else {
+                let child = host
+                    .start_child("invalid-park", "leaf", json!({"path":"fixture/file"}))
+                    .await?;
+                return Ok(DurableToolStep::Park {
+                    checkpoint: serde_json::to_value(&child).unwrap(),
+                    wait: DurableWait::All(vec![child]),
+                });
+            };
+            let child: AsyncTaskCall = serde_json::from_value(checkpoint).unwrap();
+            let Some(AsyncTaskResult::Rich(result)) = host.child_result(&child).await? else {
+                panic!("parent did not receive the hook-processed failure");
+            };
+            assert_eq!(result.extra["isError"], true);
+            assert_eq!(result.diagnostics[0].code.as_deref(), Some("invalid_park"));
+            assert_eq!(
+                result.output,
+                vec![json!({"type":"text", "text":"invalid park from afterTool"})]
+            );
+            assert_eq!(
+                host.child_subject(&child).await?,
+                Some(Ok(serde_json::Map::from_iter([(
+                    "path".into(),
+                    json!("fixture/file"),
+                )])))
+            );
+            Ok(DurableToolStep::Complete(Outcome::Succeeded(
+                "parent received invalid park".into(),
+            )))
+        }
+    }
+
+    let mut extensions = extension::Registry::default();
+    extensions
+        .install_identified(
+            Extension {
+                name: INVALID_PARK_EXTENSION.into(),
+                hooks: vec![Arc::new(InvalidParkHook(directory.to_owned()))],
+                ..Default::default()
+            },
+            ExtensionIdentity::new(
+                1,
+                "invalid-park-foreground-v1".into(),
+                vec!["after-v1".into()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut registry = Registry::default();
+    let mut register = |name, children| {
+        register_conversation_replay_safe_durable_tool_with_selected_hooks(
+            &mut registry,
+            Arc::new(InvalidParkTool {
+                name,
+                directory: directory.to_owned(),
+            }),
+            "invalid-park-foreground",
+            1,
+            children,
+            &extensions.snapshot(),
+            &[INVALID_PARK_EXTENSION.into()],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+            ReplaySafeConversationHooksAuthorization::host_attests_hooks_replay_safe(),
+        )
+        .unwrap()
+    };
+    let leaf = register("leaf", vec![]);
+    let root = register("root", vec![leaf.clone()]);
+    (
+        Options {
+            model: Arc::new(ForegroundModel {
+                directory: directory.to_owned(),
+                pause_abort,
+            }),
+            tools: vec![root.register(), leaf.register()],
+            restart_limit: 4,
+            max_turns: 4,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        },
+        registry,
+        extensions,
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_park_foreground_worker() {
+    let Some(directory) = std::env::var_os("PI_INVALID_PARK_FOREGROUND_DIR") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    let (options, registry, extensions) = invalid_park_foreground_fixture(&directory, true);
+    let mut scheduler =
+        Scheduler::open_with_extensions(directory.join("db"), options, extensions).unwrap();
+    let _driver = scheduler.start_tasks(registry).unwrap();
+    let root = scheduler
+        .create_conversation(Config {
+            model: "root".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler
+        .select_extensions(root, vec![INVALID_PARK_EXTENSION.into()])
+        .unwrap();
+    std::fs::write(directory.join("root"), root.to_string()).unwrap();
+    scheduler
+        .submit(root, None, "start nested tool".into())
+        .unwrap();
+    std::future::pending::<()>().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_park_cancels_running_foreground_and_preserves_after_result_on_reopen() {
+    use pi_rs_durable::{runtime::Status, task::TaskOwner, task_store::TaskStore};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "invalid_park_foreground_worker"])
+        .env("PI_INVALID_PARK_FOREGROUND_DIR", path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    // Stop after the hook result is durable and cancellation has reached the
+    // foreground model, before that model can return from cancellation.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !path.join("foreground-aborting").exists() {
+            assert!(worker.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("invalid park did not cancel the running foreground");
+    worker.kill().await.unwrap();
+
+    let root = std::fs::read_to_string(path.join("root"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let foreground = std::fs::read_to_string(path.join("foreground"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    {
+        let store = durable_store::Store::open(path.join("db")).unwrap();
+        let children = TaskStore::new(&store).list().unwrap();
+        let child = children
+            .iter()
+            .find(|item| matches!(item.task.owner(), TaskOwner::Task(_)))
+            .unwrap();
+        assert!(matches!(
+            child.task.state(),
+            TaskState::CompletingFailed(reason) | TaskState::Failed(reason)
+                if reason.contains("invalid park")
+        ));
+        let saved = serde_json::to_value(&child.task).unwrap();
+        assert_eq!(
+            saved["nested_tool_failure_result"]["task_content_v1"]["output"][0]["text"],
+            "invalid park from afterTool"
+        );
+    }
+
+    let (options, registry, extensions) = invalid_park_foreground_fixture(path, false);
+    let mut scheduler =
+        Scheduler::open_with_extensions(path.join("db"), options, extensions).unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    scheduler.schedule(root);
+    tokio::time::timeout(Duration::from_secs(15), scheduler.wait(root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        scheduler
+            .conversation(root)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|message| matches!(
+                message,
+                Message::Tool { content, .. } if content == "parent received invalid park"
+            ))
+    );
+    {
+        let store = durable_store::Store::open(path.join("db")).unwrap();
+        assert!(TaskStore::new(&store).list().unwrap().iter().any(|item| {
+            matches!(item.task.owner(), TaskOwner::Task(_))
+                && matches!(item.task.state(), TaskState::Failed(reason) if reason.contains("invalid park"))
+        }));
+    }
+    let foreground = scheduler.conversation(foreground).unwrap();
+    assert_eq!(foreground.submissions.len(), 1);
+    assert!(matches!(
+        &foreground.submissions[0].status,
+        Status::Unanswered { reason } if reason == "aborted"
+    ));
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+}
+
 const INVALID_PARK_EXTENSION: &str = "invalid-park-after";
 
 #[derive(Clone, Copy)]
@@ -1111,6 +1474,8 @@ enum FailedChildStep {
     ExecutionError,
     EmptyWait,
     EmptyWaitWithProgress,
+    EmptyWaitAfterPark,
+    EmptyWaitAfterReparkWithProgress,
     MissingWaitTarget,
     ForeignWaitTarget,
     InvalidRegistryWait,
@@ -1120,11 +1485,23 @@ impl FailedChildStep {
     fn reason(self) -> &'static str {
         match self {
             Self::ExecutionError => "fixture execution failed",
-            Self::EmptyWait | Self::EmptyWaitWithProgress => "invalid wait size",
+            Self::EmptyWait
+            | Self::EmptyWaitWithProgress
+            | Self::EmptyWaitAfterPark
+            | Self::EmptyWaitAfterReparkWithProgress => "invalid wait size",
             Self::MissingWaitTarget => "owned child missing",
             Self::ForeignWaitTarget => "task is not a direct child",
             Self::InvalidRegistryWait => "invalid registry wait",
         }
+    }
+
+    fn expects_progress(self) -> bool {
+        matches!(
+            self,
+            Self::EmptyWaitWithProgress
+                | Self::EmptyWaitAfterPark
+                | Self::EmptyWaitAfterReparkWithProgress
+        )
     }
 }
 
@@ -1148,18 +1525,38 @@ async fn exercise_failed_nested_child(
         }
     }
 
-    fn assert_reported_metadata(result: &ToolBlockResult) {
-        let progress = reported_progress();
-        assert_eq!(result.extra.get("details"), progress.details.as_ref());
-        assert_eq!(result.diagnostics.len(), 2);
-        assert_eq!(result.diagnostics[0], progress.diagnostics[0]);
-        assert_eq!(result.diagnostics[1].code.as_deref(), Some("invalid_park"));
+    fn woken_progress() -> DurableToolProgress {
+        DurableToolProgress {
+            details: Some(json!({"stage": "after wake"})),
+            diagnostics: vec![pi_rs_durable::runtime::ToolDiagnostic {
+                severity: pi_rs_durable::runtime::DiagnosticSeverity::Warn,
+                code: Some("woken_warning".into()),
+                message: "warning after wake".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn assert_reported_metadata(result: &ToolBlockResult, step: FailedChildStep) {
+        let DurableToolProgress {
+            mut details,
+            mut diagnostics,
+            ..
+        } = reported_progress();
+        if matches!(step, FailedChildStep::EmptyWaitAfterReparkWithProgress) {
+            let woken = woken_progress();
+            details = woken.details;
+            diagnostics.extend(woken.diagnostics);
+        }
+        assert_eq!(result.extra.get("details"), details.as_ref());
+        let (invalid_park, reported) = result.diagnostics.split_last().unwrap();
+        assert_eq!(reported, diagnostics.as_slice());
+        assert_eq!(invalid_park.code.as_deref(), Some("invalid_park"));
     }
 
     struct ObserveInvalidPark {
         validated_path: String,
-        reason: &'static str,
-        expects_progress: bool,
+        step: FailedChildStep,
         calls: Arc<AtomicUsize>,
     }
 
@@ -1184,10 +1581,10 @@ async fn exercise_failed_nested_child(
                         diagnostic.severity,
                         pi_rs_durable::runtime::DiagnosticSeverity::Error
                     )
-                    && diagnostic.message.contains(self.reason)
+                    && diagnostic.message.contains(self.step.reason())
             }));
-            if self.expects_progress {
-                assert_reported_metadata(result);
+            if self.step.expects_progress() {
+                assert_reported_metadata(result, self.step);
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut result = result.clone();
@@ -1266,6 +1663,41 @@ async fn exercise_failed_nested_child(
                         host.report_progress(reported_progress()).await?;
                         DurableWait::All(vec![])
                     }
+                    FailedChildStep::EmptyWaitAfterPark
+                    | FailedChildStep::EmptyWaitAfterReparkWithProgress => {
+                        let repark =
+                            matches!(self.step, FailedChildStep::EmptyWaitAfterReparkWithProgress);
+                        let next_checkpoint = match resume.checkpoint.as_ref() {
+                            None => {
+                                host.report_progress(reported_progress()).await?;
+                                Some("first park")
+                            }
+                            Some(checkpoint) if checkpoint == "first park" && repark => {
+                                Some("silent repark")
+                            }
+                            Some(checkpoint) if checkpoint == "silent repark" && repark => {
+                                // Replacing the same snapshot twice contributes one warning.
+                                host.report_progress(woken_progress()).await?;
+                                host.report_progress(woken_progress()).await?;
+                                None
+                            }
+                            Some(checkpoint) => {
+                                assert!(!repark);
+                                assert_eq!(checkpoint, "first park");
+                                None
+                            }
+                        };
+                        if let Some(checkpoint) = next_checkpoint {
+                            return Ok(DurableToolStep::Park {
+                                checkpoint: json!(checkpoint),
+                                wait: DurableWait::RegistryChange {
+                                    observed: host.registry_epoch()?,
+                                    until_millis: 0,
+                                },
+                            });
+                        }
+                        DurableWait::All(vec![])
+                    }
                     FailedChildStep::MissingWaitTarget => DurableWait::All(vec![restore_call(
                         context.operation_id,
                         uuid::Uuid::new_v4(),
@@ -1317,8 +1749,8 @@ async fn exercise_failed_nested_child(
                         diagnostic.code.as_deref() == Some("invalid_park")
                             && diagnostic.message.contains(self.step.reason())
                     }));
-                    if matches!(self.step, FailedChildStep::EmptyWaitWithProgress) {
-                        assert_reported_metadata(&result);
+                    if self.step.expects_progress() {
+                        assert_reported_metadata(&result, self.step);
                     }
                 } else {
                     assert_eq!(
@@ -1377,8 +1809,7 @@ async fn exercise_failed_nested_child(
                     name: INVALID_PARK_EXTENSION.into(),
                     hooks: vec![Arc::new(ObserveInvalidPark {
                         validated_path: validated_path.into(),
-                        reason: step.reason(),
-                        expects_progress: matches!(step, FailedChildStep::EmptyWaitWithProgress),
+                        step,
                         calls: after_calls.clone(),
                     })],
                     ..Default::default()
@@ -1422,10 +1853,10 @@ async fn exercise_failed_nested_child(
         extensions,
     )
     .await;
-    let expected_executions = if matches!(step, FailedChildStep::InvalidRegistryWait) {
-        2
-    } else {
-        1
+    let expected_executions = match step {
+        FailedChildStep::EmptyWaitAfterPark | FailedChildStep::InvalidRegistryWait => 2,
+        FailedChildStep::EmptyWaitAfterReparkWithProgress => 3,
+        _ => 1,
     };
     assert_eq!(execution_calls.load(Ordering::SeqCst), expected_executions);
     assert_eq!(subject_calls.load(Ordering::SeqCst), 1);

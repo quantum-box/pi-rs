@@ -2082,6 +2082,7 @@ enum StagedSignalStatus {
 struct StagedSignals {
     batch: OwnedBatch,
     nested_tool_subject: Option<pi_rs_core::NestedToolSubject>,
+    nested_tool_failure_reason: Option<String>,
     keys: HashMap<(uuid::Uuid, String, String), StagedSignalStatus>,
     equivalent_self_versions: HashSet<u64>,
     canonical_self_version: Option<u64>,
@@ -2094,6 +2095,7 @@ impl StagedSignals {
                 mutations: Vec::new(),
             },
             nested_tool_subject: None,
+            nested_tool_failure_reason: None,
             keys: HashMap::new(),
             equivalent_self_versions: HashSet::new(),
             canonical_self_version: None,
@@ -2598,6 +2600,10 @@ impl DetachedTaskDocuments {
         self.signals.nested_tool_subject.take()
     }
 
+    pub(crate) fn nested_tool_failure_reason(&self) -> Option<&str> {
+        self.signals.nested_tool_failure_reason.as_deref()
+    }
+
     /// Prepare only against the same unchanged running attempt. Same-value
     /// reservation rewrites may advance its version, as in the scheduler.
     /// The eventual atomic commit fences the supplied version; re-reading here
@@ -2989,6 +2995,10 @@ impl<'a> TaskDocuments<'a> {
     pub(crate) fn stage_nested_tool_subject(&mut self, subject: pi_rs_core::NestedToolSubject) {
         debug_assert!(matches!(self.task.owner(), crate::task::TaskOwner::Task(_)));
         self.signals.nested_tool_subject = Some(subject);
+    }
+
+    pub(crate) fn stage_nested_tool_failure(&mut self, reason: String) {
+        self.signals.nested_tool_failure_reason = Some(reason);
     }
 
     pub(crate) fn stage_checkpointable_result_diagnostics(
@@ -6312,6 +6322,7 @@ mod detached_task_documents_tests {
                     mutations: docs.signals.batch.mutations.clone(),
                 },
                 nested_tool_subject: docs.signals.nested_tool_subject.clone(),
+                nested_tool_failure_reason: docs.signals.nested_tool_failure_reason.clone(),
                 keys: docs.signals.keys.clone(),
                 equivalent_self_versions: docs.signals.equivalent_self_versions.clone(),
                 canonical_self_version: docs.signals.canonical_self_version,
