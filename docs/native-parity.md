@@ -3387,8 +3387,11 @@ basenames, as in Pi.
 Native executable extensions are discovered in user and trusted-project
 extension directories, and configured files or directories resolve from their
 own settings directory. Settings entries are trimmed before literal lookup.
-Native positive globs use the original spelling as a pattern. CLI prompt globs
-resolve `..` in their literal directory prefix before following symlinks.
+Native positive globs use the original spelling as a pattern. During glob
+expansion a pattern component matches directory names even when a directory
+exists with the pattern's literal spelling. An expanded home directory is a
+literal prefix. Explicit CLI skill globs use the literal-prefix precedence
+described below. CLI prompt globs resolve `..` in their literal directory prefix before following symlinks.
 CLI resource paths resolve from the working directory and expand home-relative
 paths such as `~//path` from the home directory. Skills, prompt templates and
 themes use the same scoped discovery. Explicit CLI paths take precedence,
@@ -8578,7 +8581,10 @@ signs after an explicit file trigger, as in `mode=@cfg=value/child`, within
 the same token. Directory completions continue inside double quotes.
 Quoted Unix paths escape literal double quotes and backslashes.
 Relative path completion resolves parent segments lexically before listing the
-directory, including when a canceled component is missing.
+directory, including when a canceled component is missing. A shortened path
+that would start with a literal tilde component gains a leading `./` so it
+continues to refer to the workspace path. An explicit `~/` prefix lists the home
+directory and remains home-relative in the draft.
 A directory symlink keeps its link name and gains a trailing slash, so
 completion continues through it. File symlinks and links whose target cannot
 be resolved use file completion. A file adds a separating space. A path such as

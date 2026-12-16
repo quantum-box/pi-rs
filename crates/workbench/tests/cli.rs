@@ -1678,7 +1678,7 @@ fn malformed_settings_keep_other_scope_package_resources_in_rpc() {
 #[test]
 fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separators() {
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
+    let home = root.path().join("home[12]");
     let mut home_with_separator = home.as_os_str().to_owned();
     home_with_separator.push(std::path::MAIN_SEPARATOR_STR);
     let prompts = [

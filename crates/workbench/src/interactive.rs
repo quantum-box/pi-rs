@@ -13768,35 +13768,42 @@ fn builtin_candidates(
         } else {
             std::borrow::Cow::Borrowed(file_word)
         };
-        let path = std::path::Path::new(file_word.as_ref());
-        let parent = path.parent().unwrap_or(std::path::Path::new(""));
+        let path = Path::new(file_word.as_ref());
+        let ends_in_separator = file_word.ends_with(std::path::is_separator);
+        let list_directory = ends_in_separator || file_word == "~";
+        let parent = if list_directory {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new(""))
+        };
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
         let literal_at_query = (at_file && !name.starts_with('@')).then(|| name.to_lowercase());
-        let ends_in_separator = file_word.ends_with(std::path::is_separator);
-        let parent = if ends_in_separator { path } else { parent };
         let relative_parents = !matches!(
             parent.components().next(),
             Some(Component::Prefix(_) | Component::RootDir)
         ) && parent.components().any(|part| part == Component::ParentDir);
-        let directory = args.workspace.join(parent);
-        let directory = if relative_parents {
-            normalize_filter_path(&directory)
+        let directory = if parent.starts_with("~") {
+            let expanded = pi_rs_workbench::normalize_path(parent.to_str()?).ok()?;
+            pi_rs_workbench::resolve_local_path(&args.workspace, &expanded)
+        } else if relative_parents {
+            normalize_filter_path(&args.workspace.join(parent))
         } else {
-            directory
+            args.workspace.join(parent)
         };
         // Pi preserves the typed directory after a trailing slash. For a
         // partial filename it joins the parent and name lexically.
-        let display_parent = (relative_parents && !ends_in_separator).then(|| {
-            let normalized = normalize_filter_path(parent);
-            if parent.starts_with(".") {
-                Path::new(".").join(normalized)
-            } else {
-                normalized
-            }
-        });
+        let display_parent =
+            (relative_parents && !list_directory && !parent.starts_with("~")).then(|| {
+                let normalized = normalize_filter_path(parent);
+                if parent.starts_with(".") {
+                    Path::new(".").join(normalized)
+                } else {
+                    normalized
+                }
+            });
         let parent = display_parent.as_deref().unwrap_or(parent);
         std::fs::read_dir(directory)
             .into_iter()
@@ -13804,7 +13811,7 @@ fn builtin_candidates(
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
                 let file_name = entry.file_name().into_string().ok()?;
-                let matches = ends_in_separator
+                let matches = list_directory
                     || file_name.starts_with(name)
                     || literal_at_query.as_deref().is_some_and(|query| {
                         file_name
@@ -13819,7 +13826,12 @@ fn builtin_candidates(
                     file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir());
                 let suffix = if directory { "/" } else { "" };
                 let mut display_path = parent.join(&file_name).display().to_string();
-                if display_parent.is_some() && !at_file && !quoted && display_path.starts_with('!') {
+                // Shortening a relative path can expose a leading character
+                // that would change the meaning of the selected path.
+                if display_parent.is_some()
+                    && (Path::new(&display_path).starts_with("~")
+                        || (!at_file && !quoted && display_path.starts_with(['!', '@'])))
+                {
                     display_path.insert_str(0, "./");
                 }
                 #[cfg(windows)]
@@ -18481,6 +18493,88 @@ exit {exit}
         view.editor.replace("missing/../!rep".into());
         complete_input(&args, &mut view);
         assert_eq!(view.editor.text, "./!report.txt");
+    }
+
+    #[test]
+    fn relative_completion_keeps_literal_leading_characters_and_spaces() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join("~")).unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = root.to_owned();
+        let mut view = View::default();
+
+        for (prefix, completion, target) in [
+            ("sub/../~/rep", "./~/report.txt", "~/report.txt"),
+            ("@sub/../~/rep", "./~/report.txt ", "~/report.txt"),
+            (
+                r#"@"sub/../~/ann"#,
+                r#""./~/annual note.txt" "#,
+                "~/annual note.txt",
+            ),
+            ("sub/../@rep", "./@report.txt", "@report.txt"),
+            ("sub/../!rep", "./!report.txt", "!report.txt"),
+        ] {
+            std::fs::write(root.join(target), target).unwrap();
+            view.editor.replace(prefix.into());
+            complete_input(&args, &mut view);
+            assert_eq!(view.editor.text, completion, "{prefix}");
+            let spelling = view.editor.text.trim_end().trim_matches('"');
+            let path = pi_rs_workbench::normalize_path(spelling).unwrap();
+            let path = pi_rs_workbench::resolve_local_path(root, &path);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), target);
+        }
+    }
+
+    #[test]
+    fn explicit_home_completion_keeps_the_home_relative_path() {
+        use super::*;
+        use clap::Parser;
+
+        const CHILD_HOME: &str = "PI_RS_TEST_COMPLETION_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            let directory = tempfile::tempdir().unwrap();
+            let home = directory.path();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::tests::explicit_home_completion_keeps_the_home_relative_path",
+                ])
+                .env(CHILD_HOME, home)
+                .env("HOME", home)
+                .env("USERPROFILE", home)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let home = PathBuf::from(home);
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(home.join("draft reports")).unwrap();
+        std::fs::create_dir_all(workspace.join("~/draft reports")).unwrap();
+        std::fs::write(home.join("draft reports/annual note.txt"), "home").unwrap();
+        std::fs::write(workspace.join("~/draft reports/annual decoy.txt"), "workspace").unwrap();
+        let mut args = Cli::parse_from(["pi"]);
+        args.workspace = workspace;
+        let mut view = View::default();
+
+        view.editor.replace("@~/dra".into());
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#""~/draft reports/""#);
+        view.editor.insert("ann");
+        complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, r#""~/draft reports/annual note.txt" "#);
+        let spelling = view.editor.text.trim_end().trim_matches('"');
+        let path = pi_rs_workbench::normalize_path(spelling).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "home");
     }
 
     #[cfg(unix)]

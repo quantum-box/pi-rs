@@ -1,4 +1,5 @@
 //! Resource discovery keeps user and trusted-project paths in their own scopes.
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -250,10 +251,11 @@ pub(super) fn resolve(
             append(&mut paths, vec![path]);
             continue;
         }
-        let mut found = if allow_glob {
-            expand_glob(&workspace, &path, kind, true, warnings)?
-        } else {
-            collect(&path, kind, true, warnings)?
+        let mut found = match input {
+            ExplicitPath::Cli(value) if allow_glob => {
+                expand_glob(&glob_base(&workspace, value), &path, kind, true, warnings)?
+            }
+            _ => collect(&path, kind, true, warnings)?,
         };
         if kind == Kind::Theme {
             for path in &mut found {
@@ -316,7 +318,13 @@ pub(super) fn resolve(
                 continue;
             }
             let found = if allow_glob {
-                expand_glob(&base, &path, kind, false, warnings)?
+                expand_glob(
+                    &glob_base(&base, Path::new(entry)),
+                    &path,
+                    kind,
+                    false,
+                    warnings,
+                )?
             } else {
                 collect(&path, kind, false, warnings)?
             };
@@ -708,6 +716,16 @@ fn join_resource_path(base: &Path, path: &Path) -> PathBuf {
     }
     base.join(path)
 }
+fn glob_base<'a>(base: &'a Path, input: &Path) -> Cow<'a, Path> {
+    // A directory supplied by home expansion is part of the base, even
+    // when its name contains glob metacharacters.
+    if input.starts_with("~") {
+        Cow::Owned(normalize_resource_path(&absolute(base, "~")))
+    } else {
+        Cow::Borrowed(base)
+    }
+}
+
 fn expand_glob(
     base: &Path,
     path: &Path,
@@ -716,13 +734,14 @@ fn expand_glob(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
     let lexical_parents = explicit && kind == Kind::Prompt;
-    let (root, suffix) = split_glob_path(base, path, lexical_parents);
+    let prefer_literal_dirs = explicit && kind == Kind::Skill;
+    let (root, suffix) = split_glob_path(base, path, lexical_parents, prefer_literal_dirs);
     // Try the longest literal prefix first. A directory name may contain
     // the opening part of a brace glob that continues in another component.
     // Only the complete pattern can give a definitive syntax error.
     let alternatives = root
         .ancestors()
-        .take_while(|dir| explicit && kind == Kind::Skill && !base.starts_with(dir))
+        .take_while(|dir| prefer_literal_dirs && !base.starts_with(dir))
         .filter_map(|dir| {
             let name = dir.file_name()?;
             let parent = dir.parent()?;
@@ -788,26 +807,34 @@ fn split_glob_path<'a>(
     base: &Path,
     path: &'a Path,
     lexical_parents: bool,
+    prefer_literal_dirs: bool,
 ) -> (PathBuf, &'a Path) {
     use std::path::Component;
 
     let mut root = PathBuf::new();
     let mut components = path.components();
-    loop {
+    let mut first_pattern = None;
+    let remainder = loop {
         let suffix = components.as_path();
         let Some(component) = components.next() else {
-            return (root, suffix);
+            break suffix;
         };
         if let Component::Normal(name) = component {
-            // The last component can match a file or a directory. Before it,
-            // anchor the walk at the base and descend through literal directories.
+            // The last component can match either a file or a directory.
             if components.as_path().as_os_str().is_empty() {
-                return (root, suffix);
+                break suffix;
             }
             if has_pattern(&name.to_string_lossy()) {
                 let directory = root.join(name);
-                if !base.starts_with(&directory) && !directory.is_dir() {
-                    return (root, suffix);
+                if !base.starts_with(&directory) {
+                    if !(lexical_parents || prefer_literal_dirs) || !directory.is_dir() {
+                        break suffix;
+                    }
+                    if lexical_parents && first_pattern.is_none() {
+                        // A CLI prompt can cancel an existing directory with
+                        // "..". If it survives, keep it as part of the glob.
+                        first_pattern = Some((root.clone(), suffix));
+                    }
                 }
             }
         }
@@ -815,13 +842,20 @@ fn split_glob_path<'a>(
             // Only cancel directories reached through the literal prefix.
             // Resolve the parent before the walker can follow a symlink.
             if !root.is_dir() {
-                return (root, suffix);
+                break suffix;
             }
             root.pop();
+            if first_pattern
+                .as_ref()
+                .is_some_and(|(prefix, _)| *prefix == root)
+            {
+                first_pattern = None;
+            }
         } else {
             root.push(component);
         }
-    }
+    };
+    first_pattern.unwrap_or((root, remainder))
 }
 
 #[cfg(unix)]
@@ -1522,6 +1556,47 @@ mod glob_tests {
             "workspace prompt"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn cli_and_configured_prompts_choose_literal_paths_and_globs_consistently() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let literal = "group[12]/review.md";
+        let matched = "group1/review.md";
+        std::fs::create_dir(root.join("group[12]")).unwrap();
+        std::fs::create_dir(root.join("group1")).unwrap();
+        std::fs::write(root.join(literal), "Literal bracketed directory").unwrap();
+        std::fs::write(root.join(matched), "Matched by the glob").unwrap();
+
+        let settings = root.join("settings.json");
+        for (entry, expected) in [(literal, literal), ("group[12]/*.md", matched)] {
+            std::fs::write(&settings, json!({"prompts": [entry]}).to_string()).unwrap();
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            args.workspace = root.clone();
+            args.settings =
+                super::super::config::Settings::load_from_paths(&root, false, &settings).unwrap();
+            let explicit = [ExplicitPath::Cli(entry.into())];
+
+            for (configured, inputs) in [
+                (false, explicit.as_slice()),
+                (true, &[]),
+                (true, explicit.as_slice()),
+            ] {
+                args.no_prompt_templates = !configured;
+                let mut warnings = Vec::new();
+                let paths = resolve(&args, Kind::Prompt, &[], inputs, &mut warnings).unwrap();
+                assert_eq!(
+                    paths,
+                    [root.join(expected)],
+                    "{entry}, configured={configured}"
+                );
+                assert!(warnings.is_empty(), "{entry}: {warnings:?}");
+            }
+        }
     }
 
     #[test]
