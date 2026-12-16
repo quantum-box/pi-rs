@@ -2846,7 +2846,7 @@ impl crate::extension::Hook for SelectedBeforeHooks {
         context: &crate::extension::Context<'_>,
     ) -> Result<Option<crate::extension::ToolBlockResult>, String> {
         let (value, _) = self
-            .checked_after_tool_blocks(call, result, nested, context)
+            .checked_after_tool_blocks(call, result, nested, context, None)
             .await?;
         Ok((value != *result).then_some(value))
     }
@@ -2859,6 +2859,7 @@ impl SelectedBeforeHooks {
         result: &crate::extension::ToolBlockResult,
         nested: bool,
         context: &crate::extension::Context<'_>,
+        schema: Option<&serde_json::Value>,
     ) -> Result<
         (
             crate::extension::ToolBlockResult,
@@ -2894,6 +2895,7 @@ impl SelectedBeforeHooks {
                         Some("aborted" | "restart_limit" | "tool_unavailable" | "interrupted")
                     )
                 }),
+                schema,
             )
             .await
     }
@@ -3299,7 +3301,7 @@ impl crate::task_scheduler::Handler for SealedExecutor {
                 _=cancellation.cancelled()=>Err("interrupted cleanup cancelled".to_string()),
                 result=selected.after_tool_blocks_checked(&call,initial,true,&ctx,
                     |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),true),
-                    |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),false), true)=>result,
+                    |candidate|replay_safe::validate_content_hook_result(candidate,Some(&gate),false), true, None)=>result,
             }
         })?;
         if memo.0.load(std::sync::atomic::Ordering::Acquire) {
