@@ -8099,8 +8099,10 @@ and `pi update --models` refresh the configured OpenRouter account's
 window, output limit and prices override the bundled values. Local model
 definitions and explicit overrides retain their usual precedence. When a model
 is selected during a reply, the terminal worker applies the same account
-catalog snapshot as the parent. Image and decision models use their existing
-operation catalogs.
+catalog snapshot as the parent. A refresh that completes during a reply still
+allows steering and follow-up input in the active session. If the terminal
+cannot send the input to that worker, the draft and its attachments stay in the
+editor. Image and decision models use their existing operation catalogs.
 
 The built-in OpenRouter provider accepts its standard and documented
 [US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)

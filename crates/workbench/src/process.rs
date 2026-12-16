@@ -296,6 +296,7 @@ pub(super) struct Worker {
     prompt_shutdown: bool,
     shutdown: Option<(SessionShutdownReason, Option<std::path::PathBuf>)>,
     configuration: Value,
+    model_profiles: super::model_profiles::Profiles,
     pub(super) child: Child,
     stdin: Option<ChildStdin>,
     refresh_barrier: tempfile::NamedTempFile,
@@ -657,6 +658,7 @@ impl Worker {
             prompt_shutdown: false,
             shutdown: None,
             configuration: configuration(args),
+            model_profiles: args.model_profiles.clone(),
             child,
             stdin,
             refresh_barrier,
@@ -717,7 +719,7 @@ impl Worker {
         prepare_images(image_model, &mut request)?;
         if slot
             .as_ref()
-            .is_none_or(|worker| !worker.matches(args) || worker.session != args.session)
+            .is_none_or(|worker| !worker.matches_control(args))
         {
             if slot
                 .as_ref()
@@ -769,6 +771,23 @@ impl Worker {
 
     pub(super) fn matches(&self, args: &Cli) -> bool {
         self.persistent && self.configuration == configuration(args)
+    }
+
+    fn matches_control(&self, args: &Cli) -> bool {
+        if self.session != args.session {
+            return false;
+        }
+        if (self.operation_busy() || self.bashing)
+            && self.model_profiles.base_revision() == args.model_profiles.base_revision()
+            && self.model_profiles.revision() != args.model_profiles.revision()
+        {
+            // A catalog refresh can finish during a reply. Compare the active
+            // worker against the catalog it started with until it can be replaced.
+            let mut pinned = args.clone();
+            pinned.model_profiles = self.model_profiles.clone();
+            return self.matches(&pinned);
+        }
+        self.matches(args)
     }
     pub(super) fn queue_mode(
         &self,
@@ -1377,7 +1396,7 @@ fn terminate_after_grace(child: &mut Child, barrier: &std::fs::File, deadline: I
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_theme_identity_preserves_distinct_non_utf8_arguments() {
@@ -1466,7 +1485,7 @@ mod tests {
     use clap::Parser;
 
     #[cfg(unix)]
-    fn test_worker(
+    pub(crate) fn test_worker(
         args: &super::Cli,
         mut child: super::Child,
         events: super::Receiver<super::Value>,
@@ -1486,7 +1505,8 @@ mod tests {
             persistent: true,
             prompt_shutdown: false,
             shutdown: None,
-            configuration: serde_json::Value::Null,
+            configuration: super::configuration(args),
+            model_profiles: args.model_profiles.clone(),
             child,
             stdin,
             events,

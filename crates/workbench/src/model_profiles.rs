@@ -1623,6 +1623,10 @@ impl Profiles {
         &mut self.operations
     }
 
+    pub(super) fn base_revision(&self) -> &str {
+        &self.revision
+    }
+
     pub fn revision(&self) -> &str {
         self.openrouter_catalog
             .as_ref()

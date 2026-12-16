@@ -4276,6 +4276,28 @@ impl View {
         });
     }
 
+    fn send_streaming_input(
+        &mut self,
+        worker: &mut Option<Worker>,
+        args: &Cli,
+        kind: &str,
+        input: &str,
+    ) {
+        match Worker::control_with_image_model(
+            worker,
+            args,
+            self.accepted_model(args),
+            json!({"type":kind,"content":input,"images":self.draft_images}),
+        ) {
+            Ok(()) => self.draft_images.clear(),
+            Err(error) => {
+                // Undo taking the draft so a failed send also restores the caret and paste ranges.
+                self.editor.action("tui.editor.undo");
+                self.append(&error.to_string());
+            }
+        }
+    }
+
     fn request_queue_restore(&mut self, worker: &mut Option<Worker>, args: &Cli, report: bool) {
         let id = uuid::Uuid::new_v4();
         match Worker::control(worker, args, json!({"type":"clear_queue","id":id})) {
@@ -10440,15 +10462,7 @@ async fn run_terminal(
                             } else {
                                 "steer"
                             };
-                            match Worker::control_with_image_model(
-                                &mut worker,
-                                &args,
-                                view.accepted_model(&args),
-                                json!({"type":kind,"content":input,"images":view.draft_images}),
-                            ) {
-                                Ok(()) => view.draft_images.clear(),
-                                Err(error) => view.append(&error.to_string()),
-                            }
+                            view.send_streaming_input(&mut worker, &args, kind, &input);
                         } else if input.starts_with('/') && is_busy(&worker) {
                             view.append("Wait for the shell command to finish");
                             view.editor.replace(input);
@@ -23635,6 +23649,57 @@ exit {exit}
         assert!(output.len() > first_len);
         assert!(!colors.color_requery);
         assert!(colors.accepts_color_reply(17, &mut output).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_streaming_input_restores_the_draft() {
+        use clap::Parser;
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        let active_session = root.path().join("active.jsonl");
+        args.session = active_session.clone();
+        let mut child = Command::new("true").spawn().unwrap();
+        assert!(child.wait().unwrap().success());
+        let (_sender, events) = mpsc::channel();
+        let mut worker = crate::process::tests::test_worker(&args, child, events);
+        worker.busy = true;
+
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&serde_json::json!({})))
+            .unwrap();
+        args.session = root.path().join("other.jsonl");
+        let image = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "aW1hZ2U=".into(),
+        };
+        let mut view = super::View::default();
+        view.draft_images.push(image.clone());
+        let mut worker = Some(worker);
+        for (session, kind, error) in [
+            (
+                args.session.clone(),
+                "steer",
+                "cannot redirect controls for an active session",
+            ),
+            (active_session, "followup", "agent input is closed"),
+        ] {
+            args.session = session;
+            view.editor.replace("keep this draft".into());
+            view.editor.cursor = 4;
+            let input = view.editor.take();
+            view.send_streaming_input(&mut worker, &args, kind, &input);
+            assert_eq!(view.editor.text, "keep this draft");
+            assert_eq!(view.editor.cursor, 4);
+            assert_eq!(view.draft_images.as_slice(), std::slice::from_ref(&image));
+            assert!(
+                matches!(view.lines.last(), Some(super::Entry::Notice(text)) if text.contains(error))
+            );
+        }
     }
 
     #[test]

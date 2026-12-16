@@ -9870,6 +9870,132 @@ fn check_setting_cycle(
     }
 }
 
+fn startup_openrouter_refresh_preserves_streaming_queues() {
+    use serde_json::json;
+
+    const MODEL: &str = "openai/gpt-6.2-sol";
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let journal = root.path().join("session.jsonl");
+    std::fs::create_dir(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::write(
+        home.join("models.json"),
+        json!({"providers":{"openrouter":{"baseUrl":format!("{base}/v1"),"apiKey":"fixture"}}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("keybindings.json"),
+        br#"{"app.message.followUp":"ctrl+q"}"#,
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("HTTP_PROXY", &base)
+        .env("HTTPS_PROXY", &base)
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["--no-trust", "--no-mcp", "--no-extensions", "--session"])
+        .arg(&journal)
+        .args([
+            "--tui-mode",
+            "regular",
+            "--provider",
+            "openrouter",
+            "--model",
+            MODEL,
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"start a held response\r").unwrap();
+
+    let mut catalog = None;
+    let mut stream = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while catalog.is_none() || stream.is_none() {
+        let (socket, _) = match listener.accept() {
+            Ok(connection) => connection,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(error) => panic!("waiting for startup catalog and chat requests: {error}"),
+        };
+        prepare_gate(&socket);
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        match request.trim_end() {
+            "GET /v1/models/user HTTP/1.1" => {
+                assert!(catalog.replace(reader.into_inner()).is_none());
+            }
+            "POST /v1/chat/completions HTTP/1.1" => {
+                assert!(stream.replace(reader.into_inner()).is_none());
+            }
+            _ => panic!("unexpected request: {request}"),
+        }
+    }
+
+    let mut stream = stream.unwrap();
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"held-stream-marker\"},\"finish_reason\":null}]}\n\n").unwrap();
+    output_until(&mut master, |text| text.contains("held-stream-marker"));
+
+    let body = json!({"data":[{"id":MODEL,"top_provider":{"max_completion_tokens":768}}]});
+    let body = body.to_string();
+    write!(
+        catalog.take().unwrap(),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    )
+    .unwrap();
+
+    // The parent commits the cache and updates its profiles in the same loop iteration.
+    let cache = home.join("openrouter-models.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cache.is_file() {
+        assert!(Instant::now() < deadline, "startup catalog was not published");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    master.write_all(b"queued steering\r").unwrap();
+    master.write_all(b"queued follow-up\x11").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains("cannot redirect controls for an active session"), "{text}");
+        pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+            let queued = session.queued_inputs();
+            [
+                (pi_rs::InputKind::Steer, "queued steering"),
+                (pi_rs::InputKind::FollowUp, "queued follow-up"),
+            ]
+            .into_iter()
+            .all(|(kind, text)| {
+                queued.iter().any(|message| {
+                    message.input.kind == kind && message.input.content == text
+                })
+            })
+        })
+    });
+    // Keep the first response open until both inputs reached the same session's queue.
+    drop(stream);
+}
+
 fn settings_stays_open_after_changes_and_editor_cancel() {
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -14769,6 +14895,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         fork_picker_uses_original_imported_messages_across_branches,
         settings_live_wheel_speed_resets_when_forking_or_cloning,
         settings_switching_into_fullscreen_reapplies_project_wheel_speed,
+        startup_openrouter_refresh_preserves_streaming_queues,
         settings_stays_open_after_changes_and_editor_cancel,
         resize_and_suspend_preserve_input_and_restore_terminal,
         external_suspend_restores_the_terminal_and_preserves_the_draft,
