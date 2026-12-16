@@ -2008,8 +2008,7 @@ impl Cli {
                 model: self.model.clone(),
                 relay_model_override: None,
             });
-        let configured_default = self.settings.string("defaultModel").map(str::to_owned);
-        let configured = configured_default.as_deref();
+        let configured = self.settings.string("defaultModel");
         let provider_default = self.settings.string("defaultProvider").map(str::to_owned);
         let configured_provider = provider_default.as_deref();
         let qualified = configured
@@ -2057,10 +2056,14 @@ impl Cli {
                 id
             }
         });
+        // Catalog discovery can update the session. Retain the configured
+        // spelling without borrowing the profiles or settings during that update.
         let configured_model = configured_model.map(|id| {
             model_selection::configured_retired_model_id(&self.model_profiles, &provider, id)
                 .unwrap_or(id)
+                .to_owned()
         });
+        let configured_model = configured_model.as_deref();
         // The saved ID can only be retired on a relay once its catalog has
         // been checked, even if no scoped models need discovery.
         let retired_relay_default = self.cli_selection.is_none()
