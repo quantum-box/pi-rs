@@ -4656,6 +4656,12 @@ fn rpc_image_continuation_cannot_bypass_failed_migration() {
 }
 
 #[cfg(unix)]
+#[test]
+fn rpc_extension_image_survives_failed_migration_and_retry() {
+    shutdown_during_run_hook("migrate_error_extension", true);
+}
+
+#[cfg(unix)]
 fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4665,6 +4671,7 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let migrating = hook.starts_with("migrate");
+    let extension_image = hook == "migrate_error_extension";
     let retained_text = migrating && !with_image;
     let edited_text = "redacted text prompt";
     let admitted_start = with_image && hook.starts_with("agent_start");
@@ -4687,12 +4694,18 @@ def wait_for_release(name):
 
 result = None
 if request["type"] == "describe":
-    result = {"id":"gate","dependencies":[],"commands":[],"tools":[],
+    result = {"id":"gate","dependencies":[],"commands":["ask"] if gate == "migrate_error_extension" else [],
+              "command_effects":gate == "migrate_error_extension","tools":[],
               "before_agent_start_hook":gate == "before_agent_start",
               "lifecycle_hook":gate.startswith(("agent_start", "migrate")),
-              "agent_before_settle_hook":gate == "migrate_error_continue",
+              "agent_before_settle_hook":gate in ("migrate_error_continue", "migrate_error_extension"),
               "message_lifecycle_hook":gate == "message_end" or gate.startswith(("agent_start", "migrate")),
               "input_hook":True}
+elif request["type"] == "command_effects":
+    result = {"actions":[{"type":"send_user_message","message":{"content":[
+        {"type":"text","text":"gated prompt"},
+        {"type":"image","mimeType":"image/png","data":request["arguments"]},
+    ]}}]}
 elif request["type"] == "input":
     if request["event"]["text"] == "hold shutdown grace":
         wait_for_release("steer")
@@ -4750,20 +4763,21 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         false,
         &[&args[..], &["--extension", script.to_str().unwrap()]].concat(),
     );
+    // Synthetic 1x1 RGB PNG.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
     let mut prompt = json!({"type":"prompt","id":"prompt","message":"gated prompt"});
-    if with_image {
-        // Synthetic 1x1 RGB PNG.
-        prompt["images"] = json!([{
-            "type":"image",
-            "mimeType":"image/png",
-            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC"
-        }]);
+    if extension_image {
+        prompt["message"] = json!(format!("/ask {PNG}"));
+    } else if with_image {
+        prompt["images"] = json!([{"type":"image","mimeType":"image/png","data":PNG}]);
     }
     rpc.send(prompt);
     wait_for_callback_file(root, hook, "prompt-entered", Duration::from_secs(20));
     if migrating {
-        let started = rpc.response("prompt");
-        assert_eq!(started["data"]["disposition"], "started", "{started}");
+        let reply = rpc.response("prompt");
+        let disposition = if extension_image { "handled" } else { "started" };
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(reply["data"]["disposition"], disposition, "{reply}");
         let event = rpc.next();
         assert_eq!(event["type"], "agent_start", "{event}");
     }
@@ -4828,7 +4842,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         ];
         expected.extend(abort_run.then_some("abort"));
         assert_eq!(order, expected);
-    } else if hook == "migrate_error_continue" {
+    } else if hook == "migrate_error_continue" || extension_image {
         std::fs::write(root.join("release"), "").unwrap();
         loop {
             let event = rpc.next();
@@ -4996,18 +5010,22 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         );
     });
     let mut resumed = Rpc::start_inner(root, false, &args);
-    if retained_text {
+    if retained_text || extension_image {
         resumed.send(json!({"type":"get_messages","id":"history"}));
         let history = resumed.response("history");
         assert_eq!(history["success"], true, "{history}");
         let messages = history["data"]["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1, "{history}");
         assert_eq!(messages[0]["role"], "user", "{history}");
-        assert_eq!(
-            messages[0]["content"],
-            json!([{"type":"text","text":edited_text}]),
-            "{history}"
-        );
+        let expected = if extension_image {
+            json!([
+                {"type":"text","text":"redacted image prompt"},
+                {"type":"image","mimeType":"image/png","data":PNG}
+            ])
+        } else {
+            json!([{"type":"text","text":edited_text}])
+        };
+        assert_eq!(messages[0]["content"], expected, "{history}");
     }
     resumed.send(json!({"type":"prompt","id":"next","message":"next prompt"}));
     let started = resumed.response("next");
@@ -5028,6 +5046,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         "{request}"
     );
     assert_eq!(messages.contains("image_url"), retained_image, "{request}");
+    if extension_image {
+        assert_eq!(messages.matches(PNG).count(), 1, "{request}");
+    }
     while resumed.next()["type"] != "agent_settled" {}
     resumed.send(json!({"type":"shutdown","id":"shutdown"}));
     assert_eq!(resumed.response("shutdown")["success"], true);

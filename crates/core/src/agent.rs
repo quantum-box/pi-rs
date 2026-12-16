@@ -3425,9 +3425,19 @@ impl<'agent> Agent<'agent> {
             Ok(()) => match self.migrate(session, observer) {
                 Ok(states) => states,
                 Err(error) => {
-                    // Keep an admitted image prompt on migration failure, and
-                    // retain admitted text when cancellation also arrived.
-                    if let Some((content, images)) = input
+                    // An extension image prompt is already admitted and saved in the
+                    // preflight plan. Deliver it before the migration error ends the run.
+                    // Direct images and interrupted text are carried in input.
+                    if input.is_none()
+                        && !in_process_continuation
+                        && resumable_compaction_run(session).is_none_or(|(id, _, _)| id != run_id)
+                    {
+                        let source = crate::before_agent_start::plan(session, run_id)?
+                            .and_then(|(_, plan)| plan.image_prompt_record)
+                            .map(ImagePromptSource::Prepared);
+                        self.commit_starting_image_prompt(session, run_id, source, observer)
+                            .await?;
+                    } else if let Some((content, images)) = input
                         && (!images.is_empty() || cancel.is_cancelled())
                     {
                         let event = Session::user_input_event(content, images, Some(run_id))?;
