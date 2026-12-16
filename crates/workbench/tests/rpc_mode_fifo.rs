@@ -5013,6 +5013,168 @@ for line in sys.stdin:
 
 #[cfg(unix)]
 #[test]
+fn shutdown_cancels_startup_trigger_waiting_for_direct_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let extension = startup_discovery_hook(root);
+    let session = root.join("session.jsonl");
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+    std::fs::write(
+        root.join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = r#"
+import json, pathlib, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fixture", "version": "1"},
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    elif request["method"] == "tools/list":
+        pathlib.Path(sys.argv[1]).touch()
+"#;
+    std::fs::write(
+        root.join("mcp.json"),
+        json!({"mcpServers":{"fixture":{
+            "command":"python3","args":["-c",server,root.join("tools-list-entered")],
+            "timeout":60,"exposure":"direct"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut rpc = Rpc::start_configured(
+        root,
+        false,
+        true,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--thinking",
+            "low",
+            "--model-timeout-secs",
+            "60",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    wait_for_callback_file(
+        root,
+        "startup resource hook",
+        "discovery-started",
+        Duration::from_secs(20),
+    );
+    wait_for_callback_file(
+        root,
+        "initial MCP tools/list",
+        "tools-list-entered",
+        Duration::from_secs(20),
+    );
+    std::fs::write(root.join("release-discovery"), "").unwrap();
+
+    // Only the startup trigger can own an operation. A live selection has to
+    // reach its journal owner while the first tools/list remains unanswered.
+    let state = json!({"type":"get_state","id":"startup-state"});
+    let deadline = Instant::now() + Duration::from_secs(4);
+    rpc.send(state.clone());
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("startup trigger did not service a live selection during MCP discovery");
+        assert!(
+            !matches!(
+                event["type"].as_str(),
+                Some("agent_start" | "agent_settled")
+            ),
+            "{event}"
+        );
+        match event["id"].as_str() {
+            Some("startup-state") => {
+                assert_eq!(event["success"], true, "{event}");
+                if event["data"]["isStreaming"] == true {
+                    rpc.send(
+                        json!({"type":"set_thinking_level","id":"live-selection","level":"high"}),
+                    );
+                } else {
+                    rpc.send(state.clone());
+                }
+            }
+            Some("live-selection") => {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let waiting = pi_rs::Session::snapshot(&session).unwrap();
+    let trigger = waiting
+        .pending_custom_trigger()
+        .expect("pending startup trigger");
+    assert_eq!(
+        waiting.model_selection().unwrap().1.as_deref(),
+        Some("high")
+    );
+
+    rpc.send(json!({"type":"steer","id":"steer","message":"save this steer"}));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("startup MCP wait held steer through shutdown");
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] == "response" {
+            assert_eq!(event["id"], "steer", "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(event["data"]["disposition"], "queued", "{event}");
+            break;
+        }
+    }
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] == "response" {
+            assert_eq!(
+                event,
+                json!({"type":"response","command":"shutdown","id":"shutdown","success":true})
+            );
+            break;
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+
+    let saved = pi_rs::Session::snapshot(&session).unwrap();
+    assert_eq!(saved.pending_custom_trigger(), Some(trigger));
+    let queued = saved.queued_inputs();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].input.kind, pi_rs::InputKind::Steer);
+    assert_eq!(queued[0].input.content, "save this steer");
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(
+        model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn shutdown_allows_prompt_input_hook_to_return_handled() {
     shutdown_during_prompt_hook("handled");
 }
