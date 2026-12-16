@@ -12135,6 +12135,8 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         ConfiguredAndShort,
         Base,
         BundledBase,
+        ConfiguredBase,
+        ConfiguredBaseAndTag,
     }
 
     let international = "qwen-token-plan-individual";
@@ -12217,6 +12219,27 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::BundledBase,
             "",
         ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBase,
+            "",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBase,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseAndTag,
+            ":xhigh",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12224,8 +12247,14 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
+        let configured_base = matches!(
+            catalog,
+            Catalog::ConfiguredBase | Catalog::ConfiguredBaseAndTag
+        );
         let base = match catalog {
-            Catalog::BundledBase => "qwen4-max",
+            Catalog::BundledBase | Catalog::ConfiguredBase | Catalog::ConfiguredBaseAndTag => {
+                "qwen4-max"
+            }
             _ if suffix.is_empty() => "relay-custom",
             _ => "qwen4-max-preview",
         };
@@ -12262,6 +12291,15 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         if matches!(catalog, Catalog::Configured | Catalog::ConfiguredAndShort) {
             profile["models"] = json!([{"id":full_id}]);
         }
+        if configured_base {
+            let address = listener.local_addr().unwrap();
+            let mut model = reasoning.clone();
+            model["id"] = json!(base);
+            model["baseUrl"] = json!(format!("http://{address}/configured/v1"));
+            model["thinkingLevelMap"]["xhigh"] = json!("xhigh");
+            profile["models"] = json!([model]);
+            profile["apiKey"] = json!("fixture");
+        }
         let models = json!({"providers":{
             (provider):profile,
             "ollama":{"baseUrl":"http://127.0.0.1:1/v1"},
@@ -12272,7 +12310,10 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::Full | Catalog::Configured => json!([{"id":full_id}]),
             Catalog::Both => json!([{"id":full_id}, {"id":tag}, {"id":advertised_base}]),
             Catalog::ConfiguredAndShort => json!([{"id":tag}]),
-            Catalog::Base | Catalog::BundledBase => json!([{"id":advertised_base}]),
+            Catalog::Base | Catalog::BundledBase | Catalog::ConfiguredBase => {
+                json!([{"id":advertised_base}])
+            }
+            Catalog::ConfiguredBaseAndTag => json!([{"id":advertised_base}, {"id":full_id}]),
         };
         let server = std::thread::spawn(move || {
             let mut listed = false;
@@ -12300,18 +12341,26 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
                     socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     return None;
                 }
-                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let configured_route = first.starts_with("POST /configured/v1/chat/completions ");
+                assert!(
+                    configured_route || first.starts_with("POST /v1/chat/completions "),
+                    "{first}"
+                );
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
-                if !advertised
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|model| model["id"] == request["model"])
-                {
+                let accepts_model = if configured_route {
+                    configured_base && request["model"] == base
+                } else {
+                    advertised
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|model| model["id"] == request["model"])
+                };
+                if !accepts_model {
                     socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                    return Some((listed, request));
+                    return Some((listed, configured_route, request));
                 }
                 let events = concat!(
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
@@ -12319,7 +12368,7 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
                     "data: [DONE]\n\n"
                 );
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-                Some((listed, request))
+                Some((listed, configured_route, request))
             })
         });
 
@@ -12346,12 +12395,20 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
-        let (listed, request) = server.join().unwrap();
+        let (listed, configured_route, request) = server.join().unwrap();
         if !matches!(scope, Scope::None) {
             assert!(listed, "{command:?}");
         }
+        assert_eq!(
+            configured_route,
+            matches!(catalog, Catalog::ConfiguredBase),
+            "{command:?}"
+        );
         let (expected_id, expected_effort) = match catalog {
-            Catalog::Full | Catalog::Configured => (full_id.as_str(), "low"),
+            Catalog::Full | Catalog::Configured | Catalog::ConfiguredBaseAndTag => {
+                (full_id.as_str(), "low")
+            }
+            Catalog::ConfiguredBase => (base, if suffix.is_empty() { "low" } else { "xhigh" }),
             Catalog::Both | Catalog::ConfiguredAndShort => (tag.as_str(), "low"),
             Catalog::BundledBase if suffix.is_empty() => (advertised_base.as_str(), "low"),
             Catalog::Base | Catalog::BundledBase => (advertised_base.as_str(), "xhigh"),
@@ -12964,7 +13021,14 @@ fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
         assert_eq!(state["model"]["provider"], provider, "{events:?}");
         assert_eq!(state["model"]["id"], advertised, "{events:?}");
         assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
-        assert_eq!(state["thinkingLevel"], "high", "{events:?}");
+        // This relay profile does not support high. Pi clamps to the next
+        // supported level when restoring a saved choice.
+        assert_eq!(
+            state["model"]["thinkingLevels"],
+            json!(["low", "medium", "xhigh"]),
+            "{events:?}"
+        );
+        assert_eq!(state["thinkingLevel"], "xhigh", "{events:?}");
         if default_model == saved {
             assert_eq!(response("switch-exact")["data"]["cancelled"], false);
             let state = &response("exact")["data"];

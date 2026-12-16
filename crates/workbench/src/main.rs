@@ -3429,15 +3429,28 @@ async fn execute(
             .and_then(|catalog| catalog.advertised_models.as_deref())
             .unwrap_or_default();
         let exact = |value: &str| {
-            model_selection::exact(value, advertised, provider)
-                .or_else(|| model_selection::exact(value, available, provider))
+            let Some(id) = model_selection::exact(value, advertised, provider) else {
+                return model_selection::exact(value, available, provider).map(String::as_str);
+            };
+            let named = model_selection::unqualified(value, provider);
+            // A configured short ID or another spelling of the advertised ID
+            // can carry its own route and metadata.
+            let configured = model_selection::exact(
+                value,
+                args.model_profiles.configured_model_ids(&args.provider),
+                provider,
+            )
+            .filter(|configured| {
+                configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id)
+            });
+            Some(configured.unwrap_or(id))
         };
         let matched = exact(&reference).map(|id| (id, None)).or_else(|| {
             let (base, thinking) = model_selection::thinking_suffix(&reference)?;
             exact(base).map(|id| (id, Some(thinking)))
         });
         let level = if let Some((id, thinking)) = matched {
-            args.model.clone_from(id);
+            args.model = id.to_owned();
             args.model_is_literal = true;
             thinking.map(str::to_owned)
         } else {
