@@ -448,7 +448,11 @@ pub(super) fn run(
         if draining.is_none() && pending_aborts.is_empty() {
             if let Some(active) = &mut worker {
                 let shutting_down = pending_shutdown.is_some();
-                if shutting_down || eof_waiting_for_clear {
+                // Shutdown may have been queued during startup, before the input
+                // and mode were dispatched. Arm grace once the input holds the
+                // mode, even if shutdown itself is still behind that mode.
+                let blocked_shutdown = shutdown_waiting && input_pending_before_mode;
+                if shutting_down || eof_waiting_for_clear || blocked_shutdown {
                     shutdown_deadline.get_or_insert_with(|| {
                         let _ = active.send(json!({"type":"stop_prompt_preparation"}));
                         Instant::now() + SHUTDOWN_INPUT_GRACE

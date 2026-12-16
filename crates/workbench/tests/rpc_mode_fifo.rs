@@ -515,17 +515,29 @@ fn eof_starts_input_grace_while_mode_waits_for_gated_hook() {
 }
 
 #[cfg(unix)]
-fn shutdown_with_input_blocking_mode(release_hook: bool, close_stdin: bool) {
+fn start_input_gated_rpc(root: &std::path::Path, hold_startup: bool) -> Rpc {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("hook.py");
+    if hold_startup {
+        std::fs::write(root.join("hold-startup"), "").unwrap();
+    }
+    let script = root.join("hook.py");
     std::fs::write(
         &script,
         r##"#!/usr/bin/env python3
 import json, os, sys, time
 r=json.load(sys.stdin)
 if r['type']=='describe':
-    result={'id':'gate','dependencies':[],'commands':[],'tools':[],'input_hook':True}
+    startup=os.path.exists(os.path.join(os.environ['PI_RS_HOME'],'hold-startup'))
+    result={'id':'gate','dependencies':[],'commands':[],'tools':[],'input_hook':True,
+            'lifecycle_hook':startup,'session_lifecycle_hook':startup}
+elif r['type']=='lifecycle' and r['event']['type']=='session_start':
+    root=os.environ['PI_RS_HOME']
+    open(os.path.join(root,'start-entered'),'w').close()
+    deadline = time.monotonic() + 20
+    while not os.path.exists(os.path.join(root,'start-release')) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert os.path.exists(os.path.join(root,'start-release')), 'session start gate timed out'
+    result=None
 elif r['type']=='input':
     root=os.environ['PI_RS_HOME']
     open(os.path.join(root,'hook-entered'),'w').close()
@@ -540,10 +552,38 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut rpc = Rpc::start_with_args(
-        dir.path(),
+    Rpc::start_with_args(
+        root,
         &["--offline", "--extension", script.to_str().unwrap()],
-    );
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_queued_at_startup_starts_input_grace_when_mode_reaches_gated_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    // Hold all three operations behind a snapshot. The barrier proves shutdown
+    // was accepted before either the input or the mode could be dispatched.
+    rpc.send(json!({"type":"get_state","id":"state"}));
+    rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+    assert_eq!(rpc.response("barrier")["success"], true);
+    let shutdown_started = Instant::now();
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("state")["success"], true);
+    wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
+    assert_input_and_mode_drain(rpc, root, shutdown_started, false, false);
+}
+
+#[cfg(unix)]
+fn shutdown_with_input_blocking_mode(release_hook: bool, close_stdin: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rpc = start_input_gated_rpc(dir.path(), false);
     rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
     wait_for_callback_file(
         dir.path(),
@@ -556,6 +596,17 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     if !close_stdin {
         rpc.send(json!({"type":"shutdown","id":"stop"}));
     }
+    assert_input_and_mode_drain(rpc, dir.path(), shutdown_started, release_hook, close_stdin);
+}
+
+#[cfg(unix)]
+fn assert_input_and_mode_drain(
+    mut rpc: Rpc,
+    root: &std::path::Path,
+    shutdown_started: Instant,
+    release_hook: bool,
+    close_stdin: bool,
+) {
     rpc.send(json!({"type":"abort","id":"abort"}));
     if close_stdin {
         drop(rpc.input.take());
@@ -570,7 +621,9 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         {
             Ok(event) => event,
             Err(mpsc::RecvTimeoutError::Disconnected) if close_stdin => break,
-            Err(error) => panic!("RPC exit did not drain input and mode: {error}; {replies:?}"),
+            Err(error) => panic!(
+                "RPC exit did not drain input and mode: {error}; abort={abort_seen}; {replies:?}"
+            ),
         };
         if event["type"] != "response" {
             continue;
@@ -579,7 +632,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             assert_eq!(event["success"], true, "{event}");
             abort_seen = true;
             if release_hook {
-                std::fs::write(dir.path().join("hook-release"), "").unwrap();
+                std::fs::write(root.join("hook-release"), "").unwrap();
             }
         } else if event["id"] == "stop" {
             assert!(!close_stdin, "{event}");
