@@ -330,7 +330,7 @@ impl Resources {
         resources.extensions = resource_paths::resolve_with_package_selection(
             args,
             Kind::Extension,
-            &resources.packages.extensions,
+            (&resources.packages.extensions, package_origins),
             &explicit_extensions,
             &mut resources.warnings,
             |load_path, package_path, top_level| {
@@ -339,7 +339,7 @@ impl Resources {
                 } else if let Some(origin) = package_origins.get(package_path) {
                     selected_origins
                         .entry(load_path.to_owned())
-                        .or_insert_with(|| origin.clone());
+                        .or_insert_with(|| origin.origin.clone());
                 }
             },
         )?;
