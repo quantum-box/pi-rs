@@ -13,7 +13,7 @@ use pi_rs_core::{CancellationToken, Invocation, Message, Outcome, ToolCall};
 use pi_rs_durable::extension::BranchSummaryDecision;
 use pi_rs_durable::images::{BuiltinImageProcessor, UserImageAdmission};
 use pi_rs_durable::progress;
-use pi_rs_durable::retry_policy::ModelRetryBackoff;
+use pi_rs_durable::retry_policy::ScheduledRetry;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
     Error, GeneratedBranchSummary, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
@@ -33,6 +33,17 @@ const REQUEST_QUEUE_CAPACITY: usize = 16;
 static USER_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ASSISTANT_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn retry_window(retry: ScheduledRetry) -> Value {
+    let mut window = json!({"from": retry.window.from_ms, "at": retry.window.at_ms});
+    // A legacy or future policy may not describe this attempt. Keep its
+    // original deadline without presenting a misleading fraction.
+    if (1..=retry.max_attempts).contains(&retry.attempt) {
+        window["attempt"] = json!(retry.attempt);
+        window["maxAttempts"] = json!(retry.max_attempts);
+    }
+    window
+}
+
 struct Turn {
     submission: Uuid,
     emitting_answer_id: Option<Uuid>,
@@ -43,7 +54,6 @@ struct Turn {
     assistant_open: bool,
     emitted_failures: HashSet<Uuid>,
     foreground_subagents: Vec<Uuid>,
-    retry_backoff: Option<ModelRetryBackoff>,
 }
 
 impl Turn {
@@ -62,7 +72,6 @@ impl Turn {
             assistant_open: false,
             emitted_failures: HashSet::new(),
             foreground_subagents: Vec::new(),
-            retry_backoff: None,
         };
         turn.emit_user(input, &mut output)?;
         Ok(turn)
@@ -218,17 +227,6 @@ impl Turn {
         Ok(())
     }
 
-    fn update_retry_backoff(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
-        if self.retry_backoff != backoff {
-            emit(&json!({
-                "type": "durable_model_retry",
-                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
-            }))?;
-            self.retry_backoff = backoff;
-        }
-        Ok(())
-    }
-
     fn end(&mut self, text: &str, failure: Option<&str>) -> io::Result<()> {
         if !self.assistant_open || !text.starts_with(&self.partial) {
             self.begin_attempt(None)?;
@@ -249,8 +247,6 @@ impl Turn {
         state: &Conversation,
         failure: Option<String>,
     ) -> io::Result<()> {
-        self.update_foreground_subagents(Vec::new())?;
-        self.update_retry_backoff(None)?;
         self.emit_retried_attempts(state)?;
         let status = state
             .submissions
@@ -415,29 +411,74 @@ impl RpcInputContext {
     }
 }
 
+#[derive(Default)]
+struct RetryPublication {
+    last_event: Option<ScheduledRetry>,
+    snapshot_waiting: bool,
+}
+
+impl RetryPublication {
+    fn publish(
+        &mut self,
+        backoff: Option<ScheduledRetry>,
+        output: impl FnOnce(Option<Value>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // A snapshot can be the client's only observation of a wait.
+        // Keep it separate from the last event so a poll during the wait
+        // still publishes the scheduled window to event consumers.
+        if self.last_event != backoff || (self.snapshot_waiting && backoff.is_none()) {
+            output(backoff.map(retry_window))?;
+            self.last_event = backoff;
+            self.snapshot_waiting = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RetryEvents {
+    model: RetryPublication,
+    compaction: Option<ActiveCompaction>,
+}
+
+impl RetryEvents {
+    fn publish_model(
+        &mut self,
+        backoff: Option<ScheduledRetry>,
+        output: impl FnOnce(&Value) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.model.publish(backoff, |window| {
+            output(&json!({"type": "durable_model_retry", "window": window}))
+        })
+    }
+}
+
 struct ActiveCompaction {
     operation: Uuid,
-    backoff: Option<ModelRetryBackoff>,
+    retry: RetryPublication,
 }
 
 impl ActiveCompaction {
     fn new(operation: Uuid) -> Self {
         Self {
             operation,
-            backoff: None,
+            retry: RetryPublication::default(),
         }
     }
 
-    fn publish_retry(&mut self, backoff: Option<ModelRetryBackoff>) -> io::Result<()> {
-        if self.backoff != backoff {
-            emit(&json!({
+    fn publish_retry(
+        &mut self,
+        backoff: Option<ScheduledRetry>,
+        output: impl FnOnce(&Value) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let operation = self.operation;
+        self.retry.publish(backoff, |window| {
+            output(&json!({
                 "type": "durable_compaction_retry",
-                "operationId": self.operation,
-                "window": backoff.map(|retry| json!({"from": retry.from_ms, "at": retry.at_ms})),
-            }))?;
-            self.backoff = backoff;
-        }
-        Ok(())
+                "operationId": operation,
+                "window": window,
+            }))
+        })
     }
 }
 
@@ -448,7 +489,7 @@ fn publish_compaction_end(
     state: &Conversation,
     worker_stopped: bool,
     failure: Option<&str>,
-    output: impl FnOnce(&Value) -> io::Result<()>,
+    mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<()> {
     let Some(tracked) = compaction else {
         return Ok(());
@@ -488,6 +529,8 @@ fn publish_compaction_end(
         }
         event
     };
+    // Cancellation or settlement can skip the poll that clears the wait.
+    tracked.publish_retry(None, &mut output)?;
     output(&event)?;
     *compaction = None;
     Ok(())
@@ -519,12 +562,18 @@ async fn run_with_input(
         .filter(|input| !matches!(input.status, Status::Queued | Status::Running))
         .map(|input| input.id)
         .collect::<HashSet<_>>();
+    let mut retries = RetryEvents {
+        compaction: state
+            .retryable_manual_compaction()
+            .map(ActiveCompaction::new),
+        ..Default::default()
+    };
     let mut active = state
         .running_submission()
         .map(|input| {
             seen.insert(input.id);
-            let mut turn = Turn::start(input, &mut output)?;
-            turn.update_retry_backoff(state.model_retry_backoff())?;
+            let turn = Turn::start(input, &mut output)?;
+            retries.publish_model(state.model_retry_status(), &mut output)?;
             Ok::<_, io::Error>(turn)
         })
         .transpose()?;
@@ -533,10 +582,7 @@ async fn run_with_input(
     } else {
         None
     };
-    let mut compaction = state
-        .retryable_manual_compaction()
-        .map(ActiveCompaction::new);
-    let mut watching = state.has_runnable_input() || compaction.is_some();
+    let mut watching = state.has_runnable_input() || retries.compaction.is_some();
     if watching {
         scheduler.schedule(id);
     }
@@ -635,7 +681,7 @@ async fn run_with_input(
                         if matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                             inputs.prepare(scheduler, id, model)?;
                         }
-                        if let Some(next) = respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request, &mut output).await? {
+                        if let Some(next) = respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut retries, request, &mut output).await? {
                             watching = next;
                         }
                         None
@@ -659,7 +705,7 @@ async fn run_with_input(
                 Some((pending.request.clone(), result))
             }
             _ = poll.tick(), if watching => {
-                watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, &mut output).await?;
+                watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut retries, &mut output).await?;
                 #[cfg(feature = "experimental-compaction-deferred")]
                 if !watching && matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                     inputs.prepare(scheduler, id, model)?;
@@ -944,7 +990,7 @@ async fn respond(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
-    compaction: &mut Option<ActiveCompaction>,
+    retries: &mut RetryEvents,
     request: Result<Value, String>,
     mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<Option<bool>> {
@@ -964,7 +1010,7 @@ async fn respond(
             let state = prepare_input_adapter(scheduler, id, inputs.has_image_adapter)
                 .map_err(io::Error::other)?;
             publish_compaction_and_turns(
-                scheduler, &state, inputs, active, seen, tools, compaction, None, true, None, &mut output,
+                scheduler, &state, inputs, active, seen, tools, retries, None, true, None, &mut output,
             )?;
             let idle_queue = command != "prompt" && !state.input_run_active();
             let mut result = submit_input(scheduler, &state, command, &request, false).await;
@@ -977,7 +1023,7 @@ async fn respond(
                 let settled = prepare_input_adapter(scheduler, id, inputs.has_image_adapter)
                     .map_err(io::Error::other)?;
                 publish_compaction_and_turns(
-                    scheduler, &settled, inputs, active, seen, tools, compaction, None, true, None, &mut output,
+                    scheduler, &settled, inputs, active, seen, tools, retries, None, true, None, &mut output,
                 )?;
                 result = submit_input(scheduler, &settled, command, &request, true)
                     .await.map(|(id, _)| (id, false));
@@ -1098,7 +1144,7 @@ async fn respond(
                 Ok((keep, instructions)) => {
                     let state = scheduler.conversation(id).map_err(io::Error::other)?;
                     publish_compaction_and_turns(
-                        scheduler, &state, inputs, active, seen, tools, compaction, None, true, None, &mut output,
+                        scheduler, &state, inputs, active, seen, tools, retries, None, true, None, &mut output,
                     )?;
                     #[cfg(feature = "experimental-compaction-deferred")]
                     let result = match &inputs.deferred {
@@ -1117,13 +1163,13 @@ async fn respond(
                     let result = scheduler.request_manual_compaction_with_provider_retry(id, keep, instructions);
                     match result {
                         Ok(operation) => {
-                            if compaction.is_some() {
+                            if retries.compaction.is_some() {
                                 // Admission (including a no-op) required idle. Re-read the
                                 // old outcome in case it settled during admission.
                                 let settled = scheduler.conversation(id).map_err(io::Error::other)?;
-                                publish_compaction_end(scheduler, inputs, compaction, &settled, true, None, &mut output)?;
+                                publish_compaction_end(scheduler, inputs, &mut retries.compaction, &settled, true, None, &mut output)?;
                             }
-                            *compaction = operation.map(ActiveCompaction::new);
+                            retries.compaction = operation.map(ActiveCompaction::new);
                             admitted = operation.is_some();
                             let data = json!({"operationId":operation});
                             #[cfg(feature = "experimental-compaction-deferred")]
@@ -1176,13 +1222,14 @@ async fn respond(
                     let settled = scheduler.wait(id).await;
                     let state = scheduler.conversation(id).map_err(io::Error::other)?;
                     publish_compaction_and_turns(
-                        scheduler, &state, inputs, active, seen, tools, compaction, None, false,
+                        scheduler, &state, inputs, active, seen, tools, retries, None, false,
                         settled.as_ref().err().map(ToString::to_string), &mut output,
                     )?;
                     if settled.is_ok() {
                         // The terminal events have already been published. A navigation
                         // request can arrive before the next polling tick.
-                        after_abort = Some(state.has_runnable_input() || compaction.is_some());
+                        after_abort =
+                            Some(state.has_runnable_input() || retries.compaction.is_some());
                     }
                     settled.and_then(|_| {
                         if request["restoreQueue"] == true {
@@ -1213,12 +1260,13 @@ async fn respond(
             _ => Err("Session name cannot be empty".into()),
         },
         "get_state" => scheduler.conversation(id).map(|state| {
+            let operation = state.retryable_manual_compaction();
             let mut data = json!({
                 "sessionId": id,
                 "model": {"id": model, "provider":"openai", "api":"openai-responses"},
                 "isStreaming": state.input_run_active(),
-                "isCompacting": state.retryable_manual_compaction().is_some(),
-                "durableCompaction": {"version": 1, "operationId": state.retryable_manual_compaction(), "cancelWaiting": true},
+                "isCompacting": operation.is_some(),
+                "durableCompaction": {"version": 1, "operationId": operation, "cancelWaiting": true},
                 "steeringMode": state.queue_modes.steering_mode,
                 "durableAbortRestore": 1,
                 "durableAbortRestorePreservesActivated": 1,
@@ -1241,12 +1289,17 @@ async fn respond(
             if let Some(name) = state.session_name() {
                 data["sessionName"] = json!(name);
             }
-            if let Some(backoff) = state.model_retry_backoff() {
-                data["durableModelRetry"] = json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            if let Some(backoff) = state.model_retry_status() {
+                data["durableModelRetry"] = retry_window(backoff);
+                retries.model.snapshot_waiting = true;
             }
-            if let Some(backoff) = state.compaction_retry_backoff() {
-                data["durableCompactionRetry"] =
-                    json!({"from": backoff.from_ms, "at": backoff.at_ms});
+            if let Some(backoff) = state.compaction_retry_status() {
+                data["durableCompactionRetry"] = retry_window(backoff);
+                if let Some(tracked) = retries.compaction.as_mut()
+                    && Some(tracked.operation) == operation
+                {
+                    tracked.retry.snapshot_waiting = true;
+                }
             }
             Some(data)
         }).map_err(|error| error.to_string()),
@@ -1314,7 +1367,7 @@ async fn respond(
             publish_compaction_end(
                 scheduler,
                 inputs,
-                compaction,
+                &mut retries.compaction,
                 &state,
                 false,
                 None,
@@ -1994,7 +2047,7 @@ async fn advance(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
-    compaction: &mut Option<ActiveCompaction>,
+    retries: &mut RetryEvents,
     output: impl FnMut(&Value) -> io::Result<()>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let running = scheduler
@@ -2038,7 +2091,7 @@ async fn advance(
         active,
         seen,
         tools,
-        compaction,
+        retries,
         Some(&view),
         running,
         failure,
@@ -2058,7 +2111,7 @@ fn publish_compaction_and_turns(
     active: &mut Option<Turn>,
     seen: &mut HashSet<Uuid>,
     tools: &mut Option<ToolEvents>,
-    compaction: &mut Option<ActiveCompaction>,
+    retries: &mut RetryEvents,
     view: Option<&ConversationStatusView>,
     running: bool,
     failure: Option<String>,
@@ -2068,16 +2121,16 @@ fn publish_compaction_and_turns(
     publish_compaction_end(
         scheduler,
         inputs,
-        compaction,
+        &mut retries.compaction,
         state,
         !running,
         failure.as_deref(),
         &mut output,
     )?;
     if view.is_some()
-        && let Some(tracked) = compaction
+        && let Some(tracked) = retries.compaction.as_mut()
     {
-        tracked.publish_retry(state.compaction_retry_backoff())?;
+        tracked.publish_retry(state.compaction_retry_status(), &mut output)?;
     }
     loop {
         if active.is_none() {
@@ -2092,6 +2145,9 @@ fn publish_compaction_and_turns(
                         Status::Queued => false,
                     }
             }) else {
+                if state.model_retry_status().is_none() {
+                    retries.publish_model(None, &mut output)?;
+                }
                 return Ok(());
             };
             let input = if input.status == Status::Running {
@@ -2121,7 +2177,7 @@ fn publish_compaction_and_turns(
                 turn.update_foreground_subagents(view.foreground_subagents.clone())?;
             }
             turn.emit_retried_attempts(state)?;
-            turn.update_retry_backoff(state.model_retry_backoff())?;
+            retries.publish_model(state.model_retry_status(), &mut output)?;
             if let Some(request_id) = state.model_request_id(turn.submission)
                 && let Some(progress::State::Running(partial)) =
                     view.and_then(|view| view.live.as_ref())
@@ -2134,6 +2190,8 @@ fn publish_compaction_and_turns(
         if let Some(tools) = tools {
             tools.finish_pending_turn()?;
         }
+        turn.update_foreground_subagents(Vec::new())?;
+        retries.publish_model(None, &mut output)?;
         turn.settle(scheduler, state, failure.clone())?;
         *active = None;
     }
@@ -2734,6 +2792,264 @@ mod compaction_publication_tests {
     }
 
     #[tokio::test]
+    async fn rpc_clears_compaction_retry_seen_only_in_get_state() {
+        assert_clears_snapshotted_retry(RetryTransition::CompactionResumed).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_clears_model_retry_seen_only_in_get_state() {
+        assert_clears_snapshotted_retry(RetryTransition::ModelResumed).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_clears_snapshotted_compaction_retry_before_cancelled_end() {
+        assert_clears_snapshotted_retry(RetryTransition::CompactionCancelled).await;
+    }
+
+    enum RetryTransition {
+        ModelResumed,
+        CompactionResumed,
+        CompactionCancelled,
+    }
+
+    async fn assert_clears_snapshotted_retry(transition: RetryTransition) {
+        use durable_store::{Check, Expected, Mutation, Store};
+        use pi_rs_durable::runtime::Harness;
+
+        let compacting = !matches!(transition, RetryTransition::ModelResumed);
+        let cancelled = matches!(transition, RetryTransition::CompactionCancelled);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let options = || Options {
+            model: Arc::new(ModelStub::default()),
+            tools: vec![],
+            restart_limit: 3,
+            max_turns: 5,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        };
+        let mut harness = Harness::open_paused(&db, options()).unwrap();
+        let id = harness
+            .create_conversation(Config {
+                model: "fixture".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 32,
+            })
+            .unwrap();
+        let mut seen = HashSet::new();
+        let operation = if compacting {
+            for prompt in ["first turn", "second turn"] {
+                seen.insert(
+                    harness
+                        .submit_and_run(id, None, prompt.into(), &CancellationToken::new())
+                        .await
+                        .unwrap(),
+                );
+            }
+            Some(
+                harness
+                    .request_manual_compaction_with_provider_retry(id, 0, None)
+                    .unwrap()
+                    .unwrap(),
+            )
+        } else {
+            harness.submit(id, None, "model retry".into()).unwrap();
+            None
+        };
+        drop(harness);
+
+        let mut scheduler = Scheduler::open_paused(&db, options()).unwrap();
+        let inputs = RpcInputContext {
+            has_image_adapter: false,
+            #[cfg(feature = "experimental-compaction-deferred")]
+            deferred: DeferredInputs::Disabled,
+        };
+        let mut active = None;
+        let mut tools = None;
+        let mut retries = RetryEvents {
+            compaction: scheduler
+                .conversation(id)
+                .unwrap()
+                .retryable_manual_compaction()
+                .map(ActiveCompaction::new),
+            ..Default::default()
+        };
+        let store = Store::open(&db).unwrap();
+        let key = format!("runtime/conversation/{id}").into_bytes();
+        let update = |edit: &dyn Fn(&mut Value)| {
+            let entry = store.get(&key).unwrap().unwrap();
+            let mut state = serde_json::from_slice(&entry.value).unwrap();
+            edit(&mut state);
+            store
+                .commit(
+                    &[Check {
+                        key: key.clone(),
+                        expected: Expected::Version(entry.version),
+                    }],
+                    &[Mutation::Put {
+                        key: key.clone(),
+                        value: serde_json::to_vec(&state).unwrap(),
+                    }],
+                )
+                .unwrap();
+        };
+        const DEADLINE: u64 = 4_102_444_800_000;
+        let retry = json!({
+            "retries_scheduled": 1, "started_at_ms": DEADLINE - 2_000, "deadline_ms": DEADLINE
+        });
+        update(&|state| {
+            if compacting {
+                let preparation = &state["phase"]["CompactionHook"]["preparation"];
+                assert!(preparation.is_object());
+                state["phase"] = json!({"CompactionRetryWait": {
+                    "preparation": preparation, "restarts": 0, "retry": retry,
+                }});
+            } else {
+                state["active"] = state["submissions"][0]["id"].clone();
+                state["submissions"][0]["status"] = json!("Running");
+                state["retry_state"] = retry.clone();
+                state["phase"] = json!({"RetryWait": {"turns": 0}});
+            }
+        });
+        let (field, clear) = if let Some(operation) = operation {
+            (
+                "durableCompactionRetry",
+                json!({"type": "durable_compaction_retry", "operationId": operation, "window": null}),
+            )
+        } else {
+            (
+                "durableModelRetry",
+                json!({"type": "durable_model_retry", "window": null}),
+            )
+        };
+        let mut frames = Vec::new();
+        respond(
+            &mut scheduler,
+            id,
+            "fixture",
+            &inputs,
+            &mut active,
+            &mut seen,
+            &mut tools,
+            &mut retries,
+            Ok(json!({"type": "get_state", "id": "reconnected"})),
+            |frame| {
+                frames.push(frame.clone());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0]["success"], true);
+        assert_eq!(frames[0]["data"]["isCompacting"], compacting);
+        assert_eq!(frames[0]["data"]["isStreaming"], !compacting);
+        assert_eq!(
+            frames[0]["data"][field],
+            json!({"from": DEADLINE - 2_000, "at": DEADLINE, "attempt": 1, "maxAttempts": 3})
+        );
+        frames.clear();
+
+        let queued = if cancelled {
+            let queued = scheduler
+                .stage_input(id, "queued during retry".into(), InputMode::FollowUp)
+                .unwrap();
+            respond(
+                &mut scheduler,
+                id,
+                "fixture",
+                &inputs,
+                &mut active,
+                &mut seen,
+                &mut tools,
+                &mut retries,
+                Ok(json!({
+                    "type": "durable_cancel_compaction", "operationId": operation.unwrap()
+                })),
+                |frame| {
+                    frames.push(frame.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["success"], true);
+            assert_eq!(frames[0]["data"]["cancelled"], true);
+            frames.clear();
+            Some(queued)
+        } else {
+            // Advance before the first poll without settling the operation.
+            update(&|state| {
+                if compacting {
+                    let preparation = &state["phase"]["CompactionRetryWait"]["preparation"];
+                    state["phase"] = json!({"CompactionReady": {
+                        "preparation": preparation, "restarts": 0, "retry": {"retries_scheduled": 1},
+                    }});
+                } else {
+                    state["retry_state"] = json!({"retries_scheduled": 1});
+                    state["phase"] = json!({"ModelReady": {"turns": 0}});
+                }
+            });
+            None
+        };
+        let view = scheduler.view_status(id).unwrap();
+        for _ in 0..2 {
+            publish_compaction_and_turns(
+                &scheduler,
+                &view.state,
+                &inputs,
+                &mut active,
+                &mut seen,
+                &mut tools,
+                &mut retries,
+                Some(&view),
+                true,
+                None,
+                |frame| {
+                    frames.push(frame.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["type"] == clear["type"])
+                .collect::<Vec<_>>(),
+            [&clear],
+            "{frames:?}"
+        );
+        if let Some(queued) = queued {
+            assert_eq!(
+                frames,
+                [
+                    clear,
+                    json!({
+                        "type": "durable_compaction_end", "operationId": operation.unwrap(),
+                        "status": "Aborted", "error": null
+                    }),
+                ]
+            );
+            let state = scheduler.conversation(id).unwrap();
+            assert_eq!(
+                state
+                    .queued_inputs()
+                    .map(|(_, input)| input.id)
+                    .collect::<Vec<_>>(),
+                [queued]
+            );
+        } else {
+            assert!(
+                frames.iter().all(|frame| frame["type"] != "agent_end"
+                    && frame["type"] != "durable_compaction_end"),
+                "{frames:?}"
+            );
+        }
+        scheduler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn rpc_publishes_previous_compaction_end_before_next_admission_reply() {
         assert_end_before_next_reply(0, true, false).await;
     }
@@ -2778,7 +3094,7 @@ mod compaction_publication_tests {
         let mut active = None;
         let mut seen = HashSet::new();
         let mut tools = None;
-        let mut compaction = None;
+        let mut retries = RetryEvents::default();
         for prompt in ["first turn", "second turn"] {
             seen.insert(scheduler.submit(id, None, prompt.into()).unwrap());
             scheduler.wait(id).await.unwrap();
@@ -2811,7 +3127,7 @@ mod compaction_publication_tests {
                     &mut active,
                     seen,
                     &mut tools,
-                    &mut compaction,
+                    &mut retries,
                     Ok(request),
                     |frame| {
                         frames.push(frame.clone());
@@ -2885,7 +3201,7 @@ mod compaction_publication_tests {
         assert_eq!(next_operation.is_some(), expect_operation);
         assert_ne!(next_operation, Some(first_operation));
         assert_eq!(
-            compaction.as_ref().map(|active| active.operation),
+            retries.compaction.as_ref().map(|active| active.operation),
             next_operation
         );
 
@@ -2900,7 +3216,7 @@ mod compaction_publication_tests {
                     &mut active,
                     &mut seen,
                     &mut tools,
-                    &mut compaction,
+                    &mut retries,
                     |frame| {
                         ends.push(frame.clone());
                         Ok(())
@@ -2912,7 +3228,7 @@ mod compaction_publication_tests {
         }
         let expected: Vec<_> = next_operation.into_iter().map(expected_end).collect();
         assert_eq!(ends, expected);
-        assert!(compaction.is_none());
+        assert!(retries.compaction.is_none());
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -3150,6 +3466,7 @@ mod compaction_publication_tests {
         );
         assert!(!scheduler.has_deferred_withdrawal_draft(authority).unwrap());
 
+        let mut retries = RetryEvents::default();
         let error = respond(
             &mut scheduler,
             id,
@@ -3158,7 +3475,7 @@ mod compaction_publication_tests {
             &mut None,
             &mut seen,
             &mut None,
-            &mut None,
+            &mut retries,
             Ok(request.clone()),
             |reply| {
                 assert_eq!(reply["success"], true);
@@ -3266,7 +3583,7 @@ mod compaction_publication_tests {
                 &mut None,
                 &mut seen,
                 &mut None,
-                &mut None,
+                &mut retries,
                 Ok(recover),
                 |event| {
                     reply = event.clone();
@@ -3321,7 +3638,7 @@ mod compaction_publication_tests {
                 &mut None,
                 &mut seen,
                 &mut None,
-                &mut None,
+                &mut retries,
                 Ok(ack_one.clone()),
                 |reply| {
                     assert_eq!(reply["success"], true);
@@ -3777,7 +4094,7 @@ mod compaction_publication_tests {
             .unwrap();
         let mut active = None;
         let mut tools = None;
-        let mut compaction = None;
+        let mut retries = RetryEvents::default();
         if let Some(recover_on_abort) = abort {
             let mut reply = Value::Null;
             let withdrawal = Uuid::new_v4();
@@ -3793,7 +4110,7 @@ mod compaction_publication_tests {
                 &mut active,
                 &mut seen,
                 &mut tools,
-                &mut compaction,
+                &mut retries,
                 Ok(request),
                 |frame| {
                     if frame["id"] == json!(withdrawal) {
@@ -3939,7 +4256,7 @@ mod compaction_publication_tests {
             &mut active,
             &mut seen,
             &mut tools,
-            &mut compaction,
+            &mut retries,
             Ok(late),
             |frame| {
                 assert_eq!(frame["success"], true, "{frame}");
@@ -4205,7 +4522,10 @@ mod compaction_publication_tests {
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
-        let mut compaction = Some(ActiveCompaction::new(operation));
+        let mut retries = RetryEvents {
+            compaction: Some(ActiveCompaction::new(operation)),
+            ..Default::default()
+        };
         let mut active = None;
         let mut tools = None;
         let mut frames = Vec::new();
@@ -4218,7 +4538,7 @@ mod compaction_publication_tests {
                 &mut active,
                 &mut seen,
                 &mut tools,
-                &mut compaction,
+                &mut retries,
                 Ok(json!({"type":"follow_up","id":"next","message":"later input"})),
                 |frame| {
                     frames.push(frame.clone());
@@ -4255,7 +4575,7 @@ mod compaction_publication_tests {
         );
         assert_eq!(frames[2]["durableSubmissionId"], json!(submission));
         assert_eq!(frames[4]["data"]["disposition"], "queued");
-        assert!(compaction.is_none());
+        assert!(retries.compaction.is_none());
 
         advance(
             &mut scheduler,
@@ -4264,7 +4584,7 @@ mod compaction_publication_tests {
             &mut active,
             &mut seen,
             &mut tools,
-            &mut compaction,
+            &mut retries,
             |frame| panic!("poll repeated the input handler's event: {frame}"),
         )
         .await

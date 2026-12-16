@@ -3600,6 +3600,14 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
 }
 
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
+    durable_retry_countdown_terminal_case(false);
+}
+
+fn durable_reconnected_retry_countdown_survives_compaction_before_history() {
+    durable_retry_countdown_terminal_case(true);
+}
+
+fn durable_retry_countdown_terminal_case(reconnect_during_compaction: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     for mode in ["regular", "fullscreen"] {
@@ -3617,15 +3625,30 @@ fn durable_retry_countdown_updates_without_input_or_rpc_events() {
         std::fs::write(
             &companion,
             r#"#!/usr/bin/env python3
-import json, sys, time
+import json, os, sys, time
 for command in ('get_state', 'get_messages'):
     assert json.loads(sys.stdin.readline())['type'] == command
 now = int(time.time() * 1000)
-for command, data in [
-    ('get_state', {'isStreaming':True, 'durableModelRetry':{'from':now,'at':now+30000}}),
-    ('get_messages', {'messages':[]}),
-]:
-    print(json.dumps(dict(type='response', command=command, success=True, data=data)), flush=True)
+model_retry = {'from':now,'at':now+30000,'attempt':2,'maxAttempts':3}
+def send(frame):
+    print(json.dumps(frame), flush=True)
+if os.environ['TEST_RECONNECT_DURING_COMPACTION'] == '1':
+    operation = '00000000-0000-0000-0000-000000000042'
+    submission = '00000000-0000-0000-0000-000000000043'
+    send({'type':'response','command':'get_state','success':True,'data':{
+        'isStreaming':False,'isCompacting':True,
+        'durableCompaction':{'version':1,'operationId':operation,'cancelWaiting':True},
+        'durableCompactionRetry':dict(model_retry, attempt=1)}})
+    send({'type':'durable_compaction_retry','operationId':operation,'window':None})
+    send({'type':'durable_compaction_end','operationId':operation,'status':'Applied',
+          'deferredInputs':{'operationId':operation,'disposition':'activated','submissionIds':[submission]}})
+    send({'type':'agent_start'})
+    # Send the generation window once, before the terminal can replay the compaction end.
+    send({'type':'durable_model_retry','window':model_retry})
+else:
+    send({'type':'response','command':'get_state','success':True,'data':{
+        'isStreaming':True,'durableModelRetry':model_retry}})
+send({'type':'response','command':'get_messages','success':True,'data':{'messages':[]}})
 sys.stdin.read()
 "#,
         )
@@ -3637,6 +3660,14 @@ sys.stdin.read()
             .env("HOME", &home)
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
+            .env(
+                "TEST_RECONNECT_DURING_COMPACTION",
+                if reconnect_during_compaction {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .args(["--durable", "--tui"]);
         set_fixture_intro_seen(&command).unwrap();
         let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 18, 100);
@@ -3651,7 +3682,7 @@ sys.stdin.read()
                         continue;
                     };
                     let text = completion_terminal_text(frame);
-                    let Some((_, status)) = text.split_once("再試行待ち ") else {
+                    let Some((_, status)) = text.split_once("再試行待ち (2/3) ") else {
                         continue;
                     };
                     let Some((seconds, _)) = status.split_once('s') else {
@@ -4325,7 +4356,7 @@ for line in sys.stdin:
             'deferredInputs':{'operationId':operation,'disposition':'detached','submissionIds':receipts}}), flush=True)
     if t == 'durable_compact_with_retry':
         now = int(time.time() * 1000)
-        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000,'attempt':1,'maxAttempts':3}}), flush=True)
     if t == 'prompt':
         print(json.dumps({'type':'agent_end','success':True}), flush=True)
         print(json.dumps({'type':'message_end','message':{'role':'assistant',
@@ -4367,7 +4398,7 @@ for line in sys.stdin:
         });
     }
     master.write_all(b"/compact instructions\r").unwrap();
-    output_until(&mut master, |text| text.contains("再試行待ち"));
+    output_until(&mut master, |text| text.contains("再試行待ち (1/3)"));
     if deferred {
         master.write_all(b"deferred draft\r").unwrap();
         output_until(&mut master, |text| {
@@ -17191,6 +17222,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
         durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
+        durable_reconnected_retry_countdown_survives_compaction_before_history,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_early_interrupt_restores_legacy_companion_input,
         durable_empty_snapshot_keeps_overtaking_events,

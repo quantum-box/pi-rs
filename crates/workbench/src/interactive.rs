@@ -1780,7 +1780,7 @@ struct View {
     history_index: Option<usize>,
     request_started: Option<Instant>,
     phase: Option<&'static str>,
-    durable_retry_deadline_ms: Option<u64>,
+    durable_retry: Option<durable::RetryWindow>,
     shell_running: bool,
     queue_restores: std::collections::HashMap<uuid::Uuid, bool>,
     durable_queue: durable::InputQueue,
@@ -2633,7 +2633,7 @@ impl View {
         }
     }
     fn working_phase(&self) -> &'static str {
-        if self.durable_retry_deadline_ms.is_some() {
+        if self.durable_retry.is_some() {
             return "再試行待ち";
         }
         match (
@@ -2653,7 +2653,7 @@ impl View {
         !self.shell_running
             && self.tree_navigation.is_none()
             && !self.summarizing
-            && self.durable_retry_deadline_ms.is_none()
+            && self.durable_retry.is_none()
             && self.phase != Some("再試行待ち")
     }
 
@@ -2668,7 +2668,7 @@ impl View {
     }
 
     fn durable_retry_seconds(&self) -> Option<u128> {
-        let deadline = self.durable_retry_deadline_ms?;
+        let deadline = self.durable_retry?.deadline_ms;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -2720,6 +2720,13 @@ impl View {
             use std::fmt::Write;
             let label = crate::ui::keys::binding_hint(Some(key));
             let _ = write!(suffix, "· {label}で取消 ");
+        }
+        if let Some((attempt, max)) = self.durable_retry.and_then(|retry| retry.attempts) {
+            let progress = format!(" ({attempt}/{max})");
+            // Leave room for the countdown and the bound cancel key.
+            if text_width(&label) + progress.len() + 1 + text_width(&suffix) <= width {
+                label.push_str(&progress);
+            }
         }
         if agent && (working.message.is_some() || working.indicator.is_some()) {
             let suffix_width = text_width(&suffix);
@@ -2825,7 +2832,7 @@ impl View {
 
     fn input_border(&self, status: &str, width: usize, theme: &Theme) -> Line {
         let rule = "─".repeat(width.saturating_sub(text_width(status)));
-        if self.durable_retry_deadline_ms.is_none() {
+        if self.durable_retry.is_none() {
             return Line::themed(&format!("{status}{rule}"), theme, "border");
         }
         let mut line = Line::themed(status, theme, "warning");
