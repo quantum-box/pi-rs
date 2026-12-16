@@ -2886,7 +2886,9 @@ unshortened name for tools over 64 characters, including server-wide patterns
 such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
 specified. For shorter names that collide across servers or extensions, only
 the published spelling selects the tool. If two overlength names coincide,
-select by published name. An exclusion of the shared key excludes both tools.
+select by published name. Exact and wildcard exclusions also match the shared
+unshortened name when tools on one server collide after normalization and need
+shortening. An exclusion of a shared key excludes every matching tool.
 `--exclude-tools` also matches names published before UTF-16 normalization,
 including the earlier collision suffix when applicable.
 `tool_search` ranks shortened names using their unshortened names as additional
@@ -3115,10 +3117,12 @@ takes precedence over a loosely matching tool here. For example,
 `up_date` is callable in the same group.
 [Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
 
-Durable Code Mode retains the JavaScript bootstrap used to fingerprint existing
-scripts. On resume, discovery uses the namespace declarations saved with the
-script, including server names that contain `__`. Connecting or reconnecting
-a live MCP server cannot replace those recorded declarations.
+Durable Code Mode retains the VM fingerprint for existing scripts. Startup
+records the discovery behavior for new runs. These runs use their saved
+namespace declarations on resume, including server names that contain `__`.
+Older snapshots without that setting retain their original namespace
+normalization and discovery answers even when the VM fingerprint is identical.
+Discovery on resume uses the saved tool catalog.
 
 Exact tool and namespace names take precedence over normalized names. Selectors
 with an explicit `mcp__` prefix stay within MCP. A selector such as

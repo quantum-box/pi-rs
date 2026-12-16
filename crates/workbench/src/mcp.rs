@@ -1296,6 +1296,7 @@ impl McpExtension {
                 remote_name: definition.name.to_string(),
                 logical_name: name.logical.clone(),
                 legacy_name: name.legacy.clone(),
+                shared_exclusion_name: name.shared_exclusion_name.clone(),
                 spec,
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
@@ -1344,6 +1345,7 @@ impl McpExtension {
                     logical,
                     published,
                     legacy,
+                    shared_exclusion_name,
                 } = mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_resource", &tools);
                 if is_deferred(&config, policy) {
                     has_deferred |= tool_exposure(&config, policy) == "deferred";
@@ -1358,6 +1360,7 @@ impl McpExtension {
                     remote_name: name.into(),
                     logical_name: logical,
                     legacy_name: legacy,
+                    shared_exclusion_name,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1389,6 +1392,7 @@ impl McpExtension {
                     logical,
                     published,
                     legacy,
+                    shared_exclusion_name,
                 } = mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_prompt", &tools);
                 if is_deferred(&config, name) {
                     has_deferred |= tool_exposure(&config, name) == "deferred";
@@ -1403,6 +1407,7 @@ impl McpExtension {
                     remote_name: name.into(),
                     logical_name: logical,
                     legacy_name: legacy,
+                    shared_exclusion_name,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1476,12 +1481,19 @@ impl McpExtension {
             .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
     }
 
-    /// Additional `--exclude-tools` keys from the previous MCP naming scheme.
+    /// Additional `--exclude-tools` keys for legacy names and shortened collisions.
     #[doc(hidden)]
     pub fn tool_exclusion_aliases(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.tools.iter().filter_map(|tool| {
-            let legacy = tool.legacy_name.as_deref()?;
-            (legacy != tool.spec.name).then_some((tool.spec.name.as_str(), legacy))
+        self.tools.iter().flat_map(|tool| {
+            let published = tool.spec.name.as_str();
+            [
+                tool.legacy_name.as_deref(),
+                tool.shared_exclusion_name.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(move |&alias| alias != published)
+            .map(move |alias| (published, alias))
         })
     }
 
@@ -1582,6 +1594,7 @@ struct McpTool {
     remote_name: String,
     logical_name: String,
     legacy_name: Option<String>,
+    shared_exclusion_name: Option<String>,
     spec: ToolSpec,
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
@@ -2862,6 +2875,7 @@ struct McpToolName {
     published: String,
     // Previous published spelling, when it differs from the unshortened name.
     legacy: Option<String>,
+    shared_exclusion_name: Option<String>,
 }
 
 fn logical_mcp_tool_name(prefix: &str, raw: &str, normalized: &str, count: usize) -> String {
@@ -2893,7 +2907,12 @@ fn mcp_tool_names<'a>(
         .map(|definition| {
             let raw: &str = definition.name.as_ref();
             let normalized = normalize(raw);
-            let logical = logical_mcp_tool_name(prefix, raw, &normalized, counts[&normalized]);
+            let count = counts[&normalized];
+            let logical = logical_mcp_tool_name(prefix, raw, &normalized, count);
+            // The collision suffix distinguishes owners for selection. An
+            // exclusion of the shared name must still match every owner.
+            let shared_exclusion_name = (count > 1 && logical.len() > MAX_MCP_TOOL_NAME_LENGTH)
+                .then(|| format!("{prefix}{normalized}"));
             let legacy_normalized = legacy_normalize(raw);
             let legacy = logical_mcp_tool_name(
                 &legacy_prefix,
@@ -2906,6 +2925,7 @@ fn mcp_tool_names<'a>(
                 McpToolName {
                     published: logical.clone(),
                     legacy: (legacy != logical).then_some(legacy),
+                    shared_exclusion_name,
                     logical,
                 },
             )
@@ -2986,6 +3006,7 @@ fn mcp_auxiliary_tool_name(
     };
     McpToolName {
         legacy: (legacy != logical).then_some(legacy),
+        shared_exclusion_name: None,
         logical,
         published,
     }
@@ -3682,6 +3703,7 @@ for line in sys.stdin:
             remote_name: "work".into(),
             logical_name: "mcp__fixture__work".into(),
             legacy_name: None,
+            shared_exclusion_name: None,
             spec: ToolSpec {
                 name: "work".into(),
                 description: "fixture".into(),
@@ -4323,6 +4345,7 @@ for line in sys.stdin:
             remote_name: "mutate".into(),
             logical_name: "mcp__fixture__mutate".into(),
             legacy_name: None,
+            shared_exclusion_name: None,
             spec: ToolSpec {
                 name: "mutate".into(),
                 description: "fixture".into(),

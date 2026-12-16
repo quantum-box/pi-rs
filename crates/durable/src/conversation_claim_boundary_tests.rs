@@ -284,6 +284,7 @@ async fn exercise_generic_child_result_after_reopen(round_dispatch: bool) {
             use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart};
             host.code_mode_start(CodeModeStart {
                 fingerprint: "generic-child-result".into(),
+                registered_discovery: false,
                 started_at_millis: crate::runtime::wall_time_millis(),
                 random_seed: 1,
                 timeout_millis: None,
