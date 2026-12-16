@@ -375,94 +375,91 @@ impl Store {
         };
         let definition =
             format!("CREATE INDEX {name} ON durable_store_entries(version,key) WHERE {predicate}");
-        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
-        // Existing indexes are checked and read within one SQLite snapshot.
-        // Only the first explicit packing call acquires a writer transaction.
-        let tx = {
-            let tx = rusqlite::Transaction::new_unchecked(
-                &conn,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let existing: Option<String> = tx
+        let finish_page = |tx: rusqlite::Transaction<'_>| {
+            let (version, key) = match position {
+                Some(PackingPosition {
+                    version,
+                    key: Some(key),
+                }) => (*version, key.clone()),
+                Some(PackingPosition { version, key: None }) => (
+                    version.checked_add(1).ok_or(Error::InvalidSnapshot)?,
+                    Vec::new(),
+                ),
+                None => (since, vec![0xff]),
+            };
+            let key_length = if prefix == PREFIX {
+                PREFIX.len() + 16
+            } else {
+                crate::fork_snapshot_packing::FORK_KEY_BYTES
+            };
+            let sql = format!(
+                "SELECT CASE WHEN length(key)={key_length} THEN key END,version FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT ?4"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(params![through, version, key, limit as i64], |row| {
+                Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, u64>(1)?))
+            })?;
+            let page = rows.collect::<Result<Vec<_>, _>>()?;
+            if let Some((None, version)) = page.last() {
+                let sql = format!(
+                    "SELECT count(*) FROM (SELECT 1 FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version=?1 LIMIT 2)"
+                );
+                let count: u64 = tx.query_row(&sql, [version], |r| r.get(0))?;
+                if count != 1 {
+                    return Err(Error::InvalidSnapshot);
+                }
+            }
+            drop(stmt);
+            tx.commit()?;
+            Ok(page)
+        };
+        let index_sql = |tx: &rusqlite::Transaction<'_>| -> Result<Option<String>, Error> {
+            Ok(tx
                 .query_row(
                     "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
                     [name],
                     |r| r.get(0),
                 )
-                .optional()?;
-            match existing {
-                Some(sql) if sql == definition => tx,
-                Some(_) => return Err(Error::InvalidSnapshot),
-                None => {
-                    tx.commit()?;
-                    let tx = rusqlite::Transaction::new_unchecked(
-                        &conn,
-                        rusqlite::TransactionBehavior::Immediate,
-                    )?;
-                    let existing: Option<String> = tx
-                        .query_row(
-                            "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?1",
-                            [name],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    match existing {
-                        Some(sql) if sql == definition => (),
-                        Some(_) => return Err(Error::InvalidSnapshot),
-                        None => {
-                            tx.execute_batch(&definition)?;
-                            #[cfg(all(test, unix))]
-                            if let Some(path) = std::env::var_os("PI_INDEX_KILL_READY") {
-                                use std::io::Read;
-                                let path = std::path::PathBuf::from(path);
-                                let pending = path.with_extension("pending");
-                                std::fs::write(&pending, name).unwrap();
-                                std::fs::rename(pending, path).unwrap();
-                                let mut input = [0];
-                                let _ = std::io::stdin().read_exact(&mut input);
-                            }
-                        }
-                    }
-                    tx
+                .optional()?)
+        };
+
+        // An existing index can be checked and read on a single read snapshot.
+        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
+        match index_sql(&tx)? {
+            Some(sql) if sql == definition => return finish_page(tx),
+            Some(_) => return Err(Error::InvalidSnapshot),
+            None => tx.commit()?,
+        }
+
+        // Release the owned read connection before waiting for the writer.
+        let conn = if self.writer.is_some() {
+            drop(conn);
+            self.lock_writer(false)?
+        } else {
+            conn
+        };
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        match index_sql(&tx)? {
+            Some(sql) if sql == definition => (),
+            Some(_) => return Err(Error::InvalidSnapshot),
+            None => {
+                tx.execute_batch(&definition)?;
+                #[cfg(all(test, unix))]
+                if let Some(path) = std::env::var_os("PI_INDEX_KILL_READY") {
+                    use std::io::Read;
+                    let path = std::path::PathBuf::from(path);
+                    let pending = path.with_extension("pending");
+                    std::fs::write(&pending, name).unwrap();
+                    std::fs::rename(pending, path).unwrap();
+                    let mut input = [0];
+                    let _ = std::io::stdin().read_exact(&mut input);
                 }
             }
-        };
-        let (version, key) = match position {
-            Some(PackingPosition {
-                version,
-                key: Some(key),
-            }) => (*version, key.clone()),
-            Some(PackingPosition { version, key: None }) => (
-                version.checked_add(1).ok_or(Error::InvalidSnapshot)?,
-                Vec::new(),
-            ),
-            None => (since, vec![0xff]),
-        };
-        let key_length = if prefix == PREFIX {
-            PREFIX.len() + 16
-        } else {
-            crate::fork_snapshot_packing::FORK_KEY_BYTES
-        };
-        let sql = format!(
-            "SELECT CASE WHEN length(key)={key_length} THEN key END,version FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version<=?1 AND (version,key)>(?2,?3) ORDER BY version,key LIMIT ?4"
-        );
-        let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map(params![through, version, key, limit as i64], |row| {
-            Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, u64>(1)?))
-        })?;
-        let page = rows.collect::<Result<Vec<_>, _>>()?;
-        if let Some((None, version)) = page.last() {
-            let sql = format!(
-                "SELECT count(*) FROM (SELECT 1 FROM durable_store_entries INDEXED BY {name} WHERE {predicate} AND version=?1 LIMIT 2)"
-            );
-            let count: u64 = tx.query_row(&sql, [version], |r| r.get(0))?;
-            if count != 1 {
-                return Err(Error::InvalidSnapshot);
-            }
         }
-        drop(stmt);
-        tx.commit()?;
-        Ok(page)
+        finish_page(tx)
     }
 
     pub(crate) fn pack_stored_entry(
@@ -490,9 +487,9 @@ impl Store {
         }
         // Another worker can pack this same logical version after our read.
         let saved = raw.len() - representation.len();
-        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let conn = self.lock_writer(false)?;
         #[cfg(feature = "experimental-graph-revision")]
-        let _protocol = Self::graph_protocol_write_scope(&self.graph_protocol_active);
+        let _protocol = self.graph_protocol_write_scope();
         let updated = conn.execute(
             "UPDATE durable_store_entries SET value=?1
              WHERE key=?2 AND version=?3 AND value=?4",

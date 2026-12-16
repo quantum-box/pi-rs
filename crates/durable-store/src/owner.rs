@@ -247,12 +247,8 @@ impl OwnedStore {
     /// leave. An error from the checkpoint can follow a successful rebuild.
     #[cfg(unix)]
     pub fn reclaim_unused_sqlite_pages(&mut self) -> Result<SqliteSpaceReclamation, crate::Error> {
-        let conn = self
-            .store
-            .connection
-            .get_mut()
-            .map_err(|_| crate::Error::LockPoisoned)?;
-        reclaim_sqlite_pages(conn)
+        let conn = self.store.lock_writer(false)?;
+        reclaim_sqlite_pages(&conn)
     }
 
     pub fn store(&self) -> &Store {
@@ -506,8 +502,7 @@ mod inherited_lock_tests {
         assert_eq!(next_updates.current(), sequence_before);
         owned
             .store()
-            .connection
-            .lock()
+            .lock_writer(false)
             .unwrap()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
             .unwrap();
@@ -594,8 +589,7 @@ mod inherited_lock_tests {
             .unwrap();
         owned
             .store()
-            .connection
-            .lock()
+            .lock_writer(false)
             .unwrap()
             .busy_timeout(std::time::Duration::ZERO)
             .unwrap();

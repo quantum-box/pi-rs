@@ -1158,7 +1158,7 @@ mod owned_reservation_validation_tests {
     }
 }
 
-struct ValidationWriter {
+struct OwnedWriter {
     connection: Mutex<Connection>,
     #[cfg(feature = "experimental-graph-revision")]
     graph_protocol_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1168,7 +1168,7 @@ struct ValidationWriter {
 /// through SQLite's write lock.
 pub struct Store {
     connection: Mutex<Connection>,
-    validation_writer: Option<ValidationWriter>,
+    writer: Option<OwnedWriter>,
     #[cfg(feature = "experimental-graph-revision")]
     graph_protocol_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     commits: tokio::sync::watch::Sender<u64>,
@@ -1437,8 +1437,8 @@ impl Store {
     pub(crate) fn open_owned(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         let mut store = Self::initialize(Connection::open(path)?, true, true)?;
-        // Open both connections under ownership. Capabilities may read via the
-        // main connection while the other connection holds the SQLite writer lock.
+        // Serialize writes on a dedicated connection so readers can proceed
+        // even when a writer is waiting for SQLite or validating a commit.
         let connection = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1447,7 +1447,7 @@ impl Store {
         connection.execute_batch("PRAGMA synchronous=FULL;")?;
         #[cfg(feature = "experimental-graph-revision")]
         let graph_protocol_active = Self::install_graph_protocol_function(&connection)?;
-        store.validation_writer = Some(ValidationWriter {
+        store.writer = Some(OwnedWriter {
             connection: Mutex::new(connection),
             #[cfg(feature = "experimental-graph-revision")]
             graph_protocol_active,
@@ -1730,12 +1730,39 @@ impl Store {
         let (commits, _) = tokio::sync::watch::channel(sequence);
         Ok(Self {
             connection: Mutex::new(conn),
-            validation_writer: None,
+            writer: None,
             #[cfg(feature = "experimental-graph-revision")]
             graph_protocol_active,
             commits,
         })
     }
+    fn writer_connection(&self) -> &Mutex<Connection> {
+        self.writer
+            .as_ref()
+            .map_or(&self.connection, |writer| &writer.connection)
+    }
+
+    // Guarded commits can report contention on the owned writer before
+    // reaching SQLite. Other writes wait here without holding the read connection.
+    fn lock_writer(
+        &self,
+        try_owned: bool,
+    ) -> Result<std::sync::MutexGuard<'_, Connection>, Error> {
+        let connection = self.writer_connection();
+        if try_owned && self.writer.is_some() {
+            return connection.try_lock().map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    Error::WriteLockBusy(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    ))
+                }
+                std::sync::TryLockError::Poisoned(_) => Error::LockPoisoned,
+            });
+        }
+        connection.lock().map_err(|_| Error::LockPoisoned)
+    }
+
     /// Read explicit ownership metadata; ordinary byte keys are not interpreted.
     pub fn task_document_owner(&self, document_key: &[u8]) -> Result<Option<uuid::Uuid>, Error> {
         let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
@@ -1761,7 +1788,7 @@ impl Store {
         if acquisitions.is_empty() {
             return Ok(());
         }
-        let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut conn = self.lock_writer(false)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seen = std::collections::HashSet::new();
         for item in acquisitions {
@@ -1835,7 +1862,7 @@ impl Store {
     }
 
     /// Subscribe at a store sequence without racing a commit on this instance.
-    /// Writes through another connection do not generate notifications here.
+    /// Writes through another Store instance do not publish notifications here.
     pub fn subscribe_commits(&self) -> Result<CommitUpdates, Error> {
         let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
         let sequence = conn.query_row(
@@ -1849,7 +1876,7 @@ impl Store {
         })
     }
     fn publish_commit(&self, sequence: u64) {
-        // The two writer connections can publish in a different order from COMMIT.
+        // A subscriber can read the committed sequence before the writer publishes it.
         self.commits.send_if_modified(|latest| {
             if sequence <= *latest {
                 return false;
@@ -3530,6 +3557,7 @@ impl Store {
     }
 
     /// Validate immediately after BEGIN IMMEDIATE and again before COMMIT.
+    /// Checked deadlines must also hold after the final validation.
     /// An error or panic rolls back the transaction. A caught panic returns
     /// `Error::Storage(rusqlite::Error::UnwindingPanic)`. On an owned store,
     /// the validator can read committed state through the main connection.
@@ -3554,9 +3582,15 @@ impl Store {
         )
     }
 
-    // Use only while holding the corresponding connection mutex.
+    // Use only while holding the writer connection mutex.
     #[cfg(feature = "experimental-graph-revision")]
-    fn graph_protocol_write_scope(active: &std::sync::atomic::AtomicBool) -> impl Drop + '_ {
+    fn graph_protocol_write_scope(&self) -> impl Drop + '_ {
+        let active = self
+            .writer
+            .as_ref()
+            .map_or(self.graph_protocol_active.as_ref(), |writer| {
+                writer.graph_protocol_active.as_ref()
+            });
         struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
@@ -3576,29 +3610,10 @@ impl Store {
         inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
         mut validate: Option<CommitValidation<'_, '_>>,
     ) -> Result<(), Error> {
-        let validation_writer = if matches!(validate, Some(CommitValidation::Callback(_))) {
-            self.validation_writer.as_ref()
-        } else {
-            None
-        };
-        let mut conn = match validation_writer {
-            Some(writer) => writer.connection.try_lock().map_err(|error| match error {
-                std::sync::TryLockError::WouldBlock => {
-                    Error::WriteLockBusy(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                        None,
-                    ))
-                }
-                std::sync::TryLockError::Poisoned(_) => Error::LockPoisoned,
-            })?,
-            None => self.connection.lock().map_err(|_| Error::LockPoisoned)?,
-        };
+        let has_validator = validate.is_some();
+        let mut conn = self.lock_writer(matches!(validate, Some(CommitValidation::Callback(_))))?;
         #[cfg(feature = "experimental-graph-revision")]
-        let protocol = Self::graph_protocol_write_scope(
-            validation_writer.map_or(self.graph_protocol_active.as_ref(), |writer| {
-                writer.graph_protocol_active.as_ref()
-            }),
-        );
+        let protocol = self.graph_protocol_write_scope();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| match &error {
@@ -3633,7 +3648,7 @@ impl Store {
             acquisitions,
             prefix_fence,
             inline_progress_expiry,
-            &mut check,
+            has_validator.then_some(&mut check as &mut CommitValidator<'_>),
         );
         if let Ok(Some(sequence)) = result {
             self.publish_commit(sequence);
@@ -3661,9 +3676,12 @@ impl Store {
         acquisitions: &[TaskDocumentAcquisition],
         prefix_fence: Option<(&[&[u8]], u64)>,
         inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
-        validate: &mut CommitValidator<'_>,
+        mut validate: Option<&mut CommitValidator<'_>>,
     ) -> Result<Option<u64>, Error> {
-        if let Err(error) = validate(CommitPhase::WriterLocked) {
+        if let Err(error) = validate
+            .as_mut()
+            .map_or(Ok(()), |check| check(CommitPhase::WriterLocked))
+        {
             tx.rollback()?;
             return Err(error);
         }
@@ -4245,21 +4263,28 @@ impl Store {
         }
         // Recheck time after assembling writes, while still holding the write lock.
         // A failure drops the transaction and rolls back every mutation.
-        for check in checks {
-            if let Expected::VersionBefore(_, deadline)
-            | Expected::MissingBefore(deadline)
-            | Expected::MissingUnchangedSinceBefore(_, deadline) = check.expected
-            {
-                if Instant::now() >= deadline {
-                    return Err(Error::Conflict {
-                        key: check.key.clone(),
-                    });
+        let check_deadlines = || {
+            for check in checks {
+                if let Expected::VersionBefore(_, deadline)
+                | Expected::MissingBefore(deadline)
+                | Expected::MissingUnchangedSinceBefore(_, deadline) = check.expected
+                {
+                    if Instant::now() >= deadline {
+                        return Err(Error::Conflict {
+                            key: check.key.clone(),
+                        });
+                    }
                 }
             }
-        }
-        if let Err(error) = validate(CommitPhase::BeforeCommit) {
-            tx.rollback()?;
-            return Err(error);
+            Ok(())
+        };
+        check_deadlines()?;
+        if let Some(check) = validate {
+            if let Err(error) = check(CommitPhase::BeforeCommit) {
+                tx.rollback()?;
+                return Err(error);
+            }
+            check_deadlines()?;
         }
         tx.commit()?;
         Ok(sequence.map(|sequence| sequence as u64))
@@ -4338,6 +4363,151 @@ mod document_history_tests {
             b"value"
         );
         assert_eq!(updates.current(), sequence + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_writers_wait_for_sqlite_without_blocking_reads() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        const WAIT_LIMIT: Duration = Duration::from_secs(5);
+        type WriterWait = (mpsc::Sender<()>, mpsc::Receiver<()>);
+        thread_local! {
+            static WRITER_WAIT: RefCell<Option<WriterWait>> = const { RefCell::new(None) };
+        }
+
+        fn wait_for_release(_: i32) -> bool {
+            WRITER_WAIT.with(|state| {
+                state.borrow_mut().take().is_some_and(|(entered, release)| {
+                    entered.send(()).is_ok() && release.recv_timeout(WAIT_LIMIT).is_ok()
+                })
+            })
+        }
+
+        fn check_writer(write: impl FnOnce(&Store) -> Result<(), Error> + Send) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let owner = owner::OwnedStore::open(&path).unwrap();
+            let store = owner.store();
+            store
+                .commit(
+                    &[],
+                    &[Mutation::Put {
+                        key: b"guarded/profile".to_vec(),
+                        value: b"committed".to_vec(),
+                    }],
+                )
+                .unwrap();
+            let before = store.put_version().unwrap();
+            let external_writer = Connection::open(&path).unwrap();
+            external_writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            store
+                .lock_writer(false)
+                .unwrap()
+                .busy_handler(Some(wait_for_release))
+                .unwrap();
+
+            std::thread::scope(|scope| {
+                let (waiting, entered) = mpsc::channel();
+                let (release, released) = mpsc::channel();
+                let writer = scope.spawn(move || {
+                    WRITER_WAIT.with(|state| *state.borrow_mut() = Some((waiting, released)));
+                    write(store)
+                });
+
+                // The writer is inside SQLite's busy handler with its connection locked.
+                entered.recv_timeout(WAIT_LIMIT).unwrap();
+                assert!(store.connection.try_lock().is_ok());
+                assert_eq!(
+                    store.get(b"guarded/profile").unwrap().unwrap().value,
+                    b"committed"
+                );
+                let mut validated = false;
+                let mut validate = |_| {
+                    validated = true;
+                    Ok(())
+                };
+                assert!(matches!(
+                    store.commit_task_documents_with_validation(
+                        &[],
+                        &[],
+                        &[],
+                        &[b"guarded/"],
+                        before,
+                        Some(&mut validate),
+                    ),
+                    Err(Error::WriteLockBusy(_))
+                ));
+                assert!(!validated);
+
+                external_writer.execute_batch("ROLLBACK").unwrap();
+                release.send(()).unwrap();
+                writer.join().unwrap().unwrap();
+            });
+        }
+
+        check_writer(|store| {
+            store.commit(
+                &[],
+                &[Mutation::Put {
+                    key: b"guarded/other".to_vec(),
+                    value: b"written".to_vec(),
+                }],
+            )?;
+            assert!(store.get(b"guarded/other")?.is_some());
+            Ok(())
+        });
+        check_writer(|store| {
+            let candidates = store.packing_candidates(
+                b"durable/transcript/entry/",
+                0,
+                store.put_version()?,
+                None,
+                1,
+            )?;
+            assert!(candidates.is_empty());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn missing_before_deadline_is_checked_after_commit_validator() {
+        let store = Store::memory().unwrap();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let key = b"guarded/candidate".to_vec();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut reached_before_commit = false;
+        let mut validate = |phase| {
+            if matches!(phase, CommitPhase::BeforeCommit) {
+                assert!(Instant::now() < deadline);
+                reached_before_commit = true;
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            Ok(())
+        };
+        let result = store.commit_task_documents_with_validation(
+            &[Check {
+                key: key.clone(),
+                expected: Expected::MissingBefore(deadline),
+            }],
+            &[Mutation::Put {
+                key: key.clone(),
+                value: b"value".to_vec(),
+            }],
+            &[],
+            &[b"guarded/"],
+            before,
+            Some(&mut validate),
+        );
+
+        assert!(reached_before_commit);
+        assert!(matches!(result, Err(Error::Conflict { key: conflict }) if conflict == key));
+        assert_eq!(store.put_version().unwrap(), before);
+        assert_eq!(updates.current(), sequence);
+        assert!(store.get(&key).unwrap().is_none());
     }
 
     #[cfg(unix)]
