@@ -728,6 +728,49 @@ mod tests {
     }
 
     #[test]
+    fn historical_inline_envelope_with_invalid_image_stays_literal() {
+        let mut envelope: Value = serde_json::from_str(&image_read_envelope()).unwrap();
+        envelope["data"]["content"][1]["data"] = json!("!");
+        let text_only = ModelImageProfile {
+            supports_images: false,
+            limits: Default::default(),
+        };
+
+        for attachments in [json!([]), json!([{"id":"asset","media_type":"image/png"}])] {
+            envelope["attachments"] = attachments;
+            for suffix in ["", "\r\n[warn] tool result metadata exceeded 65536 bytes"] {
+                let text = format!("{envelope}{suffix}");
+                for structured in [None, Some(true)] {
+                    let request = read_request(&text, structured);
+                    for profile in [None, Some(text_only)] {
+                        assert_eq!(read_output(&request, profile), text);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn historical_inline_image_keeps_attachment_references() {
+        let mut envelope: Value = serde_json::from_str(&image_read_envelope()).unwrap();
+        let reference = json!({"type":"image","id":"asset","mimeType":"image/png"});
+        envelope["data"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(reference);
+        envelope["attachments"] = json!([{"id":"asset","media_type":"image/png"}]);
+        let request = read_request(&envelope.to_string(), Some(true));
+        envelope["data"]["content"][1]["data"] = json!("[image attached]");
+        assert_eq!(
+            read_output(&request, None),
+            json!([
+                {"type":"input_text","text":envelope.to_string()},
+                {"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}
+            ])
+        );
+    }
+
+    #[test]
     fn image_shaped_output_with_warning_respects_bound_and_inline_type() {
         let envelope = image_read_envelope();
         let warning = "[warn] tool result metadata exceeded 65536 bytes";

@@ -45990,7 +45990,7 @@ mod scheduler_tests {
             PublishInvalidDataWithOversizedDetails,
             PublishInvalidSchema,
             PublishInvalidBlockMetadata,
-            ProjectInvalidImage,
+            ProjectInvalidImage { with_attachment: bool },
             DropStructuredOutput { is_error: bool },
             AppendBlock,
             AppendDiagnostics(usize),
@@ -46111,17 +46111,21 @@ mod scheduler_tests {
                         result.output = "rejected hook output".into();
                         OutputProvenance::Replaced
                     }
-                    Self::ProjectInvalidImage => {
+                    Self::ProjectInvalidImage { with_attachment } => {
                         let data = json!({
                             "content": [{"type":"image", "mimeType":"image/png", "data":"!"}],
                         });
+                        result.attachments = if with_attachment {
+                            attachments(2)
+                        } else {
+                            vec![]
+                        };
                         result.output = Outcome::Structured {
                             data: data.clone(),
-                            attachments: vec![],
+                            attachments: result.attachments.clone(),
                         }
                         .tool_content();
                         result.structured_output = Some(data);
-                        result.attachments.clear();
                         OutputProvenance::Replaced
                     }
                     Self::DropStructuredOutput { is_error } => {
@@ -46499,7 +46503,20 @@ mod scheduler_tests {
                 name: "provenance_keep_mask_on_invalid_projected_image",
                 edits: &[
                     Edit::Project(1),
-                    Edit::ProjectInvalidImage,
+                    Edit::ProjectInvalidImage {
+                        with_attachment: false,
+                    },
+                    Edit::CheckProjectionAndAppendNote,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_invalid_projected_image_with_attachment",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ProjectInvalidImage {
+                        with_attachment: true,
+                    },
                     Edit::CheckProjectionAndAppendNote,
                 ],
                 ..projected
@@ -46600,7 +46617,7 @@ mod scheduler_tests {
             let invalid_image = case
                 .edits
                 .iter()
-                .any(|edit| matches!(edit, Edit::ProjectInvalidImage));
+                .any(|edit| matches!(edit, Edit::ProjectInvalidImage { .. }));
             let paths = [(false, false), (true, false), (true, true)];
             for (checkpointable, reopen) in paths
                 .into_iter()

@@ -120,7 +120,7 @@ fn ordered_image_payload(outcome: &Value) -> Option<&[Value]> {
 pub(crate) fn ordered_image_blocks(outcome: &Value, note: &str) -> Option<Vec<Value>> {
     let blocks = ordered_image_payload(outcome)?;
     // A historical envelope that cannot be decoded can still be kept as text.
-    validate_image_blocks(blocks).ok()?;
+    validate_inline_tool_images(&outcome["data"]).ok()?;
     let mut blocks = blocks.to_vec();
     if !note.is_empty() {
         blocks.push(json!({"type":"text", "text":note}));
@@ -141,14 +141,22 @@ pub(crate) fn validate_structured_replacement_images(
     data: &Value,
     attachments: &[Value],
 ) -> Result<()> {
-    if attachments.is_empty()
-        && let Some((outcome, _)) =
-            leading_plain_text(output).and_then(pi_rs_core::tool_output_envelope)
-        && let Some(images_and_text) = ordered_image_payload(&outcome)
-    {
+    if data["content"].is_array() {
         let projection = json!({"data": data, "attachments": attachments}).to_string();
         if crate::runtime::leading_tool_projection_matches(output, &projection) {
-            validate_image_blocks(images_and_text)?;
+            validate_inline_tool_images(data)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_inline_tool_images(data: &Value) -> Result<()> {
+    if let Some(blocks) = data["content"].as_array() {
+        // A reference has no inline data. Its metadata stays in the envelope.
+        for block in blocks {
+            if block["type"] == "image" && block.get("data").is_some() {
+                decode_image(block)?;
+            }
         }
     }
     Ok(())
@@ -204,27 +212,25 @@ pub fn blocks(
         if let Some(blocks) = ordered_image_blocks(&outcome, note) {
             return decode_blocks(&blocks, allow_detail);
         }
+        if validate_inline_tool_images(&outcome["data"]).is_err() {
+            return Ok(vec![Block::Text(content.clone())]);
+        }
     } else if is_structured.is_none() {
         // An old plain read can contain arbitrary JSON, including data.content.
         return Ok(vec![Block::Text(content.clone())]);
     }
     let (text, images) = pi_rs_core::extract_tool_images(content.clone());
+    if images.iter().any(|image| image.validate().is_err()) {
+        return Ok(vec![Block::Text(content.clone())]);
+    }
     let mut result = vec![Block::Text(text)];
     for image in images {
-        image.validate()?;
         result.push(Block::Image {
             image,
             detail: None,
         });
     }
     Ok(result)
-}
-
-fn validate_image_blocks(blocks: &[Value]) -> Result<()> {
-    for block in blocks.iter().filter(|block| block["type"] == "image") {
-        decode_image(block)?;
-    }
-    Ok(())
 }
 
 fn decode_image(value: &Value) -> Result<ImageContent> {

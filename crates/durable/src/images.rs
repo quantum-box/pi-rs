@@ -776,6 +776,7 @@ pub fn project_nonvision_request(
                 // A structured result can contain other data or attachments.
                 // Keep that envelope and replace only the images core would extract.
                 if let Ok(mut value) = serde_json::from_str::<Value>(content)
+                    && crate::tool_projection::validate_inline_tool_images(&value["data"]).is_ok()
                     && let Some(items) = value
                         .get_mut("data")
                         .and_then(|v| v.get_mut("content"))
