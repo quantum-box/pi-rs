@@ -1824,6 +1824,140 @@ fn loopback_model_with_input(root: &std::path::Path, input: &[&str]) -> std::net
     listener
 }
 
+#[test]
+fn abort_retry_processes_queued_follow_up_before_rpc_settlement() {
+    const FOLLOW_UP: &str = "queued during backoff";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let listener = loopback_model(root);
+    std::fs::write(
+        root.join("settings.json"),
+        json!({"retry":{"enabled":true,"maxRetries":1,"baseDelayMs":60000,
+            "provider":{"maxRetries":0}}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = read_loopback_request(&listener);
+        write_loopback_response(
+            socket,
+            "503 Service Unavailable",
+            "application/json",
+            r#"{"error":{"message":"fixture service temporarily unavailable"}}"#,
+        );
+
+        let (socket, request) = read_loopback_request(&listener);
+        let follow_ups = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user" && message["content"] == FOLLOW_UP)
+            .count();
+        assert_eq!(follow_ups, 1, "{request}");
+        write_loopback_response(
+            socket,
+            "200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        );
+        listener
+    });
+
+    let mut rpc = Rpc::start_with_args(
+        root,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--no-tools",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+        ],
+    );
+    rpc.send(json!({"type":"prompt","id":"first","message":"first"}));
+    let mut lifecycle = Vec::new();
+    let mut delivered = 0;
+    let mut acknowledged_abort = false;
+    loop {
+        let event = rpc.next();
+        let kind = event["type"].as_str().unwrap();
+        match kind {
+            "response" if event["id"] == "follow" => {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                rpc.send(json!({"type":"abort_retry","id":"cancel"}));
+            }
+            "response" if event["id"] == "cancel" => {
+                assert_eq!(event["success"], true, "{event}");
+                acknowledged_abort = true;
+            }
+            "response" if event["id"] == "shutdown" => {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+            "auto_retry_start" => {
+                rpc.send(json!({"type":"follow_up","id":"follow","message":FOLLOW_UP}));
+            }
+            "auto_retry_end" => {
+                assert_eq!(event["success"], false, "{event}");
+                assert_eq!(event["finalError"], "Retry cancelled", "{event}");
+            }
+            "message_end"
+                if event["message"]["role"] == "user"
+                    && event["message"]["content"][0]["text"] == FOLLOW_UP =>
+            {
+                delivered += 1;
+            }
+            "agent_settled" => {
+                assert_eq!(event["aborted"], false, "{event}");
+                assert_eq!(delivered, 1, "settled before delivering the follow-up");
+                rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+            }
+            "error" => panic!("unexpected RPC error: {event}"),
+            _ => {}
+        }
+        if matches!(
+            kind,
+            "agent_start" | "agent_end" | "auto_retry_start" | "auto_retry_end" | "agent_settled"
+        ) {
+            lifecycle.push(event);
+        }
+    }
+    assert!(acknowledged_abort);
+    assert_eq!(delivered, 1);
+    let kinds: Vec<_> = lifecycle
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "agent_start",
+            "agent_end",
+            "auto_retry_start",
+            "auto_retry_end",
+            "agent_start",
+            "agent_end",
+            "agent_settled",
+        ],
+        "{lifecycle:?}"
+    );
+    assert_eq!(lifecycle[1]["willRetry"], true);
+    assert_eq!(lifecycle[5]["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[cfg(unix)]
 fn command_boundary_fixture(
     root: &std::path::Path,

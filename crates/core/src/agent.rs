@@ -1095,6 +1095,32 @@ enum InitialPrompt {
     OriginalImages(InitialInput),
 }
 
+impl InitialPrompt {
+    fn with_original_images(input: InitialInput) -> Self {
+        if input.1.is_empty() {
+            Self::Gated(input)
+        } else {
+            Self::OriginalImages(input)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RunOwner<'a> {
+    Caller,
+    Workbench,
+    Sdk(&'a crate::sdk::RunEventSinks),
+}
+
+impl<'a> RunOwner<'a> {
+    fn event_sinks(self) -> Option<&'a crate::sdk::RunEventSinks> {
+        match self {
+            Self::Sdk(events) => Some(events),
+            Self::Caller | Self::Workbench => None,
+        }
+    }
+}
+
 enum PreflightMessageDelivery {
     Normal,
     RetainAdmitted,
@@ -2084,7 +2110,7 @@ impl<'agent> Agent<'agent> {
             cancel,
             on_started,
             &mut adapter,
-            None,
+            RunOwner::Caller,
         )
         .await
     }
@@ -2137,13 +2163,7 @@ impl<'agent> Agent<'agent> {
         on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut AgentObserver<'_>,
     ) -> Result<String> {
-        let input = input.map(|input| {
-            if input.1.is_empty() {
-                InitialPrompt::Gated(input)
-            } else {
-                InitialPrompt::OriginalImages(input)
-            }
-        });
+        let input = input.map(InitialPrompt::with_original_images);
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
         self.run_correlated_inner(
             session,
@@ -2153,7 +2173,41 @@ impl<'agent> Agent<'agent> {
             cancel,
             on_started,
             &mut adapter,
-            None,
+            RunOwner::Caller,
+        )
+        .await
+    }
+
+    /// Run a Workbench prompt with automatic queue continuation after retry cancellation.
+    /// Set `original_images` for extension attachments that must reach preflight.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_for_worker<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<(String, Vec<crate::ImageContent>)>,
+        original_images: bool,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        let input = if original_images {
+            input.map(InitialPrompt::with_original_images)
+        } else {
+            input.map(InitialPrompt::Gated)
+        };
+        let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
+        self.run_correlated_inner(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            on_started,
+            &mut adapter,
+            RunOwner::Workbench,
         )
         .await
     }
@@ -2178,7 +2232,7 @@ impl<'agent> Agent<'agent> {
             cancel,
             &mut |_| Ok(()),
             &mut adapter,
-            Some(events),
+            RunOwner::Sdk(events),
         )
         .await
     }
@@ -2201,7 +2255,7 @@ impl<'agent> Agent<'agent> {
             cancel,
             &mut |_| Ok(()),
             &mut adapter,
-            None,
+            RunOwner::Caller,
         )
         .await
     }
@@ -2216,8 +2270,9 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
-        run_events: Option<&crate::sdk::RunEventSinks>,
+        owner: RunOwner<'_>,
     ) -> Result<String> {
+        let run_events = owner.event_sinks();
         let has_input = input.is_some();
         if let Some(prompt) = &input {
             let (text, images) = match prompt {
@@ -2382,7 +2437,7 @@ impl<'agent> Agent<'agent> {
                 cancel,
                 on_started,
                 observer,
-                run_events,
+                owner,
                 &mut completion,
                 run_events.is_some() && (handoff.is_some() || checked_out_handoff_recovery),
             )
@@ -2519,7 +2574,7 @@ impl<'agent> Agent<'agent> {
                     cancel,
                     on_started,
                     observer,
-                    run_events,
+                    owner,
                     &mut completion,
                     handoff.is_some() && run_events.is_some(),
                 )
@@ -2592,7 +2647,7 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
-        run_events: Option<&crate::sdk::RunEventSinks>,
+        owner: RunOwner<'_>,
         completion: &mut RunCompletion,
         recover_handoff_compaction: bool,
     ) -> Result<String> {
@@ -2601,7 +2656,7 @@ impl<'agent> Agent<'agent> {
             dispatch_agent_before_settle, has_activity_queue, recover_agent_before_settle,
         };
 
-        let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
+        let tool_call_sink = owner.event_sinks().map(|events| &events.model_tool_calls);
         let recovered_handoff_compaction =
             recover_handoff_compaction
                 && Box::pin(self.prepare_handoff_compaction_recovery(
@@ -3020,10 +3075,9 @@ impl<'agent> Agent<'agent> {
                 }
             }
             let mut ended = false;
-            // The SDK owns its queue and starts a new activity after abort_retry.
-            // For a direct Agent run, leave the follow-up queued for the caller.
+            // Owned sessions start a new activity for queued input after abort_retry.
             let settle_boundary = if retry_wait_cancelled && has_activity_queue(session) {
-                run_events.is_some()
+                matches!(owner, RunOwner::Workbench | RunOwner::Sdk(_))
             } else {
                 boundary
             };

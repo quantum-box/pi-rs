@@ -2276,10 +2276,11 @@ async fn run_worker(
                     if startup_run.is_none() {
                         begin_prompt_preparation()?;
                     }
-                    let answer = Box::pin(agent.run_correlated_with_prompt_start(
+                    let answer = Box::pin(agent.run_correlated_for_worker(
                         session,
                         run_id,
                         None,
+                        false,
                         &mut queued,
                         &cancel,
                         &mut |_| {
@@ -2534,33 +2535,21 @@ async fn run_worker(
                     } else {
                         Some((content.unwrap_or_default(), images))
                     };
-                    let answer = if extension_image {
-                        if rpc_agent {
-                            // A cancelled image preflight can still commit this input.
-                            rpc_preflight_input_id = Some(run_id);
-                        }
-                        Box::pin(agent.run_correlated_with_extension_prompt_start(
-                            session,
-                            run_id,
-                            input,
-                            &mut queued,
-                            &cancel,
-                            &mut on_started,
-                            &mut observe_run,
-                        ))
-                        .await
-                    } else {
-                        Box::pin(agent.run_correlated_with_prompt_start(
-                            session,
-                            run_id,
-                            input,
-                            &mut queued,
-                            &cancel,
-                            &mut on_started,
-                            &mut observe_run,
-                        ))
-                        .await
-                    }?;
+                    if rpc_agent && extension_image {
+                        // A cancelled image preflight can still commit this input.
+                        rpc_preflight_input_id = Some(run_id);
+                    }
+                    let answer = Box::pin(agent.run_correlated_for_worker(
+                        session,
+                        run_id,
+                        input,
+                        extension_image,
+                        &mut queued,
+                        &cancel,
+                        &mut on_started,
+                        &mut observe_run,
+                    ))
+                    .await?;
                     output(json!({"type":"answer","content":answer}));
                 }
                 Request::Extension {
@@ -2589,7 +2578,7 @@ async fn run_worker(
                             runtime.registry.clone();
                         let agent = runtime.agent(&args, session);
                         let run_id = Uuid::new_v4();
-                        let (text, images) = if let Submission::UserMessage(input) = submission {
+                        let input = if let Submission::UserMessage(input) = submission {
                             let Some(input) = agent
                                 .prepare_extension_user_input_in_session(
                                     session,
@@ -2602,18 +2591,18 @@ async fn run_worker(
                                 pending_discovery_trigger = session.pending_custom_trigger();
                                 return Ok(());
                             };
-                            (Some(input.text), input.images)
+                            Some((input.text, input.images))
                         } else {
-                            (None, Vec::new())
+                            None
                         };
-                        let answer = Box::pin(agent.run_correlated_with_start_and_images(
+                        let answer = Box::pin(agent.run_correlated_for_worker(
                             session,
                             run_id,
-                            text,
-                            images,
+                            input,
+                            true,
                             &mut queued,
                             &cancel,
-                            &mut |_| {},
+                            &mut |_| Ok(()),
                             &mut |event| match event {
                                 pi_rs::AgentEvent::Notification(event) => observer(event),
                                 event if args.trace => {

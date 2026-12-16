@@ -5500,11 +5500,13 @@ Each attempt stays within the existing model-request bound. Failed partial
 responses remain in diagnostic history and are omitted from the next request.
 Usage settlement failures remain outside the retryable provider outcome, for
 both completed and failed responses.
-Inputs received during backoff remain queued. Cancelling a retry wait leaves
-the low-level `Agent::run` caller in control of the next prompt. An owned SDK
-session follows Pi's post-run queue handling and starts a new activity for a
-waiting follow-up. Cancelling the entire run stops both paths. Retry control
-state is cleared when the waiting future is dropped.
+Inputs received during backoff remain queued. After cancelling a retry wait,
+low-level `Agent::run` and `Agent::run_correlated` callers control the next
+prompt. The owned SDK session and the shared RPC and terminal worker start a
+new activity for queued input within the current run. RPC emits
+`auto_retry_end` before the next `agent_start` and emits `agent_settled` once
+after the final activity. Cancelling the entire run stops its active
+activities. Retry control state is cleared when the waiting future is dropped.
 
 RPC supports `set_auto_retry` and `abort_retry`, with `auto_retry_start` and
 `auto_retry_end` events. The terminal displays the retry wait, attempt count and
