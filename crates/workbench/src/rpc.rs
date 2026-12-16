@@ -6941,67 +6941,82 @@ mod tests {
                     .to_string(),
             )
             .unwrap();
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let socket = loop {
-                    match listener.accept() {
-                        Ok((socket, _)) => break socket,
+            // A workspace refresh can probe /api/ps through this proxy after
+            // loading the catalog. Drain both requests before the listener is reused.
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let worker = std::thread::spawn(move || {
+                let mut saw_catalog = false;
+                loop {
+                    let socket = match listener.accept() {
+                        Ok((socket, _)) => socket,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(
-                                Instant::now() < deadline,
-                                "missing catalog request for {ids:?}"
-                            );
-                            std::thread::sleep(Duration::from_millis(5));
+                            match stopped.recv_timeout(Duration::from_millis(5)) {
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                _ => break,
+                            }
                         }
                         Err(error) => panic!("accept failed: {error}"),
-                    }
-                };
-                socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let mut reader = BufReader::new(socket);
-                let read_line = |reader: &mut BufReader<_>| {
-                    let mut line = String::new();
-                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                    line
-                };
-                let mut request = read_line(&mut reader);
-                if request.starts_with("CONNECT 127.0.0.1:1 ") {
-                    while read_line(&mut reader) != "\r\n" {}
-                    reader
-                        .get_mut()
-                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    };
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
-                    request = read_line(&mut reader);
-                }
-                assert!(
-                    request.starts_with("GET /v1/models ")
-                        || request.starts_with(&format!("GET {BASE}/models ")),
-                    "{request}"
-                );
-                let mut authorized = false;
-                loop {
-                    let line = read_line(&mut reader);
-                    if line == "\r\n" {
-                        break;
+                    let mut reader = BufReader::new(socket);
+                    let read_line = |reader: &mut BufReader<_>| {
+                        let mut line = String::new();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        line
+                    };
+                    let mut request = read_line(&mut reader);
+                    if request.starts_with("CONNECT 127.0.0.1:1 ") {
+                        while read_line(&mut reader) != "\r\n" {}
+                        reader
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .unwrap();
+                        request = read_line(&mut reader);
                     }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("authorization")
-                    {
-                        authorized = value.trim().strip_prefix("Bearer ") == Some(KEY);
+                    let catalog = request.starts_with("GET /v1/models ")
+                        || request.starts_with(&format!("GET {BASE}/models "));
+                    assert!(
+                        catalog
+                            || request.starts_with("GET /api/ps ")
+                            || request.starts_with("GET http://127.0.0.1:1/api/ps "),
+                        "{request}"
+                    );
+                    let mut authorized = false;
+                    loop {
+                        let line = read_line(&mut reader);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("authorization")
+                        {
+                            authorized = value.trim().strip_prefix("Bearer ") == Some(KEY);
+                        }
                     }
+                    let body = if catalog {
+                        assert!(authorized, "expected the Qwen relay credential");
+                        saw_catalog = true;
+                        let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+                        json!({"data":models}).to_string()
+                    } else {
+                        json!({"models":[]}).to_string()
+                    };
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
                 }
-                assert!(authorized, "expected the Qwen relay credential");
-                let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
-                let body = json!({"data":models}).to_string();
-                write!(
-                    reader.get_mut(),
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            })
+                assert!(saw_catalog, "missing catalog request for {ids:?}");
+            });
+            move || {
+                drop(stop);
+                worker.join().unwrap();
+            }
         };
 
         let startup_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7050,7 +7065,7 @@ mod tests {
             model_selection::catalog(&lookup, lookup.provider.clone(), true).await
         })
         .unwrap();
-        startup_proxy.join().unwrap();
+        startup_proxy();
         let catalog = args.complete_catalog(&catalog, 0).unwrap();
         args.remember_advertised_models(catalog);
         let resolved = args
@@ -7106,7 +7121,7 @@ mod tests {
             assert_eq!(args.model_scope.len(), 1);
             assert_eq!(args.model_scope[0].provider, Provider::Ollama);
             assert_eq!(args.model_scope[0].model, "fixture");
-            refreshed_proxy.join().unwrap();
+            refreshed_proxy();
         }
     }
 
