@@ -492,7 +492,7 @@ impl Store {
         let saved = raw.len() - representation.len();
         let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
         #[cfg(feature = "experimental-graph-revision")]
-        let _protocol = self.graph_protocol_write_scope();
+        let _protocol = Self::graph_protocol_write_scope(&self.graph_protocol_active);
         let updated = conn.execute(
             "UPDATE durable_store_entries SET value=?1
              WHERE key=?2 AND version=?3 AND value=?4",
