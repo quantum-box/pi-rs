@@ -322,6 +322,7 @@ fn register_with_policy(
         children: names,
         hook: hook.map(|(_, hook)| ExecutorHook::Single(hook)),
         replay_safe,
+        restart_after,
         block_results,
         unavailable,
         park_cancel: park_cancel.map(|(_, callback, retry, _)| (callback, retry)),
@@ -492,6 +493,7 @@ pub(super) fn register_conversation_candidate(
         children: names,
         hook: hook.map(ExecutorHook::Selected),
         replay_safe,
+        restart_after: false,
         block_results: has_hook,
         unavailable: false,
         park_cancel: None,
@@ -530,6 +532,137 @@ fn parked_task_woke(task: &Task) -> bool {
     task.ended_children().is_some()
         || (task.replay_safe()
             && (task.registry_wake().is_some() || task.code_mode_submission_woke()))
+}
+
+/// Records which committed park supplied the arguments for an undispatched wake.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestartParkSubjectIntent {
+    pub(crate) wake_attempt: uuid::Uuid,
+    park_attempt: uuid::Uuid,
+    intent_version: u64,
+    result_version: u64,
+}
+
+pub(crate) struct RestartParkSubjectEvidence {
+    pub(crate) proof: RestartParkSubjectIntent,
+    pub(crate) dispatch: Task,
+    pub(crate) checks: Vec<durable_store::Check>,
+}
+
+pub(crate) fn restart_park_subject_evidence(
+    store: &durable_store::Store,
+    task: &Task,
+    wake_attempt: uuid::Uuid,
+) -> Result<Option<RestartParkSubjectEvidence>, durable_store::Error> {
+    use crate::task::{TaskOwner, TaskState};
+    use durable_store::{Check, Expected};
+
+    if wake_attempt.is_nil()
+        || !task.replay_safe()
+        || !task.is_task_tool()
+        || !matches!(task.owner(), TaskOwner::Task(_))
+        || task.checkpoint().phase != "replay-safe-async-wait"
+        || (!task.holds_restart_cleanup()
+            && (task.state() != &TaskState::Running
+                || task.abort_requested()
+                || task.attempt_id() != Some(wake_attempt)
+                || !parked_task_woke(task)))
+    {
+        return Ok(None);
+    }
+    let Ok(park) = serde_json::from_value::<ParkCheckpoint>(task.checkpoint().data.clone()) else {
+        return Ok(None);
+    };
+    let Some(park_attempt) = park
+        .park_attempt
+        .filter(|id| !id.is_nil() && *id != wake_attempt)
+    else {
+        return Ok(None);
+    };
+    if park.version != 2 {
+        return Ok(None);
+    }
+    let wake_key = format!(
+        "durable/replay-safe-async/{}/{wake_attempt}/intent",
+        task.id()
+    )
+    .into_bytes();
+    if store.get(&wake_key)?.is_some() || store.first_commit_for_key(&wake_key)?.is_some() {
+        return Ok(None);
+    }
+
+    let intent_key = format!(
+        "durable/replay-safe-async/{}/{park_attempt}/intent",
+        task.id()
+    )
+    .into_bytes();
+    let mut result_key = intent_key.clone();
+    result_key.extend_from_slice(b"/result");
+    let (Some(intent_entry), Some(result_entry)) =
+        (store.get(&intent_key)?, store.get(&result_key)?)
+    else {
+        return Ok(None);
+    };
+    let Ok(intent) = serde_json::from_slice::<Task>(&intent_entry.value) else {
+        return Ok(None);
+    };
+    if intent.id() != task.id()
+        || intent.owner() != task.owner()
+        || intent.kind() != task.kind()
+        || intent.definition_version() != task.definition_version()
+        || intent.input() != task.input()
+        || intent.restart_limit() != task.restart_limit()
+        || !intent.replay_safe()
+        || !intent.is_task_tool()
+        || intent.state() != &TaskState::Running
+        || intent.abort_requested()
+        || intent.attempt_id() != Some(park_attempt)
+        || intent.checkpoint().data.get("arguments") != Some(&park.arguments)
+        || !serde_json::from_slice::<DurableToolStep>(&result_entry.value).is_ok_and(
+            |result| matches!(result, DurableToolStep::Park { checkpoint, .. } if checkpoint == park.checkpoint),
+        )
+    {
+        return Ok(None);
+    }
+
+    // The park result must have committed with the task's transition out of
+    // the dispatch reservation. Rewriting either record breaks this join.
+    let (Some(intent_commit), Some(result_commit)) = (
+        store.commit_for_version(&intent_key, intent_entry.version)?,
+        store.commit_for_version(&result_key, result_entry.version)?,
+    ) else {
+        return Ok(None);
+    };
+    if store.next_commit_for_key(&crate::task_store::key(task.id()), intent_commit)?
+        != Some(result_commit)
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(RestartParkSubjectEvidence {
+        proof: RestartParkSubjectIntent {
+            wake_attempt,
+            park_attempt,
+            intent_version: intent_entry.version,
+            result_version: result_entry.version,
+        },
+        dispatch: intent,
+        checks: vec![
+            Check {
+                key: wake_key,
+                expected: Expected::MissingUnchangedSince(result_entry.version),
+            },
+            Check {
+                key: intent_key,
+                expected: Expected::Version(intent_entry.version),
+            },
+            Check {
+                key: result_key,
+                expected: Expected::Version(result_entry.version),
+            },
+        ],
+    }))
 }
 
 pub(crate) fn park_cancel_provenance_checks(
@@ -1165,6 +1298,7 @@ struct Executor {
     children: HashMap<String, Arc<TaskTool>>,
     hook: Option<ExecutorHook>,
     replay_safe: bool,
+    restart_after: bool,
     block_results: bool,
     unavailable: bool,
     park_cancel: Option<(Arc<dyn DurableParkCancel>, bool)>,
@@ -2416,6 +2550,14 @@ impl Executor {
         arguments: &serde_json::Value,
     ) -> Option<pi_rs_core::NestedToolSubject> {
         if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
+            return None;
+        }
+        // The final abort attempt must be able to settle without re-entering
+        // a callback that could have interrupted a previous abort. Restart
+        // cleanup has its own limit and still uses the verified dispatch.
+        if task.restart_externally_aborted()
+            && task.restarts().saturating_add(1) >= task.restart_limit()
+        {
             return None;
         }
         Some(
@@ -4647,7 +4789,7 @@ impl Handler for Executor {
                 let proven_park = (self.park_cancel.is_some()
                     || self._conversation_cancel.is_some())
                     && !legacy_fixture;
-                let data = serde_json::to_value(ParkCheckpoint {
+                let mut park = ParkCheckpoint {
                     version: if proven_park { 2 } else { 1 },
                     arguments: args.clone(),
                     checkpoint: checkpoint.clone(),
@@ -4656,11 +4798,19 @@ impl Handler for Executor {
                     } else {
                         None
                     },
-                })
-                .map_err(|e| e.to_string())?;
-                if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
+                };
+                if serde_json::to_vec(&park).map_err(|e| e.to_string())?.len() > 65536 {
                     return Err("durable checkpoint too large".into());
                 }
+                // Adding restart provenance must not reduce the existing checkpoint budget.
+                if self.restart_after
+                    && !legacy_fixture
+                    && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+                {
+                    park.version = 2;
+                    park.park_attempt = Some(task.attempt_id().ok_or("missing park attempt")?);
+                }
+                let data = serde_json::to_value(park).map_err(|e| e.to_string())?;
                 Step::Wait {
                     checkpoint: Checkpoint {
                         phase: "replay-safe-async-wait".into(),

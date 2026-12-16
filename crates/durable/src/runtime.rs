@@ -5466,7 +5466,7 @@ fn display_fork_origin_key(child: Uuid) -> Vec<u8> {
 enum CheckpointableAncestors<'a> {
     Live,
     Terminal(&'a std::collections::HashSet<Uuid>),
-    AbortedFailureDrain,
+    CancellationDrain,
 }
 
 pub struct Harness {
@@ -17891,9 +17891,8 @@ impl Harness {
         )
     }
 
-    /// Presentation evidence for ordinary cancellation after execution intent.
-    /// A marked failed ancestor waits in CompletingFailed until its children
-    /// settle. Include its version without granting any callback admission.
+    /// Versioned ownership evidence for an ordinary cancellation subject.
+    /// Allows completing ancestors that are draining cancelled children.
     pub(crate) fn checkpointable_nested_cutoff_conversation_checks(
         &self,
         task: &crate::task::Task,
@@ -17904,7 +17903,7 @@ impl Harness {
             registry,
             false,
             false,
-            CheckpointableAncestors::AbortedFailureDrain,
+            CheckpointableAncestors::CancellationDrain,
         )
     }
 
@@ -17943,8 +17942,8 @@ impl Harness {
     }
 
     /// Provisional binding for an interrupted running child before abort is marked.
-    /// The caller must atomically fence the original wake proof and graph abort.
-    pub(crate) fn checkpointable_nested_woken_candidate_checks(
+    /// Commit these checks with the original execution evidence and the recovery transition.
+    pub(crate) fn checkpointable_nested_running_conversation_checks(
         &self,
         task: &crate::task::Task,
         registry: &crate::task_scheduler::Registry,
@@ -18080,6 +18079,7 @@ impl Harness {
         let mut next = task.id();
         let mut seen = std::collections::HashSet::new();
         let mut checks = Vec::new();
+        let mut aborted_tool_child = false;
         loop {
             if !seen.insert(next) {
                 return Err(Error::Invalid("checkpointable ownership cycle".into()));
@@ -18088,13 +18088,17 @@ impl Harness {
                 .load(next)
                 .map_err(|e| Error::Invalid(format!("task load: {e}")))?
                 .ok_or_else(|| Error::Invalid("checkpointable owner missing".into()))?;
-            let draining_failed_ancestor = next != task.id()
-                && matches!(ancestors, CheckpointableAncestors::AbortedFailureDrain)
-                && stored.task.abort_requested()
-                && matches!(
-                    stored.task.state(),
-                    crate::task::TaskState::CompletingFailed(_)
-                );
+            let draining_ancestor = next != task.id()
+                && matches!(ancestors, CheckpointableAncestors::CancellationDrain)
+                && match stored.task.state() {
+                    crate::task::TaskState::CompletingFailed(_) => stored.task.abort_requested(),
+                    crate::task::TaskState::Completing(_) => {
+                        aborted_tool_child
+                            && stored.task.is_task_tool()
+                            && !stored.task.retains_task_children_on_success()
+                    }
+                    _ => false,
+                };
             let authenticated_terminal =
                 matches!(ancestors, CheckpointableAncestors::Terminal(ids) if ids.contains(&next));
             if (next == task.id() && stored.task != *task)
@@ -18116,7 +18120,7 @@ impl Harness {
                 || (stored.task.is_completing()
                     && !(stored.task.retains_task_children_on_success()
                         && matches!(stored.task.state(), crate::task::TaskState::Completing(_)))
-                    && !draining_failed_ancestor)
+                    && !draining_ancestor)
                 || stored.task.is_background()
             {
                 return Err(Error::Invalid("checkpointable owner unavailable".into()));
@@ -18129,6 +18133,7 @@ impl Harness {
                 store,
                 &crate::task::TaskOwner::Task(next),
             )?);
+            aborted_tool_child = stored.task.is_task_tool() && stored.task.abort_requested();
             match stored.task.owner() {
                 crate::task::TaskOwner::Task(parent) => next = *parent,
                 crate::task::TaskOwner::Conversation(id) => {

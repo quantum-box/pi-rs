@@ -668,22 +668,32 @@ extension report subscription indexes the saved warning on its next read,
 including after reopening. The terminal transaction stores the warning
 independently of the observer's index. Ordinary cancellation similarly retains
 the subject of an owned child whose exact execution attempt recorded validated
-final arguments, including when its parent failed and is still draining its
-children. The terminal transaction checks the marked parent's version along
-with the rest of the ownership chain. If the writer is busy when recording the
-final arguments, the child retries without holding the task gate between
-attempts. Cancellation can stop the retry before the tool runs.
-A claimed interruption after wake can retain the subject
-from the authenticated wake intent even when no selected after result was
-saved. The interrupted outcome still requires reconciliation. Older ordinary
-executions without final argument evidence have no subject on cancellation.
+final arguments, including while its parent drains children after failure or
+cancels them on successful completion. If cancellation wins during the after
+phase, the saved tool outcome supplies the validated arguments. The terminal
+transaction checks the versions along the ownership chain. If the writer is
+busy when recording the final arguments, the child retries without holding
+the task gate between attempts. Cancellation can stop the retry before the
+tool runs.
+After a wake, an interrupted call can retain a subject from the confirmed
+wake intent even if no after result was saved. An interrupted first execution
+of a non-replay-safe child can also retain its subject when the original
+arguments, execution attempt, and ownership are all verified. Both outcomes
+still require reconciliation. Restoring a subject never retries the tool.
+On the [last abort attempt](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/durable/src/harness/tool.ts#L322-L338)
+the subject callback is skipped, including when the restart limit is one.
+Older executions without evidence of the final arguments have no subject
+on cancellation.
 A standalone nested tool also retains its subject at the restart limit
 when cleanup runs and a verified execution intent has matching validated
 arguments. If the final reservation stopped before recording intent, recovery
 can use the versioned intent it retained from an earlier attempt in the same
 restart sequence. A changed checkpoint, committed wait, or definition
-migration clears that reference. Existing records without the reference still
-support a verified intent for the final reservation. Settlement uses the saved
+migration clears that reference. When the first wake reservation ends before
+writing an intent, recovery can use the park's recorded attempt to check
+the intent, result, and commit that put the call to sleep. Older waits
+without an attempt ID require a verified dispatch after wake.
+Settlement uses the saved
 cleanup receipt, including any warning. Reopening a completed cleanup does not
 recompute the subject. Model-issued calls, calls without a verified intent, and
 attempts beyond the limit that skip cleanup do not acquire a subject.

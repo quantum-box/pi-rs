@@ -12,10 +12,12 @@ pub(crate) use replay_safe::after_checkpoint_evidence;
 pub(crate) use replay_safe::invalid_raw_checkpoint;
 pub(crate) use replay_safe::validate_content_hook_result;
 pub(crate) mod unsafe_park_proof;
-pub(crate) use replay_safe::park_cancel_provenance_checks;
 pub use replay_safe::{
     AbortAfterAuthorization, ReplaySafeAuthorization, RestartAfterAuthorization,
     UnsafeDurableAuthorization,
+};
+pub(crate) use replay_safe::{
+    RestartParkSubjectIntent, park_cancel_provenance_checks, restart_park_subject_evidence,
 };
 pub use unsafe_park_proof::{UnsafeDurableParkEvidence, UnsafeDurableReceipt};
 
@@ -11550,6 +11552,7 @@ mod tests {
         subjects: Arc<AtomicUsize>,
         executions: Option<Arc<AtomicUsize>>,
         warn: bool,
+        park: bool,
     }
 
     #[async_trait::async_trait]
@@ -11594,12 +11597,21 @@ mod tests {
             _: serde_json::Value,
             _: ToolContext,
             _: DurableToolResume,
-            _: &dyn DurableTaskHost,
+            host: &dyn DurableTaskHost,
         ) -> Result<DurableToolStep, String> {
             let Some(executions) = &self.executions else {
                 panic!("the recovered child must not execute");
             };
             assert_eq!(executions.fetch_add(1, Ordering::SeqCst), 0);
+            if self.park {
+                return Ok(DurableToolStep::Park {
+                    checkpoint: json!({"parked": true}),
+                    wait: DurableWait::RegistryChange {
+                        observed: host.registry_epoch()?,
+                        until_millis: 100,
+                    },
+                });
+            }
             Ok(DurableToolStep::Complete(Outcome::Succeeded(
                 "tool ran".into(),
             )))
@@ -11630,9 +11642,12 @@ mod tests {
             let subjects = Arc::new(AtomicUsize::new(0));
             let (host, parent) = restart_subject_host(
                 root,
-                subjects.clone(),
-                None,
-                case == "reopened-warning",
+                RestartSubjectTool {
+                    subjects: subjects.clone(),
+                    executions: None,
+                    warn: case == "reopened-warning",
+                    park: false,
+                },
                 case == "root",
             );
             let root_id = host.start_replay_safe_root(&parent, json!({}), 2).unwrap();
@@ -11811,9 +11826,7 @@ mod tests {
 
     fn restart_subject_host(
         root: &std::path::Path,
-        subjects: Arc<AtomicUsize>,
-        executions: Option<Arc<AtomicUsize>>,
-        warn: bool,
+        tool: RestartSubjectTool,
         use_tool_as_root: bool,
     ) -> (StandaloneBeforeHookHost, Arc<crate::task_tool::TaskTool>) {
         let mut hooks = crate::extension::Registry::default();
@@ -11836,11 +11849,7 @@ mod tests {
             StandaloneBeforeHookHost::open(root.join("db"), Registry::default()).unwrap();
         let child = host
             .register_replay_safe_durable_tool_with_restart_after(
-                Arc::new(RestartSubjectTool {
-                    subjects,
-                    executions,
-                    warn,
-                }),
+                Arc::new(tool),
                 "restart-subject-child-v1",
                 1,
                 vec![],
@@ -11885,9 +11894,12 @@ mod tests {
             let executions = Arc::new(AtomicUsize::new(0));
             let (host, parent) = restart_subject_host(
                 dir.path(),
-                subjects.clone(),
-                Some(executions.clone()),
-                false,
+                RestartSubjectTool {
+                    subjects: subjects.clone(),
+                    executions: Some(executions.clone()),
+                    warn: false,
+                    park: false,
+                },
                 false,
             );
             let root = host
@@ -12002,6 +12014,143 @@ mod tests {
             );
             assert_eq!(subjects.load(Ordering::SeqCst), usize::from(has_subject));
             assert_eq!(executions.load(Ordering::SeqCst), 1);
+            assert!(read_restart_after_result(store, child).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn restart_subject_survives_first_wake_reservation_before_intent() {
+        use crate::task::{TaskOwner, TaskState};
+        use crate::task_scheduler::{Scheduler, TickReservation};
+        use crate::task_store::{Save, TaskStore};
+        use durable_store::Mutation;
+
+        for case in [
+            "committed-park",
+            "legacy-park",
+            "replaced-park-result",
+            "changed-park-arguments",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let subjects = Arc::new(AtomicUsize::new(0));
+            let executions = Arc::new(AtomicUsize::new(0));
+            let (host, parent) = restart_subject_host(
+                dir.path(),
+                RestartSubjectTool {
+                    subjects: subjects.clone(),
+                    executions: Some(executions.clone()),
+                    warn: false,
+                    park: true,
+                },
+                false,
+            );
+            let root = host.start_replay_safe_root(&parent, json!({}), 1).unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+            let registry = scheduler.registry_for_test();
+            let owner = scheduler.owner();
+            let store = owner.store();
+            let tasks = TaskStore::new(store);
+            let mut parked = (0..12)
+                .find_map(|_| {
+                    assert!(scheduler.tick(0).unwrap());
+                    tasks.list().unwrap().into_iter().find(|record| {
+                        record.task.owner() == &TaskOwner::Task(root)
+                            && matches!(record.task.state(), TaskState::Waiting(_))
+                    })
+                })
+                .expect("child did not commit its park");
+            let child = parked.task.id();
+            let park_attempt = parked.task.retired_attempt_id().unwrap();
+            let result_key =
+                format!("durable/replay-safe-async/{child}/{park_attempt}/intent/result")
+                    .into_bytes();
+            let park_result = store.get(&result_key).unwrap().unwrap();
+
+            if matches!(case, "legacy-park" | "changed-park-arguments") {
+                let mut record = serde_json::to_value(&parked.task).unwrap();
+                if case == "legacy-park" {
+                    let data = record["checkpoint"]["data"].as_object_mut().unwrap();
+                    data.insert("version".into(), json!(1));
+                    data.remove("park_attempt");
+                } else {
+                    record["checkpoint"]["data"]["arguments"]["path"] = json!("unrelated");
+                }
+                parked.task = serde_json::from_value(record).unwrap();
+                tasks.save(&[Save::Update(&parked)]).unwrap();
+            }
+
+            let reserve_child = |scheduler: &mut Scheduler| {
+                (0..12)
+                    .find_map(|_| match scheduler.reserve_tick(100).unwrap() {
+                        TickReservation::Progress(true) => None,
+                        TickReservation::Invocation(invocation) => {
+                            assert_eq!(invocation.task_id(), child);
+                            Some(invocation)
+                        }
+                        _ => panic!("child was not reserved for {case}"),
+                    })
+                    .expect("child made no progress")
+            };
+            let wake = reserve_child(&mut scheduler);
+            let running = tasks.load(child).unwrap().unwrap().task;
+            let wake_attempt = running.attempt_id().unwrap();
+            assert_ne!(wake_attempt, park_attempt);
+            assert_eq!(running.restarts(), 0);
+            assert_eq!(running.checkpoint(), parked.task.checkpoint());
+            assert!(running.registry_wake().is_some());
+            let wake_key = format!("durable/replay-safe-async/{child}/{wake_attempt}/intent");
+            assert!(store.get(wake_key.as_bytes()).unwrap().is_none());
+
+            // The reservation reached disk, but its executor never wrote intent.
+            drop(wake);
+            drop(scheduler);
+            if case == "replaced-park-result" {
+                store
+                    .commit(
+                        &[],
+                        &[Mutation::Put {
+                            key: result_key,
+                            value: park_result.value,
+                        }],
+                    )
+                    .unwrap();
+            }
+
+            scheduler = Scheduler::attach(owner.clone(), registry.clone()).unwrap();
+            let cleanup = reserve_child(&mut scheduler);
+            let held = tasks.load(child).unwrap().unwrap().task;
+            assert!(held.holds_restart_cleanup());
+            assert_ne!(held.attempt_id(), Some(wake_attempt));
+            assert!(store.get(wake_key.as_bytes()).unwrap().is_none());
+            drop(cleanup.execute().unwrap());
+            drop(scheduler);
+
+            // Recover the cleanup receipt without running the subject callback again.
+            scheduler = Scheduler::attach(owner.clone(), registry).unwrap();
+            for _ in 0..12 {
+                if tasks.load(child).unwrap().unwrap().task.is_terminal() {
+                    break;
+                }
+                assert!(scheduler.tick(100).unwrap());
+            }
+            let failed = tasks.load(child).unwrap().unwrap().task;
+            assert!(
+                matches!(failed.state(), TaskState::Failed(reason) if reason == "restart limit"),
+                "{case}",
+            );
+            let expected = Ok(json!({"path":"validated"}).as_object().unwrap().clone());
+            let has_subject = case == "committed-park";
+            assert_eq!(
+                failed.nested_tool_subject(),
+                has_subject.then_some(&expected),
+                "{case}"
+            );
+            assert_eq!(
+                subjects.load(Ordering::SeqCst),
+                usize::from(has_subject),
+                "{case}"
+            );
+            assert_eq!(executions.load(Ordering::SeqCst), 1, "{case}");
             assert!(read_restart_after_result(store, child).unwrap().is_some());
         }
     }
