@@ -306,7 +306,19 @@ mod command_fixture {
 
     impl Rpc {
         pub(super) fn start(workspace: &Path, agent: &Path, extensions: &[&Path]) -> Self {
+            Self::start_with_home(workspace, agent, extensions, None)
+        }
+
+        pub(super) fn start_with_home(
+            workspace: &Path,
+            agent: &Path,
+            extensions: &[&Path],
+            home: Option<&Path>,
+        ) -> Self {
             let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+            if let Some(home) = home {
+                command.env("HOME", home);
+            }
             command
                 .current_dir(workspace)
                 .env("PI_RS_HOME", agent)
@@ -406,6 +418,7 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
         ("extensions/forced", "forced"),
         ("bin/visible", "visible"),
         ("bin/.hidden", "hidden"),
+        ("bin/.restored", "restored"),
         ("middle", "middle"),
     ] {
         executable(&package.join(path), id);
@@ -444,6 +457,16 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
         "+bin/visible",
     ];
     let reinclude_filtered = ["extensions/z-1", "bin/visible"];
+    let hidden_reinclude = [
+        "bin/.hidden",
+        "bin/.restored",
+        "middle",
+        "!bin/*",
+        "!~/workspace/package/bin/.restore*",
+        "+bin/.hidden",
+        "+bin/.restored",
+    ];
+    let hidden_reinclude_filtered = ["bin/.hidden", "middle", "bin/.restored"];
     for (id, manifest, settings_patterns, expected) in [
         ("literals", &literals[..], None, &literals[..]),
         ("mixed", &mixed[..], None, &mixed_order[..]),
@@ -454,6 +477,18 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
             &reinclude[..],
             Some(&reinclude[..2]),
             &reinclude_filtered[..],
+        ),
+        (
+            "hidden-reinclude-default",
+            &hidden_reinclude[..],
+            None,
+            &hidden_reinclude[..3],
+        ),
+        (
+            "hidden-reinclude-filtered",
+            &hidden_reinclude[..],
+            Some(&hidden_reinclude[..3]),
+            &hidden_reinclude_filtered[..],
         ),
     ] {
         let packages = [match settings_patterns {
@@ -513,7 +548,7 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
                 &[],
                 &[],
                 &prepared,
-                None,
+                Some(&root),
                 (user_settings, Some(project_settings)),
             )
             .unwrap();
@@ -547,7 +582,7 @@ async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
 
         let rpc_agent = agent.join(id);
         fs::create_dir(&rpc_agent).unwrap();
-        let mut rpc = Rpc::start(&workspace, &rpc_agent, &[]);
+        let mut rpc = Rpc::start_with_home(&workspace, &rpc_agent, &[], Some(&root));
         let response = rpc.request("get_commands", id).await;
         let rpc_commands: Vec<_> = response["commands"]
             .as_array()

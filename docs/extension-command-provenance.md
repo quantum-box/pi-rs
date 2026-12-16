@@ -24,12 +24,17 @@ When an enabled package and a top-level entry use the same resolved path spellin
 the executable takes its place in package order after top-level extensions.
 RPC reports the package declaration's source and scope. Native manifests order
 a package's selected executables by their first matching source, with path order
-within each glob. Explicitly named hidden executables take the position of
-their named source. With a package-level `extensions` filter, executables
-excluded by `!` and restored by `+` move to the end in their original relative
-order. Default package loading keeps restored executables at their source
-positions. Packages configured with `autoload: false` retain their settings
-rule order.
+within each glob. As in Pi, visible glob matches establish source positions and
+explicit paths can establish a position for a hidden executable. With an
+autoloaded package-level `extensions` filter, manifest entries excluded by `!`
+and restored by `+` move to the end in their original relative order. For this
+ordering, an exclusion glob must explicitly match the leading dot of a hidden
+path component. Pi's `+` matches a literal relative or absolute path. Native
+manifests also support executable stems. Ordering is applied after native
+candidate selection. The SDK expands home-relative ordering patterns using the
+home supplied by its host. Default package loading keeps restored executables at
+their source positions. Packages configured with `autoload: false` retain their
+settings rule order.
 
 For relative entries and auto-discovered extensions, RPC preserves a symlinked
 settings directory's spelling when the normalized path resolves to the loaded

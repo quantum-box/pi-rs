@@ -432,7 +432,7 @@ impl PackageResourcePaths {
                         root,
                         &patterns,
                         settings_patterns.is_some(),
-                        || None,
+                        || home.map(Path::to_owned),
                         |entry| &entry.path,
                     );
                 }

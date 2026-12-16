@@ -368,7 +368,8 @@ pub fn order_manifest_extensions<T>(
             (
                 *pattern,
                 *exact,
-                ResourceMatcher::new(resolved, *exact, true),
+                // Ordering uses filter glob visibility, including explicit dots.
+                ResourceMatcher::new(resolved, *exact, false),
             )
         })
         .collect();
