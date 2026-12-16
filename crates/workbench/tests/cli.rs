@@ -12049,8 +12049,15 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
 #[test]
 fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
     let provider = "qwen-token-plan-individual";
+    let base = "qwen4-max-preview";
     let tag = "qwen4-max-preview:high";
-    for configured in [true, false] {
+    for (configured, qualified, advertised) in [
+        (true, false, None),
+        (false, false, Some(tag)),
+        (true, true, None),
+        (false, true, Some(tag)),
+        (false, true, Some(base)),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
@@ -12061,32 +12068,46 @@ fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
         if configured {
             providers[provider] = json!({"models":[{"id":tag,"reasoning":true}]});
         }
+        if qualified {
+            providers[provider]["baseUrl"] = json!(endpoint);
+        }
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultThinkingLevel":"low"}).to_string(),
+        )
+        .unwrap();
         std::fs::write(
             root.path().join("models.json"),
             json!({"providers":providers}).to_string(),
         )
         .unwrap();
-        let server = if configured {
-            drop(listener);
-            None
+        let server =
+            advertised.map(|id| qwen_relay_catalog_fixture(listener, vec![Some(vec![id])]));
+        let (model, expected_id, expected_thinking) = if advertised == Some(base) {
+            ("qwen4-max-preview:xhigh", base, "xhigh")
         } else {
-            Some(qwen_relay_catalog_fixture(listener, vec![Some(vec![tag])]))
+            (tag, tag, "low")
         };
-        let mut flags = vec![
-            "--provider",
-            provider,
-            "--endpoint",
-            &endpoint,
-            "--api-key",
-            "fixture",
-            "--model",
-            tag,
-        ];
-        if !configured {
-            flags.extend(["--models", tag]);
+        let qualified_model = format!("{provider}/{model}");
+        let reference = if qualified {
+            qualified_model.as_str()
+        } else {
+            model
+        };
+        let mut flags = vec!["--api-key", "fixture", "--model", reference];
+        if !qualified {
+            flags.extend(["--provider", provider, "--endpoint", endpoint.as_str()]);
+        }
+        if advertised.is_some() {
+            flags.extend(["--models", reference]);
         }
         for state in saved_session_states(saved_model_rpc(root.path(), &flags, &[])) {
-            assert_eq!(state["model"]["id"], tag, "{state}");
+            assert_eq!(state["model"]["provider"], provider, "{flags:?}: {state}");
+            assert_eq!(state["model"]["id"], expected_id, "{flags:?}: {state}");
+            assert_eq!(
+                state["thinkingLevel"], expected_thinking,
+                "{flags:?}: {state}"
+            );
         }
         if let Some(server) = server {
             server.join().unwrap();

@@ -585,7 +585,9 @@ retired IDs without adding entries.
 An explicit retired model ID on a custom relay keeps the spelling supplied
 on the command line when there is no matching entry in the user catalog.
 A full ID with a colon suffix takes precedence over a thinking level when
-it matches a model in the configured or advertised catalog.
+it matches a model in the configured or advertised catalog. This also applies
+to `--model provider/id` with a relay configured in `models.json` when model
+scope discovery returns the full ID.
 User catalog entries keep their configured IDs. The international providers
 default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host

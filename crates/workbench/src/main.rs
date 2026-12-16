@@ -2999,6 +2999,19 @@ async fn run_cli(
             && args.endpoint != args.provider.default_endpoint()
             && !builtin_chat::find(args.provider.id())
                 .is_some_and(|builtin| builtin.is_official_endpoint(&args.endpoint));
+        // A scoped relay catalog may still match the full ID. Keep the
+        // provider chosen above, but defer applying the parsed thinking level.
+        let relay_model_suffix = resolved
+            .as_ref()
+            .filter(|_| {
+                model_selection::is_qwen_token_plan(&args.provider)
+                    && args.retirement_requires_relay_catalog(&args.provider)
+            })
+            .and_then(|model| model.thinking.clone())
+            .map(|level| {
+                let model = model_selection::unqualified(&args.model, args.provider.id());
+                (model.to_owned(), level)
+            });
         let selected = match resolved {
             Some(model) => Some(model_selection::Choice {
                 model: model.model,
@@ -3034,7 +3047,7 @@ async fn run_cli(
             }
             args.model = model.model;
             args.model_is_literal = true;
-            if !args.thinking_explicit && model.thinking.is_some() {
+            if !args.thinking_explicit && relay_model_suffix.is_none() && model.thinking.is_some() {
                 args.thinking = model.thinking;
                 args.thinking_explicit = true;
             }
@@ -3118,7 +3131,13 @@ async fn run_cli(
         let mcp_login = args.list_models.is_none() && matches!(&args.command, Some(Command::Mcp { command }) if matches!(command.as_ref(), mcp_config::McpCommand::Login { .. }));
         let standalone_share = args.list_models.is_none() && matches!(&args.command, Some(Command::Share));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let mut execution = Box::pin(execute(args, &mut output_truncated, Some(ready_tx), resume_token));
+        let mut execution = Box::pin(execute(
+            args,
+            &mut output_truncated,
+            Some(ready_tx),
+            resume_token,
+            relay_model_suffix,
+        ));
         if managed {
             tokio::select! {
                 biased;
@@ -3247,6 +3266,7 @@ async fn execute(
     output_truncated: &mut bool,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
+    relay_model_suffix: Option<(String, String)>,
 ) -> Result<()> {
     let pi_style_invocation = args.command.is_none();
     if let Some(search) = &args.list_models {
@@ -3399,6 +3419,17 @@ async fn execute(
         .iter()
         .find(|catalog| catalog.provider == args.provider)
         .map_or(&[][..], |catalog| catalog.models.as_slice());
+    if let Some((reference, level)) = relay_model_suffix {
+        if let Some(id) = available
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(&reference))
+        {
+            args.model.clone_from(id);
+        } else if !args.thinking_explicit {
+            args.thinking = Some(level);
+            args.thinking_explicit = true;
+        }
+    }
     // The hidden worker command receives an already-resolved, literal model ID.
     if !args.model.is_empty()
         && !args.model_is_literal
