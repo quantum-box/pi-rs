@@ -524,11 +524,10 @@ impl ModelMetadata {
         self
     }
 
-    fn overlay(mut self, overrides: &Self) -> Self {
+    fn overlay_metadata(mut self, overrides: &Self) -> Self {
         self.thinking_level_map
             .extend(overrides.thinking_level_map.clone());
         self.sampling.overlay(&overrides.sampling);
-        self.headers.extend(overrides.headers.clone());
         self.compat = self.compat.overlay(overrides.compat.clone());
         Self {
             name: overrides.name.clone().or(self.name),
@@ -2708,16 +2707,21 @@ impl Profiles {
         {
             model.compat = model.compat.clone().overlay(profile.compat.clone());
         }
-        let overrides = profile.and_then(|profile| {
-            profile.overrides.get(id).or_else(|| {
-                let saved = self.relay_override_source(provider, id, endpoint?)?;
-                profile.overrides.get(saved)
-            })
-        });
-        let mut model = match overrides {
-            Some(overrides) => model.unwrap_or_default().overlay(overrides),
-            None => model?,
-        };
+        if let Some(profile) = profile {
+            if let Some(saved_overrides) = endpoint
+                .and_then(|endpoint| self.relay_override_source(provider, id, endpoint))
+                .and_then(|saved| profile.overrides.get(saved))
+            {
+                // Inherit model fields from the saved ID on the same route.
+                model = Some(model.unwrap_or_default().overlay_metadata(saved_overrides));
+            }
+            if let Some(overrides) = profile.overrides.get(id) {
+                let mut metadata = model.unwrap_or_default().overlay_metadata(overrides);
+                metadata.headers.extend(overrides.headers.clone());
+                model = Some(metadata);
+            }
+        }
+        let mut model = model?;
         // A named Azure relay may declare only reasoning capability. Keep a
         // model-specific map when the same ID has one in the Azure catalog.
         if adapter == Adapter::AzureResponses
@@ -5114,6 +5118,63 @@ mod tests {
             .unwrap();
         assert_eq!(model.context_window, Some(65_536));
         assert_eq!(model.reasoning, Some(false));
+    }
+
+    #[test]
+    fn qwen_relay_alias_overlays_metadata_without_inheriting_headers() {
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const SAVED: &str = "qwen3.6-flash";
+        const ADVERTISED: &str = "QWEN3.6-FLASH";
+        const RELAY: &str = "http://127.0.0.1:1234/v1/chat/completions";
+        let mut profiles = Profiles::parse(&json!({
+            "providers": {(PROVIDER): {
+                "baseUrl": RELAY,
+                "headers": {"Authorization": "Bearer fixture-relay"},
+                "modelOverrides": {
+                    (SAVED): {
+                        "maxTokens": 8192,
+                        "contextWindow": 100000,
+                        "headers": {"Authorization": "Bearer fixture-relay"}
+                    },
+                    (ADVERTISED): {"name": "Relay Flash", "contextWindow": 120000}
+                }
+            }}
+        }))
+        .unwrap();
+        let provider = profiles.provider(PROVIDER).unwrap();
+        let advertised_headers = profiles.header_settings(&provider, RELAY, Some(ADVERTISED));
+        assert!(profiles.header_settings(&provider, RELAY, Some(SAVED)) == advertised_headers);
+        assert_eq!(
+            profiles
+                .model_for_endpoint(&provider, ADVERTISED, RELAY)
+                .unwrap()
+                .max_tokens,
+            None
+        );
+
+        profiles.relay_model_override = Some(RelayModelOverride {
+            provider: PROVIDER.into(),
+            endpoint: RELAY.into(),
+            advertised: ADVERTISED.into(),
+            saved: SAVED.into(),
+        });
+        let model = profiles
+            .model_for_endpoint(&provider, ADVERTISED, RELAY)
+            .unwrap();
+        assert_eq!(model.name.as_deref(), Some("Relay Flash"));
+        assert_eq!(model.context_window, Some(120_000));
+        assert_eq!(model.max_tokens, Some(8192));
+        assert!(model.headers.is_empty());
+        assert!(profiles.header_settings(&provider, RELAY, Some(ADVERTISED)) == advertised_headers);
+
+        let other_endpoint = "http://127.0.0.1:5678/v1/chat/completions";
+        assert_eq!(
+            profiles
+                .model_for_endpoint(&provider, ADVERTISED, other_endpoint)
+                .unwrap()
+                .max_tokens,
+            None
+        );
     }
 
     #[test]

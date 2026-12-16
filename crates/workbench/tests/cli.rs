@@ -15947,6 +15947,10 @@ fn qwen_relay_print_request_with_command(
             Some((first, authorization, serde_json::from_slice(&body).unwrap()))
         })
     });
+    // Set the CLI cap above the relay limits so the request reveals the model cap.
+    if !flags.contains(&"--max-output-tokens") {
+        command.args(["--max-output-tokens", "100000"]);
+    }
     let output = command
         .args(flags)
         .args(["--no-extensions", "--no-tools", "--print", "hello"])

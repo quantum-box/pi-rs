@@ -572,10 +572,12 @@ can keep the saved ID available independently.
 Saving a relay selection as the default stores its original ID. A session
 also records the selected ID and thinking level. Resume checks that
 selection against the relay catalog when probes are allowed, including when
-the previous request used a different model or a different spelling. The
-advertised ID's settings take precedence, with the saved ID's settings as
-fallback. For an imported Pi branch, pi-rs records the saved ID and thinking
-level before requesting a reply through the relay alias. Later resumes can
+the previous request used a different model or a different spelling. On the
+same relay route, overrides for the advertised ID take precedence field by
+field, with the saved ID supplying missing model metadata. Request headers
+and credentials follow the advertised ID's route. For an imported Pi branch,
+pi-rs records the saved ID and thinking level before requesting a reply
+through the relay alias. Later resumes can
 resolve the current relay spelling and reuse the saved ID's overrides. A
 thinking level change during a request in interactive or RPC mode preserves
 the saved ID even if the request fails
@@ -9059,7 +9061,10 @@ Terminal and RPC cycling check candidates against the cached catalog for the
 account each candidate would use, while keeping explicit local model definitions
 eligible. RPC cycling skips excluded candidates and continues in scope order.
 It uses the existing snapshot for these checks and restores the matching catalog
-when it selects a model on that account.
+when it selects a model on that account. RPC `set_model` checks the confirmed
+destination catalog before recording the selection. Locally defined models
+remain eligible, and routes without a confirmed account catalog use their
+ordinary model list.
 A refresh that completes during a reply still allows steering and follow-up
 input in the active session. Before sending, the terminal checks the queued
 message against the 8 MiB serialized size limit,

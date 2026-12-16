@@ -2753,19 +2753,29 @@ fn command_cancellable(
             } else {
                 crate::ModelChangeMode::Idle
             };
-            let profile_revision = args.model_profiles.revision().to_owned();
-            args.change_model_in_mode(
+            let selected = args.prepare_model_change(
                 provider,
                 model.to_owned(),
                 None,
                 pi_rs::ModelSelectSource::Set,
                 mode,
             )?;
-            let value = if profile_revision == args.model_profiles.revision() {
+            // Preparing the selection can restore the destination account catalog.
+            if provider_id == "openrouter"
+                && selected.model_profiles.has_openrouter_catalog()
+                && !selected
+                    .model_profiles
+                    .has_model_definition(&selected.provider, &selected.model)
+            {
+                return Err(not_found());
+            }
+            selected.record_model_selection(&mut selected.open_session()?)?;
+            let value = if args.model_profiles.revision() == selected.model_profiles.revision() {
                 value
             } else {
-                model_value(args, &args.provider, &args.model)
+                model_value(&selected, &selected.provider, &selected.model)
             };
+            *args = selected;
             Ok(Some(value))
         }
         "edit_context" => {
@@ -6735,7 +6745,14 @@ mod tests {
         assert_eq!(response["cancelled"], false);
         assert_eq!(args.model, NEW_ID);
         assert_eq!(args.recorded_model(), SAVED);
-        assert!(args.model_scope.iter().any(|choice| choice.model == NEW_ID));
+        // The configured scope retains its identity. Cycling resolves the
+        // spelling against the refreshed relay catalog, just like a request.
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].model, SAVED);
+        let cycle = available_models(&args, false).unwrap();
+        assert_eq!(cycle.choices.len(), 1);
+        assert_eq!(cycle.choices[0].provider, provider);
+        assert_eq!(cycle.choices[0].model, NEW_ID);
         assert_eq!(args.advertised_models(&provider).unwrap(), [NEW_ID]);
         server.join().unwrap();
         args.remember_advertised_models(CompleteCatalog {
@@ -7605,6 +7622,98 @@ mod tests {
             .unwrap();
         assert_eq!(cycled["model"]["id"], SAVED_QWEN);
         assert_eq!(cycled["thinkingLevel"], "low");
+    }
+
+    #[test]
+    fn rpc_set_model_checks_the_confirmed_destination_openrouter_catalog() {
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        const LOCAL: &str = "fixture/local";
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "apiKey": "fixture-a",
+                "models": [
+                    {"id": ALTERNATE, "baseUrl": "http://127.0.0.1:1/v1",
+                     "headers": {"Authorization": "Bearer fixture-b"}},
+                    {"id": LOCAL, "maxTokens": 4096}
+                ]
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        let set_model = |args: &mut Cli, model: &str| {
+            command(
+                &json!({"type": "set_model", "provider": "openrouter", "modelId": model}),
+                args,
+                &mut None,
+            )
+        };
+
+        assert_eq!(set_model(&mut args, MASKED).unwrap().unwrap()["id"], MASKED);
+        assert_eq!(
+            set_model(&mut args, ALLOWED).unwrap().unwrap()["id"],
+            ALLOWED
+        );
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({(ALLOWED): {"maxTokens": 23456}})))
+            .unwrap();
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+        assert_eq!(
+            set_model(&mut args, ALTERNATE).unwrap().unwrap()["id"],
+            ALTERNATE
+        );
+        assert!(!args.model_profiles.has_openrouter_catalog());
+        assert!(
+            args.model_profiles
+                .has_model_definition(&args.provider, MASKED)
+        );
+
+        let before = Session::snapshot(&args.session).unwrap();
+        let expected_error = format!("Model not found: openrouter/{MASKED}");
+        assert!(matches!(
+            set_model(&mut args, MASKED),
+            Err(Error::Config(message)) if message == expected_error
+        ));
+        let after = Session::snapshot(&args.session).unwrap();
+        assert_eq!(after.records().len(), before.records().len());
+        assert_eq!(after.model_selection(), before.model_selection());
+        assert_eq!(args.model, ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let selected = set_model(&mut args, LOCAL).unwrap().unwrap();
+        assert_eq!(selected["id"], LOCAL);
+        assert_eq!(selected["maxTokens"], 4096);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        let selected = set_model(&mut args, ALLOWED).unwrap().unwrap();
+        assert_eq!(selected["id"], ALLOWED);
+        assert_eq!(selected["maxTokens"], 23456);
+        assert!(
+            !args.model_profiles
+                .has_model_definition(&args.provider, MASKED)
+        );
+        assert_eq!(
+            Session::snapshot(&args.session)
+                .unwrap()
+                .model_selection()
+                .unwrap()
+                .0,
+            ALLOWED
+        );
     }
 
     #[test]
