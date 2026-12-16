@@ -182,15 +182,33 @@ Upstream was rechecked at commit `04fd0897e4df737cd8422bc99085d6953da804ec` on 2
 
 **Durable RPC startup boundary:** The companion adds `durableUserEventSequence` and `durableSubmissionId` to emitted user-message events. `get_messages` returns `durableUserEventWatermark` and `durablePendingVisibleInputIds`, covering inputs already in the snapshot whose events have not yet been emitted. Assistant completion events include `durableCommitted`, `durableAssistantEventSequence` and, for a settled answer, `durableAnswerId`; `get_messages` returns `durableAssistantEventWatermark` and `durablePendingVisibleAnswerIds`. Committed assistant messages also carry `durableMessageId` when a transcript entry is available, including while an answer is visible before settlement; history and later events use that display-only identity. The terminal also matches tool-call responses by projected invocation identity. These pi-rs extensions reconcile history and events even when separate messages have identical contents. Sequence and watermark values are process-local; submission and answer IDs are durable when available. Upstream's RPC `get_messages` supplies messages without this boundary metadata. For an older companion without it, the terminal retains unidentifiable live messages to avoid losing distinct inputs; an event already represented in history may therefore be displayed twice.
 
-**Terminal session tree:** The native Durable terminal opens the existing picker with `/tree`, supports label edits, and switches to a new conversation from a verified historical entry using `fork_at_entry`. This is an inclusive cut. The terminal verifies the current leaf with the companion before treating a selection as a no-op. An active turn must finish before creating the fork.
-
 **Session info entries:** Durable display names follow upstream's append-only `session_info` behavior. The SDK flattens line breaks and permits clearing a name. RPC `set_session_name` requires a nonempty name and projects it through `get_state.sessionName`. Combined session history pages interleave messages and name changes in commit order. Forks inherit the name at the selected cut, including cuts at original session-info entries. Names do not enter the model transcript.
 
 **Session labels:** The SDK appends label changes to the same ordered session history as messages and session-info entries. Each change has its own ID and timestamp. Passing an empty label clears the bookmark, and unknown or out-of-branch targets are rejected. Forks preserve the latest resolved labels of retained entries, including clears made after the chosen cut. The original label records remain in Durable history. As in upstream, a label can target a label record, but such bookmarks are not inherited by a fork because label records are excluded from the retained path. Name and label changes never enter the model transcript.
 
 **Custom session entries:** Use `SessionTransaction::append_entry` to record typed JSON for a host or extension, together with any associated document edits. `Harness::session_entries` returns placed writes as `SessionEntry::Custom` with their original ID and commit, including entries inherited through a fork. Queued and withdrawn writes are omitted. Custom entries can be bookmarked and selected by `fork_by_entry_id` where Durable can prove the display cut. A display cut within a batch retains entries through the selected ID and uses the document state from that commit. Custom entries stay outside model context. Capture a new session-entry cursor to include custom entries. Previously saved cursors preserve their original projection and paging offsets.
 
-`Harness::session_tree` and `Scheduler::session_tree` read a saved session-entry capture as a chronological list of nodes with parent IDs, resolved labels, and the active leaf. A reset starts a new root and retains the archived paths. Compaction appends a summary on the existing path. A captured empty reset has no active leaf until the next entry. Use `fork_by_entry_id` for historical cuts the runtime can authenticate. Companion RPC exposes the same snapshot through `get_tree` and `get_entries`, including an exclusive `since` entry ID for `get_entries`. Tool result errors use metadata from the original observation. Reused call IDs and compaction do not change that association. Entries without a stored timestamp use the Unix epoch. A compacted entry with a recorded retained ID exposes the summary and `firstKeptEntryId`, with `tokensBefore` set to zero. Older compactions without that ID expose the persisted summary message. In-place navigation and branch summarization remain pending.
+**Session trees**
+
+`Harness::session_tree` and `Scheduler::session_tree` read a saved session-entry capture as a chronological list of nodes with parent IDs, resolved labels, and the active leaf. A reset starts a new root and retains the archived paths. Compaction appends a summary on the existing path. A captured empty reset has no active leaf until the next entry. Use `fork_by_entry_id` for historical cuts the runtime can authenticate.
+
+Companion RPC exposes the same snapshot through `get_tree` and `get_entries`, including an exclusive `since` entry ID for `get_entries`. Tool result errors use metadata from the original observation. Reused call IDs and compaction do not change that association. Entries without a stored timestamp use the Unix epoch. A compacted entry with a recorded retained ID exposes the summary and `firstKeptEntryId`, with `tokensBefore` set to zero. Older compactions without that ID expose the persisted summary message.
+
+**Display-entry checkout**
+
+A placed custom display entry can be selected in the same session by its original ID, including in an inherited branch. Checkout and fork authenticate the original placement with the same ordered display-entry proof. Checkout restores the model context at that position and preserves the archived entries and current document values.
+
+**Moving within a conversation**
+
+The Durable terminal uses `navigate_entry` for `/tree`. Selecting a user message chooses its parent, or an empty root, and returns the original text and images for an empty editor. Other entries use an inclusive cut. The `checkout_entry` RPC always includes the selected entry. The `/fork` command uses `fork_at_entry` to create a new conversation at an inclusive cut.
+
+The terminal verifies the current leaf with the companion before treating a selection as a no-op. Checkout requires a settled conversation with no queued inputs or pending resets. It restores the active transcript, session title and tool-result presentation. Navigation, inclusive checkout, and fork return the selected session name, and the terminal displays it alongside the Durable session ID. The previous paths, current application documents and existing task effects remain available.
+
+An authenticated standalone block reset can be reopened at an interior message. Checkout keeps occurrence IDs and input block order. The later path can still be selected.
+
+An interior append cut requires evidence for the exact prefix and its document boundary. The restored prefix keeps the ordered blocks. Missing evidence and incomplete tool exchanges reject the cut.
+
+When several resets commit together after a failure, checkout verifies the selected reset and can stop inside it. The active transcript changes while the session keeps its current documents.
 
 **Defined session documents:** The same checked host transaction can read and
 change current-only documents shared through an enrolled session. Forks
@@ -208,6 +226,10 @@ Upstream's current-value and retirement semantics are specified in
 [Chord's watch decisions](https://github.com/earendil-works/pi/blob/b2054ce4389ccc84f2a9071d2464b9b2c3a3eaa3/packages/chord/docs/decisions.md#review-round-2-decided-items).
 
 **Text CLI checkpoint:** The opt-in `text-cli` feature builds a dedicated `pi-rs-durable` binary for text-only OpenAI Responses conversations. It reuses the workbench native client with an explicit endpoint and binds saved conversations to the exact provider route. JSON output includes snapshots of committed progress and the settled submission. `pi-rs --durable` starts the companion binary installed beside it. The companion's opt-in `--rpc` mode implements text-only `prompt`, `abort`, `get_state`, `get_messages`, and `get_last_assistant_text`, including text-stream events. The last-text command skips textless tool calls, returns no text for an empty final reply, and uses upstream ECMAScript whitespace trimming. It can return streamed text already emitted by this RPC connection while that model attempt remains active. New interrupted or failed partial text is returned only while a durable context fingerprint proves it belongs to the unchanged active context; it is not inserted into the model's messages. Legacy partials without that proof are not inferred. A reset, compaction, fork or subsequent changed context invalidates the proof; unlike upstream, this can omit an earlier visible partial. Its model projection is limited to the configured ID, provider, and API. For an eligible Responses endpoint, RPC prompts and queued inputs accept Pi image attachments. The companion fits the images against the selected model profile and stores the ordered input blocks, which appear in RPC message events and reopened history. Image admission checks the encoded Responses request with the current history and pending inputs before committing the new input. During an active run, it supports `steer`, `follow_up` and `prompt.streamingBehavior`. Queue modes are persisted and `clear_queue` atomically withdraws pending text. Each Durable run emits its own agent events. Idle `steer` and `follow_up` requests survive reopen without starting generation. The next `prompt` places steering input before the first model request, subject to the steering mode, and releases the follow-up queue at the final boundary. On abort, pending messages are held until the next run. When the companion advertises `durableAbortRestore: 1` in `get_state`, the terminal sends one `abort` request with `restoreQueue: true`. The companion joins the stopped turn and returns the held text and images before it accepts another command. A plain RPC `abort` leaves the queue in place. Until the first capability response, and with older companions, the terminal keeps the separate `clear_queue` and `abort` requests. The turn can finish between those requests. The opt-in `pi --durable --tui` selects the RPC companion from the native terminal frontend and reuses its transcript renderer, themes, editor and clipboard handling. Setting `includeContent` on `clear_queue` returns fitted user blocks in admission order, each tagged by `inputMode` (`steer` or `followUp`). When restoring queued text and images to the editor, steering inputs come first, followed by follow-up inputs and the current draft. For untagged blocks from older companions, the terminal matches each payload against the two text queues. Equal texts have no per-input identity, so their attachments keep admission order. If the lists cannot account for every block, the terminal preserves the original block order. Extensions and session-management commands remain outside this mode. The native Durable terminal preserves the draft when an encoded prompt would exceed the 4 MiB RPC line limit and keeps the resumable session UUID in the transcript in regular, fullscreen and quiet startup modes. It applies terminal-reported default colors and palette using the native renderer’s batch and timeout handling. In regular mode, a terminal-derived theme waits for the first color batch or its timeout before painting the transcript. Keystrokes received during that wait stay in order, and applying the initial palette preserves scrollback. Invalid keybinding files fall back to defaults with a startup warning. The Durable terminal does not yet implement `/reload`.
+
+**Branch summaries during navigation**
+
+When `branchSummary.skipPrompt` is disabled, the Durable TUI offers no summary, a branch summary, or a summary with custom instructions for navigation, including when the selected user message is the current leaf. Companion RPC accepts `summarize`, optional `instructions`, and `reserve_tokens` for `navigate_entry`. It summarizes the abandoned path beyond the last entry shared with the checkout destination. For user re-editing, that destination is the selected message's parent or the empty root, so the selected message is included if it is on the abandoned path. The summary is generated without tools and committed together with checkout against the original session version. Failure, cancellation, and a changed session preserve the current position. The original path remains available. The summary is a distinct tree and transcript display entry that also supplies model context on the new path. Extension-provided summaries, lifecycle hooks, usage and file-operation metadata remain pending.
 
 **Durable terminal copy:** The `/copy` command and the configured `app.message.copy` shortcut request the last assistant text from the companion. The shortcut gives an active fullscreen selection priority when automatic selection copying is disabled and preserves the input draft. Otherwise, both use the active conversation's live or saved answer. The RPC's documented limits on reconstructing older interrupted output also apply to the terminal. As in [upstream pi](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L7004-L7033), the fullscreen shortcut briefly flashes confirmation. The regular terminal and the slash command show a status line.
 
@@ -244,7 +266,7 @@ P0 means recovery/effect safety or fundamental execution semantics; P1 means cor
 
 **Message-position fork checkpoint:** `fork_at_position` accepts a positioned message only when it is the last message of a nonempty immutable batch and the first observation referencing that batch has complete fork metadata with the same transcript cursor. It uses that commit's configuration and state, validates the complete tool transcript, and creates an idle child atomically using the existing fork path. Later configuration changes do not alter the cut. Positions survive resets and reopening. Missing, legacy, incomplete or mismatched metadata, positions within a batch and positions without a matching observation fail closed. Migrated legacy batches do not acquire fabricated entry identities and position forks reject them. Inherited entry IDs can be forked only when their annotated batch is visible in the selected conversation’s captured immutable chain; the origin observation and its document cut are used. This includes complete replacement boundaries. Unannotated chains, ambiguous inherited IDs and original IDs lost to materialized interior forks fail closed. Inherited positions without an observation in the selected conversation are rejected. Observation history is scanned linearly; cursors are trusted host data, not authorization tokens. Upstream's [fork](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#more-conversations-and-forks) supports entries more generally: arbitrary message cuts, changes between entries, application entries and full owned-task history are not reconstructed here. Reset or compaction replacement batches likewise expose only their complete snapshot boundary. See [position tests](../crates/durable/src/runtime_cas_tests.rs).
 
-**Historical custom document history and fork checkpoint:** New conversation snapshots atomically record the post-commit document revision, including admission writes. Known addresses can be read at observation cuts, and forks copy documents scoped by the parent conversation UUID into independent child scope with fresh CAS versions. Other scopes remain shared. Pre-feature cuts fail closed; interior cuts require unchanged global document revision, which can reject unrelated writes. Current forks capture a revision during the call. Optional persisted per-address policies choose a stored initial object or a copy at the selected cut, and are inherited atomically, including when their documents are missing. Missing policies retain legacy copy behavior. Upstream also offers current-at-fork behavior for historical forks; that mode, enforced ownership and general transactions remain unsupported. Copying scans retained history. See [document API](../crates/durable/src/document.rs), [runtime](../crates/durable/src/runtime.rs), and [transaction tests](../crates/durable/tests/document_transactions.rs).
+**Historical custom document history and fork checkpoint:** New conversation snapshots atomically record the post-commit document revision, including admission writes. Known addresses can be read at observation cuts, and forks copy documents scoped by the parent conversation UUID into independent child scope with fresh CAS versions. Other scopes remain shared. Pre-feature cuts fail closed. For proven append batches, commit metadata can verify that a newer global document revision was written before the append. Interior append cuts with document writes in the same commit remain unsupported. Interior reset cuts require an unchanged global document revision. Current forks capture a revision during the call. Optional persisted per-address policies choose a stored initial object or a copy at the selected cut, and are inherited atomically, including when their documents are missing. Missing policies retain legacy copy behavior. Upstream also offers current-at-fork behavior for historical forks; that mode, enforced ownership and general transactions remain unsupported. Copying scans retained history. See [document API](../crates/durable/src/document.rs), [runtime](../crates/durable/src/runtime.rs), and [transaction tests](../crates/durable/tests/document_transactions.rs).
 
 **Historical document watch checkpoint:** A pull-based document watch captures an initial state at an immutable revision and pages later committed states, including deletes, in order. It can resume from a consumed cursor after reopening and emit synthesized replacement and retirement frames. Later checkpoints below describe opt-in retained operations and acknowledged listener lifecycle; those additions do not reconstruct operations that were not recorded. Legacy history begins at migration. See the [document README](../crates/durable/README.md) and [watch tests](../crates/durable/tests/document_watch.rs).
 
@@ -524,18 +546,91 @@ by their first terminal commit, with caller-supplied call order breaking ties
 within a commit. Saving a terminal task again preserves that order. For an
 older task with no completion marker, the host uses the commit of its stored
 terminal version and preserves that value on the first rewrite.
-A replay adapter still needs to read each authenticated outcome
-and record its delivery before resuming the script. Upstream uses its harness clock
-for completion timestamps. The Rust host currently uses the SQLite commit
-sequence and does not change the ordinary wake list.
+The Code Mode adapter reads each authenticated outcome
+and records its delivery before resuming the script. Rust uses the SQLite commit
+sequence for ordering and records the logical clock when it selects a delivery.
+Upstream uses its harness clock for completion timestamps. The ordinary wake list
+keeps its wait-list order.
 
-[Native Code Mode](../crates/extensions/src/codemode.rs) runs QuickJS with a
-deadline for the current invocation. The Durable host has no built-in adapter
-that parks the VM, replays the script journal, or manages a
-`pi.codemode.deadline` task across process loss. The [Rust kill and reopen
-tests](../crates/durable/tests/task_tool_immediate_park.rs) cover explicit
-child waits. JavaScript replay and the upstream [timed wake cases](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/durable/test/codemode-park-deadline.test.ts#L77-L166)
-are outside this Rust API.
+`DurableTaskHost::commit_code_mode_journal` records acknowledged call counts
+and result deliveries in a single task document commit before the VM can be
+notified. An interrupted replay-safe attempt can reload the same journal.
+Tool entries reference settled owned children, and global entries retain
+their arguments and outcome. The live journal retires with the parent task.
+The Rust journal is bounded to 1 MiB. The checkpointable host records the
+issued count and a fingerprint of each new call before admission. It verifies
+the replayed prefix before reattaching outstanding children by call ID.
+
+For settled, owned child tools, a registration may derive a JSON object from
+the validated execution arguments. The native write and edit tools provide their
+path. The object is retained with the child outcome and restored in the
+Code Mode call's `details.calls[].subject` when the journal is replayed.
+A replay-safe child that returns an execution error after input validation
+retains its subject with the failed task.
+A successful script retains that metadata separately from its model-facing
+output, within the result byte budget. Compact
+JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/38bfd276228478dde9785172f14e4322711550c9/packages/durable/docs/spec.md#L4125-L4148).
+An oversized subject or callback error produces a `subject_dropped` warning
+in the call details. When subject metadata is present, call rows that exceed
+the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
+have no subject by default. The conversation host also attempts to publish
+the warning to the extension report stream under the nested task ID. The
+report uses the live attempt's ownership and invocation checks and the stream
+deduplicates it on replay. The warning remains available in the child result
+when reporting fails.
+
+For a conversation-owned nested tool, an authenticated parked cancellation
+receipt retains the subject from the recorded execution arguments. A selected
+after hook requires verified after evidence. Interruption after wake retains the
+subject when the receipt includes that evidence, and the interrupted tool's
+outcome still requires reconciliation. A parent can read the subject after the
+terminal commit and its evidence checks, including when recovery completes the
+terminal commit from a saved receipt.
+The cancellation commits any subject warning with the terminal task. The
+extension report subscription indexes the saved warning on its next read,
+including after reopening. The terminal transaction stores the warning
+independently of the observer's index. Subject handling remains open for
+cancellation during ordinary execution, interruption without verified after
+evidence, and settlement at the restart limit.
+
+[Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
+checkpointable host for the saved startup snapshot before starting QuickJS.
+It restores the initial store, tool declarations and result schemas, output
+limit, logical start time, random seed, and absolute deadline. A fingerprint
+binds the snapshot to the script and native VM protocol. The invocation uses
+the time remaining on the first deadline, including time spent offline. The
+ordinary native host continues to use its per-invocation clock and catalogue.
+
+A replay-safe tool can park with `DurableWait::CodeMode`. The Rust scheduler
+stores the original absolute deadline alongside the parent's pending child
+wait. Either a child completion or the deadline makes the task runnable.
+The deadline takes precedence when it is due at reservation, and a recovery
+preserves a recorded timeout even if the system clock moves backwards.
+A timeout completes the tool through the usual settlement path, which also
+closes unfinished owned work. New timed wait records require a reader that
+supports this wait variant.
+
+For a replay-safe checkpointable host with registered task children, QuickJS
+drains its jobs before sending a round to the host. The adapter stops QuickJS
+when no outstanding child has a running handler. The timer-aware parent wait
+also releases the worker while children are queued, so they can acquire an
+ordinary driver slot when every slot belongs to a parent. Restarting QuickJS
+replays the saved deliveries. Each result advances its
+logical clock before settling the corresponding promise. The journal records
+child admission failures and the host's absolute deadline for each nested
+tool call. A rejected or timed-out child rejects its own promise, so the script
+can catch the error or keep running other calls after a restart. When a
+parent resumes after a call deadline, it checks the original admission for a
+settled result before recording a timeout. A namespace lookup uses its own
+connection deadline while the catalog is pending.
+Finishing the script cancels unfinished direct task children. Ordinary hosts
+use the live invocation path.
+A macOS standalone-host exercise killed the process after the first result was
+journalled, reopened the same SQLite store, and verified the result order and
+clock in QuickJS. Conversation-host tests exercise generic task results and
+foreground submissions after a reopen. Verification with live providers is
+still pending. The [Rust kill and reopen tests](../crates/durable/tests/task_tool_immediate_park.rs)
+cover explicit child waits.
 
 A replay-safe Rust tool may also park with `DurableWait::RegistryChange`.
 The wait stores the publication returned by `DurableTaskHost::registry_epoch`
@@ -554,8 +649,51 @@ If a catalog is pending, the first lookup returns a one-minute deadline.
 Later waits use the absolute deadline supplied from the checkpoint. A published catalog can satisfy the next
 attempt. The keyed child transaction records both the request spelling and
 the resolved definition, so later catalog changes do not redirect the call.
-Native Code Mode still needs to route namespace declarations through this
-catalog and resume its script from a durable call journal.
+Native Code Mode saves the authorized namespace catalog in its startup
+snapshot. A script can call a declared member by its flat name or through
+its namespace object. Member lookup also handles tool names such as `name`
+and `call` that are properties of JavaScript functions. A declared tool
+that is also a namespace prefix remains callable and exposes its registered
+and pending members. Existing rounds without namespaces retain their VM
+identity and use the original call queue. An undeclared member of a connecting namespace is
+resolved through that namespace's catalog when it publishes. The journal
+keeps the first lookup deadline even across another registry update or a
+process restart. Once a call is admitted, its execution deadline is committed
+with the child. The saved key lets Code Mode recover the child and its outcome
+even when the tool has since left the catalog. The parent can wait on both registered children and the
+catalog in one durable wait. When the script's own deadline passes, it
+takes precedence over either wake. If the namespace closes with no matching
+tool, or is still connecting at the lookup deadline, the resulting script
+error is recorded before delivery. Readers need the new combined wait
+variant to open a database that has used this path.
+
+Native Code Mode can also call `foreground_subagent` when a Rust
+conversation host configures `checkpointable_tool_with_foreground_subagent`.
+The host chooses the model and allowed tools. Calls with the same explicit key
+and prompt share one owned conversation and submission. The parent releases
+its worker while it waits for the submission, and can also wait on direct task
+tools and namespace publication. The submission settles with a durable receipt.
+Task completions and submission receipts share commit ordering, with call order
+breaking ties within a commit. Each call keeps the host's foreground timeout
+across a restart. A call timeout reaches the script while the child stays
+attached to its parent. The original script deadline still bounds the whole
+script. A restarted parent restores its calls and uses the recorded receipts.
+Foreground scripts started through the earlier live-call host retain that
+execution path on resume. Readers of databases with an active combined wait
+or recorded foreground delivery need a version that supports those records.
+
+A Rust host can register the internal `pi_model_operation` as a durable
+child. In that configuration the Code Mode model APIs admit their calls through
+the same durable journal as other children. Discovery, resolution, classification
+and image generation keep their existing JavaScript interfaces. Each script
+admits up to four classifier or image requests at a time. Discovery and
+resolution remain eligible for admission while those slots are full. The
+internal tool stays out of `tools`, `ALL_TOOLS` and tool discovery. Model results use the
+registered child's replay policy and result limits. The VM restores model
+usage and generated-image accounting from the result it delivers. Existing
+live model scripts keep their original invocation path on resume. Upstream
+also translates classification and image generation into internal tool calls.
+[Upstream Code Mode adapter](https://github.com/earendil-works/pi/blob/a682bff640b56368ad0d6bde37e89824b39595f4/packages/durable/src/codemode/codemode.ts#L1280-L1286)
 
 ### Parallel parked nested calls: compatibility boundary
 
@@ -1163,7 +1301,7 @@ A conversation run is currently a persisted phase, not a task-graph task, so nei
 
 **Stopped-model reset proof increment:** The private reader can replay an authenticated stopped-model predecessor through failure and ordered resets, compare a canonicalized digest for each cut, and fence the manifest and same-commit transcript evidence. Canonical JSON ordering is necessary because hash-map iteration can differ after reopening. This proof is not yet connected to public forks or production failure settlement.
 
-**Atomic replayable failure with multiple block resets:** When a persisted stopped-model failure, a persisted turn-limit or restart-limit decision, or a nothing-to-answer failure with no active content blocks, uses `after_failed_run: continue`, at least two queued resets include block content, a replacement input is queued, and no pending summary or unplaced write prevents the boundary, the runtime settles the failure, places resets in admission order and starts selected inputs in one transaction. It replays from the latest admission baseline on a conflict. Each reset has its own same-commit transcript entry and identity. Complete intermediate entries can be forked by position or occurrence ID after independently authenticating the predecessor, replaying the failure and reset states, checking the transcript chain and final snapshot, and fencing predecessor entries, runtime anchors, and manifest evidence during child creation. Tests cover an admission race, process kill, continuation and historical forks after reopen. Turn-limit and restart-limit failures first persist a terminal decision with the selected nonzero limit, observed count, and an authenticated earlier runtime snapshot. Replay checks the bound, the source phase and counter, the unchanged transcript, and that the decision is the next runtime commit after its source. It fences both snapshots and observer records, and uses the saved decision after restart even when host options change. Admissions racing the decision trigger a fresh selection; admissions after it remain queued. Legacy counter-only checkpoints cannot authorize historical limit-failure proofs. Other failure kinds and cases outside these bounds retain the staged behavior. Intermediate message positions inside a reset batch remain unsupported. Within a synchronous traversal, validated reset batches and their fences are memoized per store and commit; the cache is discarded afterward. The proof still scans retained transcript history and has no benchmarked time bound.
+**Atomic replayable failure with multiple block resets:** When a persisted stopped-model failure, a persisted turn-limit or restart-limit decision, or a nothing-to-answer failure with no active content blocks, uses `after_failed_run: continue`, at least two queued resets include block content, a replacement input is queued, and no pending summary or unplaced write prevents the boundary, the runtime settles the failure, places resets in admission order and starts selected inputs in one transaction. It replays from the latest admission baseline on a conflict. Each reset has its own same-commit transcript entry and identity. Complete intermediate entries can be forked by position or occurrence ID after independently authenticating the predecessor, replaying the failure and reset states, checking the transcript chain and final snapshot, and fencing predecessor entries, runtime anchors, and manifest evidence during child creation. Tests cover an admission race, process kill, continuation and historical forks after reopen. Turn-limit and restart-limit failures first persist a terminal decision with the selected nonzero limit, observed count, and an authenticated earlier runtime snapshot. Replay checks the bound, the source phase and counter, the unchanged transcript, and that the decision is the next runtime commit after its source. It fences both snapshots and observer records, and uses the saved decision after restart even when host options change. Admissions racing the decision trigger a fresh selection; admissions after it remain queued. Legacy counter-only checkpoints cannot authorize historical limit-failure proofs. Other failure kinds and cases outside these bounds retain the staged behavior. A verified failure-continuation reset can also be forked at an interior message, including through an inherited occurrence ID. The child keeps the message and content-block prefix and uses the document revision recorded by that store commit. Display writes placed after the selected reset are included only when the entire reset is retained. This matches the selected-commit document rule and later-entry exclusion in [upstream fork tests](https://github.com/earendil-works/pi/blob/44b6a1367b6000a458f96fb98b44375606fadf67/packages/durable/test/session-forks.test.ts#L156). An anchored single block reset also supports a message prefix. The verifier checks the preceding and current runtime snapshots, the transcript entry in the reset commit, a single reset extension of the earlier reset log, and the handoff and ordered block bindings. It checks the same evidence when reopening a projected child. Other replacement batches still require their own interior-cut evidence. Within a synchronous traversal, validated reset batches and their fences are memoized per store and commit; the cache is discarded afterward. The proof still scans retained transcript history and has no benchmarked time bound.
 
 **Cached reset proof fencing:** Cached proof hits recheck their original version and prefix fences. Nested proof evidence is retained in the dependent proof and in the transaction that creates a fork; conflicting evidence fails closed. A concurrent evidence rewrite is covered by the multi-batch regression.
 

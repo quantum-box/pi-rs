@@ -1703,6 +1703,12 @@ impl Tool for RemoteWriteTool {
     fn spec(&self) -> ToolSpec {
         self.tool.spec()
     }
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        self.tool.nested_call_subject(arguments)
+    }
     fn constrained_sampling(&self) -> Option<ToolConstraint> {
         self.tool.constrained_sampling()
     }
@@ -2054,6 +2060,12 @@ fn remote_edit_access_error(spelling: &str, error: Error) -> Error {
 impl Tool for RemoteEditTool {
     fn spec(&self) -> ToolSpec {
         self.tool.spec()
+    }
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        self.tool.nested_call_subject(arguments)
     }
     fn constrained_sampling(&self) -> Option<ToolConstraint> {
         self.tool.constrained_sampling()
@@ -2749,6 +2761,20 @@ fn read_page_parameter(pi_numeric: bool) -> Value {
 
 #[async_trait::async_trait]
 impl Tool for CodingTool {
+    fn nested_call_subject(
+        &self,
+        arguments: &Value,
+    ) -> pi_rs::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if !matches!(self.kind, Kind::Write | Kind::Edit) {
+            return Ok(None);
+        }
+        let path = arguments["path"].as_str().ok_or("missing file path")?;
+        Ok(Some(serde_json::Map::from_iter([(
+            "path".into(),
+            Value::String(path.into()),
+        )])))
+    }
+
     fn spec(&self) -> ToolSpec {
         let path = json!({"type":"string","description":if self.unrestricted { "Absolute path or path relative to the workspace" } else { "Path relative to the workspace, or an absolute path inside it" }});
         let (name, description, properties, required) = match self.kind {

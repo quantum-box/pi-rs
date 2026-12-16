@@ -1,7 +1,8 @@
 //! Companion implementation of the line-delimited Pi RPC protocol.
+mod branch_summary;
 mod session_history;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use pi_rs_durable::progress;
 use pi_rs_durable::retry_policy::ModelRetryBackoff;
 use pi_rs_durable::runtime::{
     AdmissionError, AdmissionOptions, CommittedViewCursor, Conversation, ConversationStatusView,
-    Error, InputMode, OnAbort, QueueMode, Scheduler, Status, Submission, ToolAttempt,
+    Error, InputMode, OnAbort, QueueMode, Scheduler, SessionBranchSummary,
+    SessionBranchSummaryPlan, Status, Submission, ToolAttempt,
 };
 use pi_rs_durable::tool_progress;
 use pi_rs_durable::worker_activity::WorkerKind;
@@ -526,12 +528,13 @@ pub(super) async fn run(
     }
     let mut input = input_reader();
     let mut input_open = true;
+    let mut summary: Option<PendingSummary> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(50));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    while input_open || watching {
-        tokio::select! {
+    while input_open || watching || summary.is_some() {
+        let switched = tokio::select! {
             result = &mut interrupt => {
                 result?;
                 return Err("interrupted".into());
@@ -544,27 +547,27 @@ pub(super) async fn run(
                     continue;
                 }
                 match received {
-                    Some(Ok(request)) if request["type"] == "fork_at_entry" => {
-                        let mut child_inputs = RpcInputContext::new(model);
-                        let result = fork_at_entry(scheduler, model, &mut child_inputs, id, watching, &request)
-                            .and_then(|(child, state, child_model)| {
-                                let child_tools = if model.has_coding_tools {
-                                    Some(ToolEvents::new(scheduler, child, &state).map_err(|error| error.to_string())?)
-                                } else {
-                                    None
-                                };
-                                id = child;
-                                inputs = child_inputs;
-                                provider_model = child_model;
-                                seen.clear();
-                                tools = child_tools;
-                                Ok(Some(json!({
-                                    "sessionId": id,
-                                    "model": {"id": provider_model},
-                                    "messages": messages(&state)
-                                })))
-                            });
-                        reply(&request, result)?;
+                    Some(Ok(request)) if summary.is_some()
+                        && !matches!(request["type"].as_str(), Some("get_state" | "get_messages" | "get_entries" | "get_tree")) => {
+                        if request["type"] == "abort" {
+                            let pending = summary.take().unwrap();
+                            reply(&pending.request, Err("Branch summary cancelled".into()))?;
+                            reply(&request, Ok(None))?;
+                        } else {
+                            reply(&request, Err("Wait for the branch summary to finish".into()))?;
+                        }
+                        None
+                    }
+                    Some(Ok(request)) if request["type"] == "navigate_entry" && request["summarize"] == true => {
+                        match start_summary(scheduler, model, id, watching, &request) {
+                            Ok(pending) => summary = Some(pending),
+                            Err(error) => reply(&request, Err(error))?,
+                        }
+                        None
+                    }
+                    Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry" | "navigate_entry")) => {
+                        let result = switch_session_entry(scheduler, model, id, watching, &request);
+                        Some((request, result))
                     }
                     Some(request) => {
                         #[cfg(feature = "experimental-compaction-deferred")]
@@ -572,9 +575,24 @@ pub(super) async fn run(
                             inputs.prepare(scheduler, id, model)?;
                         }
                         watching |= respond(scheduler, id, &provider_model, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, request, emit).await?;
+                        None
                     }
-                    None => input_open = false,
+                    None => {
+                        input_open = false;
+                        None
+                    }
                 }
+            }
+            result = async { (&mut summary.as_mut().unwrap().task).await }, if summary.is_some() => {
+                let pending = summary.take().unwrap();
+                let result = result.map_err(|error| error.to_string()).and_then(|(plan, result)| {
+                    let draft = scheduler.finish_session_branch_summary(plan, result?)
+                        .map_err(|error| error.to_string())?
+                        .as_ref().map(session_history::editor_draft);
+                    let state = scheduler.conversation(id).map_err(|error| error.to_string())?;
+                    session_switch(scheduler, model, state, draft, None)
+                });
+                Some((pending.request.clone(), result))
             }
             _ = poll.tick(), if watching => {
                 watching = advance(scheduler, id, &inputs, &mut active, &mut seen, &mut tools, &mut compaction, emit).await?;
@@ -582,41 +600,190 @@ pub(super) async fn run(
                 if !watching && matches!(inputs.deferred, DeferredInputs::WaitingForAdapter) {
                     inputs.prepare(scheduler, id, model)?;
                 }
+                None
             }
+        };
+        if let Some((request, result)) = switched {
+            let result = result.and_then(|switched| {
+                let child_tools = if model.has_coding_tools {
+                    Some(
+                        ToolEvents::new(scheduler, switched.state.id, &switched.state)
+                            .map_err(|error| error.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(next_inputs) = switched.inputs {
+                    inputs = next_inputs;
+                }
+                id = switched.state.id;
+                provider_model = switched.provider_model;
+                seen = settled_submissions(&switched.state);
+                tools = child_tools;
+                let mut data = json!({
+                    "sessionId": id,
+                    "sessionName": switched.state.session_name(),
+                    "model": {"id": provider_model},
+                    "messages": switched.history
+                });
+                if let Some(draft) = switched.draft {
+                    data["editorDraft"] = draft;
+                }
+                Ok(Some(data))
+            });
+            reply(&request, result)?;
         }
     }
     Ok(())
 }
 
-fn fork_at_entry(
+fn settled_submissions(state: &Conversation) -> HashSet<Uuid> {
+    state
+        .submissions
+        .iter()
+        .filter(|input| !matches!(input.status, Status::Queued | Status::Running))
+        .map(|input| input.id)
+        .collect()
+}
+
+struct SessionSwitch {
+    inputs: Option<RpcInputContext>,
+    state: Conversation,
+    history: Vec<Value>,
+    provider_model: String,
+    draft: Option<Value>,
+}
+
+type SummaryResult = (SessionBranchSummaryPlan, Result<Option<String>, String>);
+
+struct PendingSummary {
+    request: Value,
+    task: tokio::task::JoinHandle<SummaryResult>,
+}
+
+impl Drop for PendingSummary {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn start_summary(
+    scheduler: &Scheduler,
+    model: &RoutedModel,
+    id: Uuid,
+    watching: bool,
+    request: &Value,
+) -> Result<PendingSummary, String> {
+    if watching {
+        return Err("Wait for the current turn before summarizing the branch".into());
+    }
+    let plan = scheduler
+        .plan_session_branch_summary(id, requested_entry(request)?)
+        .map_err(|error| error.to_string())?;
+    let name = model
+        .provider_model(&plan.config().model)
+        .map_err(|error| error.to_string())?
+        .to_owned();
+    let instructions = request["instructions"].as_str().map(str::to_owned);
+    let reserve_tokens = request["reserve_tokens"].as_u64().unwrap_or(16_384);
+    let client = model.client.clone();
+    let task = tokio::spawn(async move {
+        let result = branch_summary::generate(
+            client,
+            name,
+            plan.config().max_output_tokens,
+            instructions,
+            reserve_tokens,
+            plan.messages(),
+        )
+        .await;
+        (plan, result)
+    });
+    Ok(PendingSummary {
+        request: request.clone(),
+        task,
+    })
+}
+
+fn requested_entry(request: &Value) -> Result<Uuid, String> {
+    request["entryId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| "Invalid session entry ID".into())
+}
+
+fn switch_session_entry(
     scheduler: &mut Scheduler,
     model: &RoutedModel,
-    inputs: &mut RpcInputContext,
     source: Uuid,
     watching: bool,
     request: &Value,
-) -> Result<(Uuid, Conversation, String), String> {
+) -> Result<SessionSwitch, String> {
     let current = scheduler
         .conversation(source)
         .map_err(|error| error.to_string())?;
     if watching || current.input_run_active() {
-        return Err("Wait for the current turn before forking".into());
+        return Err("Wait for the current turn before changing the session position".into());
     }
-    let entry = request["entryId"]
-        .as_str()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or("Invalid entry ID for forking")?;
-    let child = scheduler
-        .fork_by_entry_id(source, entry)
-        .map_err(|error| error.to_string())?;
-    let state = inputs
-        .prepare(scheduler, child, model)
-        .map_err(|error| error.to_string())?;
+    let entry = requested_entry(request)?;
+    let (id, draft) = match request["type"].as_str() {
+        Some("navigate_entry") => {
+            let draft = scheduler
+                .navigate_session_entry(source, entry)
+                .map_err(|error| error.to_string())?
+                .as_ref()
+                .map(session_history::editor_draft);
+            (source, draft)
+        }
+        Some("checkout_entry") => {
+            scheduler
+                .checkout_session_entry(source, entry)
+                .map_err(|error| error.to_string())?;
+            (source, None)
+        }
+        _ => (
+            scheduler
+                .fork_by_entry_id(source, entry)
+                .map_err(|error| error.to_string())?,
+            None,
+        ),
+    };
+    let (state, next_inputs) = if id == source {
+        (
+            scheduler
+                .conversation(source)
+                .map_err(|error| error.to_string())?,
+            None,
+        )
+    } else {
+        let mut next_inputs = RpcInputContext::new(model);
+        let state = next_inputs
+            .prepare(scheduler, id, model)
+            .map_err(|error| error.to_string())?;
+        (state, Some(next_inputs))
+    };
+    session_switch(scheduler, model, state, draft, next_inputs)
+}
+
+fn session_switch(
+    scheduler: &Scheduler,
+    model: &RoutedModel,
+    state: Conversation,
+    draft: Option<Value>,
+    inputs: Option<RpcInputContext>,
+) -> Result<SessionSwitch, String> {
     let provider_model = model
         .provider_model(&state.config.model)
         .map_err(|error| error.to_string())?
         .to_owned();
-    Ok((child, state, provider_model))
+    let history = displayed_messages(scheduler, &state).map_err(|error| error.to_string())?;
+    Ok(SessionSwitch {
+        inputs,
+        state,
+        history,
+        provider_model,
+        draft,
+    })
 }
 
 fn input_reader() -> tokio::sync::mpsc::Receiver<Result<Value, String>> {
@@ -917,14 +1084,13 @@ async fn respond(
             .and_then(|tree| tree.entries_after(request.get("since")))
             .map(Some),
         "get_messages" => scheduler.conversation(id).and_then(|state| {
-            let ids = scheduler.message_render_ids(&state)?;
             let pending_visible_inputs: Vec<_> = state.submissions.iter()
                 .filter(|input| input.kind.is_input() && input.status != Status::Queued && !seen.contains(&input.id))
                 .map(|input| input.id).collect();
             let pending_visible_answers: HashSet<_> = state.submissions.iter()
                 .filter(|input| matches!(input.status, Status::Done { .. }) && (!seen.contains(&input.id) || active.as_ref().is_some_and(|turn| turn.submission == input.id)))
                 .filter_map(|input| state.answer_id(input.id)).collect();
-            let mut data = json!({"messages":messages_at(&state, state.context_generation(), &ids), "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durableAssistantEventWatermark": ASSISTANT_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
+            let mut data = json!({"messages":displayed_messages(scheduler, &state)?, "durableUserEventWatermark": USER_EVENT_SEQUENCE.load(Ordering::Relaxed), "durableAssistantEventWatermark": ASSISTANT_EVENT_SEQUENCE.load(Ordering::Relaxed), "durablePendingVisibleInputIds":pending_visible_inputs,"durablePendingVisibleAnswerIds":pending_visible_answers});
             if request["includeNative"] == true {
                 data["nativeMessages"] = json!(state.messages);
             }
@@ -1703,6 +1869,24 @@ fn messages(state: &Conversation) -> Vec<Value> {
 }
 
 fn messages_at(state: &Conversation, generation: Option<Uuid>, ids: &[Option<Uuid>]) -> Vec<Value> {
+    project_messages(state, generation, ids, &BTreeMap::new())
+}
+
+fn displayed_messages(scheduler: &Scheduler, state: &Conversation) -> Result<Vec<Value>, Error> {
+    Ok(project_messages(
+        state,
+        state.context_generation(),
+        &scheduler.message_render_ids(state)?,
+        &scheduler.active_branch_summaries(state)?,
+    ))
+}
+
+fn project_messages(
+    state: &Conversation,
+    generation: Option<Uuid>,
+    ids: &[Option<Uuid>],
+    summaries: &BTreeMap<usize, SessionBranchSummary>,
+) -> Vec<Value> {
     let mut pending: HashMap<&str, VecDeque<Invocation>> = HashMap::new();
     let mut metadata_by_block = HashMap::new();
     let mut legacy_metadata: HashMap<&str, VecDeque<Option<_>>> = HashMap::new();
@@ -1741,6 +1925,12 @@ fn messages_at(state: &Conversation, generation: Option<Uuid>, ids: &[Option<Uui
         .iter()
         .enumerate()
         .filter_map(|(index, message)| match message {
+            Message::User { .. } if summaries.contains_key(&index) => {
+                let summary = &summaries[&index];
+                let mut message = text_message("branchSummary", &summary.summary);
+                message["fromId"] = json!(summary.from_id);
+                Some(message)
+            }
             Message::User { content } => Some(state.content_blocks.get(&index).map_or_else(
                 || text_message("user", content),
                 |value| user_message(&value.blocks),
