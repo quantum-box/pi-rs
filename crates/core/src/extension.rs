@@ -4903,6 +4903,16 @@ impl Registry {
             .is_some_and(|tool| tool.tool.is_model_declarable())
     }
 
+    fn withdrawn_script_mcp_tools(&self) -> BTreeSet<String> {
+        self.refresher().map_or_else(BTreeSet::new, |refresher| {
+            refresher.withdrawn_script_mcp_tools(self)
+        })
+    }
+
+    pub(crate) fn script_mcp_tool_is_withdrawn(&self, name: &str) -> bool {
+        name.starts_with("mcp__") && self.withdrawn_script_mcp_tools().contains(name)
+    }
+
     pub(crate) fn missing_tool_error(
         &self,
         name: &str,
@@ -4912,10 +4922,16 @@ impl Registry {
         request_tool_inputs: &BTreeMap<String, BTreeSet<String>>,
         observer: &mut crate::Observer<'_>,
     ) -> Option<String> {
+        // Codemode can publish a catalog while the turn still holds its earlier snapshots.
+        let withdrawn = self.withdrawn_script_mcp_tools();
+        if withdrawn.contains(name) {
+            return None;
+        }
+
         let tools = self.tool_snapshot();
         let mut projected: Vec<_> = tools
             .iter()
-            .filter(|(name, tool)| self.tool_is_active(name, tool))
+            .filter(|(name, tool)| !withdrawn.contains(*name) && self.tool_is_active(name, tool))
             .map(|(_, tool)| tool.spec.clone())
             .collect();
         for extension in &self.extensions {
@@ -4949,12 +4965,24 @@ impl Registry {
             .into_iter()
             .map(|spec| spec.name)
             .chain(advertised.iter().cloned())
+            .filter(|name| !withdrawn.contains(name))
             .filter(|name| {
                 tools
                     .get(name)
                     .is_some_and(|tool| tool.tool.is_model_declarable())
             })
             .collect();
+        let live_callable;
+        let callable = if withdrawn.is_empty() {
+            callable
+        } else {
+            live_callable = callable
+                .iter()
+                .filter(|tool| !withdrawn.contains(&tool.name))
+                .cloned()
+                .collect::<Vec<_>>();
+            live_callable.as_slice()
+        };
         let loadout = ToolLoadout {
             declared: &declared,
             callable,

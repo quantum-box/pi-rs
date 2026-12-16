@@ -2086,8 +2086,9 @@ When a server publishes an unshortened tool name shared by another server,
 that name stops selecting either owner. This also applies when the other
 server's tools were registered before the script started. Calls to withdrawn
 tools reject through saved functions and through fresh lookups of the exact
-published name. A later model call in the same reply also rejects a withdrawn
-name before dispatch. Discovery and loose alias matching omit withdrawn tools,
+published name. A later model call in the same reply rejects a withdrawn
+name before authorization. The scheduler checks again immediately before dispatch.
+Discovery and loose alias matching omit withdrawn tools,
 while the current script's startup exports remain a snapshot. A call that
 publishes the competing server updates loose alias matching even if that call
 rejects. The next script starts with the updated selection. Tools selected by
@@ -3364,9 +3365,11 @@ request. Every eligible advisor receives the same loadout, and the first
 diagnostic in tool-name order wins. If an advisor panics, the session reports
 a `direct_call_error` extension error and continues to the next advisor. The
 usual unavailable result is used if no advisor answers. When search refreshes
-the MCP catalog during a reply, both declarations and the callable tool list use the
-refreshed catalog. Codemode leaves tools in the effective
-declaration set to other advisors or to the default missing-tool diagnostic.
+the MCP catalog during a reply, both declarations and the callable tool list use
+the refreshed catalog. Both omit MCP tools withdrawn during the reply. An
+undeclared call to a withdrawn tool receives the standard unavailable result.
+Codemode leaves tools in the effective declaration set to other advisors or
+to the default missing-tool diagnostic.
 
 Native `tool_search` and `codemode.mode = "only"` apply their pure declaration
 changes in registration order. If Codemode runs after search in only mode,
