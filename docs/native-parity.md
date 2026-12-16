@@ -3478,7 +3478,9 @@ diagnostic in tool-name order wins. If an advisor panics, the session reports
 a `direct_call_error` extension error and continues to the next advisor. The
 usual unavailable result is used if no advisor answers. When search refreshes
 the MCP catalog during a reply, both declarations and the callable tool list use
-the refreshed catalog. Both omit MCP tools withdrawn during the reply. An
+the refreshed catalog. If a script publishes a namespace, its callable tools
+also inform later diagnostics in the same reply, even without a
+`tool_search` call. Both lists omit MCP tools withdrawn during the reply. An
 undeclared call to a withdrawn tool receives the standard unavailable result.
 Codemode leaves tools in the effective declaration set to other advisors or
 to the default missing-tool diagnostic.

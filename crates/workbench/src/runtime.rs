@@ -1675,6 +1675,17 @@ struct McpCatalogState {
 }
 
 impl McpCatalogState {
+    fn script_servers<'a>(
+        &'a self,
+        declarations: &'a BTreeMap<String, serde_json::Value>,
+    ) -> impl Iterator<Item = &'a Arc<McpExtension>> + Clone {
+        self.servers.iter().filter(move |server| {
+            !server.is_retired()
+                && self.declarations.get(&server.server_name)
+                    == declarations.get(&server.server_name)
+        })
+    }
+
     fn has_newer_startup_catalog(&self, current: &Registry) -> bool {
         self.servers.iter().any(|server| {
             let extension: Arc<dyn Extension> = server.clone();
@@ -2007,11 +2018,7 @@ impl LiveMcpCatalog {
     ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
         let declarations = self.declared_configs(current);
         let catalog = self.snapshot();
-        let servers = catalog.servers.iter().filter(|server| {
-            !server.is_retired()
-                && catalog.declarations.get(&server.server_name)
-                    == declarations.get(&server.server_name)
-        });
+        let servers = catalog.script_servers(&declarations);
         if let Some(server) = servers
             .clone()
             .find(|server| server.startup_namespace() == Some(namespace))
@@ -2276,18 +2283,62 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
                 None
             }
         });
-        let published = catalog.servers.iter().filter_map(|server| {
+        let published = catalog.script_servers(&declarations).filter_map(|server| {
             let namespace = server.startup_namespace()?;
             let extension: Arc<dyn Extension> = server.clone();
-            (!server.is_retired()
-                && catalog.declarations.get(&server.server_name)
-                    == declarations.get(&server.server_name)
-                && !current.contains_extension_instance(&extension))
-            .then(|| namespace.clone())
+            (!current.contains_extension_instance(&extension)).then(|| namespace.clone())
         });
         // A previous script in this reply may have published tools after the
         // dispatch registry was captured. Keep the exact attempt callable.
         pending.chain(failed).chain(published).collect()
+    }
+
+    fn published_script_tools(&self, current: &Registry) -> Vec<pi_rs::PublishedScriptTool> {
+        if !current.tool_resolves_pending_namespaces("codemode") {
+            return Vec::new();
+        }
+        let declarations = self.declared_configs(current);
+        let catalog = self.snapshot();
+        if !catalog.has_newer_startup_catalog(current) {
+            return Vec::new();
+        }
+        let servers = catalog.script_servers(&declarations);
+        let Ok(selection) = self.script_tool_selection(servers.clone().map(Arc::as_ref)) else {
+            return Vec::new();
+        };
+
+        let mut published = Vec::new();
+        for server in servers {
+            let extension: Arc<dyn Extension> = server.clone();
+            if server.startup_namespace().is_none()
+                || current.contains_extension_instance(&extension)
+            {
+                continue;
+            }
+            let deferred: std::collections::BTreeSet<_> = server
+                .deferred_tools()
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            for tool in server.tools() {
+                let spec = tool.spec();
+                if !selection.callable(&spec.name) {
+                    continue;
+                }
+                let model_declarable = tool.is_model_declarable();
+                // An allowlist without MCP entries also defers direct MCP tools.
+                let model_selected = model_declarable
+                    && selection.declares_mcp()
+                    && selection.includes(&spec.name)
+                    && !deferred.contains(&spec.name);
+                published.push(pi_rs::PublishedScriptTool {
+                    spec,
+                    model_declarable,
+                    model_selected,
+                });
+            }
+        }
+        published
     }
 
     fn withdrawn_script_mcp_tools(&self, current: &Registry) -> std::collections::BTreeSet<String> {
