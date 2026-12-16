@@ -8470,6 +8470,11 @@ fn start_autocomplete_fixture(
     scenario: &str,
     deadlines: &str,
 ) -> (File, Process) {
+    let executable = write_autocomplete_fixture(root, scenario);
+    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
+}
+
+fn write_autocomplete_fixture(root: &std::path::Path, scenario: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let executable = root.join(scenario);
@@ -8484,7 +8489,7 @@ fn start_autocomplete_fixture(
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
+    executable
 }
 
 fn start_gated_autocomplete(
@@ -8501,6 +8506,13 @@ fn start_gated_autocomplete_fixture(
     scenario: &str,
     deadlines: &str,
 ) -> (File, Process, std::net::TcpListener) {
+    let listener = autocomplete_callback_gate(root);
+    let (mut master, process) = start_autocomplete_fixture(root, mode, scenario, deadlines);
+    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
+    (master, process, listener)
+}
+
+fn autocomplete_callback_gate(root: &std::path::Path) -> std::net::TcpListener {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     std::fs::write(
@@ -8508,9 +8520,7 @@ fn start_gated_autocomplete_fixture(
         listener.local_addr().unwrap().port().to_string(),
     )
     .unwrap();
-    let (mut master, process) = start_autocomplete_fixture(root, mode, scenario, deadlines);
-    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
-    (master, process, listener)
+    listener
 }
 
 fn wait_for_autocomplete_callback(
@@ -8650,6 +8660,107 @@ fn editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes() {
                 let text = completion_terminal_text(frame);
                 text.contains("/model fix!") && !text.contains("Autocomplete")
             });
+        }
+    }
+}
+
+fn model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream() {
+    use serde_json::json;
+
+    const MODEL: &str = "openai/gpt-6.2-sol";
+    for mode in ["regular", "fullscreen"] {
+        for cancel in [b"\x03", b"\x1b"] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/v1", server.local_addr().unwrap());
+            std::fs::write(
+                home.join("models.json"),
+                json!({"providers":{"openrouter":{"baseUrl":endpoint,"apiKey":"fixture"}}})
+                    .to_string(),
+            )
+            .unwrap();
+            let gate = autocomplete_callback_gate(root.path());
+            let extension = write_autocomplete_fixture(root.path(), "model-refresh");
+            let (mut master, slave, mut process) = spawn_child_pty(
+                terminal_fixture_command(root.path(), "success")
+                    .env("HOME", &home)
+                    .env("PI_RS_HOME", &home)
+                    .env("TERM", "xterm-256color")
+                    .env("http_proxy", "http://127.0.0.1:0")
+                    .env("https_proxy", "http://127.0.0.1:0")
+                    .env("all_proxy", "http://127.0.0.1:0")
+                    .env("no_proxy", "127.0.0.1")
+                    .env("AWS_EC2_METADATA_DISABLED", "true")
+                    .env_remove("OPENROUTER_API_KEY")
+                    .args(["--no-trust", "--no-mcp", "--tui-mode", mode])
+                    .args([
+                        "--provider",
+                        "openrouter",
+                        "--model",
+                        MODEL,
+                        "--thinking",
+                        "off",
+                    ])
+                    .arg("--extension")
+                    .arg(extension),
+            );
+            send_primary_device_attributes(&mut master, &slave, || {
+                assert!(process.0.try_wait().unwrap().is_none());
+            });
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
+
+            master.write_all(b"start a held response\r").unwrap();
+            let (mut catalog, mut stream) = accept_openrouter_catalog_and_chat(&server);
+            stream.write_all(concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Held response started.\"},\"finish_reason\":null}]}\n\n",
+            ).as_bytes()).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Held response started.");
+
+            master.write_all(b"\x1b[200~/model  f\x1b[201~i").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model  fi") && text.contains("› Model fixture choice")
+            });
+            master.write_all(b"x").unwrap();
+            let mut edit = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+            // Publishing the startup account catalog replaces the outstanding edit lookup.
+            let body = json!({"data":[{"id":MODEL}]}).to_string();
+            write!(
+                catalog,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            drop(catalog);
+            let mut refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            assert_eq!(edit.read(&mut [0]).unwrap(), 0, "{mode}: edit request");
+
+            master.write_all(cancel).unwrap();
+            assert_eq!(refresh.read(&mut [0]).unwrap(), 0, "{mode}: {cancel:?}");
+            master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model  fix!") && !text.contains("Autocomplete")
+            });
+
+            stream.write_all(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Response continued after cancel.\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ).as_bytes()).unwrap();
+            drop(stream);
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                "Response continued after cancel.",
+            );
         }
     }
 }
@@ -12259,6 +12370,51 @@ fn check_setting_cycle(
     }
 }
 
+fn accept_openrouter_catalog_and_chat(
+    listener: &std::net::TcpListener,
+) -> (std::net::TcpStream, std::net::TcpStream) {
+    let mut catalog = None;
+    let mut stream = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while catalog.is_none() || stream.is_none() {
+        let (socket, _) = match listener.accept() {
+            Ok(connection) => connection,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(error) => panic!("waiting for startup catalog and chat requests: {error}"),
+        };
+        prepare_gate(&socket);
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        match request.trim_end() {
+            "GET /v1/models/user HTTP/1.1" => {
+                assert!(catalog.replace(reader.into_inner()).is_none());
+            }
+            "POST /v1/chat/completions HTTP/1.1" => {
+                assert!(stream.replace(reader.into_inner()).is_none());
+            }
+            _ => panic!("unexpected request: {request}"),
+        }
+    }
+
+    (catalog.unwrap(), stream.unwrap())
+}
+
 fn startup_openrouter_refresh_preserves_streaming_queues() {
     use serde_json::json;
 
@@ -12303,57 +12459,19 @@ fn startup_openrouter_refresh_preserves_streaming_queues() {
     output_until(&mut master, |text| text.contains("Enter to send"));
     master.write_all(b"start a held response\r").unwrap();
 
-    let mut catalog = None;
-    let mut stream = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while catalog.is_none() || stream.is_none() {
-        let (socket, _) = match listener.accept() {
-            Ok(connection) => connection,
-            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            Err(error) => panic!("waiting for startup catalog and chat requests: {error}"),
-        };
-        prepare_gate(&socket);
-        let mut reader = BufReader::new(socket);
-        let mut request = String::new();
-        reader.read_line(&mut request).unwrap();
-        let mut length = 0;
-        loop {
-            let mut header = String::new();
-            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
-            if header == "\r\n" {
-                break;
-            }
-            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        reader.read_exact(&mut vec![0; length]).unwrap();
-        match request.trim_end() {
-            "GET /v1/models/user HTTP/1.1" => {
-                assert!(catalog.replace(reader.into_inner()).is_none());
-            }
-            "POST /v1/chat/completions HTTP/1.1" => {
-                assert!(stream.replace(reader.into_inner()).is_none());
-            }
-            _ => panic!("unexpected request: {request}"),
-        }
-    }
-
-    let mut stream = stream.unwrap();
+    let (mut catalog, mut stream) = accept_openrouter_catalog_and_chat(&listener);
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"held-stream-marker\"},\"finish_reason\":null}]}\n\n").unwrap();
     output_until(&mut master, |text| text.contains("held-stream-marker"));
 
     let body = json!({"data":[{"id":MODEL,"top_provider":{"max_completion_tokens":768}}]});
     let body = body.to_string();
     write!(
-        catalog.take().unwrap(),
+        catalog,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     )
     .unwrap();
+    drop(catalog);
 
     // The parent commits the cache and updates its profiles in the same loop iteration.
     let cache = home.join("openrouter-models.json");
@@ -17263,6 +17381,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
         native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
         editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes,
+        model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream,
         forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes,
         slash_path_refresh_blocks_quit_in_both_modes,
         nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes,

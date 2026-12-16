@@ -248,15 +248,15 @@ fn model_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value
     if call["method"] != "getSuggestions" {
         return Value::Null;
     }
-    match call["draft"]["text"].as_str() {
-        Some("/model fi") => {}
-        Some("/model fix" | "/model fresh") if wait_for_release() => {}
+    let Some(draft) = call["draft"]["text"].as_str() else {
+        return Value::Null;
+    };
+    match draft {
+        "/model fi" | "/model  fi" => {}
+        "/model fix" | "/model  fix" | "/model fresh" if wait_for_release() => {}
         _ => return Value::Null,
     }
-    let prefix = call["draft"]["text"]
-        .as_str()
-        .unwrap()
-        .trim_start_matches("/model ");
+    let prefix = draft.strip_prefix("/model ").unwrap();
     json!({"type":"suggestions","prefix":prefix,"items":[
         {"value":"ollama/fixture","label":"Model fixture choice"}
     ]})

@@ -941,7 +941,15 @@ impl View {
         let is_model_argument = if picker.is_extension_completion() {
             self.dynamic_autocomplete.menu.as_ref().is_some_and(|menu| {
                 self.autocomplete_current(&menu.draft)
-                    && literal_prefix_range(&menu.draft, &menu.prefix).as_ref() == Some(range)
+                    && literal_prefix_range(&menu.draft, &menu.prefix).is_some_and(|prefix| {
+                        // Pi preserves extra separator whitespace in the provider's prefix.
+                        prefix.end == range.end
+                            && prefix.start <= range.start
+                            && menu.draft.text[prefix.start..range.start]
+                                .chars()
+                                .all(pi_whitespace)
+                            && menu.draft.text[..prefix.start].ends_with(pi_whitespace)
+                    })
             })
         } else {
             &selection_range == range
