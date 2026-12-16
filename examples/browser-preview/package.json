@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "build": "vite build",
-    "test": "node --test tachyon-gateway.test.mjs"
+    "test": "node --test tachyon-gateway.test.mjs check-pages-size.test.mjs"
   },
   "keywords": [],
   "author": "",
