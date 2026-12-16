@@ -7303,6 +7303,7 @@ mod tests {
                     "mcpdocs__status",
                     "mcp__docs__list",
                     "mcp__docs__list_users",
+                    "mcp__docs__name__status",
                     "mcp__docs__v2__up_date",
                     "mcp__docs__v2__update",
                     "mcp__docs__deep__count",
@@ -7330,6 +7331,7 @@ mod tests {
                 [
                     ("mcp__docs__list", "mcp__docs"),
                     ("mcp__docs__list_users", "mcp__docs"),
+                    ("mcp__docs__name__status", "mcp__docs__name"),
                     ("mcp__docs__v2__up_date", "mcp__docs"),
                     ("mcp__docs__v2__update", "mcp__docs__v2"),
                     ("mcp__docs__deep__count", "mcp__docs"),
@@ -7363,6 +7365,10 @@ mod tests {
                 if (v2?.name !== "mcp__docs__v2" ||
                     v2.tools.map(tool => tool.name).sort().join(",") !== "mcp__docs__v2__search,mcp__docs__v2__update")
                     throw new Error("wrong namespace membership " + JSON.stringify(v2));
+                const docs = tools["mcp__docs"];
+                if (!String(docs).startsWith("function ")) {
+                    throw new Error("could not stringify the docs namespace");
+                }
                 const parent = await describeNamespace("docs");
                 if (!parent.tools.some(tool => tool.name === "mcp__docs__v2__up_date") ||
                     parent.tools.some(tool => tool.name === "mcp__docs__v2__search"))
@@ -7374,6 +7380,7 @@ mod tests {
                 if (await describeNamespace("docs__missing") !== undefined)
                     throw new Error("missing namespace resolved to its parent");
                 for (const read of [
+                    () => docs.name,
                     () => tools.Web__Search, () => tools.WebSearch,
                     () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
                     () => tools.mcp.docs.v2__Search, () => tools.mcp.lab.List,
@@ -7399,6 +7406,7 @@ mod tests {
                 if (await tools["web-search"]() !== "web-search" ||
                     await tools.web__search() !== "web__search" ||
                     await tools.McpDocs__ListUsers() !== "mcp__docs__list_users" ||
+                    await tools["mcp__docs__name"].status() !== "mcp__docs__name__status" ||
                     await tools.mcp__docs__v2__up_date() !== "mcp__docs__v2__up_date" ||
                     await tools.mcp__docs__v2__update() !== "mcp__docs__v2__update" ||
                     await tools.mcp.docs.deep.Count() !== "mcp__docs__deep__count" ||

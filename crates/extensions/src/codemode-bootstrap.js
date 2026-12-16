@@ -79,13 +79,14 @@
     };
     const pendingOwner = key => pendingByLength.find(name => key.startsWith(name + "__") && key.length > name.length + 2);
     const implicitProbe = key => key === "then" || key === "toJSON";
-    const functionToString = Function.prototype.toString;
+    // QuickJS reads a callable proxy's name in Function.prototype.toString.
+    const stringifyFunctionView = () => "function () { [native code] }";
     const memberPath = (call, getMember, shadowsInherited) => {
         delete call.name;
         delete call.length;
         return new Proxy(Object.freeze(call), {
             get(object, key, receiver) {
-                if (key === Symbol.toPrimitive) return functionToString;
+                if (key === Symbol.toPrimitive) return stringifyFunctionView;
                 if (implicitProbe(key)) return undefined;
                 if (typeof key !== "string" ||
                     Object.hasOwn(object, key) || (key in object && !shadowsInherited?.(key))) {
@@ -291,7 +292,7 @@
             .map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
-                if (prefix && key === Symbol.toPrimitive) return functionToString;
+                if (prefix && key === Symbol.toPrimitive) return stringifyFunctionView;
                 if (typeof key !== "string") return Reflect.get(object, key, receiver);
                 const own = Object.hasOwn(object, key);
                 if (!own && implicitProbe(key)) return undefined;
