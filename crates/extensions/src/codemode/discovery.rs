@@ -2868,6 +2868,9 @@ mod tests {
         let std::task::Poll::Ready(result) = futures_util::poll!(lookup.as_mut()) else {
             panic!("discovery kept waiting after cancellation");
         };
-        assert_eq!(result.unwrap_err(), "cancelled while waiting for tools");
+        let Err(error) = result else {
+            panic!("discovery succeeded after cancellation");
+        };
+        assert_eq!(error, "cancelled while waiting for tools");
     }
 }
