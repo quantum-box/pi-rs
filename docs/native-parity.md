@@ -3473,18 +3473,22 @@ current tool selection, including advisors loaded by an earlier call in the
 same reply, with declarations added to the original request. An active
 advisor can still supply a diagnostic when an SDK hook omits it from that
 request. Every eligible advisor receives the same loadout, and the first
-diagnostic in tool-name order wins. When search refreshes the MCP catalog during
-a reply, both the effective declarations and the callable tool list use the
+diagnostic in tool-name order wins. If an advisor panics, the session reports
+a `direct_call_error` extension error and continues to the next advisor. The
+usual unavailable result is used if no advisor answers. When search refreshes
+the MCP catalog during a reply, both declarations and the callable tool list use the
 refreshed catalog. Codemode leaves tools in the effective
 declaration set to other advisors or to the default missing-tool diagnostic.
 
 Native `tool_search` and `codemode.mode = "only"` apply their pure declaration
 changes in registration order. If Codemode runs after search in only mode,
-the discovered tool stays script-only and can still get a script hint. Other
-request hooks can filter individual requests. Diagnostics do not rerun those
-hooks, and a request-only removal leaves the tool's committed selection
-intact. Direct dispatch still uses the declarations from the original
-request.
+the discovered tool stays script-only and can still get a script hint. When an
+SDK request hook adds `codemode`, only mode also applies if the addition came
+before Codemode's request hook. The session records which inputs that hook saw
+with the model reply so recovery can use the same ordering. Diagnostics use
+those recorded inputs and the current committed tool selection without
+rerunning SDK hooks. A request-only removal leaves the committed selection
+intact. Direct dispatch uses the declarations from the original request.
 [Pinned coding-agent loadout](https://github.com/earendil-works/pi/blob/219c7ed4504087d6fcc0e43ab0a2f56ed4868f86/packages/coding-agent/src/core/agent-session.ts#L746-L770)
 
 Model catalogue search checks provider and ID argument types before dispatch,

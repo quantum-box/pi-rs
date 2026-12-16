@@ -635,6 +635,7 @@ mod tests {
     struct SameReplyDiscoveryModel {
         real_codemode: bool,
         script_only_after_search: bool,
+        existing_tool_script_only: Option<bool>,
     }
 
     #[async_trait::async_trait]
@@ -678,6 +679,27 @@ mod tests {
                 unavailable
             };
 
+            if let Some(script_only) = self.existing_tool_script_only {
+                assert!(request.tools.iter().any(|tool| tool.name == "codemode"));
+                assert_eq!(
+                    request.tools.iter().any(|tool| tool.name == "read"),
+                    !script_only,
+                );
+                if let Some(result) = result("existing") {
+                    let expected = if script_only {
+                        (
+                            "Tool did not start: Tool read is not available as a direct tool call: call it from a codemode script, as `await tools.read(args)`",
+                            true,
+                        )
+                    } else {
+                        ("ticket", false)
+                    };
+                    assert_eq!(result, expected);
+                } else {
+                    assert!(result("before-search").is_none());
+                }
+            }
+
             let events = if let Some(retried) = result("next-request") {
                 if self.script_only_after_search {
                     assert!(!declared);
@@ -720,18 +742,26 @@ mod tests {
                 vec![Ok(ModelEvent::Complete { calls, usage: None })]
             } else {
                 assert!(!declared);
-                vec![Ok(ModelEvent::Complete {
-                    calls: vec![
-                        read("before-search"),
+                let mut calls = vec![
+                    read("before-search"),
+                    ToolCall {
+                        id: "search".into(),
+                        name: "tool_search".into(),
+                        arguments: json!({"query":"tickets"}).to_string(),
+                    },
+                    read("after-search"),
+                ];
+                if self.existing_tool_script_only.is_some() {
+                    calls.insert(
+                        0,
                         ToolCall {
-                            id: "search".into(),
-                            name: "tool_search".into(),
-                            arguments: json!({"query":"tickets"}).to_string(),
+                            id: "existing".into(),
+                            name: "read".into(),
+                            arguments: "{}".into(),
                         },
-                        read("after-search"),
-                    ],
-                    usage: None,
-                })]
+                    );
+                }
+                vec![Ok(ModelEvent::Complete { calls, usage: None })]
             };
             Ok(Box::pin(futures_util::stream::iter(events)))
         }
@@ -771,6 +801,7 @@ mod tests {
         let model = SameReplyDiscoveryModel {
             real_codemode,
             script_only_after_search,
+            existing_tool_script_only: None,
         };
         let mut session = pi_rs_core::SessionBuilder::new(Arc::new(model), "fixture")
             .extension(Arc::new(HiddenExtension))
@@ -786,6 +817,112 @@ mod tests {
             "done"
         );
         session.close().await.unwrap();
+    }
+
+    struct AddCodemodeToRequest {
+        spec: ToolSpec,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for AddCodemodeToRequest {
+        fn id(&self) -> &str {
+            "add-codemode-to-request"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![Arc::new(HiddenTool("read", "Read a ticket"))]
+        }
+
+        async fn before_request(
+            &self,
+            request: &mut pi_rs_core::ContextRequest<'_>,
+            _: RequestPurpose,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<pi_rs_core::ContextChange> {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(!request.tools.iter().any(|tool| tool.name == "codemode"));
+            request.tools_mut().push(self.spec.clone());
+            Ok(pi_rs_core::ContextChange::Changed)
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_added_codemode_applies_only_mode_at_its_request_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Search before Codemode can load tools that only mode will hide.
+        // Search after Codemode can still load a tool for the next request.
+        for (add_first, search_first) in
+            [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let codemode: Arc<dyn Extension> = Arc::new(crate::codemode::Codemode {
+                only: true,
+                ..crate::codemode::Codemode::default()
+            });
+            let requests = Arc::new(AtomicUsize::new(0));
+            let sdk: Arc<dyn Extension> = Arc::new(AddCodemodeToRequest {
+                spec: codemode.tools().pop().unwrap().spec(),
+                requests: requests.clone(),
+            });
+            let search: Arc<dyn Extension> = Arc::new(ToolSearch::new(vec![document(
+                "mcp__tickets__read",
+                "Read support tickets",
+            )]));
+            let codemode_extension_id = codemode.id().to_owned();
+            let extensions = match (add_first, search_first) {
+                (true, true) => [sdk, search, codemode],
+                (false, true) => [search, codemode, sdk],
+                (true, false) => [sdk, codemode, search],
+                (false, false) => [codemode, sdk, search],
+            };
+            let model = SameReplyDiscoveryModel {
+                real_codemode: true,
+                script_only_after_search: add_first && search_first,
+                existing_tool_script_only: Some(add_first),
+            };
+            let mut registry = pi_rs_core::Registry::default();
+            registry.register(Arc::new(HiddenExtension)).unwrap();
+            for extension in extensions {
+                registry.register(extension).unwrap();
+            }
+            registry
+                .set_active_tools(["read".into(), "tool_search".into()])
+                .unwrap();
+            let mut session = pi_rs_core::SessionBuilder::new(Arc::new(model), "fixture")
+                .registry(registry)
+                .in_memory()
+                .unwrap();
+            assert_eq!(
+                session.prompt("Find and read tickets").await.unwrap(),
+                "done"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 3);
+            {
+                let journal = session.journal().unwrap();
+                let reply = journal
+                    .records()
+                    .iter()
+                    .find_map(|record| match &record.event {
+                        pi_rs_core::Event::ModelFinished {
+                            reply: Some(reply), ..
+                        } => Some(reply),
+                        _ => None,
+                    })
+                    .unwrap();
+                let encoded = serde_json::to_value(reply).unwrap();
+                let reply: pi_rs_core::RecordedReply = serde_json::from_value(encoded).unwrap();
+                assert_eq!(
+                    reply
+                        .request_tool_inputs
+                        .get(&codemode_extension_id)
+                        .is_some_and(|inputs| inputs.contains("codemode")),
+                    add_first,
+                );
+            }
+            session.close().await.unwrap();
+        }
     }
 
     const SDK_HINT_TARGET: &str = "mcp__tickets__read";

@@ -1774,15 +1774,17 @@ async fn codemode_excludes_failed_direct_only_startups_from_namespace_candidates
 
 #[tokio::test]
 async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
-    verify_same_reply_mcp_tool_search(false).await;
+    verify_same_reply_mcp_tool_search(false, false).await;
+    verify_same_reply_mcp_tool_search(false, true).await;
 }
 
 #[tokio::test]
 async fn codemode_only_keeps_mcp_tools_script_only_after_same_reply_search() {
-    verify_same_reply_mcp_tool_search(true).await;
+    verify_same_reply_mcp_tool_search(true, true).await;
+    verify_same_reply_mcp_tool_search(true, false).await;
 }
 
-async fn verify_same_reply_mcp_tool_search(only: bool) {
+async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
     use pi_rs::{
         Message, ModelEvent, ModelRequest, ModelStream, RegistryRefresher as _, SessionBuilder,
         ToolCall,
@@ -1794,7 +1796,7 @@ async fn verify_same_reply_mcp_tool_search(only: bool) {
 
     struct FixtureModel {
         release: Mutex<Option<oneshot::Sender<()>>>,
-        only: bool,
+        script_only_after_search: bool,
     }
     #[async_trait::async_trait]
     impl pi_rs::Model for FixtureModel {
@@ -1851,7 +1853,7 @@ async fn verify_same_reply_mcp_tool_search(only: bool) {
                     assert_eq!(output["data"]["loaded"], expected);
                 }
                 let (output, is_error) = result("guessed").unwrap();
-                if self.only {
+                if self.script_only_after_search {
                     assert!(is_error, "{output}");
                     let expected = format!(
                         "Tool did not start: Tool {REMOTE} is not available as a direct tool call: call it from a codemode script, as `await tools.{REMOTE}(args)`"
@@ -1922,23 +1924,25 @@ async fn verify_same_reply_mcp_tool_search(only: bool) {
         closing: Default::default(),
     });
     let mut registry = Registry::default();
-    // Use the Workbench registration order so only mode can hide a loaded tool.
-    registry
-        .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
-            vec![],
-        )))
-        .unwrap();
-    registry
-        .register(Arc::new(pi_rs_extensions::codemode::Codemode {
-            only,
-            ..pi_rs_extensions::codemode::Codemode::default()
-        }))
-        .unwrap();
+    let search: Arc<dyn Extension> =
+        Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(vec![]));
+    let codemode: Arc<dyn Extension> = Arc::new(pi_rs_extensions::codemode::Codemode {
+        only,
+        ..pi_rs_extensions::codemode::Codemode::default()
+    });
+    let extensions = if search_first {
+        [search, codemode]
+    } else {
+        [codemode, search]
+    };
+    for extension in extensions {
+        registry.register(extension).unwrap();
+    }
     let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
     registry.set_refresher(catalog.clone());
     let model = Arc::new(FixtureModel {
         release: Mutex::new(Some(release)),
-        only,
+        script_only_after_search: only && search_first,
     });
     let mut session = SessionBuilder::new(model, "fixture")
         .registry(registry.clone())

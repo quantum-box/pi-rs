@@ -2806,6 +2806,12 @@ pub trait Extension: Send + Sync {
         self.before_request(request, purpose, state).await
     }
 
+    /// Names whose presence before this extension's request hook can affect its
+    /// declaration projection, including names added by earlier request hooks.
+    fn tool_declaration_inputs(&self) -> &[&str] {
+        &[]
+    }
+
     /// Apply a pure change to the effective tool declarations using committed state.
     /// Missing-call diagnostics run these projections in registration order, without
     /// running request hooks. Share this projection with the request hook when the
@@ -2816,6 +2822,17 @@ pub trait Extension: Send + Sync {
         _state: Option<&ExtensionState>,
     ) -> ExtensionResult<()> {
         Ok(())
+    }
+
+    /// Apply the projection for diagnostics. The request inputs contain the opted-in
+    /// names seen before this extension's original request hook ran.
+    fn update_tool_declarations_with_request_inputs(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        state: Option<&ExtensionState>,
+        _request_inputs: Option<&BTreeSet<String>>,
+    ) -> ExtensionResult<()> {
+        self.update_tool_declarations(tools, state)
     }
 
     /// Opt in to transforming the complete message list after context hooks.
@@ -4937,6 +4954,8 @@ impl Registry {
         advertised: &HashSet<String>,
         callable: &[ToolSpec],
         states: &ExtensionStates,
+        request_tool_inputs: &BTreeMap<String, BTreeSet<String>>,
+        observer: &mut crate::Observer<'_>,
     ) -> Option<String> {
         let tools = self.tool_snapshot();
         let mut projected: Vec<_> = tools
@@ -4946,7 +4965,11 @@ impl Registry {
             .collect();
         for extension in &self.extensions {
             extension
-                .update_tool_declarations(&mut projected, states.get(extension.id()))
+                .update_tool_declarations_with_request_inputs(
+                    &mut projected,
+                    states.get(extension.id()),
+                    request_tool_inputs.get(extension.id()),
+                )
                 .ok()?;
         }
         // Keep declarations added to the actual request by SDK request hooks.
@@ -4968,7 +4991,26 @@ impl Registry {
         tools
             .iter()
             .filter(|(name, _)| declared.contains(*name))
-            .find_map(|(_, tool)| tool.tool.direct_call_error(name, &loadout))
+            .find_map(|(_, tool)| {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tool.tool.direct_call_error(name, &loadout)
+                })) {
+                    Ok(advice) => advice,
+                    Err(payload) => {
+                        let message = payload
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| payload.downcast_ref::<&str>().copied())
+                            .unwrap_or("tool diagnostic callback panicked");
+                        observer(crate::Notification::ExtensionLifecycleError {
+                            extension: &tool.owner,
+                            event: "direct_call_error",
+                            message,
+                        });
+                        None
+                    }
+                }
+            })
     }
 
     fn tool_info(&self, name: &str, tool: &RegisteredTool) -> RegisteredToolInfo {

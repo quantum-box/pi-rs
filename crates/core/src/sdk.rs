@@ -16724,6 +16724,7 @@ mod tests {
                             content: "answer".into(),
                             invocations: vec![],
                             advertised_tools: vec![],
+                            request_tool_inputs: Default::default(),
                             max_output_tokens: 16,
                         }),
                     })
@@ -17057,6 +17058,7 @@ mod tests {
                                 content: "answer".into(),
                                 invocations: vec![],
                                 advertised_tools: vec![],
+                                request_tool_inputs: Default::default(),
                                 max_output_tokens: 16,
                             }),
                         })
@@ -17350,6 +17352,7 @@ mod tests {
                         content: "partial".into(),
                         invocations: vec![],
                         advertised_tools: vec![],
+                        request_tool_inputs: Default::default(),
                         max_output_tokens: 16,
                     }),
                 })
