@@ -1877,8 +1877,9 @@ deadline capped by ten seconds and the model timeout. The deadline starts when
 a prompt will run the model, after command dispatch and input hooks. Catalog
 rechecks before the first model request share that deadline. When it expires,
 model requests and tool dispatch use the last available catalog while
-unfinished rechecks continue in the background. These rechecks leave the MCP
-connection available for published tool calls. Signing out cancels the
+unfinished rechecks continue in the background. A failed `tools/list`
+recheck keeps the last successful catalog for model requests and tool calls.
+A subsequent successful recheck updates the catalog. Signing out cancels the
 server's outstanding recheck and closes its connection before reporting success.
 The MCP manager is available during startup. Late tools appear on subsequent
 requests.

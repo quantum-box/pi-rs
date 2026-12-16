@@ -1171,6 +1171,7 @@ impl McpExtension {
     }
 
     /// Keep a notified catalog between turns and poll when notifications are unavailable.
+    /// A failed listing keeps the last successful snapshot eligible for another recheck.
     pub async fn refresh_if_changed(&self) -> Result<Option<Self>> {
         let service = self.connection.active_service().await?;
         let signal = &service.service().catalog;
@@ -1186,9 +1187,16 @@ impl McpExtension {
             }
         }
         drop(service);
-        Self::discover(self.connection.clone(), self.exposure.clone())
-            .await
-            .map(Some)
+        match Self::discover(self.connection.clone(), self.exposure.clone()).await {
+            Ok(refreshed) => Ok(Some(refreshed)),
+            Err(_) => {
+                eprintln!(
+                    "MCP {}: tool catalog refresh failed. Keeping the previous catalog.",
+                    self.server_name
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Check whether a background refresh still describes the current service.
