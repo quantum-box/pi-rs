@@ -305,6 +305,14 @@ impl<'a> Transcript<'a> {
         self.prepare_writes(records, false)
     }
 
+    /// Create a transcript and its ordered initial entries atomically.
+    pub(crate) fn prepare_create_batch(
+        &self,
+        records: &[(Value, Option<Vec<MessageContentBlocks>>)],
+    ) -> Result<(Batch, Vec<Cursor>), Error> {
+        self.prepare_writes(records, true)
+    }
+
     fn prepare_writes(
         &self,
         records: &[(Value, Option<Vec<MessageContentBlocks>>)],
@@ -825,21 +833,26 @@ fn valid_block_bindings(value: &Value, blocks: &[MessageContentBlocks]) -> bool 
     let Some(messages) = data.get("messages").and_then(Value::as_array) else {
         return false;
     };
-    let ids: Vec<&Value> = if kind == "ForkCut" {
+    let numbered = if kind == "ForkCut" {
         let Some(histories) = data.get("histories").and_then(Value::as_array) else {
             return false;
         };
-        if histories.len() != messages.len() {
+        if histories.len() != messages.len() || histories.last().is_none_or(Value::is_null) {
             return false;
         }
-        let Some(ids) = histories
-            .iter()
-            .map(|history| history.get("id"))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        ids
+        // A legacy position can lack a history ID, but it cannot own blocks.
+        // Skip only explicit null histories and preserve each numbered position.
+        let mut occurrences = Vec::new();
+        for (history, message) in histories.iter().zip(messages) {
+            if history.is_null() {
+                continue;
+            }
+            let Some(id) = history.get("id") else {
+                return false;
+            };
+            occurrences.push((id, message));
+        }
+        occurrences
     } else {
         if !matches!(
             kind.as_str(),
@@ -853,10 +866,10 @@ fn valid_block_bindings(value: &Value, blocks: &[MessageContentBlocks]) -> bool 
         if ids.len() != messages.len() {
             return false;
         }
-        ids.iter().collect()
+        ids.iter().zip(messages).collect()
     };
     let mut occurrences = std::collections::HashMap::new();
-    for (id, message) in ids.into_iter().zip(messages) {
+    for (id, message) in numbered {
         let Some(id) = id.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
             return false;
         };
@@ -1529,6 +1542,41 @@ mod tests {
             transcript.prepare_fork_at(&cursor, Uuid::new_v4()),
             Err(Error::Corrupt)
         ));
+    }
+
+    #[test]
+    fn fork_cut_blocks_require_their_numbered_occurrence_after_a_legacy_position() {
+        let retained = Uuid::new_v4();
+        let excluded = Uuid::new_v4();
+        let binding = MessageContentBlocks {
+            message_id: retained,
+            blocks: vec![json!({"type":"image","data":"aGk=","mimeType":"image/png"})],
+        };
+        let projection = json!({"ForkCut": {
+            "messages": [{"role":"user","content":""}, {"role":"user","content":""}],
+            "histories": [null, {"id":retained}],
+        }});
+        assert!(valid_block_bindings(
+            &projection,
+            std::slice::from_ref(&binding)
+        ));
+
+        let excluded_binding = MessageContentBlocks {
+            message_id: excluded,
+            ..binding.clone()
+        };
+        assert!(!valid_block_bindings(&projection, &[excluded_binding]));
+        for invalid_history in [json!({}), json!({"id":retained}), json!({"id":Uuid::nil()})] {
+            let mut invalid = projection.clone();
+            invalid["ForkCut"]["histories"][0] = invalid_history;
+            assert!(!valid_block_bindings(
+                &invalid,
+                std::slice::from_ref(&binding)
+            ));
+        }
+        let mut invalid = projection;
+        invalid["ForkCut"]["histories"] = json!([{"id":retained}, null]);
+        assert!(!valid_block_bindings(&invalid, &[binding]));
     }
 
     #[test]

@@ -20,6 +20,30 @@ checked. Rejections persist nothing, and concurrent admissions recheck their
 policies after a version conflict. A duplicate input request ID is resolved before content validation. The runtime
 does not expose upstream's submit-in-commit API.
 
+For application metadata on a user input, use `input_entry::InputEntry` with
+`submit_with_entry` or `submit_fitted_user_blocks_with_entry`. Its `kind` must
+be nonempty. Kinds starting with `pi.` are accepted as user metadata and do
+not change the type of the entry. Optional JSON `data` distinguishes
+an omitted value from `null`. The metadata is part of the same user entry and
+can be read as `SessionMessageEntry::input_entry` in session history. Session
+transactions and task input helpers also accept this metadata; task input helpers
+currently accept text only. As a pi-rs extension, companion RPC accepts an
+optional `durableInputEntry` on input commands and returns it with session
+history entries and retained queued inputs. Requests without it keep the usual
+pi-compatible format.
+
+**Rust host migration.** The experimental `runtime::Submission` and `runtime::SessionMessageEntry`
+structs now expose `input_entry`. Rust hosts that construct either struct
+directly must supply `input_entry: None` when there is no metadata. Include
+`..` in destructuring patterns that only need the older fields. Submissions
+created with the existing submit methods need no change. Old stored inputs
+without this field still load, and serialization omits absent metadata.
+
+`extension::CompactionInput` exposes `input_entries` keyed by the selected
+user message's index in `messages`. The default summarizer receives no
+application metadata. Hosts constructing this struct directly should set
+`input_entries: Default::default()` when no such metadata is present.
+
 `Scheduler::abort` durably withdraws queued inputs unless marked `OnAbort::Keep` and fences further local
 dispatch for that conversation; `abort_and_wait` also waits for its workers.
 Queued resets remain. Uncertain dispatched effects require reconciliation, even
