@@ -821,9 +821,12 @@ wait and clears it when the run settles. Manual compaction reports
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start` at dispatch. Each `agent_end` carries the
-messages from that attempt. pi-rs acknowledges `abort_retry` when the backend
-handles the command. The cancelled wait emits `auto_retry_end` and allows
-the usual settlement boundary to run. An explicit `abort` prevents
+messages from that attempt. An RPC activity that already emitted `agent_start`
+also emits `agent_end` if request preparation schedules a retry before dispatch.
+Further preparation failures while waiting have no new activity to close.
+pi-rs acknowledges `abort_retry` when the backend handles the command. The
+cancelled wait emits `auto_retry_end` and allows the usual settlement boundary
+to run. An explicit `abort` prevents
 continuation and publishes `agent_settled.aborted: true`. The interface emits
 native journal events alongside Pi-style
 message start, update and end events, including indexed text and reasoning
@@ -5503,7 +5506,9 @@ both completed and failed responses.
 Inputs received during backoff remain queued. After cancelling a retry wait,
 low-level `Agent::run` and `Agent::run_correlated` callers control the next
 prompt. The owned SDK session and the shared RPC and terminal worker start a
-new activity for queued input within the current run. RPC emits
+new activity for queued input within the current run. The first request of
+that activity selects queued input even if an earlier queued input was already
+delivered to the failed activity. RPC emits
 `auto_retry_end` before the next `agent_start` and emits `agent_settled` once
 after the final activity. Cancelling the entire run stops its active
 activities. Retry control state is cleared when the waiting future is dropped.

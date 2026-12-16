@@ -1826,7 +1826,21 @@ fn loopback_model_with_input(root: &std::path::Path, input: &[&str]) -> std::net
 
 #[test]
 fn abort_retry_processes_queued_follow_up_before_rpc_settlement() {
+    check_queued_follow_up_after_abort_retry(false);
+}
+
+#[test]
+fn abort_retry_does_not_resend_a_failed_queued_turn() {
+    check_queued_follow_up_after_abort_retry(true);
+}
+
+fn check_queued_follow_up_after_abort_retry(fail_queued_turn: bool) {
+    const PREVIOUS: &str = "queued before backoff";
     const FOLLOW_UP: &str = "queued during backoff";
+    const REPLY: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"reply\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1838,8 +1852,28 @@ fn abort_retry_processes_queued_follow_up_before_rpc_settlement() {
         .to_string(),
     )
     .unwrap();
+    let (first_started, first_request) = mpsc::channel();
+    let (release_first, first_queued) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (socket, _) = read_loopback_request(&listener);
+        let (socket, request) = read_loopback_request(&listener);
+        assert_eq!(
+            request["messages"].as_array().unwrap().last().unwrap()["content"],
+            "first"
+        );
+        let socket = if fail_queued_turn {
+            first_started.send(()).unwrap();
+            first_queued.recv_timeout(Duration::from_secs(10)).unwrap();
+            write_loopback_response(socket, "200 OK", "text/event-stream", REPLY);
+            let (socket, request) = read_loopback_request(&listener);
+            assert_eq!(
+                request["messages"].as_array().unwrap().last().unwrap()["content"],
+                PREVIOUS,
+                "{request}"
+            );
+            socket
+        } else {
+            socket
+        };
         write_loopback_response(
             socket,
             "503 Service Unavailable",
@@ -1848,22 +1882,14 @@ fn abort_retry_processes_queued_follow_up_before_rpc_settlement() {
         );
 
         let (socket, request) = read_loopback_request(&listener);
-        let follow_ups = request["messages"]
-            .as_array()
-            .unwrap()
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"], FOLLOW_UP, "{request}");
+        let follow_ups = messages
             .iter()
             .filter(|message| message["role"] == "user" && message["content"] == FOLLOW_UP)
             .count();
         assert_eq!(follow_ups, 1, "{request}");
-        write_loopback_response(
-            socket,
-            "200 OK",
-            "text/event-stream",
-            concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n",
-            ),
-        );
+        write_loopback_response(socket, "200 OK", "text/event-stream", REPLY);
         listener
     });
 
@@ -1883,10 +1909,19 @@ fn abort_retry_processes_queued_follow_up_before_rpc_settlement() {
     let mut lifecycle = Vec::new();
     let mut delivered = 0;
     let mut acknowledged_abort = false;
+    if fail_queued_turn {
+        first_request.recv_timeout(Duration::from_secs(10)).unwrap();
+        rpc.send(json!({"type":"follow_up","id":"previous","message":PREVIOUS}));
+    }
     loop {
         let event = rpc.next();
         let kind = event["type"].as_str().unwrap();
         match kind {
+            "response" if event["id"] == "previous" => {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["disposition"], "queued", "{event}");
+                release_first.send(()).unwrap();
+            }
             "response" if event["id"] == "follow" => {
                 assert_eq!(event["success"], true, "{event}");
                 assert_eq!(event["data"]["disposition"], "queued", "{event}");

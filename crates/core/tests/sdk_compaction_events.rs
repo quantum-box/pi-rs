@@ -412,10 +412,22 @@ impl pi_rs_core::Extension for RetrySettlementHook {
 
 #[tokio::test]
 async fn cancelling_sdk_backoff_runs_one_queued_follow_up_as_a_new_activity() {
+    check_sdk_queue_after_retry_wait(false).await;
+}
+
+#[tokio::test]
+async fn cancelling_sdk_backoff_does_not_resend_a_failed_queued_turn() {
+    check_sdk_queue_after_retry_wait(true).await;
+}
+
+async fn check_sdk_queue_after_retry_wait(fail_queued_turn: bool) {
     use pi_rs_core::{Message, Notification, RetryEvent};
 
+    let initial_request = tokio::sync::Notify::new();
+    let release_initial = Arc::new(tokio::sync::Notify::new());
     let model = Arc::new(Fixture {
-        transient_failure_at: Some(0),
+        transient_failure_at: Some(usize::from(fail_queued_turn)),
+        wait_for_turn: fail_queued_turn.then(|| (0, release_initial.clone())),
         ..Fixture::default()
     });
     let mut session = SessionBuilder::new(model.clone(), "fixture")
@@ -432,16 +444,25 @@ async fn cancelling_sdk_backoff_runs_one_queued_follow_up_as_a_new_activity() {
     let mut settlements = session.subscribe_run_settlement();
     let waiting = tokio::sync::Notify::new();
     let mut retries = Vec::new();
-    let mut observe = |notification: Notification<'_>| {
-        if let Notification::Retry(event) = notification {
+    let mut observe = |notification: Notification<'_>| match notification {
+        Notification::Committed(record) if matches!(record.event, Event::ModelRequested { .. }) => {
+            initial_request.notify_one();
+        }
+        Notification::Retry(event) => {
             if matches!(event, RetryEvent::Start { .. }) {
                 waiting.notify_one();
             }
             retries.push(event);
         }
+        _ => {}
     };
     let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(session.prompt_with_observer("first", &mut observe), async {
+            if fail_queued_turn {
+                initial_request.notified().await;
+                controls.follow_up("previous").await.unwrap();
+                release_initial.notify_one();
+            }
             waiting.notified().await;
             controls.follow_up("queued").await.unwrap();
             controls.abort_retry().unwrap();
@@ -460,8 +481,24 @@ async fn cancelling_sdk_backoff_runs_one_queued_follow_up_as_a_new_activity() {
     assert!(!settlements.try_recv().unwrap().aborted);
     assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
     let requests = model.turn_messages.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(matches!(requests[1].last(), Some(Message::User { content }) if content == "queued"));
+    let expected = if fail_queued_turn {
+        &["first", "previous", "queued"][..]
+    } else {
+        &["first", "queued"][..]
+    };
+    assert_eq!(requests.len(), expected.len());
+    for (request, expected) in requests.iter().zip(expected) {
+        assert!(matches!(request.last(), Some(Message::User { content }) if content == *expected));
+    }
+    assert_eq!(
+        requests
+            .last()
+            .unwrap()
+            .iter()
+            .filter(|message| matches!(message, Message::User { content } if content == "queued"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

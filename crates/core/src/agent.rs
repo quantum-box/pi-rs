@@ -3997,7 +3997,13 @@ impl<'agent> Agent<'agent> {
             && has_unanswered_queue_delivery(
                 session,
                 &current_entries,
-                if retry_scheduled { queue_boundary } else { 0 },
+                if retry_scheduled {
+                    queue_boundary
+                } else {
+                    // Inputs delivered to the ended activity remain in context.
+                    // This activity still needs to select its own queued input.
+                    crate::extension_boundary::activity_marker_id(session, run_id).unwrap_or(0)
+                },
             );
         let mut allow_followups = !retry_scheduled
             && recovered_batch.is_none()

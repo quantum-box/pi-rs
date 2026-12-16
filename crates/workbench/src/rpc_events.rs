@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 use super::Cli;
 
+const PREPARATION_RETRY_FORMAT: &str = "pi-rs:preparation-retry-v1";
+
 #[derive(Default)]
 pub(super) struct Stream {
     compact_message_updates: bool,
@@ -44,6 +46,7 @@ pub(super) struct Stream {
     aborted: bool,
     summary: bool,
     retryable_failure: bool,
+    preparation_retry_scheduled: bool,
     retry_attempt: RetryAttempt,
     retry_inputs: Vec<Value>,
     retry_end: Option<Value>,
@@ -361,9 +364,23 @@ impl Stream {
     }
 
     fn retry(&mut self, event: Value, events: &mut Vec<Value>) {
-        if event["type"] == "auto_retry_start" && std::mem::take(&mut self.retryable_failure) {
-            events.push(self.agent_end(false, true));
-            self.retry_attempt = RetryAttempt::Waiting;
+        if event["type"] == "auto_retry_start" {
+            let response_failed = std::mem::take(&mut self.retryable_failure);
+            let preparation_failed = std::mem::take(&mut self.preparation_retry_scheduled);
+            // A newly scheduled preparation retry can end an already started
+            // RPC activity even if it never reached ModelRequested.
+            let active_preparation_failed = preparation_failed
+                && self.rpc_agent == RpcAgentState::Active
+                && matches!(
+                    self.retry_attempt,
+                    RetryAttempt::Initial | RetryAttempt::Resumed
+                );
+            if response_failed || active_preparation_failed {
+                self.finish_turn(events);
+                self.turn = false;
+                events.push(self.agent_end(false, true));
+                self.retry_attempt = RetryAttempt::Waiting;
+            }
         } else if event["type"] == "auto_retry_end" {
             match self.retry_attempt {
                 RetryAttempt::Resumed
@@ -439,6 +456,9 @@ impl Stream {
             }
             Event::CustomMessage { message } if args.mode == Some(super::OutputMode::Rpc) => {
                 Self::emit_message(&custom_message_value(&message, timestamp()), events);
+            }
+            Event::SourceEntry { format, .. } if format == PREPARATION_RETRY_FORMAT => {
+                self.preparation_retry_scheduled = true;
             }
             Event::SourceEntry { format, .. }
                 if self.rpc_agent == RpcAgentState::Active
@@ -1443,6 +1463,213 @@ mod streaming_tool_tests {
         }
         assert!(stream.messages.is_empty());
         assert!(stream.settle(false, false).is_empty());
+    }
+
+    #[test]
+    fn rpc_preparation_retry_does_not_end_an_unstarted_activity() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+        let preparation_retry = || Event::SourceEntry {
+            format: PREPARATION_RETRY_FORMAT.into(),
+            entry: Value::Null,
+        };
+        for state in [RpcAgentState::Idle, RpcAgentState::Preparing] {
+            let mut stream = Stream {
+                rpc_agent: state,
+                ..Stream::default()
+            };
+            let start = json!({"type":"auto_retry_start","attempt":1});
+            let end = json!({"type":"auto_retry_end","success":false,"attempt":1});
+            let mut events = Vec::new();
+            stream.record(preparation_retry(), &args, &mut events);
+            stream.retry(start.clone(), &mut events);
+            stream.retry(end.clone(), &mut events);
+            assert_eq!(events, [start, end]);
+        }
+
+        let mut stream = Stream {
+            rpc_agent: RpcAgentState::Active,
+            ..Stream::default()
+        };
+        let mut events = Vec::new();
+        let restored = json!({"type":"auto_retry_start","attempt":1,"delayMs":0});
+        stream.retry(restored.clone(), &mut events);
+        assert_eq!(events, [restored]);
+        events.clear();
+        for attempt in [1, 2] {
+            stream.record(preparation_retry(), &args, &mut events);
+            stream.retry(
+                json!({"type":"auto_retry_start","attempt":attempt}),
+                &mut events,
+            );
+        }
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["agent_end", "auto_retry_start", "auto_retry_start"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_preparation_backoff_cancellation_preserves_activity_boundaries() {
+        use pi_rs::{
+            Error, Message, Model, ModelEvent, ModelRequest, ModelStream, RetryEvent,
+            RetrySettings, SessionBuilder, Usage,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct PreparingModel {
+            failed_preparation: AtomicBool,
+            requests: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for PreparingModel {
+            async fn prepare_context<'a>(
+                &'a self,
+                _: &ModelRequest,
+            ) -> pi_rs::Result<Option<Arc<dyn Model + 'a>>> {
+                if self.failed_preparation.swap(true, Ordering::SeqCst) {
+                    Ok(None)
+                } else {
+                    Err(Error::RetryableModel("temporary preparation outage".into()))
+                }
+            }
+
+            async fn stream(&self, request: ModelRequest) -> pi_rs::Result<ModelStream> {
+                self.requests.lock().unwrap().push(request.messages);
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("continued".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: Vec::new(),
+                        usage: Some(Usage {
+                            input_tokens: 10,
+                            output_tokens: 2,
+                        }),
+                    }),
+                ])))
+            }
+        }
+
+        for abort_run in [false, true] {
+            let model = Arc::new(PreparingModel::default());
+            let mut session = SessionBuilder::new(model.clone(), "fixture")
+                .in_memory()
+                .unwrap();
+            let control = session.controls();
+            control
+                .set_retry_settings(RetrySettings {
+                    enabled: true,
+                    max_retries: 1,
+                    base_delay_ms: 60_000,
+                    max_agent_delay_ms: 60_000,
+                })
+                .unwrap();
+            let mut settlements = session.subscribe_run_settlement();
+            let waiting = tokio::sync::Notify::new();
+            let args = Cli::parse_from(["pi", "--mode", "rpc"]);
+            let mut stream = Stream::default();
+            assert!(stream.start_rpc_agent().is_empty());
+            let mut events = vec![json!({"type":"agent_start"})];
+            let mut observer = |notification: Notification<'_>| {
+                let event = match notification {
+                    Notification::Committed(record) => json!({"type":"record","record":record}),
+                    Notification::Retry(event) => {
+                        if matches!(event, RetryEvent::Start { .. }) {
+                            waiting.notify_one();
+                        }
+                        serde_json::to_value(event).unwrap()
+                    }
+                    _ => return,
+                };
+                events.extend(stream.observe(&event, &args));
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    session.prompt_with_observer("initial", &mut observer),
+                    async {
+                        waiting.notified().await;
+                        control.follow_up("queued").await.unwrap();
+                        if abort_run {
+                            control.abort();
+                        } else {
+                            control.abort_retry().unwrap();
+                        }
+                    },
+                )
+            })
+            .await
+            .unwrap();
+
+            let settlement = settlements.try_recv().unwrap();
+            assert_eq!(settlement.aborted, abort_run);
+            assert!(settlements.try_recv().is_err());
+            events.extend(stream.settle(settlement.aborted, result.is_ok()));
+            events.push(json!({"type":"agent_settled","aborted":stream.aborted()}));
+
+            let mut expected = vec![
+                "agent_start",
+                "agent_end",
+                "auto_retry_start",
+                "auto_retry_end",
+            ];
+            let requests = model.requests.lock().unwrap();
+            if abort_run {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(requests.is_empty());
+            } else {
+                assert_eq!(result.unwrap(), "continued");
+                assert_eq!(requests.len(), 1);
+                assert!(
+                    matches!(requests[0].last(), Some(Message::User { content }) if content == "queued")
+                );
+                expected.extend(["agent_start", "agent_end"]);
+            }
+            expected.push("agent_settled");
+            let lifecycle: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event["type"].as_str().unwrap(),
+                        "agent_start"
+                            | "agent_end"
+                            | "auto_retry_start"
+                            | "auto_retry_end"
+                            | "agent_settled"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                lifecycle
+                    .iter()
+                    .map(|event| event["type"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{events:?}"
+            );
+            assert_eq!(lifecycle[1]["willRetry"], true);
+            assert_eq!(lifecycle[3]["finalError"], "Retry cancelled");
+            assert_eq!(lifecycle.last().unwrap()["aborted"], abort_run);
+            if !abort_run {
+                assert_eq!(lifecycle[5]["success"], true);
+                let start = events
+                    .iter()
+                    .rposition(|event| event["type"] == "agent_start")
+                    .unwrap();
+                let queued = events
+                    .iter()
+                    .position(|event| {
+                        event["type"] == "message_end"
+                            && event["message"]["content"][0]["text"] == "queued"
+                    })
+                    .unwrap();
+                assert!(start < queued);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
