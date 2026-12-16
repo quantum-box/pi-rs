@@ -561,8 +561,11 @@ endpoint. On a custom relay, retirement requires a model list that omits the
 saved ID. If the catalog lookup fails, either `--models` or `enabledModels`
 can still match the saved ID, including when `modelOverrides` supplies metadata.
 Startup and RPC `new_session` prefer the saved model when it matches the scope
-and use the relay's spelling for a case-insensitive catalog match. If the
-advertised ID has no corresponding setting, that match carries over the
+and use the relay's spelling for a case-insensitive catalog match. When the
+relay advertises the saved ID among distinct case variants, startup and
+RPC `new_session` prefer that exact ID to a differently cased configured ID.
+A single advertised spelling keeps the existing configured alias behavior.
+If the advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
 Saving that selection as the default stores the original ID. On the next
 launch, pi-rs resolves the relay's current spelling and applies its settings
@@ -599,8 +602,10 @@ latest applicable Qwen relay or Ollama listing, including bundled models.
 A model definition in `models.json` or a model-specific endpoint or
 authorization keeps the scoped choice available.
 If the relay confirms retirement, the first available scoped model takes
-precedence over the provider fallback. Exact scope matches preserve distinct
-spellings advertised by the relay on the selected route. When discovery
+precedence over the provider fallback. A literal ID in `--models` or
+`enabledModels` can select its configured model-specific URL and settings.
+The automatic relay fallback stays on the provider URL. Exact scope matches
+preserve distinct spellings advertised by the relay on the selected route. When discovery
 remains unavailable, RPC `set_model` can return to a retired relay model
 retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking

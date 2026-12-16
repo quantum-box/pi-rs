@@ -1805,16 +1805,34 @@ impl Cli {
         &self,
         provider: &Provider,
         catalogs: &mut Vec<model_selection::Catalog>,
+        patterns: &[String],
     ) -> (Option<Vec<String>>, Option<Vec<String>>) {
         let preferred = self.relay_fallback_models(provider, false);
         if self.cli_selection.is_none()
             && model_selection::is_qwen_token_plan(provider)
             && let Some(models) = &preferred
         {
-            // Resolve the scope against the same relay that confirmed retirement.
-            // Bundled models remain available for the unscoped fallback.
+            // The relay only confirms availability on its own route. Keep
+            // model-specific routes explicitly named in the scope.
+            let mut scoped = models.clone();
+            scoped.extend(
+                self.model_profiles
+                    .configured_model_ids(provider)
+                    .filter(|id| {
+                        self.model_endpoint_for(provider, Some(id)) != self.endpoint_for(provider)
+                    })
+                    .filter(|id| {
+                        patterns.iter().any(|pattern| {
+                            let reference = model_selection::unqualified(pattern, provider.id());
+                            reference == *id
+                                || model_selection::thinking_suffix(reference)
+                                    .is_some_and(|(base, _)| base == *id)
+                        })
+                    })
+                    .map(str::to_owned),
+            );
             let confirmed =
-                model_selection::Catalog::static_models(self, provider.clone(), models.clone());
+                model_selection::Catalog::static_models(self, provider.clone(), scoped);
             if let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| &catalog.provider == provider)
@@ -1828,6 +1846,22 @@ impl Cli {
             self.relay_fallback_models(provider, true),
             preferred.filter(|models| !models.is_empty()),
         )
+    }
+
+    fn scoped_relay_fallback_allowed(
+        &self,
+        choice: &model_selection::ScopedChoice,
+        provider: &Provider,
+        fallback: Option<&[String]>,
+    ) -> bool {
+        &choice.provider != provider
+            || fallback.is_none_or(|ids| ids.contains(&choice.model))
+            // The rebuilt Qwen scope includes alternate routes only for
+            // explicitly named, configured model IDs.
+            || (self.cli_selection.is_none()
+                && model_selection::is_qwen_token_plan(provider)
+                && self.model_endpoint_for(provider, Some(&choice.model))
+                    != self.endpoint_for(provider))
     }
 
     fn restore_branch_selection(
@@ -1947,6 +1981,32 @@ impl Cli {
             && self.allow_endpoint_probes(endpoint)
             && self.advertised_models(&provider).is_none())
         .then_some(provider)
+    }
+
+    fn saved_qwen_default_needs_catalog(&self, provider: &Provider, saved: &str) -> bool {
+        model_selection::configured_retired_model_id(&self.model_profiles, provider, saved)
+            .is_some_and(|configured| configured != saved)
+            && self
+                .saved_qwen_relay_provider(Some((provider.id(), saved)), provider)
+                .is_some()
+    }
+
+    fn saved_default_model_id(&self, provider: &Provider, saved: &str) -> String {
+        let configured =
+            model_selection::configured_retired_model_id(&self.model_profiles, provider, saved)
+                .unwrap_or(saved);
+        if configured != saved
+            && model_selection::is_qwen_token_plan(provider)
+            && provider.adapter() == providers::Adapter::ChatCompletions
+            && self.model_endpoint_for(provider, Some(saved)) == self.endpoint_for(provider)
+            && self.retirement_requires_relay_catalog(provider)
+            && self
+                .advertised_models(provider)
+                .is_some_and(|models| model_selection::has_distinct_model_spelling(models, saved))
+        {
+            return saved.to_owned();
+        }
+        configured.to_owned()
     }
 
     fn restore_session_model(&mut self, session: &Session) -> Result<()> {
@@ -2222,13 +2282,7 @@ impl Cli {
                 id
             }
         });
-        // Catalog discovery can update the session. Retain the configured
-        // spelling without borrowing the profiles or settings during that update.
-        let configured_model = configured_model.map(|id| {
-            model_selection::configured_retired_model_id(&self.model_profiles, &provider, id)
-                .unwrap_or(id)
-                .to_owned()
-        });
+        let configured_model = configured_model.map(str::to_owned);
         let configured_model = configured_model.as_deref();
         // The saved ID can only be retired on a relay once its catalog has
         // been checked, even if no scoped models need discovery.
@@ -2238,12 +2292,15 @@ impl Cli {
                 model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
                     &provider,
-                    model,
+                    &self.saved_default_model_id(&provider, model),
                 )
             });
         // History can require a relay catalog even when the current default and
         // scope resolve locally. Reuse a complete catalog for the same route.
         let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
+        let default_relay_provider = configured_model
+            .is_some_and(|id| self.saved_qwen_default_needs_catalog(&provider, id))
+            .then(|| provider.clone());
         let discovery = match self.selection_discovery_retry {
             _ if workspace_changed => SelectionDiscovery::Workspace,
             SelectionDiscovery::Idle | SelectionDiscovery::Ollama if proxy_changed => {
@@ -2256,6 +2313,7 @@ impl Cli {
         if !degraded
             && (discovery != SelectionDiscovery::Idle
                 || saved_relay_provider.is_some()
+                || default_relay_provider.is_some()
                 || !discarded_qwen_catalogs.is_empty())
         {
             let generation = rpc::next_model_generation(self);
@@ -2288,7 +2346,8 @@ impl Cli {
                                 .string("defaultProvider")
                                 .is_some_and(|id| id.eq_ignore_ascii_case(provider.id()));
                         let retired_default = retired_relay_provider.as_ref() == Some(&provider);
-                        let saved_relay = saved_relay_provider.as_ref() == Some(&provider);
+                        let saved_relay = saved_relay_provider.as_ref() == Some(&provider)
+                            || default_relay_provider.as_ref() == Some(&provider);
                         let refresh_qwen = model_selection::is_qwen_token_plan(&provider)
                             && (discovery == SelectionDiscovery::Proxy
                                 || discarded_qwen_catalogs.contains(provider.id()))
@@ -2406,6 +2465,9 @@ impl Cli {
                 }
             }
         }
+        let configured_model =
+            configured_model.map(|id| self.saved_default_model_id(&provider, id));
+        let configured_model = configured_model.as_deref();
         let saved_provider_matches = configured_provider
             .is_none_or(|name| self.model_profiles.provider(name).as_ref() == Some(&provider));
         if degraded {
@@ -2489,7 +2551,7 @@ impl Cli {
             && configured_model
                 .is_some_and(|model| self.retired_model_is_missing(&provider, model));
         let (custom_fallback, preferred_fallback) = if missing_retired_default {
-            self.relay_retirement_fallbacks(&provider, &mut catalogs)
+            self.relay_retirement_fallbacks(&provider, &mut catalogs, &patterns)
         } else {
             (None, None)
         };
@@ -2569,7 +2631,13 @@ impl Cli {
         let mut choices = self
             .model_scope
             .iter()
-            .filter(|choice| eligible(&choice.provider, &choice.model));
+            .filter(|choice| {
+                self.scoped_relay_fallback_allowed(
+                    choice,
+                    requested_provider,
+                    custom_fallback.as_deref(),
+                )
+            });
         let chosen = if explicit_scope
             || (preferred_fallback.is_some()
                 && model_selection::is_qwen_token_plan(requested_provider))
@@ -2590,7 +2658,7 @@ impl Cli {
         let (provider, model) = chosen.map_or((provider, model), |choice| {
             (choice.provider.clone(), choice.model.clone())
         });
-        if self.cli_selection.is_none() && !eligible(&provider, &model) {
+        if self.cli_selection.is_none() && chosen.is_none() && !eligible(&provider, &model) {
             return Err(Error::Config(
                 "no model is available for the selected provider; pass --model".into(),
             ));
@@ -3241,6 +3309,7 @@ async fn run_cli(
                 selected.as_ref().and_then(|model| model.thinking.clone()),
             )
         });
+        let mut saved_relay_default = None;
         if let Some(model) = selected {
             if require_builtin
                 && !args.model_profiles.has_model_definition(&args.provider, &model.model)
@@ -3279,10 +3348,17 @@ async fn run_cli(
                         .filter(|(provider, _)| *provider == args.provider)
                         .map_or(args.model.as_str(), |(_, id)| id)
                 };
-                if let Some(id) = model_selection::configured_retired_model_id(
+                if let Some(configured) = model_selection::configured_retired_model_id(
                     &args.model_profiles, &args.provider, id
                 ) {
-                    args.model = id.to_owned();
+                    // Bind credentials to the configured route until discovery
+                    // can distinguish the saved spelling from its alias.
+                    if configured != id
+                        && args.saved_qwen_default_needs_catalog(&args.provider, id)
+                    {
+                        saved_relay_default = Some(id.to_owned());
+                    }
+                    args.model = configured.to_owned();
                     args.model_is_literal = true;
                 }
             } else if args.provider != Provider::Ollama
@@ -3347,6 +3423,7 @@ async fn run_cli(
             Some(ready_tx),
             resume_token,
             relay_model_reference,
+            saved_relay_default,
         ));
         if managed {
             tokio::select! {
@@ -3477,6 +3554,7 @@ async fn execute(
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
     relay_model_reference: Option<(String, Option<String>)>,
+    saved_relay_default: Option<String>,
 ) -> Result<()> {
     let pi_style_invocation = args.command.is_none();
     if let Some(search) = &args.list_models {
@@ -3569,9 +3647,12 @@ async fn execute(
         } else {
             model_selection::catalogs(&args, true).await?
         }
-    } else if needs_default_model || retired_default {
+    } else if needs_default_model
+        || retired_default
+        || (starts_model_session && saved_relay_default.is_some())
+    {
         args.verify_default_provider_route()?;
-        let probe = if degraded {
+        let probe = if degraded || saved_relay_default.is_some() {
             args.allow_endpoint_probes(args.endpoint_for(&args.provider))
         } else {
             args.allow_model_probes()
@@ -3610,10 +3691,13 @@ async fn execute(
     let missing_retired_default =
         retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
     let (custom_fallback, preferred_fallback) = if missing_retired_default {
-        args.relay_retirement_fallbacks(&args.provider, &mut catalogs)
+        args.relay_retirement_fallbacks(&args.provider, &mut catalogs, &patterns)
     } else {
         (None, None)
     };
+    if let Some(saved) = saved_relay_default {
+        args.model = args.saved_default_model_id(&args.provider, &saved);
+    }
     if missing_retired_default {
         args.model.clear();
     } else if retired_default {
@@ -3743,10 +3827,7 @@ async fn execute(
     }
     if !args.model_explicit {
         let choices = args.model_scope.iter().filter(|choice| {
-            choice.provider != args.provider
-                || custom_fallback
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&choice.model))
+            args.scoped_relay_fallback_allowed(choice, &args.provider, custom_fallback.as_deref())
         });
         let first_in_scope = || {
             choices
