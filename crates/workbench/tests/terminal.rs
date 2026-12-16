@@ -7820,6 +7820,11 @@ fn model_argument_completion_inserts_before_submitting_in_both_modes() {
 }
 
 fn model_argument_enter_after_credential_reload_keeps_the_draft() {
+    check_model_argument_enter_after_credential_reload(&[]);
+    check_model_argument_enter_after_credential_reload(&["--models", "fixture/*,gated/*"]);
+}
+
+fn check_model_argument_enter_after_credential_reload(scope_args: &[&str]) {
     let home = tempfile::tempdir().unwrap();
     let journal = home.path().join("session.jsonl");
     let auth = home.path().join("auth.json");
@@ -7860,7 +7865,8 @@ fn model_argument_enter_after_credential_reload_keeps_the_draft() {
                 "initial",
                 "--session",
             ])
-            .arg(&journal),
+            .arg(&journal)
+            .args(scope_args),
     );
     wait_for_fixture_frame(&mut master, home.path(), "fullscreen", "Enter to send");
 
@@ -7879,10 +7885,16 @@ fn model_argument_enter_after_credential_reload_keeps_the_draft() {
         let text = completion_terminal_text(frame);
         text.contains("Provider credentials reloaded")
             && text.contains("/model gated/refresh98-locked")
-            && !text.contains("Autocomplete")
+            && if scope_args.is_empty() {
+                !text.contains("Autocomplete")
+            } else {
+                // As in Pi, a credential-only reload keeps the explicit session scope.
+                text.contains("› gated/refresh98-locked")
+            }
     });
 
-    // The following edit distinguishes a consumed confirmation from a cleared draft.
+    // Enter consumes the stale confirmation or inserts the scoped candidate.
+    // The following edit shows that either path kept the command in the draft.
     master.write_all(b"\rx").unwrap();
     wait_for_fixture_frame(
         &mut master,

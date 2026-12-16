@@ -949,6 +949,10 @@ impl View {
     }
 
     pub(super) fn confirm_stale_model_argument(&mut self) -> bool {
+        if self.model_argument_refresh_waiting() {
+            // Keep the request and selection until the replacement menu arrives.
+            return true;
+        }
         if self
             .model_argument_confirmation
             .take()
@@ -1882,6 +1886,55 @@ mod tests {
             submit: None,
         });
         id
+    }
+
+    #[test]
+    fn model_argument_enter_while_extension_refreshes_preserves_focus() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        view.editor.replace("/model refresh98".into());
+        let draft = view.autocomplete_draft();
+        view.model_argument_confirmation = Some(ModelArgumentConfirmation {
+            draft: draft.clone(),
+            selected: "fixture/vendor/pinned:high".into(),
+        });
+        let id = set_pending(
+            &mut view,
+            AutocompleteCall::GetSuggestions {
+                draft: draft.clone(),
+                force: false,
+            },
+        );
+
+        // Both Enter presses reach the guard before the extension replies.
+        assert!(view.confirm_stale_model_argument());
+        assert!(view.confirm_stale_model_argument());
+        assert!(view.autocomplete_current(&draft));
+        assert!(view.take_autocomplete_cancellation().is_none());
+
+        assert!(view.receive_dynamic_autocomplete(
+            &args,
+            None,
+            &json!({"id":id,"reply":{
+                "type":"suggestions","prefix":"refresh98","items":[
+                    {"value":"openrouter/vendor/refresh98","label":"New result"},
+                    {"value":"fixture/vendor/first","label":"Shared label"},
+                    {"value":"fixture/vendor/pinned:high","label":"Shared label"}
+                ]
+            }}),
+        ));
+        assert!(view.autocomplete_current(&draft));
+        let selection = view.picker.as_mut().unwrap().input(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &Keys::default(),
+        );
+        assert!(matches!(
+            selection,
+            Input::Select(Selection::Completion { text, .. })
+                if text == "fixture/vendor/pinned:high"
+        ));
     }
 
     fn take_file_selection(view: &mut View) -> bool {
