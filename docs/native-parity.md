@@ -2676,12 +2676,14 @@ Cygwin, and WSL drive spellings before detecting volume-relative paths.
 Theme glob scans stay inside the package and honor its ignore rules. A positive
 theme glob skips files with a dot-prefixed component below the package root.
 Explicit file and directory entries can still select such paths, subject to
-manifest exclusions and exact overrides. Explicit theme file paths resolve dot
-components against the package root before file lookup and override matching,
-without resolving symlink targets during normalization. Manifest overrides and
-package settings filters can match an explicitly listed external theme by its
-package-relative path on the same filesystem root. Across Windows drives or
-shares, use an absolute path for a path-specific filter.
+manifest exclusions and exact overrides. In native and SDK theme manifests,
+source entries without an asterisk or question mark treat extglob, bracket and
+brace punctuation as part of the literal path, as in Pi. Explicit theme file
+paths resolve dot components against the package root before file lookup and
+override matching, without resolving symlink targets during normalization.
+Manifest overrides and package settings filters can match an explicitly listed
+external theme by its package-relative path on the same filesystem root. Across
+Windows drives or shares, use an absolute path for a path-specific filter.
 Prompt path globs retain bounded traversal, and a parent after an unresolved
 glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination

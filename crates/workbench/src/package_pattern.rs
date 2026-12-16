@@ -309,6 +309,13 @@ pub fn has_extglob(pattern: &str) -> bool {
         .any(|w| matches!(w[0], b'@' | b'?' | b'*' | b'+' | b'!') && w[1] == b'(')
 }
 
+/// Punctuation in a theme manifest source is literal unless it has * or ?.
+/// Ordinary names retain the native package directory and basename rules.
+#[doc(hidden)]
+pub fn is_literal_theme_source(pattern: &str) -> bool {
+    !pattern.contains(['*', '?']) && (has_path_glob(pattern) || has_extglob(pattern))
+}
+
 // Minimatch requires a leading dot in the pattern segment that matches a
 // hidden component. A globstar can skip zero segments or consume visible ones.
 fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {

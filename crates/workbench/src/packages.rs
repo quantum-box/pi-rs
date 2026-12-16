@@ -24,7 +24,7 @@ use pi_rs_workbench::package_manifest::{
     resource_patterns, select_resource_with, select_resource_with_includes,
     validate_resource_patterns,
 };
-use pi_rs_workbench::package_pattern::{has_extglob, has_path_glob};
+use pi_rs_workbench::package_pattern::{has_path_glob, is_literal_theme_source};
 use pi_rs_workbench::process_cleanup::Children;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -718,7 +718,12 @@ fn collect_package_themes_with_home(
         select_resource_with_includes(
             patterns,
             |pattern| {
-                (visible_to_globs || !is_package_theme_glob(pattern)) && matches(pattern, false)
+                if is_literal_theme_source(pattern) {
+                    let source = normalize_filter_path(&root.join(package_glob_path(pattern)));
+                    path.starts_with(source)
+                } else {
+                    (visible_to_globs || !is_package_theme_glob(pattern)) && matches(pattern, false)
+                }
             },
             matches,
         )
@@ -730,7 +735,7 @@ fn collect_package_themes_with_home(
         let candidate = pattern.strip_prefix('+').unwrap_or(pattern);
         // A real file named by the manifest wins over braces, brackets or
         // extglob punctuation. Pi only expands entries containing * or ?.
-        if pattern.starts_with(['!', '-']) || candidate.contains(['*', '?']) {
+        if pattern.starts_with(['!', '-']) || is_package_theme_glob(candidate) {
             continue;
         }
         // Resolve dot components before checking the file or applying overrides.
@@ -1874,7 +1879,7 @@ fn package_glob_spelling(literal: &Path, suffix: &Path) -> String {
 }
 
 fn is_package_theme_glob(pattern: &str) -> bool {
-    has_path_glob(pattern) || has_extglob(pattern)
+    pattern.contains(['*', '?'])
 }
 
 fn normalize_package_theme_glob(root: &Path, pattern: String) -> String {
@@ -3481,7 +3486,8 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
     #[test]
     fn sdk_prompt_and_theme_extglob_sources_follow_native_selection() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+        let package = temp.path().join("RUNNER~1/.package");
+        let root = package.as_path();
         for relative in [
             "@(one).md",
             "prompts/one.md",
@@ -3493,6 +3499,10 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             "themes/@(one).json",
             "themes/+(one).json",
             ".themes/@(fallback(inner)).json",
+            "assets/[ab].json",
+            "assets/a.json",
+            "assets/{one,two}/named.json",
+            "assets/one/other.json",
         ] {
             let path = root.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3527,7 +3537,21 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
                 ],
                 &["prompts/@(one).md", "prompts/one.md", "prompts/two.md"],
             ),
-            ("themes", &["themes/@(one).json"], &["themes/one.json"]),
+            ("themes", &["themes/@(one).json"], &["themes/@(one).json"]),
+            ("themes", &[r"themes\@(one).json"], &["themes/@(one).json"]),
+            ("themes", &["themes/@(two).json"], &[]),
+            (
+                "themes",
+                &["themes/@(one).json", "-themes/@(one).json"],
+                &[],
+            ),
+            ("themes", &["themes/@(one)*.json"], &["themes/one.json"]),
+            ("themes", &["assets/[ab].json"], &["assets/[ab].json"]),
+            (
+                "themes",
+                &["assets/{one,two}"],
+                &["assets/{one,two}/named.json"],
+            ),
             (
                 "themes",
                 &[".themes/@(fallback(inner)).json"],

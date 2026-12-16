@@ -10,11 +10,13 @@ use serde_json::Value;
 use crate::package_filter::{self, ResourceLocation};
 use crate::package_manifest::{
     extension_stem_matches, has_resource_fields, is_native_executable, local_startup_manifest,
-    manifest_pi, resource_patterns, select_resource_with, validate_resource_patterns,
+    manifest_pi, resource_patterns, select_resource_with, select_resource_with_includes,
+    validate_resource_patterns,
 };
 
 use crate::package_pattern::{
-    ResourceMatcher, comparable_path, has_extglob, has_path_glob, relative_path,
+    ResourceMatcher, comparable_path, has_extglob, has_path_glob, is_literal_theme_source,
+    relative_path,
 };
 
 mod prepared;
@@ -579,7 +581,7 @@ fn discover_extensions(
 
     if explicit {
         let matcher = ManifestMatcher::new(patterns);
-        for (_, path) in literal_sources(root, Kind::Extension, patterns) {
+        for path in literal_sources(root, Kind::Extension, patterns) {
             if metadata(&path)?.is_some_and(|metadata| is_native_executable(&path, &metadata)) {
                 candidates.push(path);
             }
@@ -593,15 +595,18 @@ fn literal_sources<'a>(
     root: &'a Path,
     kind: Kind,
     patterns: &'a [String],
-) -> impl Iterator<Item = (&'a str, PathBuf)> + 'a {
+) -> impl Iterator<Item = PathBuf> + 'a {
     patterns
         .iter()
         .filter(move |pattern| {
             !is_override(pattern)
-                && !has_path_glob(pattern)
-                && (matches!(kind, Kind::Prompt | Kind::Theme) || !has_extglob(pattern))
+                && match kind {
+                    Kind::Theme => !pattern.contains(['*', '?']),
+                    Kind::Prompt => !has_path_glob(pattern),
+                    _ => !has_path_glob(pattern) && !has_extglob(pattern),
+                }
         })
-        .map(|pattern| (pattern.as_str(), root.join(pattern)))
+        .map(|pattern| root.join(pattern))
 }
 
 fn is_override(pattern: &str) -> bool {
@@ -638,6 +643,19 @@ impl<'a> ManifestMatcher<'a> {
     }
 
     fn selects(&self, path: &Path, root: &Path, kind: Kind, patterns: &[String]) -> bool {
+        if kind == Kind::Theme {
+            return select_resource_with_includes(
+                patterns,
+                |pattern| {
+                    if is_literal_theme_source(pattern) {
+                        path.starts_with(root.join(pattern))
+                    } else {
+                        self.matches(path, root, pattern, false)
+                    }
+                },
+                |pattern, exact| self.matches(path, root, pattern, exact),
+            );
+        }
         select_resource_with(patterns, |pattern, exact| {
             (kind == Kind::Extension && extension_stem_matches(path, pattern))
                 || self.matches(path, root, pattern, exact)
@@ -656,14 +674,10 @@ fn discover_file_resources(
     let mut candidates = Vec::new();
     // Retain exact sources, including authorized directory symlinks that a
     // recursive scan of the package would skip.
-    for (pattern, source) in literal_sources(root, kind, patterns) {
+    for source in literal_sources(root, kind, patterns) {
         if let Some(info) = metadata(&source)? {
             if info.is_dir() {
-                // The native theme prepass checks named files. Extglob theme
-                // patterns still use the package scan for directories.
-                if kind != Kind::Theme || !has_extglob(pattern) {
-                    scan(&source, kind, examined, |path| candidates.push(path))?;
-                }
+                scan(&source, kind, examined, |path| candidates.push(path))?;
             } else if kind.accepts(&source, &info) {
                 candidates.push(source);
             }
@@ -675,7 +689,7 @@ fn discover_file_resources(
 
     if kind == Kind::Prompt {
         collect_prompt_matches(root, patterns, &matcher, examined, &mut candidates)?;
-    } else if needs_package_scan(patterns) {
+    } else if needs_package_scan(kind, patterns) {
         // For skills and themes the native matcher selects files and skill
         // directories, never arbitrary glob-matched ancestors.
         scan(root, kind, examined, |path| {
@@ -720,13 +734,16 @@ fn discover_file_resources(
     Ok(candidates)
 }
 
-fn needs_package_scan(patterns: &[String]) -> bool {
+fn needs_package_scan(kind: Kind, patterns: &[String]) -> bool {
     let mut plain = patterns
         .iter()
         .filter(|pattern| !is_override(pattern))
         .peekable();
     plain.peek().is_none()
-        || plain.any(|pattern| has_glob(pattern) || !pattern.trim_start_matches("./").contains('/'))
+        || plain.any(|pattern| {
+            (kind != Kind::Theme || !is_literal_theme_source(pattern))
+                && (has_glob(pattern) || !pattern.trim_start_matches("./").contains('/'))
+        })
 }
 
 fn collect_prompt_matches(
