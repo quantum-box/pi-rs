@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::tool_search::{SearchDocument, rank};
+use crate::tool_search::{SearchDocument, rank_with_original_names};
 
 const ID: &str = "codemode";
 // Bump when the native Rust VM protocol or global host calling convention changes.
@@ -1540,6 +1540,13 @@ fn install_globals(
         ScriptCatalog::Live(namespaces) => (true, namespaces),
         ScriptCatalog::Recorded(namespaces) => (false, namespaces),
     };
+    // A live search may match a member hidden by shortening. Replay cannot
+    // consult a new host for names that were not part of the recorded VM.
+    let original_names = if live {
+        host.script_tool_original_names()
+    } else {
+        BTreeMap::new()
+    };
     let output_schemas = Arc::new(output_schemas);
     let globals = ctx.globals();
     let documents: Arc<Vec<_>> = Arc::new(
@@ -1738,13 +1745,15 @@ fn install_globals(
                     })
                     .cloned()
                     .collect();
-                let matches: Vec<_> = rank(&query, &documents, limit)
-                    .into_iter()
-                    .map(|(index, _)| {
-                        let tool = &documents[index].tool;
-                        json!({"name": tool.name, "description": tool.description})
-                    })
-                    .collect();
+                let matches: Vec<_> = rank_with_original_names(&query, &documents, limit, |name| {
+                    original_names.get(name).map(String::as_str)
+                })
+                .into_iter()
+                .map(|(index, _)| {
+                    let tool = &documents[index].tool;
+                    json!({"name": tool.name, "description": tool.description})
+                })
+                .collect();
                 serde_json::to_string(&matches).unwrap()
             },
         ),
@@ -4245,6 +4254,10 @@ mod tests {
                 panic!("Durable discovery must use the saved namespace declarations")
             }
 
+            fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+                panic!("Durable discovery must not consult live name aliases")
+            }
+
             async fn advance_code_mode(
                 &self,
                 round: CodeModeRound,
@@ -6694,6 +6707,11 @@ mod tests {
                     .collect()
             }
 
+            fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+                let (published, namespace) = REGISTERED[2];
+                BTreeMap::from([(published.into(), format!("{namespace}__get_widget"))])
+            }
+
             async fn call(&self, _: &str, _: Value) -> Outcome {
                 panic!("discovery must not invoke tools")
             }
@@ -6710,6 +6728,10 @@ mod tests {
                     mcp__ssssssssssssssssssssssssssssssssssssssssssssssssssssss:
                         "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5a07568f",
                 };
+                const widgets = await searchTools("get_widget");
+                if (widgets.length !== 1 || widgets[0].name !== Object.values(expected)[2]) {
+                    throw new Error("search did not return the callable shortened name");
+                }
                 for (const [namespace, tool] of Object.entries(expected)) {
                     for (const selector of [namespace, namespace.slice("mcp__".length)]) {
                         const signature = await api({namespace: selector});

@@ -1265,9 +1265,8 @@ impl LiveMcpCatalog {
     ) -> Result<String> {
         let (selection, documents, hidden) = tool_discovery(&self.args, registry, servers)?;
         if self.builtin_tool_search {
-            registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
-                documents,
-            )))?;
+            let search = mcp_tool_search(documents, registry, servers);
+            registry.replace(Arc::new(search))?;
         }
         let resources = self.resources.lock().expect("resource catalog");
         select_tools(
@@ -1900,9 +1899,8 @@ async fn configure_after(
         }
         let (selection, documents, hidden) = tool_discovery(args, &registry, &mcp_connections)?;
         if builtin_tool_search {
-            registry.replace(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
-                documents,
-            )))?;
+            let search = mcp_tool_search(documents, &registry, &mcp_connections);
+            registry.replace(Arc::new(search))?;
         }
         let system_prompt = select_tools(
             &mut registry,
@@ -2117,6 +2115,7 @@ fn tool_discovery(
         let extension: Arc<dyn Extension> = connection.clone();
         if registry.contains_extension_instance(&extension) {
             selection.register_mcp_aliases(connection.tool_selection_aliases());
+            selection.register_mcp_exclusion_aliases(connection.tool_exclusion_aliases());
         }
     }
     let documents: Vec<_> = mcp_connections
@@ -2161,6 +2160,23 @@ fn tool_discovery(
         selection.enable_automatic("codemode");
     }
     Ok((selection, documents, hidden))
+}
+
+fn mcp_tool_search(
+    documents: Vec<pi_rs_extensions::tool_search::SearchDocument>,
+    registry: &Registry,
+    servers: &[Arc<McpExtension>],
+) -> pi_rs_extensions::tool_search::ToolSearch {
+    let original_names = servers
+        .iter()
+        .filter(|server| {
+            let extension: Arc<dyn Extension> = (*server).clone();
+            registry.contains_extension_instance(&extension)
+        })
+        .flat_map(|server| server.tool_search_original_names())
+        .map(|(published, original)| (published.to_owned(), original.to_owned()))
+        .collect();
+    pi_rs_extensions::tool_search::ToolSearch::with_original_names(documents, original_names)
 }
 
 fn select_tools(

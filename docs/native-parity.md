@@ -2834,6 +2834,10 @@ such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
 specified. For shorter names that collide across servers or extensions, only
 the published spelling selects the tool. If two overlength names coincide,
 select by published name. An exclusion of the shared key excludes both tools.
+`--exclude-tools` also matches names published before UTF-16 normalization,
+including the earlier collision suffix when applicable.
+`tool_search` ranks shortened names using their unshortened names as additional
+search terms and returns the registered name for the next model call.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 

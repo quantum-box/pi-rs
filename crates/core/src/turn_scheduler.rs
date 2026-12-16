@@ -2641,6 +2641,7 @@ impl Agent<'_> {
         let specs = Arc::new(self.registry.tool_specs());
         let script_output_schemas = Arc::new(self.registry.script_output_schemas());
         let script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
+        let script_tool_original_names = Arc::new(self.registry.script_tool_original_names());
         let mut first_error = None;
         let mut error_origin = None;
         for invocation in invocations {
@@ -3237,7 +3238,7 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), script_tool_namespaces: script_tool_namespaces.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), script_tool_namespaces: script_tool_namespaces.clone(), script_tool_original_names: script_tool_original_names.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;

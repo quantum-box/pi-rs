@@ -539,6 +539,9 @@ impl ToolHost for SessionEntryHost {
     fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
         self.messages.script_tool_namespaces()
     }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.messages.script_tool_original_names()
+    }
     fn has_ui(&self) -> bool {
         self.messages.has_ui()
     }
@@ -860,6 +863,10 @@ pub trait ToolHost: Send + Sync {
     fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
+    /// Original tool names for search, keyed by the published names exposed to scripts.
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
     fn supports_progress(&self) -> bool {
         false
     }
@@ -1077,6 +1084,10 @@ pub trait Tool: Send + Sync {
     }
     /// The namespace assigned to this tool at registration, if any.
     fn script_tool_namespace(&self) -> Option<String> {
+        None
+    }
+    /// Original name to index when the public tool name had to be shortened.
+    fn script_tool_original_name(&self) -> Option<String> {
         None
     }
     /// Optional owner-supplied presentation for this tool.
@@ -4353,6 +4364,17 @@ impl Registry {
                     .tool
                     .script_tool_namespace()
                     .map(|namespace| (name.clone(), namespace))
+            })
+            .collect()
+    }
+    pub(crate) fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.tool_snapshot()
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_tool_original_name()
+                    .map(|original| (name.clone(), original))
             })
             .collect()
     }

@@ -1165,6 +1165,7 @@ impl McpExtension {
                 connection: connection.clone(),
                 remote_name: definition.name.to_string(),
                 logical_name: name.logical.clone(),
+                legacy_name: name.legacy.clone(),
                 spec,
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
@@ -1209,8 +1210,11 @@ impl McpExtension {
                 if !tool_enabled(&config, policy) {
                     continue;
                 }
-                let McpToolName { logical, published } =
-                    mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_resource", &tools);
+                let McpToolName {
+                    logical,
+                    published,
+                    legacy,
+                } = mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_resource", &tools);
                 if is_deferred(&config, policy) {
                     has_deferred |= tool_exposure(&config, policy) == "deferred";
                     has_codemode |= matches!(
@@ -1223,6 +1227,7 @@ impl McpExtension {
                     connection: connection.clone(),
                     remote_name: name.into(),
                     logical_name: logical,
+                    legacy_name: legacy,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1250,8 +1255,11 @@ impl McpExtension {
                 if !tool_enabled(&config, name) {
                     continue;
                 }
-                let McpToolName { logical, published } =
-                    mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_prompt", &tools);
+                let McpToolName {
+                    logical,
+                    published,
+                    legacy,
+                } = mcp_auxiliary_tool_name(&connection.name, &prefix, name, "_prompt", &tools);
                 if is_deferred(&config, name) {
                     has_deferred |= tool_exposure(&config, name) == "deferred";
                     has_codemode |= matches!(
@@ -1264,6 +1272,7 @@ impl McpExtension {
                     connection: connection.clone(),
                     remote_name: name.into(),
                     logical_name: logical,
+                    legacy_name: legacy,
                     spec: ToolSpec {
                         name: published,
                         description: description.into(),
@@ -1389,6 +1398,24 @@ impl McpExtension {
             .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
     }
 
+    /// Additional `--exclude-tools` keys from the previous MCP naming scheme.
+    #[doc(hidden)]
+    pub fn tool_exclusion_aliases(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.tools.iter().filter_map(|tool| {
+            let legacy = tool.legacy_name.as_deref()?;
+            (legacy != tool.spec.name).then_some((tool.spec.name.as_str(), legacy))
+        })
+    }
+
+    /// Unshortened search names keyed by published name.
+    #[doc(hidden)]
+    pub fn tool_search_original_names(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.tools
+            .iter()
+            .filter(|tool| tool.logical_name != tool.spec.name)
+            .map(|tool| (tool.spec.name.as_str(), tool.logical_name.as_str()))
+    }
+
     /// Whether the server advertised the resources capability at discovery.
     pub fn offers_resources(&self) -> bool {
         self.catalog.has_resources
@@ -1477,6 +1504,7 @@ struct McpTool {
     connection: Arc<Connection>,
     remote_name: String,
     logical_name: String,
+    legacy_name: Option<String>,
     spec: ToolSpec,
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
@@ -2559,6 +2587,10 @@ impl Tool for McpTool {
         Some(self.connection.tool_namespace())
     }
 
+    fn script_tool_original_name(&self) -> Option<String> {
+        (self.logical_name != self.spec.name).then(|| self.logical_name.clone())
+    }
+
     fn is_model_declarable(&self) -> bool {
         self.model_declarable
     }
@@ -2684,6 +2716,18 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
+fn legacy_normalize(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 const MAX_MCP_TOOL_NAME_LENGTH: usize = 64;
 const MCP_TOOL_HASH_LENGTH: usize = 8;
 
@@ -2739,6 +2783,18 @@ impl McpToolNames {
 struct McpToolName {
     logical: String,
     published: String,
+    // Previous published spelling, when it differs from the unshortened name.
+    legacy: Option<String>,
+}
+
+fn logical_mcp_tool_name(prefix: &str, raw: &str, normalized: &str, count: usize) -> String {
+    let mut name = format!("{prefix}{normalized}");
+    if count > 1 {
+        let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        name.push('_');
+        name.push_str(&hash[..MCP_TOOL_HASH_LENGTH]);
+    }
+    name
 }
 
 fn mcp_tool_names<'a>(
@@ -2747,25 +2803,31 @@ fn mcp_tool_names<'a>(
     definitions: &'a [rmcp::model::Tool],
 ) -> BTreeMap<&'a str, McpToolName> {
     let mut counts = BTreeMap::<String, usize>::new();
+    let mut legacy_counts = BTreeMap::<String, usize>::new();
     for definition in definitions {
         *counts.entry(normalize(&definition.name)).or_default() += 1;
+        *legacy_counts.entry(legacy_normalize(&definition.name)).or_default() += 1;
     }
+    let legacy_prefix = format!("mcp__{}__", legacy_normalize(server));
     let mut names: BTreeMap<_, _> = definitions
         .iter()
         .map(|definition| {
             let raw: &str = definition.name.as_ref();
             let normalized = normalize(raw);
-            let mut name = format!("{prefix}{normalized}");
-            if counts[&normalized] > 1 {
-                let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
-                name.push('_');
-                name.push_str(&hash[..MCP_TOOL_HASH_LENGTH]);
-            }
+            let logical = logical_mcp_tool_name(prefix, raw, &normalized, counts[&normalized]);
+            let legacy_normalized = legacy_normalize(raw);
+            let legacy = logical_mcp_tool_name(
+                &legacy_prefix,
+                raw,
+                &legacy_normalized,
+                legacy_counts[&legacy_normalized],
+            );
             (
                 raw,
                 McpToolName {
-                    published: name.clone(),
-                    logical: name,
+                    published: logical.clone(),
+                    legacy: (legacy != logical).then_some(legacy),
+                    logical,
                 },
             )
         })
@@ -2801,6 +2863,19 @@ fn mcp_tool_names<'a>(
     names
 }
 
+fn available_auxiliary_name(
+    prefix: &str,
+    member: &str,
+    suffix: &str,
+    is_taken: impl Fn(&str) -> bool,
+) -> String {
+    let mut name = format!("{prefix}{member}");
+    while is_taken(&name) {
+        name.push_str(suffix);
+    }
+    name
+}
+
 fn mcp_auxiliary_tool_name(
     server: &str,
     prefix: &str,
@@ -2809,10 +2884,15 @@ fn mcp_auxiliary_tool_name(
     tools: &[Arc<McpTool>],
 ) -> McpToolName {
     // Resolve the logical collision the same way as before names were shortened.
-    let mut logical = format!("{prefix}{tool}");
-    while tools.iter().any(|tool| tool.logical_name == logical) {
-        logical.push_str(suffix);
-    }
+    let logical = available_auxiliary_name(prefix, tool, suffix, |name| {
+        tools.iter().any(|tool| tool.logical_name == name)
+    });
+    let legacy_prefix = format!("mcp__{}__", legacy_normalize(server));
+    let legacy = available_auxiliary_name(&legacy_prefix, tool, suffix, |name| {
+        tools
+            .iter()
+            .any(|tool| tool.legacy_name.as_deref().unwrap_or(&tool.logical_name) == name)
+    });
     let is_taken = |name: &str| tools.iter().any(|tool| tool.spec.name == name);
     let mut member = tool.to_owned();
     let published = loop {
@@ -2825,7 +2905,11 @@ fn mcp_auxiliary_tool_name(
         }
         member.push_str(suffix);
     };
-    McpToolName { logical, published }
+    McpToolName {
+        legacy: (legacy != logical).then_some(legacy),
+        logical,
+        published,
+    }
 }
 
 fn shortened_mcp_tool_name(server: &str, tool: &str, is_taken: impl Fn(&str) -> bool) -> String {
@@ -3421,6 +3505,7 @@ for line in sys.stdin:
             }),
             remote_name: "work".into(),
             logical_name: "mcp__fixture__work".into(),
+            legacy_name: None,
             spec: ToolSpec {
                 name: "work".into(),
                 description: "fixture".into(),
@@ -4061,6 +4146,7 @@ for line in sys.stdin:
             connection,
             remote_name: "mutate".into(),
             logical_name: "mcp__fixture__mutate".into(),
+            legacy_name: None,
             spec: ToolSpec {
                 name: "mutate".into(),
                 description: "fixture".into(),
@@ -4578,6 +4664,18 @@ for line in sys.stdin:
         assert_eq!(names[second_literal], fallback);
         definitions.reverse();
         assert_eq!(assigned(&definitions), names);
+    }
+
+    #[test]
+    fn legacy_exclusion_names_preserve_the_previous_collision_suffixes() {
+        let definitions = ["A😀B", "A_B"].map(|name| {
+            serde_json::from_value(json!({"name":name,"inputSchema":{"type":"object"}})).unwrap()
+        });
+        let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
+        assert_eq!(names["A😀B"].published, "mcp__docs__A__B");
+        assert_eq!(names["A_B"].published, "mcp__docs__A_B");
+        assert_eq!(names["A😀B"].legacy.as_deref(), Some("mcp__docs__A_B_aacfb663"));
+        assert_eq!(names["A_B"].legacy.as_deref(), Some("mcp__docs__A_B_6c1908f9"));
     }
 
     #[test]
