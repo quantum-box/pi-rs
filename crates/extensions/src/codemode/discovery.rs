@@ -575,6 +575,22 @@ impl Discovery {
         })
     }
 
+    pub(super) fn withdrawn_visible_tools(&self) -> BTreeSet<String> {
+        let withdrawn = self.host.withdrawn_script_mcp_tools();
+        if withdrawn.is_empty() {
+            return withdrawn;
+        }
+        self.visible
+            .lock()
+            .expect("visible script tools")
+            .documents
+            .iter()
+            .map(|doc| &doc.tool.name)
+            .filter(|name| withdrawn.contains(*name))
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn snapshot_startup(&mut self) -> Arc<Vec<SearchDocument>> {
         let mut initial = self
             .visible

@@ -551,7 +551,7 @@ const hits = await pending;
                 (root / "release").touch()
 
 
-def check_codemode_late_name_collision(cli, first_server, prepublished):
+def check_codemode_late_name_collision(cli, first_server, prepublished, publish_by_call):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         later = root / "docs__v2"
@@ -617,12 +617,15 @@ for (const call of firstCalls) {{
 
 const mcp = tools.mcp;
 await tools.write({{path: {json.dumps(late_gate)}, content: "release second server"}});
-const late = await describeNamespace({json.dumps(f"mcp__{late_server}")});
-const lateNames = {json.dumps(late_names)};
-if (lateNames.length === 0 ? late !== undefined :
-    JSON.stringify(late?.tools.map(tool => tool.name)) !== JSON.stringify(lateNames))
-    throw Error("unexpected second catalog after release: " + JSON.stringify(late));
-// Check calls and alias lookup before another discovery can refresh the visible names.
+const publishByCall = {json.dumps(publish_by_call)};
+const checkLateCatalog = async () => {{
+    const late = await describeNamespace({json.dumps(f"mcp__{late_server}")});
+    const lateNames = {json.dumps(late_names)};
+    if (lateNames.length === 0 ? late !== undefined :
+        JSON.stringify(late?.tools.map(tool => tool.name)) !== JSON.stringify(lateNames))
+        throw Error("unexpected second catalog after release: " + JSON.stringify(late));
+}};
+if (!publishByCall) await checkLateCatalog();
 const rejection = async call => {{
     try {{ await call(); }} catch (error) {{ return error.message; }}
     return "";
@@ -630,16 +633,19 @@ const rejection = async call => {{
 const lateError = await rejection(() => tools[lateKey]({{}}));
 if (!lateError.includes("no callable tool named " + lateKey))
     throw Error("unexpected rejection for " + lateKey + ": " + JSON.stringify(lateError));
-for (const call of [() => callFirst({{}}), ...firstCalls, () => tools[firstKey]({{}})]) {{
-    const error = await rejection(call);
-    if (!error.includes("no callable tool named " + firstKey))
-        throw Error("unexpected rejection for cached " + firstKey + ": " + JSON.stringify(error));
-}}
+// In the call-driven case the rejected call has just published the second server.
+// Resolve these aliases before any other call or discovery can refresh them.
 const alias = caseKey.slice("mcp__".length).replace(/_/g, "");
 for (const call of [tools[caseKey], tools["Mcp" + alias], mcp[alias]]) {{
     if ((await call({{}})).content[0].text !== "late MCP greeting")
         throw Error("wrong case variant result");
 }}
+for (const call of [() => callFirst({{}}), ...firstCalls, () => tools[firstKey]({{}})]) {{
+    const error = await rejection(call);
+    if (!error.includes("no callable tool named " + firstKey))
+        throw Error("unexpected rejection for cached or re-read " + firstKey + ": " + JSON.stringify(error));
+}}
+if (publishByCall) await checkLateCatalog();
 const first = await describeTool(firstKey);
 const hits = await searchTools("fixture greeting", {{namespace: "mcp__docs"}});
 if (first !== undefined || (await describeTool(lateKey)) !== undefined ||
@@ -2524,6 +2530,7 @@ if __name__ == "__main__":
                 cli,
                 "docs__v2" if scenario.endswith("-v2-first") else "docs",
                 "-registered" in scenario,
+                "-by-call" in scenario,
             )
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)

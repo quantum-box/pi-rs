@@ -55,7 +55,7 @@
     // Keep exact bindings for names the script has seen, even if withdrawn.
     const publishedOwners = new Map();
     let livePublishedOwners = new Map();
-    let withdrawnRegistered = new Set();
+    let withdrawnMcpTools = new Set();
     // Only namespace names reach JavaScript. The Rust host retains the
     // original connection attempt across awaits, replacement and cancellation.
     const pendingNames = typeof __pending_namespaces === "undefined" ? [] : __pending_namespaces;
@@ -65,6 +65,13 @@
     const embeddedServers = new Set();
     const invoke = async (name, args, owner = null, flat = false, exact = false) => {
         const result = JSON.parse(await __call_tool(name, JSON.stringify(args), owner, flat, exact));
+        // A pending call can publish a namespace even when the call rejects.
+        const withdrawn = result.withdrawnMcpTools;
+        if (withdrawn !== undefined && (withdrawn.length !== withdrawnMcpTools.size ||
+            withdrawn.some(name => !withdrawnMcpTools.has(name)))) {
+            withdrawnMcpTools = new Set(withdrawn);
+            rebuildAliasRules();
+        }
         if (!result.ok) throw new Error(result.error);
         return result.value;
     };
@@ -91,7 +98,7 @@
     };
     const hasPublishedChild = (path, selectedOwner) => {
         for (const [name, owner] of livePublishedOwners) {
-            if ((selectedOwner === undefined || owner === selectedOwner) &&
+            if (!withdrawnMcpTools.has(name) && (selectedOwner === undefined || owner === selectedOwner) &&
                 (name === path || name.startsWith(path + "__"))) return true;
         }
         return false;
@@ -237,12 +244,13 @@
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
                 const liveCandidates = candidates.filter(({ name }) =>
-                    !withdrawnRegistered.has(aliases.get(prefix + name)));
+                    !withdrawnMcpTools.has(aliases.get(prefix + name)));
                 const matches = liveCandidates.filter(item => item.key === wanted);
                 const published = [];
                 if (prefix !== undefined) {
                     for (const [name, owner] of livePublishedOwners) {
-                        if (!name.startsWith(prefix) || (selectedOwner !== undefined && owner !== selectedOwner)) continue;
+                        if (withdrawnMcpTools.has(name) || !name.startsWith(prefix) ||
+                            (selectedOwner !== undefined && owner !== selectedOwner)) continue;
                         const member = name.slice(prefix.length);
                         if (comparable(member) !== wanted) continue;
                         if (selectedOwner !== undefined) {
@@ -407,9 +415,9 @@
         embeddedServers.clear();
         aliasablePublished.clear();
         for (const name of new Set([...aliases.keys(), ...livePublishedOwners.keys()])) {
-            const owner = livePublishedOwners.get(name);
+            const owner = withdrawnMcpTools.has(name) ? undefined : livePublishedOwners.get(name);
             const livePath = owner !== undefined && indexToolPath(name, owner);
-            const registeredPath = aliases.has(name) && !withdrawnRegistered.has(aliases.get(name)) &&
+            const registeredPath = aliases.has(name) && !withdrawnMcpTools.has(aliases.get(name)) &&
                 indexToolPath(name, registeredOwner(name));
             if (livePath) aliasablePublished.add(name);
             if (!startup || !(livePath || registeredPath)) continue;
@@ -539,7 +547,7 @@
         if (!reply.ok) throw new Error(reply.error);
         // Rust reports the names still visible after this discovery.
         livePublishedOwners = new Map(Object.entries(reply.publishedOwners));
-        withdrawnRegistered = new Set(reply.withdrawnRegistered);
+        withdrawnMcpTools = new Set(reply.withdrawnRegistered);
         for (const [name, owner] of livePublishedOwners) publishedOwners.set(name, owner);
         rebuildAliasRules();
         return reply.value;

@@ -1958,9 +1958,10 @@ that name stops selecting either owner. This also applies when the other
 server's tools were registered before the script started. Calls to withdrawn
 tools reject through saved functions and through fresh lookups of the exact
 published name. Discovery and loose alias matching omit withdrawn tools,
-while the current script's startup exports remain a snapshot. The next script
-starts with the updated selection. Tools selected by their own published names
-remain callable.
+while the current script's startup exports remain a snapshot. A call that
+publishes the competing server updates loose alias matching even if that call
+rejects. The next script starts with the updated selection. Tools selected by
+their own published names remain callable.
 The exact name takes precedence over generated and loose aliases in flat
 lookups and within the selected owner in dotted lookups. For example, a
 published `toString` tool is callable as `tools.mcp.docs.toString()` even

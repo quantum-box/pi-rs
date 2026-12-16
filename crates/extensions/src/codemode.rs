@@ -1856,7 +1856,12 @@ fn install_globals(
                                     )
                                     .await;
                             }
-                            nested_tool_value(&name, outcome)
+                            let mut reply = nested_tool_value(&name, outcome);
+                            if live && owner.is_some() {
+                                reply["withdrawnMcpTools"] =
+                                    json!(catalog.withdrawn_visible_tools());
+                            }
+                            reply
                         }
                         Err(error) => json!({"ok":false,"error":error.to_string()}),
                     };

@@ -77,6 +77,12 @@ fn codemode_late_discovery_withdraws_already_registered_mcp_tools() {
 }
 
 #[test]
+fn codemode_pending_calls_update_aliases_after_a_name_collision() {
+    run_fixture("codemode-late-name-collision-by-call");
+    run_fixture("codemode-late-name-collision-registered-by-call");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }
