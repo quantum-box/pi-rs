@@ -15,6 +15,7 @@ aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
 aws-smithy-runtime-api = { version = "1", features = ["http-1x", "http-02x"] }
 aws-config = { version = "=1.8.1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"
+aws-runtime = "1.6.0"
 aws-sdk-bedrockruntime = "=1.124.0"
 aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
 aws-types = "1"

@@ -54,7 +54,13 @@ impl OpenAiResponsesAdapter {
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::Config("invalid bearer token".into()));
         }
+        let mut headers = reqwest::header::HeaderMap::new();
+        let identity = crate::model::durable_client_identity();
+        if let Some(user_agent) = identity.native_user_agent()? {
+            headers.insert(reqwest::header::USER_AGENT, user_agent);
+        }
         let client = Client::builder()
+            .default_headers(headers)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))

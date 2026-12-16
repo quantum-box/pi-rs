@@ -18,8 +18,8 @@ pub use options::{
     ReasoningLevel, ThinkingBudgets, ThinkingDisplay, requires_thinking, thinking_levels,
 };
 use pi_rs_core::{
-    CacheRetention, Error, Message, Model, ModelEvent, ModelMetadata, ModelRequest, ModelStream,
-    ProviderReplay, ResolvedModelIdentity, Result, ToolCall, ToolCallDelta, Usage,
+    CacheRetention, ClientIdentity, Error, Message, Model, ModelEvent, ModelMetadata, ModelRequest,
+    ModelStream, ProviderReplay, ResolvedModelIdentity, Result, ToolCall, ToolCallDelta, Usage,
 };
 use serde_json::Value;
 use std::borrow::Cow;
@@ -63,6 +63,7 @@ type ReasoningResolver = dyn Fn(&str) -> ModelReasoning + Send + Sync;
 pub struct Bedrock {
     client: std::sync::Arc<tokio::sync::OnceCell<Client>>,
     headers: BTreeMap<String, Vec<String>>,
+    user_agent_suffix: Option<Cow<'static, str>>,
     sensitive_headers: BTreeSet<String>,
     unsupported: Option<String>,
     bearer: Option<String>,
@@ -97,6 +98,7 @@ impl Bedrock {
         Self {
             client: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             headers: BTreeMap::new(),
+            user_agent_suffix: Some(Cow::Borrowed(headers::DEFAULT_USER_AGENT_SUFFIX)),
             sensitive_headers: BTreeSet::new(),
             unsupported: None,
             bearer: None,
@@ -214,6 +216,7 @@ impl Bedrock {
         Self {
             client: std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(client))),
             headers: BTreeMap::new(),
+            user_agent_suffix: Some(Cow::Borrowed(headers::DEFAULT_USER_AGENT_SUFFIX)),
             sensitive_headers: BTreeSet::new(),
             unsupported: None,
             bearer: None,
@@ -243,6 +246,15 @@ impl Bedrock {
             force_cache,
             summary: false,
         }
+    }
+
+    /// Configure the identity appended to the AWS SDK User-Agent for ConverseStream.
+    /// An explicit request User-Agent takes precedence. The suffix applies only
+    /// to a single User-Agent matching the SDK default. An empty custom value
+    /// disables the suffix.
+    pub fn with_client_identity(mut self, identity: &ClientIdentity) -> Result<Self> {
+        self.user_agent_suffix = headers::user_agent_suffix(identity)?.map(Cow::Owned);
+        Ok(self)
     }
 
     /// Replace custom request headers; authentication and SigV4 headers are ignored.
@@ -1934,8 +1946,15 @@ impl Bedrock {
         } else {
             None
         };
-        if !headers.is_empty() {
-            request = request.mutate_request(move |request| headers::apply(request, &headers));
+        let suffix = self
+            .user_agent_suffix
+            .clone()
+            .filter(|_| !headers.contains_key("user-agent"));
+        if !headers.is_empty() || suffix.is_some() {
+            request = request.interceptor(headers::RequestHeaders {
+                custom: headers,
+                user_agent_suffix: suffix,
+            });
         }
         let request = request.send();
         let guarded_dispatch = has_secrets.then(|| {

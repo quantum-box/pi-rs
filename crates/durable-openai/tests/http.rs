@@ -81,6 +81,14 @@ fn server_with_options(
                 .to_ascii_lowercase()
                 .contains("authorization: bearer fixture-secret\r\n")
         );
+        let identity = pi_rs_durable::model::durable_client_identity();
+        assert_eq!(identity.client.as_deref(), Some("pi-rs-durable"));
+        let expected = format!("user-agent: {}", identity.format_user_agent());
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&expected))
+        );
         tx.send(serde_json::from_slice(&b[end..end + len]).unwrap())
             .unwrap();
         if delay {

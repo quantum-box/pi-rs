@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
-use pi_rs::{Error, Result};
+use pi_rs::{Error, Result, trim_ecmascript_whitespace};
 use reqwest::Url;
 use serde_json::Value;
 
@@ -355,7 +355,7 @@ fn parse_source<'a>(
     home: Option<&Path>,
 ) -> Result<std::result::Result<ConfiguredSource<'a>, PackageSourceExclusion>> {
     use PackageSourceExclusion::InvalidInstallSource;
-    let trimmed = raw.trim();
+    let trimmed = trim_ecmascript_whitespace(raw);
     if let Some(specification) = trimmed.strip_prefix("cargo:") {
         let specification = specification.trim();
         let (name, selector) = match specification.split_once('@') {
