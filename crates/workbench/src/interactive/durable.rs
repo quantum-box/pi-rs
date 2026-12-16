@@ -3216,19 +3216,27 @@ for line in sys.stdin:
         };
         let mut result = outcome.tool_content();
         result.push_str("\n[WARN metadata_truncated] tool result metadata exceeded 65536 bytes");
-        let plain_json =
-            r#"{"data":{"content":[{"type":"text","text":"plain JSON"}]},"attachments":[]}"#;
+        let plain_json = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
         conversation.event(
             &mut view,
             &mut args,
             json!({
                 "type":"response","command":"get_foreground_subagent","id":request["id"],
                 "success":true,"data":{"conversationId":child,"messages":[
-                    {"role":"tool","content":result},
-                    {"role":"tool","content":plain_json},
+                    {"role":"tool","content":result,"is_structured":true},
+                    {"role":"tool","content":plain_json,"is_structured":false},
                     {"role":"assistant","content":"final answer"}
                 ]}
             }),
+        );
+        assert_eq!(
+            conversation
+                .foreground_viewer
+                .as_ref()
+                .unwrap()
+                .images
+                .len(),
+            1
         );
         let theme = Theme::system();
         let keys = Keys::default();
@@ -3266,13 +3274,37 @@ for line in sys.stdin:
         assert!(hidden.iter().all(|row| row.image.is_none()));
         let text = joined(&hidden);
         assert!(text.contains("before image[image · image/png]after image"));
+        assert!(text.contains(plain_json));
         assert!(!text.contains(png.as_str()));
 
         view.graphics = Renderer::test_with_protocol(None);
         args.settings = load_settings(true);
         let unsupported = draw(&view, &args);
         assert!(unsupported.iter().all(|row| row.image.is_none()));
-        assert!(joined(&unsupported).contains("before image[image · image/png]after image"));
+        let text = joined(&unsupported);
+        assert!(text.contains("before image[image · image/png]after image"));
+        assert!(text.contains(plain_json));
+        assert!(!text.contains(png.as_str()));
+    }
+
+    #[test]
+    fn foreground_legacy_image_result_without_provenance_keeps_rendering() {
+        let png = foreground_test_png();
+        let content = pi_rs::Outcome::Structured {
+            data: json!({"content": [{"type":"image","data":png,"mimeType":"image/png"}]}),
+            attachments: vec![],
+        }
+        .tool_content();
+        let mut images = Vec::new();
+        let lines = foreground_transcript(
+            &json!({"messages":[{"role":"tool","content":content}]}),
+            &mut images,
+        );
+        assert_eq!(images.len(), 1);
+        assert!(matches!(
+            lines.as_slice(),
+            [TranscriptLine::Text { .. }, TranscriptLine::Image { .. }]
+        ));
     }
 
     #[test]

@@ -138,6 +138,11 @@ async fn oversized_structured_metadata_reports_limit_without_false_schema_failur
     let c = s.conversation(id).unwrap();
     let result = &c.tool_results[0];
     assert!(result.metadata_truncated && result.structured_output.is_none());
+    assert!(c.messages.iter().any(|message| matches!(
+        message,
+        Message::Tool { is_structured: Some(false), content, .. }
+            if content.contains("metadata_truncated")
+    )));
     assert!(
         result
             .diagnostics
@@ -462,7 +467,7 @@ async fn output_replacement_withholds_schema_bearing_structured_value() {
     assert!(
         c.messages
             .iter()
-            .any(|m| matches!(m, Message::Tool { content, .. } if content == "REDACTED"))
+            .any(|m| matches!(m, Message::Tool { content, is_structured: Some(false), .. } if content == "REDACTED"))
     );
     assert!(
         !h.history(
