@@ -2107,7 +2107,9 @@ that name stops selecting either owner. This also applies when the other
 server's tools were registered before the script started. Calls to withdrawn
 tools reject through saved functions and through fresh lookups of the exact
 published name. A later model call in the same reply rejects a withdrawn
-name before authorization. The scheduler checks again immediately before dispatch.
+name before authorization. The scheduler rechecks direct and nested calls
+immediately before dispatch. A nested call still waiting for authorization
+can be withdrawn by concurrent discovery in the same script.
 Discovery and loose alias matching omit withdrawn tools,
 while the current script's startup exports remain a snapshot. A call that
 publishes the competing server updates loose alias matching even if that call
