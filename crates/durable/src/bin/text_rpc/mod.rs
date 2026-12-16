@@ -544,28 +544,32 @@ pub(super) async fn run(
                     continue;
                 }
                 match received {
-                    Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry")) => {
+                    Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry" | "navigate_entry")) => {
                         let mut child_inputs = RpcInputContext::new(model);
                         let result = switch_session_entry(scheduler, model, &mut child_inputs, id, watching, &request)
-                            .and_then(|(child, state, child_model)| {
+                            .and_then(|switched| {
                                 let child_tools = if model.has_coding_tools {
-                                    Some(ToolEvents::new(scheduler, child, &state).map_err(|error| error.to_string())?)
+                                    Some(ToolEvents::new(scheduler, switched.id, &switched.state).map_err(|error| error.to_string())?)
                                 } else {
                                     None
                                 };
-                                if child != id {
+                                if switched.id != id {
                                     inputs = child_inputs;
                                 }
-                                id = child;
-                                provider_model = child_model;
-                                seen = settled_submissions(&state);
+                                id = switched.id;
+                                provider_model = switched.provider_model;
+                                seen = settled_submissions(&switched.state);
                                 tools = child_tools;
-                                Ok(Some(json!({
+                                let mut data = json!({
                                     "sessionId": id,
-                                    "sessionName": state.session_name(),
+                                    "sessionName": switched.state.session_name(),
                                     "model": {"id": provider_model},
-                                    "messages": messages(&state)
-                                })))
+                                    "messages": messages(&switched.state)
+                                });
+                                if let Some(draft) = switched.draft {
+                                    data["editorDraft"] = draft;
+                                }
+                                Ok(Some(data))
                             });
                         reply(&request, result)?;
                     }
@@ -600,6 +604,13 @@ fn settled_submissions(state: &Conversation) -> HashSet<Uuid> {
         .collect()
 }
 
+struct SessionSwitch {
+    id: Uuid,
+    state: Conversation,
+    provider_model: String,
+    draft: Option<Value>,
+}
+
 fn switch_session_entry(
     scheduler: &mut Scheduler,
     model: &RoutedModel,
@@ -607,7 +618,7 @@ fn switch_session_entry(
     source: Uuid,
     watching: bool,
     request: &Value,
-) -> Result<(Uuid, Conversation, String), String> {
+) -> Result<SessionSwitch, String> {
     let current = scheduler
         .conversation(source)
         .map_err(|error| error.to_string())?;
@@ -618,27 +629,44 @@ fn switch_session_entry(
         .as_str()
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or("Invalid session entry ID")?;
-    let child = if request["type"] == "checkout_entry" {
-        scheduler
-            .checkout_session_entry(source, entry)
-            .map_err(|error| error.to_string())?;
-        source
-    } else {
-        scheduler
-            .fork_by_entry_id(source, entry)
-            .map_err(|error| error.to_string())?
+    let (id, draft) = match request["type"].as_str() {
+        Some("navigate_entry") => {
+            let draft = scheduler
+                .navigate_session_entry(source, entry)
+                .map_err(|error| error.to_string())?
+                .as_ref()
+                .map(session_history::editor_draft);
+            (source, draft)
+        }
+        Some("checkout_entry") => {
+            scheduler
+                .checkout_session_entry(source, entry)
+                .map_err(|error| error.to_string())?;
+            (source, None)
+        }
+        _ => (
+            scheduler
+                .fork_by_entry_id(source, entry)
+                .map_err(|error| error.to_string())?,
+            None,
+        ),
     };
-    let state = if child == source {
+    let state = if id == source {
         scheduler.conversation(source)
     } else {
-        inputs.prepare(scheduler, child, model)
+        inputs.prepare(scheduler, id, model)
     }
     .map_err(|error| error.to_string())?;
     let provider_model = model
         .provider_model(&state.config.model)
         .map_err(|error| error.to_string())?
         .to_owned();
-    Ok((child, state, provider_model))
+    Ok(SessionSwitch {
+        id,
+        state,
+        provider_model,
+        draft,
+    })
 }
 
 fn input_reader() -> tokio::sync::mpsc::Receiver<Result<Value, String>> {

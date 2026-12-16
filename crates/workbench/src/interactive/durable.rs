@@ -334,7 +334,7 @@ impl Conversation {
                     }
                     return;
                 }
-                if matches!(command, Some("fork_at_entry" | "checkout_entry")) {
+                if matches!(command, Some("fork_at_entry" | "navigate_entry")) {
                     self.navigation_pending = false;
                     if event["success"] == true {
                         self.tree = None;
@@ -353,8 +353,17 @@ impl Conversation {
                         view.regular.live_prefix.clear();
                         view.regular.max_rows = 0;
                         restore_messages(view, self.session_id.as_deref(), &event["data"]);
+                        if let Some(draft) = event["data"].get("editorDraft")
+                            && view.editor.text.trim().is_empty()
+                            && view.draft_images.is_empty()
+                        {
+                            view.editor.replace(message_text(draft));
+                            view.draft_images = message_images(draft);
+                        }
                         view.append(if command == Some("fork_at_entry") {
                             "Forked to new session"
+                        } else if event["data"].get("editorDraft").is_some() {
+                            "Moved before selected input"
                         } else {
                             "Moved to selected entry"
                         });
@@ -810,7 +819,9 @@ impl Conversation {
             }
             Input::Select(Selection::Checkout(record)) => {
                 if let Some(row) = tree.row(record) {
-                    if matches!(self.tree_action, TreeAction::Checkout) && Some(row.id) == tree.leaf
+                    if matches!(self.tree_action, TreeAction::Checkout)
+                        && Some(row.id) == tree.leaf
+                        && !row.is_user_input
                     {
                         // The picker can outlive the turn that produced its snapshot.
                         let request = Uuid::new_v4();
@@ -823,7 +834,7 @@ impl Conversation {
                         ));
                     } else {
                         let command = match self.tree_action {
-                            TreeAction::Checkout => "checkout_entry",
+                            TreeAction::Checkout => "navigate_entry",
                             TreeAction::Fork => "fork_at_entry",
                         };
                         send(json!({"type":command,"entryId":row.id}))?;
@@ -890,7 +901,7 @@ impl Conversation {
                 ));
             }
         } else {
-            send(json!({"type":"checkout_entry","entryId":selected}))?;
+            send(json!({"type":"navigate_entry","entryId":selected}))?;
             self.navigation_pending = true;
         }
         Ok(true)
@@ -919,6 +930,7 @@ struct TerminalTree {
 struct TreeRow {
     id: Uuid,
     text: String,
+    is_user_input: bool,
 }
 
 impl TerminalTree {
@@ -1016,7 +1028,11 @@ impl TerminalTree {
             });
             parents.insert(record, (parent, kind));
             descriptions.insert(record, description);
-            rows.push(TreeRow { id, text });
+            rows.push(TreeRow {
+                id,
+                text,
+                is_user_input: kind == TreeEntryKind::User,
+            });
         }
         let leaf = entry_id(&data["leafId"]);
         let head = leaf
@@ -1819,6 +1835,35 @@ for line in sys.stdin:
             view.regular.committed = view.lines.len();
             view.regular.committed_rows = 3;
             view.regular.max_rows = 8;
+        }
+    }
+
+    #[test]
+    fn late_copy_cannot_cross_a_fork_or_same_session_checkout() {
+        let mut view = View::default();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut conversation = Conversation::default();
+        for command in ["fork_at_entry", "navigate_entry"] {
+            let id = Uuid::new_v4();
+            conversation.copy_request = Some(CopyRequest {
+                id,
+                flash_confirmation: true,
+            });
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":command,"success":true,
+                    "data":{"sessionId":"same","messages":[]}}),
+            );
+            assert!(conversation.copy_request.is_none());
+            let displayed = view.lines.len();
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({"type":"response","command":"get_last_assistant_text",
+                    "id":id,"success":false,"error":"old context"}),
+            );
+            assert_eq!(view.lines.len(), displayed);
         }
     }
 
@@ -2998,7 +3043,7 @@ for line in sys.stdin:
         ));
 
         for (command, name, expected) in [
-            ("checkout_entry", json!("Earlier title"), "Earlier title"),
+            ("navigate_entry", json!("Earlier title"), "Earlier title"),
             ("fork_at_entry", Value::Null, session.as_str()),
         ] {
             let mut data = json!({"sessionId":session,"messages":[]});
@@ -3016,6 +3061,33 @@ for line in sys.stdin:
                 Some(Entry::Notice(text)) if text.starts_with(&format!("Durable session ID {session}"))
             ));
         }
+    }
+
+    #[test]
+    fn navigation_restores_an_input_and_its_image_in_an_empty_editor() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation {
+            navigation_pending: true,
+            ..Default::default()
+        };
+        let response = json!({
+            "type": "response", "command": "navigate_entry", "success": true,
+            "data": {"messages": [], "editorDraft": {
+                "role": "user", "content": [
+                    {"type":"text","text":"original draft"},
+                    {"type":"image","mimeType":"image/png","data":"aW1hZ2U="}
+                ]
+            }}
+        });
+        conversation.event(&mut view, &mut args, response.clone());
+        assert!(!conversation.navigation_pending);
+        assert_eq!(view.editor.text, "original draft");
+        assert_eq!(view.draft_images[0].data, "aW1hZ2U=");
+        view.editor.replace("existing draft".into());
+        conversation.event(&mut view, &mut args, response);
+        assert_eq!(view.editor.text, "existing draft");
+        assert_eq!(view.draft_images.len(), 1);
     }
 
     #[test]
@@ -3093,7 +3165,7 @@ for line in sys.stdin:
             } else {
                 assert_eq!(
                     requests[1],
-                    json!({"type":"checkout_entry","entryId":selected})
+                    json!({"type":"navigate_entry","entryId":selected})
                 );
                 assert!(view.picker.is_some());
                 assert!(conversation.navigation_pending);
