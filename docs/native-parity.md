@@ -2898,9 +2898,12 @@ before UTF-16 normalization and their earlier collision suffixes.
 additional search terms, including the shared spelling of colliding tools. Exact
 MCP name queries use Pi's UTF-16 normalization and return the registered name
 for the next model call. Codemode uses the same normalization for registered
-MCP tools in new runs. Durable runs save their MCP search names at admission
-and reuse them on replay. Startup snapshots from earlier versions retain their
-original search behavior.
+MCP tools in new runs. Durable Codemode saves the registered namespaces and
+search names at admission and reuses them on replay. Checkpointable
+registrations forward the original name supplied by the underlying tool.
+When a tool or external host provides only the published name, Codemode
+searches by that name and the other catalog text. Startup snapshots from
+earlier versions retain their original search behavior.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
@@ -3271,10 +3274,11 @@ link-source fields for model projection and records which field the MCP adapter
 added. New Codemode runs use that evidence to omit the internal field from
 script responses. Untagged responses need a registered MCP namespace and a
 matching result shape before Codemode removes those fields. This preserves
-application fields from local extensions that use MCP-like tool names. When a
-durable startup snapshot predates the MCP search-name field, Codemode reuses
-the original tool-prefix and array-field checks, including for tools saved
-outside a namespace. The model sees a read command
+application fields from local extensions that use MCP-like tool names.
+During replay, Codemode uses the marker on the saved result or the saved
+namespace and matching result shape. For example, an untagged extension
+result saved outside an MCP namespace retains its response fields even when
+the tool name begins with `mcp__`. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting

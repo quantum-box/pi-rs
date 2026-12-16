@@ -1078,32 +1078,31 @@ async fn restore_script_start(
     } else {
         Vec::new()
     };
+    let direct: BTreeSet<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    let declared = recorded_namespaces(&namespaces);
     let mut registered = host.script_tool_namespaces();
-    for namespace in &namespaces {
-        for tool in &namespace.tools {
-            registered
-                .entry(tool.name.clone())
-                .or_insert_with(|| namespace.name.clone());
+    registered.retain(|name, _| direct.contains(name.as_str()) || declared.contains_key(name));
+    for (name, namespace) in declared {
+        if !direct.contains(name.as_str()) {
+            registered.entry(name).or_insert(namespace);
         }
     }
     let original_names = host.script_tool_original_names();
-    let mcp_search_names = tools
+    let mcp_search_names = registered
         .iter()
-        .chain(namespaces.iter().flat_map(|namespace| &namespace.tools))
-        .filter(|tool| {
-            registered
-                .get(&tool.name)
-                .is_some_and(|namespace| namespace.starts_with("mcp__"))
-        })
-        .map(|tool| {
-            let original = original_names.get(&tool.name).unwrap_or(&tool.name);
-            (tool.name.clone(), original.clone())
+        .filter(|(_, namespace)| namespace.starts_with("mcp__"))
+        .map(|(name, _)| {
+            (
+                name.clone(),
+                original_names.get(name).unwrap_or(name).clone(),
+            )
         })
         .collect();
     let candidate = CodeModeStart {
         fingerprint: fingerprint.clone(),
         registered_discovery: true,
         mcp_search_names: Some(mcp_search_names),
+        script_tool_namespaces: Some(registered),
         started_at_millis,
         random_seed,
         timeout_millis,
@@ -1194,10 +1193,16 @@ struct ScriptEnvironment {
     model_queue: Option<ModelQueue>,
 }
 
-impl ScriptEnvironment {
-    fn uses_legacy_mcp_projection(&self) -> bool {
-        !matches!(&self.catalog, ScriptCatalog::Live(_)) && self.mcp_search_names.is_none()
+fn recorded_namespaces(namespaces: &[pi_rs_core::CodeModeNamespace]) -> BTreeMap<String, String> {
+    let mut recorded = BTreeMap::new();
+    for namespace in namespaces {
+        for tool in &namespace.tools {
+            recorded
+                .entry(tool.name.clone())
+                .or_insert_with(|| namespace.name.clone());
+        }
     }
+    recorded
 }
 
 struct RoundScriptContext<'a> {
@@ -1205,8 +1210,7 @@ struct RoundScriptContext<'a> {
     deadline: Option<ScriptDeadline>,
     output: &'a Mutex<Output>,
     model_call: Option<&'a str>,
-    namespaces: &'a [pi_rs_core::CodeModeNamespace],
-    legacy_mcp_projection: bool,
+    tool_namespaces: &'a BTreeMap<String, String>,
 }
 
 async fn evaluate(
@@ -1255,15 +1259,11 @@ async fn evaluate(
                 && start.tools.iter().any(|tool| tool.name == MODEL_OPERATION))
             .then(|| ModelQueue::from_start(&start));
             let catalog = if start.registered_discovery {
-                let mut recorded = BTreeMap::new();
-                for namespace in &start.namespaces {
-                    for tool in &namespace.tools {
-                        recorded
-                            .entry(tool.name.clone())
-                            .or_insert_with(|| namespace.name.clone());
-                    }
-                }
-                ScriptCatalog::Recorded(recorded)
+                ScriptCatalog::Recorded(
+                    start
+                        .script_tool_namespaces
+                        .unwrap_or_else(|| recorded_namespaces(&start.namespaces)),
+                )
             } else {
                 ScriptCatalog::Legacy
             };
@@ -1305,7 +1305,10 @@ async fn evaluate(
         .as_ref()
         .map(|progress| (progress.clone(), host.clone()));
     let rounds = environment.rounds;
-    let legacy_mcp_projection = environment.uses_legacy_mcp_projection();
+    let round_namespaces = match &environment.catalog {
+        ScriptCatalog::Recorded(recorded) => recorded.clone(),
+        _ => recorded_namespaces(&namespaces),
+    };
     let model_queue = environment.model_queue.clone();
     let operation = javascript.async_with(async move |ctx| {
         let result: rquickjs::Result<Option<String>> = async {
@@ -1360,8 +1363,7 @@ async fn evaluate(
                         deadline,
                         output: sink.as_ref(),
                         model_call: model_queue.as_ref().map(|queue| queue.call.as_str()),
-                        namespaces: &namespaces,
-                        legacy_mcp_projection,
+                        tool_namespaces: &round_namespaces,
                     },
                 )
                 .await
@@ -1457,8 +1459,7 @@ async fn advance_script<'js>(
         deadline,
         output,
         model_call,
-        namespaces,
-        legacy_mcp_projection,
+        tool_namespaces,
     } = context;
     let clock: Function = queue.get("clock")?;
     let take: Function = queue.get("take")?;
@@ -1558,11 +1559,8 @@ async fn advance_script<'js>(
                     record_model_output(output, &outcome, *generates_images);
                     tool_value(outcome)
                 } else {
-                    nested_tool_value(name, outcome, legacy_mcp_projection, || {
-                        namespaces
-                            .iter()
-                            .find(|namespace| namespace.tools.iter().any(|tool| tool.name == *name))
-                            .map(|namespace| namespace.name.as_str())
+                    nested_tool_value(name, outcome, || {
+                        tool_namespaces.get(name).map(String::as_str)
                     })
                 };
                 clock.call::<_, ()>((at_millis as f64,))?;
@@ -1582,7 +1580,6 @@ fn install_globals(
     cancellation: pi_rs_core::CancellationToken,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
 ) -> rquickjs::Result<()> {
-    let legacy_mcp_projection = environment.uses_legacy_mcp_projection();
     let ScriptEnvironment {
         store,
         catalog,
@@ -1784,7 +1781,7 @@ fn install_globals(
                                 )
                                 .await;
                         }
-                        nested_tool_value(&name, outcome, legacy_mcp_projection, || {
+                        nested_tool_value(&name, outcome, || {
                             namespaces.get(&name).map(String::as_str)
                         })
                     }
@@ -1936,7 +1933,6 @@ fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_imag
 fn nested_tool_value<'a>(
     name: &str,
     mut outcome: Outcome,
-    legacy_mcp_projection: bool,
     registered_namespace: impl FnOnce() -> Option<&'a str>,
 ) -> Value {
     let (data, projection) = match &mut outcome {
@@ -1947,18 +1943,9 @@ fn nested_tool_value<'a>(
         _ => return tool_value(outcome),
     };
     if let Some(fields) = data.as_object_mut() {
-        // A saved script must observe the envelope it saw before this field
-        // was recorded separately, even for tools saved outside a namespace.
-        if legacy_mcp_projection {
-            if name.starts_with("mcp__") {
-                if fields.get("contents").is_some_and(Value::is_array) {
-                    fields.shift_remove("piRsResourceReader");
-                }
-                if fields.get("content").is_some_and(Value::is_array) {
-                    fields.shift_remove("piRsLinkSource");
-                }
-            }
-        } else if let Some(field @ ("piRsResourceReader" | "piRsLinkSource")) = projection {
+        // The search snapshot does not establish the origin of response fields.
+        // Use the recorded adapter marker or a registered MCP namespace.
+        if let Some(field @ ("piRsResourceReader" | "piRsLinkSource")) = projection {
             fields.shift_remove(field);
         } else if (fields.contains_key("piRsResourceReader")
             || fields.contains_key("piRsLinkSource"))
@@ -4061,21 +4048,16 @@ mod tests {
                 (untagged, None),
             ] {
                 assert_eq!(
-                    nested_tool_value(name, outcome, false, || namespace),
+                    nested_tool_value(name, outcome, || namespace),
                     json!({"ok":true,"value":expected}),
                     "{name}",
                 );
             }
-            assert_eq!(
-                nested_tool_value(name, legacy.clone(), true, || None),
-                json!({"ok":true,"value":expected}),
-                "{name}",
-            );
             // Without MCP registration or the adapter's marker, current
             // scripts retain even application data with the exact legacy shape.
             for namespace in [None, Some("archive")] {
                 assert_eq!(
-                    nested_tool_value(name, legacy.clone(), false, || namespace),
+                    nested_tool_value(name, legacy.clone(), || namespace),
                     json!({"ok":true,"value":recorded}),
                     "{name}",
                 );
@@ -4091,7 +4073,6 @@ mod tests {
                     data: custom.clone(),
                     attachments: vec![],
                 },
-                false,
                 || Some("mcp__fixture"),
             ),
             json!({"ok":true,"value":custom}),
@@ -4521,7 +4502,11 @@ mod tests {
             });
             if ("piRsLinkSource" in result) throw new Error("replayed MCP projection field leaked");
             const extension = await tools.mcp__archive__lookup({});
-            return result.content[0].text + ("piRsLinkSource" in extension ? " with metadata" : "");
+            await tools.verify({
+                source: extension.piRsLinkSource,
+                reader: extension.piRsResourceReader,
+            });
+            return result.content[0].text;
         "#;
         const PARENT: &str = "mcp__files__parent_lookup";
         const CHILD: &str = "mcp__files__share__find_known";
@@ -4549,8 +4534,8 @@ mod tests {
         impl ToolHost for DiscoveryHost {
             fn tools(&self) -> Vec<ToolSpec> {
                 vec![
-                    spec("mcp__fixture__replay"),
                     spec("mcp__archive__lookup"),
+                    spec("verify"),
                     spec(SHORTENED),
                 ]
             }
@@ -4618,7 +4603,7 @@ mod tests {
                             ],
                             "piRsLinkSource":["fixture","replay"],
                         });
-                        let outcome = if start.mcp_search_names.is_some() {
+                        let outcome = if start.registered_discovery {
                             Outcome::StructuredWithDetails {
                                 data,
                                 attachments: vec![],
@@ -4645,22 +4630,47 @@ mod tests {
                             data: json!({
                                 "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
                                 "piRsLinkSource":["archive","lookup"],
+                                "contents":[{"uri":"mock://notes","text":"Notes"}],
+                                "piRsResourceReader":"mcp__archive__lookup",
                             }),
                             attachments: vec![],
                         };
+                        let saved = serde_json::to_value(outcome).unwrap();
+                        let outcome: Outcome = serde_json::from_value(saved).unwrap();
                         Ok(CodeModeNext::Deliver {
                             id: 2,
                             at_millis: start.as_ref().unwrap().started_at_millis,
                             reply: Box::new(outcome.into()),
                         })
                     }
-                    (2, true, []) => Ok(CodeModeNext::Finished),
+                    (2, false, [call]) => {
+                        assert_eq!(call.name, "verify");
+                        assert_eq!(
+                            call.arguments,
+                            json!({
+                                "source": ["archive", "lookup"],
+                                "reader": "mcp__archive__lookup",
+                            })
+                        );
+                        let start = self.start.lock().unwrap();
+                        Ok(CodeModeNext::Deliver {
+                            id: 3,
+                            at_millis: start.as_ref().unwrap().started_at_millis,
+                            reply: Box::new(Outcome::Succeeded("verified".into()).into()),
+                        })
+                    }
+                    (3, true, []) => Ok(CodeModeNext::Finished),
                     _ => panic!("unexpected Code Mode round"),
                 }
             }
         }
 
         let namespaces = vec![
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__fixture".into(),
+                pending: false,
+                tools: vec![spec("mcp__fixture__replay")],
+            },
             pi_rs_core::CodeModeNamespace {
                 name: "mcp__files".into(),
                 pending: true,
@@ -4683,7 +4693,7 @@ mod tests {
             "random_seed": 7,
             "timeout_millis": null,
             "max_output_tokens": 128,
-            "tools": [spec("mcp__fixture__replay"), spec("mcp__archive__lookup"), spec(SHORTENED)],
+            "tools": [spec("mcp__archive__lookup"), spec("verify"), spec(SHORTENED)],
             "namespaces": &namespaces,
             "output_schemas": {},
             "store": {},
@@ -4694,6 +4704,16 @@ mod tests {
         let registered = CodeModeStart {
             registered_discovery: true,
             ..legacy.clone()
+        };
+
+        let with_search_names = CodeModeStart {
+            mcp_search_names: Some(BTreeMap::from([
+                (SINGLE.into(), SINGLE.into()),
+                (DOUBLE.into(), DOUBLE.into()),
+                (WIDGET.into(), WIDGET.into()),
+                (SHORTENED.into(), format!("{LONG_NAMESPACE}__get__widget")),
+            ])),
+            ..registered.clone()
         };
 
         for (saved, expected) in [
@@ -4712,6 +4732,13 @@ mod tests {
                 }),
             ),
             (
+                Some(with_search_names),
+                json!({
+                    "namespace":"mcp__files__share", "described":[CHILD], "matches":[CHILD],
+                    "declared":true, "scoped":true, "member":DOUBLE, "shortened":SHORTENED,
+                }),
+            ),
+            (
                 None,
                 json!({
                     "namespace":"mcp__files__share", "described":[CHILD], "matches":[CHILD],
@@ -4720,6 +4747,9 @@ mod tests {
             ),
         ] {
             let new_run = saved.is_none();
+            let has_search_names = saved
+                .as_ref()
+                .is_none_or(|start| start.mcp_search_names.is_some());
             let registered_discovery = saved
                 .as_ref()
                 .is_none_or(|start| start.registered_discovery);
@@ -4747,12 +4777,12 @@ mod tests {
                 let output = reply.outcome.tool_content();
                 assert!(!reply.outcome.is_error(), "{output}");
                 assert!(output.contains("replayed discovery"), "{output}");
-                assert_eq!(output.contains("with metadata"), new_run, "{output}");
                 let mut start = host.start.lock().unwrap();
                 let serialized = serde_json::to_vec(start.as_ref().unwrap()).unwrap();
                 let round_trip: CodeModeStart = serde_json::from_slice(&serialized).unwrap();
                 assert_eq!(round_trip.registered_discovery, registered_discovery);
-                assert_eq!(round_trip.mcp_search_names.is_some(), new_run);
+                assert_eq!(round_trip.mcp_search_names.is_some(), has_search_names);
+                assert_eq!(round_trip.script_tool_namespaces.is_some(), new_run);
                 *start = Some(round_trip);
             }
         }
@@ -4825,6 +4855,7 @@ mod tests {
             fingerprint: "namespace-vm-fixture".into(),
             registered_discovery: true,
             mcp_search_names: None,
+            script_tool_namespaces: None,
             started_at_millis: 100,
             random_seed: 1,
             timeout_millis: None,
