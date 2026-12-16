@@ -204,6 +204,8 @@ An authenticated standalone block reset can be reopened at an interior message. 
 
 An interior append cut requires evidence for the exact prefix and its document boundary. The restored prefix keeps the ordered blocks. Missing evidence and incomplete tool exchanges reject the cut.
 
+When several resets commit together after a failure, checkout verifies the selected reset and can stop inside it. The active transcript changes while the session keeps its current documents.
+
 **Defined session documents:** The same checked host transaction can read and
 change current-only documents shared through an enrolled session. Forks
 inherit membership and read the same current value. Changing membership or
