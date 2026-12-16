@@ -917,11 +917,19 @@ responses can precede those writes' responses. The rejected changes do not take
 effect, and a client may retry after pending writes finish. Pi's handler forwards
 the mode without native's enum validation. This bound applies
 to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
-while abort and extension UI responses remain available. If pending input
-holds up mode application, the five-second input grace starts when RPC accepts
-shutdown or reaches stdin EOF. Pi's JSONL reader dispatches lines without
-waiting for earlier command handlers and does not promise FIFO ordering for
-all RPC responses.
+while abort and extension UI responses remain available. After the worker
+reports startup complete, shutdown or stdin EOF starts a five-second input
+grace if an unacknowledged prompt, steering input, follow-up input, or clear
+precedes an unapplied mode in worker dispatch order. When this grace expires,
+RPC lets settings writes for previously applied modes finish before stopping
+the worker for that input. Stdin EOF also starts a
+five-second drain for pending clears, including deferred clears. On either
+exit path, the deadline ends once the input wait and any EOF clear have
+finished, provided RPC has yet to begin an explicit shutdown. If the mode has
+applied and only its settings write is pending, a later input that blocks
+another mode gets a fresh five seconds. Pi's JSONL reader dispatches lines
+without waiting for earlier command handlers and does not promise FIFO
+ordering for all RPC responses.
 Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this
