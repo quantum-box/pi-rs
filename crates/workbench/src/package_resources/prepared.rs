@@ -10,7 +10,7 @@ use super::{
 };
 use crate::package_install::{
     InstalledPackage, PackageInstallPermissions, PackageSource,
-    cli::refresh_local_extension_candidates, install_or_reuse, validate_source,
+    cli::refresh_local_extension_candidates, install_or_reuse_with_generation, validate_source,
 };
 
 /// One prepared declaration in the configured package plan's precedence order.
@@ -116,7 +116,7 @@ pub async fn prepare_configured_packages_with_home(
         targets.push(target);
     }
 
-    let mut installed_sources: Vec<InstalledPackage> = Vec::new();
+    let mut installed_sources: Vec<(InstalledPackage, PathBuf)> = Vec::new();
     let mut slots = Vec::with_capacity(plan.slots.len());
     for (slot, target) in plan.slots.iter().zip(&targets) {
         let filter_root = match &slot.target {
@@ -128,18 +128,19 @@ pub async fn prepare_configured_packages_with_home(
             ConfiguredPackageTarget::Install(source) => {
                 let install_index = if let Some(index) = installed_sources
                     .iter()
-                    .position(|installed| &installed.source == source)
+                    .position(|(installed, _)| &installed.source == source)
                 {
                     index
                 } else {
-                    let installed = install_or_reuse(source.clone(), cache, permissions)
-                        .await
-                        .map_err(|error| {
-                            Error::Config(format!(
-                                "{:?} package {} install failed: {error}",
-                                slot.scope, slot.index
-                            ))
-                        })?;
+                    let (installed, generation) =
+                        install_or_reuse_with_generation(source.clone(), cache, permissions)
+                            .await
+                            .map_err(|error| {
+                                Error::Config(format!(
+                                    "{:?} package {} install failed: {error}",
+                                    slot.scope, slot.index
+                                ))
+                            })?;
                     if !approve_resource_reads(&installed) {
                         return Err(Error::Config(format!(
                             "{:?} package {} installed resource read approval denied",
@@ -147,14 +148,15 @@ pub async fn prepare_configured_packages_with_home(
                         )));
                     }
                     let index = installed_sources.len();
-                    installed_sources.push(installed);
+                    installed_sources.push((installed, generation));
                     index
                 };
-                let installed = &installed_sources[install_index];
+                let (installed, generation) = &installed_sources[install_index];
                 let mut candidates = installed.executable_candidates.clone();
                 if let Some(filter_root) = filter_root.as_deref() {
                     refresh_local_extension_candidates(
                         &installed.root,
+                        generation,
                         filter_root,
                         home,
                         &mut candidates,

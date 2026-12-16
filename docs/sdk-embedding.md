@@ -12,6 +12,29 @@ and [model and credential snapshots](#reload-saved-keys-and-model-routes)
 through `pi-rs-workbench`.
 [Upstream SDK factory](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/coding-agent/src/core/sdk.ts#L191-L206)
 
+## Embedding the native workbench
+
+A standalone Cargo project that depends on `pi-rs-workbench` by path needs
+the two vendored `reqwest` patches in its own workspace root. Cargo does
+not inherit patches from a path dependency. For a Tauri host whose Rust
+workspace and the pi-rs checkout are sibling directories, use the following
+entries. Adjust the paths relative to the manifest containing each entry.
+
+```toml
+# In the host crate
+[dependencies]
+pi-rs-workbench = { path = "../pi-rs/crates/workbench" }
+
+# In the host workspace root
+[patch.crates-io]
+reqwest-012 = { package = "reqwest", path = "../pi-rs/vendor/reqwest-0.12.28" }
+reqwest-013 = { package = "reqwest", path = "../pi-rs/vendor/reqwest-0.13.5" }
+```
+
+Keep the patch versions in sync with the checked-out pi-rs `Cargo.toml`.
+Verify that the host lockfile selects both local versions with `cargo tree`.
+The workbench uses the vendored HTTP client's `observe_post_status` hook.
+
 ## Installing native packages
 
 `pi_rs_workbench::package_install::install_or_reuse` prepares an exact
@@ -69,7 +92,14 @@ Use `plan_configured_packages` with settings layers that the host already
 read and admitted. Pass approved local roots and a
 `ConfiguredPackageApproval` for each exact installation it approves.
 `prepare_configured_packages` can install or reuse approved local, Git, and
-Cargo packages before resource discovery.
+Cargo packages before resource discovery. Use
+`prepare_configured_packages_with_home` for home-relative manifest rules.
+Pass the same absolute home to planning, preparation, and discovery.
+The callback sees the original receipt. Once reads are approved, both
+functions check local candidates against the current manifest. With an
+explicit home, `+~/` and `-~/` refer to that home. Without one, overrides
+treat `~` as a package-relative component. Review the final candidate list
+separately before authorizing execution.
 An installation approval binds the original settings source and its scope
 to a native `PackageSource`. The host supplies the resolved full Git commit
 or exact Cargo version when the declaration uses a moving selector. npm
@@ -97,10 +127,11 @@ let plan = plan_configured_packages(
     &approved_local_roots,
     &approved_installations,
 )?;
-let prepared = prepare_configured_packages(
+let prepared = prepare_configured_packages_with_home(
     &plan,
     &cache,
     &tool_permissions,
+    home.as_deref(),
     approve_installed_resource_reads,
 ).await?;
 let mut replacement = factory.load_with_prepared_package_command_origins(

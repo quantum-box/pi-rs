@@ -348,7 +348,9 @@ pub(crate) fn order_manifest_extensions_with_filter_root<T>(
     let sources: Vec<_> = patterns
         .iter()
         .filter(|pattern| !pattern.starts_with(['!', '+', '-']))
-        .filter_map(|pattern| resolve_filter_pattern(pattern, false, &home).ok())
+        // Plain sources are resolved from the package, even under a literal
+        // "~" directory. Home expansion applies to the overrides below.
+        .map(|pattern| (pattern.replace('\\', "/"), Path::new(pattern).is_absolute()))
         .collect();
     if sources.is_empty() {
         return;

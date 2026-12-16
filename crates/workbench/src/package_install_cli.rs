@@ -473,10 +473,7 @@ pub fn collect_executables(
             let path = root.join(name);
             let is_file = if let Some(dir) = scoped {
                 let relative = Path::new(name);
-                if !relative
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-                {
+                if !is_scoped_relative_path(relative) {
                     return Err(Error::Config(format!(
                         "package extension path must be relative to its approved root: {name}"
                     )));
@@ -565,6 +562,7 @@ fn matches_local_extension_override(
 /// Recheck local receipt candidates after the host approves installed-resource reads.
 pub(crate) fn refresh_local_extension_candidates(
     root: &Path,
+    generation: &Path,
     filter_root: &Path,
     home: Option<&Path>,
     candidates: &mut Vec<PathBuf>,
@@ -578,10 +576,27 @@ pub(crate) fn refresh_local_extension_candidates(
             result => result?,
         };
     let pi = manifest_pi(&manifest.manifest)?;
+    let patterns = resource_patterns(pi, "extensions")?;
+    let literal_sources = || {
+        patterns
+            .iter()
+            .filter(|name| is_literal_executable_source(name))
+            .map(Path::new)
+            .filter(|path| is_scoped_relative_path(path))
+    };
+    let declared: HashSet<_> = literal_sources().map(|path| root.join(path)).collect();
+    // Reuse only candidates from the approved generation, current literal
+    // sources or the convention directory. A cache may live inside the source.
+    let has_binaries = candidates.iter().any(|path| path.starts_with(generation));
+    let conventional = root.join("extensions");
+    candidates.retain(|path| {
+        path.starts_with(generation)
+            || declared.contains(path)
+            || (!has_binaries && path.parent() == Some(conventional.as_path()))
+    });
     if !has_resource_fields(pi) {
         return Ok(());
     }
-    let patterns = resource_patterns(pi, "extensions")?;
     let comparison_root = comparable_path(root);
     let alias_for = |path: &Path| {
         let comparison = comparable_path(path);
@@ -601,17 +616,7 @@ pub(crate) fn refresh_local_extension_candidates(
         return Ok(());
     }
     let mut seen: HashSet<_> = candidates.iter().cloned().collect();
-    for source in patterns
-        .iter()
-        .filter(|name| is_literal_executable_source(name))
-    {
-        let relative = Path::new(source);
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-        {
-            continue;
-        }
+    for relative in literal_sources() {
         let path = root.join(relative);
         if seen.contains(&path) || !selected(&path) {
             continue;
@@ -646,6 +651,11 @@ fn home_filter_suffix(target: &str) -> Option<&str> {
 
 fn is_literal_executable_source(name: &str) -> bool {
     !name.starts_with(['!', '+', '-']) && !has_path_glob(name) && !has_extglob(name)
+}
+
+fn is_scoped_relative_path(path: &Path) -> bool {
+    path.components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 fn scoped_executable_at(scope: &Dir, relative: &Path) -> Result<bool> {

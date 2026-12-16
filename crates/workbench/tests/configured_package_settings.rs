@@ -1596,6 +1596,41 @@ async fn approved_home_overrides_preserve_literal_tilde_extension_sources() {
             receipt,
             "{id}"
         );
+
+        // A literal source restored by the explicit home must keep its
+        // declared position even when preparation appended it to the receipt.
+        let kept = root.join("bin/keep");
+        executable(&kept, "kept");
+        let ordered_cache = home.join(format!("{id}-order"));
+        fs::create_dir(&ordered_cache).unwrap();
+        fs::write(
+            root.join("pi-package.json"),
+            json!({"pi": {"extensions": ["~/pkg/bin/run", "bin/keep", "bin/run", exclusion]}})
+                .to_string(),
+        )
+        .unwrap();
+        let ordered = prepare_configured_packages_with_home(
+            &plan,
+            &ordered_cache,
+            &permissions,
+            Some(&home),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        let (snapshot, _) = ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                &ordered,
+                Some(&home),
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot.extension_candidates,
+            [literal.clone(), kept],
+            "{id}"
+        );
     }
 }
 
@@ -1718,5 +1753,70 @@ async fn approved_local_preparation_refreshes_old_hidden_extension_candidates() 
             )
             .unwrap();
         assert_eq!(snapshot.extension_candidates, expected, "{id}");
+    }
+
+    let kept = root.join("extensions/kept");
+    executable(&kept, "fixture");
+    fs::remove_file(root.join("extensions/unlisted")).unwrap();
+    for (id, current) in [
+        (
+            "removed-source-override-only",
+            json!({"pi": {"extensions": ["!extensions/disabled"]}}),
+        ),
+        (
+            "removed-source-force-only",
+            json!({"pi": {"extensions": ["+./bin/.stale"]}}),
+        ),
+        ("removed-source-glob", json!({"pi": {"extensions": ["**"]}})),
+        ("removed-source-no-resources", json!({"version": "1.0.0"})),
+    ] {
+        let cache = fixture.join(id);
+        fs::create_dir(&cache).unwrap();
+        fs::write(
+            &manifest,
+            json!({"pi": {"extensions": ["bin/.stale", "extensions/kept"]}}).to_string(),
+        )
+        .unwrap();
+        let receipt = install_or_reuse(source.clone(), &cache, &permissions)
+            .await
+            .unwrap();
+        assert_eq!(receipt.executable_candidates, [kept.clone(), stale.clone()]);
+
+        fs::write(&manifest, current.to_string()).unwrap();
+        let fresh_cache = fixture.join(format!("{id}-fresh"));
+        fs::create_dir(&fresh_cache).unwrap();
+        let fresh = install_or_reuse(source.clone(), &fresh_cache, &permissions)
+            .await
+            .unwrap();
+        let expected = std::slice::from_ref(&kept);
+        assert_eq!(fresh.executable_candidates, expected, "{id}");
+
+        let prepared = prepare_configured_packages(&plan, &cache, &permissions, |installation| {
+            assert_eq!(installation, &receipt, "{id}");
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared.slots[0].extension_candidates.as_deref(),
+            Some(expected),
+            "{id}"
+        );
+        let (snapshot, _) = ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                &prepared,
+                None,
+            )
+            .unwrap();
+        assert_eq!(snapshot.extension_candidates, expected, "{id}");
+        assert_eq!(
+            install_or_reuse(source.clone(), &cache, &permissions)
+                .await
+                .unwrap(),
+            receipt,
+            "{id}"
+        );
     }
 }
