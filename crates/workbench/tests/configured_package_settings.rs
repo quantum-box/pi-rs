@@ -475,9 +475,9 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         };
         let loader = NativeExtensionLoader {
             sources: vec![
-                source(path_only.clone()),
-                // The same grant can also arrive through the host's manual list.
+                // The host's manual grant precedes the selected package grant.
                 source(snapshot.snapshot.extension_candidates[0].clone()),
+                source(path_only.clone()),
                 source(snapshot.snapshot.extension_candidates[0].clone()),
             ],
             ..Default::default()
@@ -501,14 +501,14 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
             commands[0].command.invocation_name,
             "inspect-package-origin:1"
         );
-        assert!(commands[0].source_info.is_none());
         assert_eq!(
             commands[1].command.invocation_name,
             "inspect-package-origin:2"
         );
+        assert!(commands[1].source_info.is_none());
         let path = root.join("extensions/native-addon");
-        assert_eq!(commands[1].command.source_path.as_deref(), path.to_str());
-        let info = serde_json::to_value(&commands[1]).unwrap()["sourceInfo"].clone();
+        assert_eq!(commands[0].command.source_path.as_deref(), path.to_str());
+        let info = serde_json::to_value(&commands[0]).unwrap()["sourceInfo"].clone();
         assert_eq!(
             info,
             json!({"path":path, "source":source, "scope":scope, "origin":"package"})

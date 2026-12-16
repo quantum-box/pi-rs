@@ -124,9 +124,10 @@ Select the executables the host will separately authorize from
 `replacement.snapshot.extension_candidates`. Put those paths in the host's
 `NativeExtensionLoader` and compose the registry with
 `loader.load_with_package_origins(&replacement.extension_command_origins).await`.
-A manual grant and a package grant for the same executable path and flags
-share one descriptor lookup per load. Conflicting flags on that path fail
-before discovery. Package origins remain keyed by the granted path.
+Manual and package grants with identical OS path strings and flags share
+one descriptor lookup per load at the first grant's position. Conflicting
+flags for the same OS path string fail before discovery. Package origins
+remain keyed by the granted path.
 
 Prepare the registry update from `replacement.snapshot.resources.reload_update`.
 Under the host's session lock, check that the current session identity and

@@ -10959,13 +10959,13 @@ host controls settings, load order, and which executable candidates to pass
 to the loader. Pi's default resource loader discovers project and package
 extensions automatically.
 
-The same executable path can appear in both manual and package grants.
-With identical flags it is described once per load at its first position.
-Conflicting flags are rejected before any executable discovery.
-Pi also deduplicates explicit and configured paths before loading extensions.
-It compares canonicalized paths. The native SDK compares the paths the host
-granted, keeping separate symlink paths distinct for source attribution.
-[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/coding-agent/src/core/resource-loader.ts#L623-L632)
+Manual and package executable grants with identical OS path strings and
+flags share one descriptor lookup per load at the first grant's position.
+Conflicting flags for the same OS path string are rejected before any
+executable discovery. Each distinct path string goes through executable path
+validation. Pi deduplicates explicit and configured paths by canonicalized
+path before loading extensions.
+[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/coding-agent/src/core/resource-loader.ts#L1070-L1082)
 
 ### Native SDK extension resource discovery
 
