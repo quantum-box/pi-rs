@@ -117,6 +117,7 @@ pub(super) fn run(
     let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
+    let mut dispatch_order = 0u64;
     let mut startup_drain = None;
     let mut stream = super::rpc_events::Stream::default();
     let shutdown = 'run: loop {
@@ -434,8 +435,14 @@ pub(super) fn run(
         let draining = startup_drain
             .as_ref()
             .filter(|drain| drain.contains(received));
-        let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
-        let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
+        let last_unapplied_mode = pending_modes.iter().rfind(|pending| !pending.applied);
+        let mode_application_pending = last_unapplied_mode.is_some();
+        // Both lists retain dispatch order as replies remove entries. A clear
+        // sent after the last unapplied mode cannot be holding that mode up.
+        let input_pending_before_mode = pending_inputs
+            .first()
+            .zip(last_unapplied_mode)
+            .is_some_and(|(input, mode)| input.dispatch_order < mode.dispatch_order);
         let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
         let clear_pending = pending_inputs
             .iter()
@@ -696,6 +703,9 @@ pub(super) fn run(
             defer_transition_request(request, &mut deferred)?;
             continue;
         }
+        // Deferred commands can share the same received count, and a clear
+        // can carry several reads. Record the order in which work is dispatched.
+        dispatch_order += 1;
         if request["type"] == "get_available_models" {
             if model_queries.len() >= 16 {
                 response(
@@ -789,7 +799,7 @@ pub(super) fn run(
             request["type"].as_str(),
             Some("prompt" | "steer" | "follow_up")
         ) {
-            let pending = PendingInput::new(request);
+            let pending = PendingInput::new(request, dispatch_order);
             match submit_prompt(&pending, &args, &mut worker, active_command) {
                 Ok(()) => pending_inputs.push(pending),
                 Err(error) => response(&pending.request, Err(error))?,
@@ -802,14 +812,14 @@ pub(super) fn run(
                 response(&request, Err(Error::Config(CLEAR_STOPPED.into())))?;
                 continue;
             }
-            let mut pending = PendingInput::new(request);
+            let mut pending = PendingInput::new(request, dispatch_order);
             let mut control = json!({"type":"clear_queue","id":pending.worker_id});
             let reads: Vec<_> = if clear_after_reads {
                 deferred
                     .iter()
                     .take(read_prefix)
                     .cloned()
-                    .map(PendingInput::new)
+                    .map(|request| PendingInput::new(request, dispatch_order))
                     .collect()
             } else {
                 Vec::new()
@@ -857,7 +867,7 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "set_session_name" && busy(&worker) {
-            let pending = PendingInput::new(request);
+            let pending = PendingInput::new(request, dispatch_order);
             let result = session_name(&pending.request).and_then(|name| {
                 Worker::control(
                     &mut worker,
@@ -920,6 +930,7 @@ pub(super) fn run(
                 pending_modes.push(PendingMode {
                     token,
                     request: request.clone(),
+                    dispatch_order,
                     applied: false,
                 });
                 Ok::<_, Error>(())
@@ -1547,6 +1558,7 @@ fn live_thinking_event(
 struct PendingMode {
     token: String,
     request: Value,
+    dispatch_order: u64,
     applied: bool,
 }
 
@@ -1655,14 +1667,16 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
 struct PendingInput {
     request: Value,
     worker_id: Value,
+    dispatch_order: u64,
     clears_after_read: bool,
 }
 
 impl PendingInput {
-    fn new(request: Value) -> Self {
+    fn new(request: Value, dispatch_order: u64) -> Self {
         Self {
             request,
             worker_id: json!({"_rpc_input_token": uuid::Uuid::new_v4()}),
+            dispatch_order,
             clears_after_read: false,
         }
     }

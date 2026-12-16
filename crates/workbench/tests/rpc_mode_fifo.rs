@@ -530,13 +530,15 @@ if r['type']=='describe':
     startup=os.path.exists(os.path.join(os.environ['PI_RS_HOME'],'hold-startup'))
     result={'id':'gate','dependencies':[],'commands':[],'tools':[],'input_hook':True,
             'lifecycle_hook':startup,'session_lifecycle_hook':startup}
-elif r['type']=='lifecycle' and r['event']['type']=='session_start':
+elif r['type']=='lifecycle' and r['event']['type'] in ('session_start','session_info_changed'):
     root=os.environ['PI_RS_HOME']
-    open(os.path.join(root,'start-entered'),'w').close()
+    gate='start' if r['event']['type']=='session_start' else 'rename'
+    open(os.path.join(root,gate+'-entered'),'w').close()
+    release=os.path.join(root,gate+'-release')
     deadline = time.monotonic() + 20
-    while not os.path.exists(os.path.join(root,'start-release')) and time.monotonic() < deadline:
+    while not os.path.exists(release) and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert os.path.exists(os.path.join(root,'start-release')), 'session start gate timed out'
+    assert os.path.exists(release), f'{gate} gate timed out'
     result=None
 elif r['type']=='input':
     root=os.environ['PI_RS_HOME']
@@ -568,6 +570,67 @@ fn shutdown_queued_at_startup_starts_input_grace_when_mode_reaches_gated_hook() 
 #[test]
 fn shutdown_queued_at_startup_preserves_input_then_mode_when_hook_completes() {
     shutdown_queued_at_startup_with_input_blocking_mode(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_shutdown_waits_for_mode_with_clear_queued_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    rpc.send(json!({"type":"set_session_name","id":"name","name":"Hold the journal owner"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"startup-barrier"}));
+    assert_eq!(rpc.response("startup-barrier")["success"], true);
+
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("name")["success"], true);
+    wait_for_callback_file(root, "rename", "rename-entered", Duration::from_secs(20));
+    // The deferred mode and clear are dispatched before this abort is read.
+    // The rename callback keeps the journal owner from processing either.
+    rpc.send(json!({"type":"abort","id":"dispatch-barrier"}));
+    assert_eq!(rpc.response("dispatch-barrier")["success"], true);
+
+    // After the input grace would have expired, verify that the parent still
+    // services abort while the mode is waiting for the unrelated callback.
+    std::thread::sleep(Duration::from_secs(6));
+    rpc.send(json!({"type":"abort","id":"late-abort"}));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("shutdown stopped servicing abort while the rename callback was pending");
+        if event["type"] == "response" {
+            assert_eq!(event["id"], "late-abort", "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+
+    std::fs::write(root.join("rename-release"), "").unwrap();
+    let (mut mode_seen, mut clear_seen) = (false, false);
+    loop {
+        let event = rpc.next();
+        if event["type"] != "response" {
+            continue;
+        }
+        assert_eq!(event["success"], true, "{event}");
+        match event["id"].as_str() {
+            Some("mode") => mode_seen = true,
+            Some("clear") => clear_seen = true,
+            Some("stop") => break,
+            _ => panic!("unexpected response: {event}"),
+        }
+    }
+    assert!(
+        mode_seen && clear_seen,
+        "shutdown overtook the mode or clear"
+    );
+    assert!(rpc.child.wait().unwrap().success());
 }
 
 #[cfg(unix)]
