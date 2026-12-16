@@ -6975,6 +6975,16 @@ A caller-configured SDK interceptor can also supply a different value. Upstream
 uses the AWS JavaScript SDK's `customUserAgent` setting, which escapes generated
 tokens.
 
+### Merging SDK request headers
+
+Upstream Pi at `219c7ed4` exports `mergeHeaders`. The Rust SDK exposes
+`pi_rs::merge_headers(base, overrides)` with optional borrowed
+`ProviderHeaders` maps. Each override replaces every case variant of its
+HTTP field name, in insertion order. The last spelling and value win.
+A `None` value is retained as JSON `null` so that the caller can suppress a
+default before building wire headers. Only two absent maps produce `None`.
+The helper does not mutate its inputs or send a request.
+
 ### Session sharing destinations
 
 `/share` and `pi share` honor `sessionShareDestination`. The default

@@ -46,7 +46,7 @@ mod virtual_model;
 pub use agent::*;
 pub use autocomplete::*;
 pub use classification::*;
-pub use client_identity::{ClientIdentity, UserAgentMode};
+pub use client_identity::{ClientIdentity, ProviderHeaders, UserAgentMode, merge_headers};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use context::*;
 pub use context_fingerprint::protected_model_fingerprint;
