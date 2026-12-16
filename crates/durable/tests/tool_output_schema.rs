@@ -4,7 +4,9 @@ use pi_rs_core::{
     ToolCall, ToolContext, ToolSpec,
 };
 use pi_rs_durable::{
-    extension::{Context, Extension, Hook, ToolCall as HookCall, ToolResult},
+    extension::{
+        Context, Extension, Hook, OutputProvenance, ToolBlockResult, ToolCall as HookCall, ToolResult,
+    },
     keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
     model::{ProviderAdapter, ProviderAttempt, ProviderResultRequest},
     recovery::{ReplayPolicy, UncertainPolicy},
@@ -56,6 +58,17 @@ fn spec(name: &str) -> ToolSpec {
 }
 const IMAGE_SHAPED_TEXT: &str = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"attachments":[]}"#;
 
+fn image_shaped_data() -> Value {
+    serde_json::from_str::<Value>(IMAGE_SHAPED_TEXT).unwrap()["data"].clone()
+}
+
+fn image_shaped_outcome() -> Outcome {
+    Outcome::Structured {
+        data: image_shaped_data(),
+        attachments: vec![],
+    }
+}
+
 struct Reply {
     mode: u8,
     calls: Arc<AtomicUsize>,
@@ -95,6 +108,8 @@ impl Tool for Reply {
                 attachments: vec![],
                 details: json!({"large":"x".repeat(70_000)}),
             },
+            9 => Outcome::Succeeded(image_shaped_outcome().tool_content()),
+            10 => image_shaped_outcome(),
             _ => Outcome::SucceededWithDetails {
                 output: "private output".into(),
                 details: json!({"secret":"metadata-secret"}),
@@ -262,9 +277,16 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BlockEdit {
+    AppendNote,
+    Replace,
+}
+
 struct ReplaceResult {
     output: String,
     structured_output: Option<Value>,
+    block_edit: Option<BlockEdit>,
 }
 
 #[async_trait::async_trait]
@@ -280,24 +302,61 @@ impl Hook for ReplaceResult {
         if let Some(data) = &self.structured_output {
             replacement.structured_output = Some(data.clone());
         }
-        Ok(Some(replacement))
+        Ok((replacement != *result).then_some(replacement))
+    }
+
+    fn supports_runtime_tool_blocks(&self) -> bool {
+        self.block_edit.is_some()
+    }
+
+    async fn after_tool_blocks_with_provenance(
+        &self,
+        _: &HookCall,
+        result: &ToolBlockResult,
+        _: bool,
+        _: &Context<'_>,
+    ) -> Result<Option<(ToolBlockResult, OutputProvenance)>, String> {
+        let mut result = result.clone();
+        let provenance = match self.block_edit {
+            Some(BlockEdit::AppendNote) => {
+                result.output.push(json!({"type":"text","text":"note"}));
+                OutputProvenance::Retained
+            }
+            Some(BlockEdit::Replace) => OutputProvenance::Replaced,
+            None => return Ok(None),
+        };
+        Ok(Some((result, provenance)))
     }
 }
 
 #[tokio::test]
-async fn block_backed_replacement_requires_matching_new_structured_metadata() {
-    let data = serde_json::from_str::<Value>(IMAGE_SHAPED_TEXT).unwrap()["data"].clone();
-    let output = Outcome::Structured {
-        data: data.clone(),
-        attachments: vec![],
-    }
-    .tool_content();
+async fn block_backed_hooks_preserve_leading_output_type_and_verify_replacements() {
+    let data = image_shaped_data();
+    let output = image_shaped_outcome().tool_content();
     let old_data = json!({"value":7, "secret":"schema-secret"});
-    for (mode, new_data, saved_data, structured) in [
-        (2, Some(data.clone()), Some(data), true),
-        (2, None, None, false),
-        (0, None, Some(old_data.clone()), false),
-        (2, Some(old_data.clone()), Some(old_data), false),
+    for (mode, new_data, saved_data, block_edit, structured) in [
+        (2, Some(data.clone()), Some(data.clone()), None, true),
+        (2, None, None, None, false),
+        (0, None, Some(old_data.clone()), None, false),
+        (2, Some(old_data.clone()), Some(old_data), None, false),
+        // A metadata-only update and a trailing note leave the original text plain.
+        (
+            9,
+            Some(data.clone()),
+            Some(data.clone()),
+            Some(BlockEdit::AppendNote),
+            false,
+        ),
+        // A trailing note also preserves the leading block's structured type.
+        (
+            10,
+            None,
+            Some(data.clone()),
+            Some(BlockEdit::AppendNote),
+            true,
+        ),
+        // An explicit replacement counts even when the returned blocks compare equal.
+        (10, None, Some(data), Some(BlockEdit::Replace), false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -311,6 +370,7 @@ async fn block_backed_replacement_requires_matching_new_structured_metadata() {
             hooks: vec![Arc::new(ReplaceResult {
                 output: output.clone(),
                 structured_output: new_data,
+                block_edit,
             })],
             ..Default::default()
         })
@@ -337,8 +397,12 @@ async fn block_backed_replacement_requires_matching_new_structured_metadata() {
         let binding = &view.entry_blocks[&index];
         assert_eq!(result.structured_output, saved_data);
         assert_eq!(Some(binding.message_id), result.content_block_id);
-        assert_eq!(binding.blocks, vec![json!({"type":"text","text":output})]);
-        assert_eq!(json!(message)["is_structured"], structured);
+        let mut expected = vec![json!({"type":"text","text":output})];
+        if matches!(block_edit, Some(BlockEdit::AppendNote)) {
+            expected.push(json!({"type":"text","text":"note"}));
+        }
+        assert_eq!(binding.blocks, expected);
+        assert_eq!(json!(message)["is_structured"], structured, "mode {mode}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

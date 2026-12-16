@@ -27307,7 +27307,7 @@ impl Harness {
                     let mut explicit_diagnostics = Vec::new();
                     let mut gate_diagnostics = Vec::new();
                     let mut host_notice = None;
-                    let mut structured_metadata_changed = false;
+                    let mut replaced_with_structured_metadata = false;
                     if let Some(mut metadata) = metadata {
                         (derived, explicit_diagnostics) =
                             diagnostic_origins(&c, operation_id, &metadata.diagnostics);
@@ -27362,7 +27362,13 @@ impl Harness {
                             attachments: metadata.attachments.clone(),
                             diagnostics: metadata.diagnostics.clone(),
                         };
-                        let (value, result_changed, explicitly_replaced, reports) = fenced_poll(
+                        let (
+                            value,
+                            result_changed,
+                            explicitly_replaced,
+                            replaced_with_metadata,
+                            reports,
+                        ) = fenced_poll(
                             selected.after_tool_result_with_derived(
                                 &hook_call, value, &context, &derived,
                             ),
@@ -27383,9 +27389,7 @@ impl Harness {
                             reports,
                         )?;
                         if result_changed {
-                            structured_metadata_changed = value.structured_output
-                                != metadata.structured_output
-                                || value.attachments != metadata.attachments;
+                            replaced_with_structured_metadata = replaced_with_metadata;
                             retained_output_unchanged &= !explicitly_replaced;
                             if explicitly_replaced {
                                 derived.clear();
@@ -27453,20 +27457,21 @@ impl Harness {
                         extra,
                     };
                     let original_block_result = block_result.clone();
-                    let (mut block_result, blocks_replaced, reports) = fenced_poll(
-                        selected.runtime_after_tool_blocks_with_derived(
-                            &hook_call,
-                            block_result,
-                            false,
-                            &context,
-                            &derived,
-                        ),
-                        self.execution_gate.as_ref(),
-                        cancel,
-                    )
-                    .await
-                    .ok_or(Error::Interrupted)?
-                    .map_err(Error::Invalid)?;
+                    let (mut block_result, blocks_replaced, leading_block_replaced, reports) =
+                        fenced_poll(
+                            selected.runtime_after_tool_blocks_with_derived(
+                                &hook_call,
+                                block_result,
+                                false,
+                                &context,
+                                &derived,
+                            ),
+                            self.execution_gate.as_ref(),
+                            cancel,
+                        )
+                        .await
+                        .ok_or(Error::Interrupted)?
+                        .map_err(Error::Invalid)?;
                     self.subagent_store()?;
                     if cancel.is_cancelled() {
                         self.failed = true;
@@ -27515,6 +27520,8 @@ impl Harness {
                         }
                         metadata.diagnostics = block_result.diagnostics;
                     }
+                    let retained_leading_block =
+                        retained_output_unchanged && !leading_block_replaced;
                     retained_output_unchanged &= !blocks_replaced;
                     if blocks_replaced {
                         derived.clear();
@@ -27530,7 +27537,7 @@ impl Harness {
                             },
                         )
                     });
-                    let is_structured = if retained_output_unchanged && bounded.is_none() {
+                    let is_structured = if retained_leading_block && bounded.is_none() {
                         is_structured
                     } else {
                         Some(false)
@@ -27543,8 +27550,8 @@ impl Harness {
                     {
                         // A hook may supply a new structured projection. Require
                         // matching metadata before interpreting replacement text.
-                        if structured_metadata_changed
-                            && !retained_output_unchanged
+                        if replaced_with_structured_metadata
+                            && !leading_block_replaced
                             && bounded.is_none()
                             && !metadata.redacted
                             && !metadata.metadata_truncated
