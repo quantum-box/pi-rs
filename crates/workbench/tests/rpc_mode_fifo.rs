@@ -4848,16 +4848,19 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
             r#"{"compaction":{"enabled":true,"reserveTokens":256,"keepRecentTokens":1}}"#,
         )
         .unwrap();
-        let mut session = Session::open(&journal).unwrap();
         for text in ["earlier context", "recent context"] {
+            let mut session = Session::open(&journal).unwrap();
             session
-                .append(Event::User {
-                    content: text.into(),
-                    input_id: None,
-                })
+                .append_user_with_images(text.into(), Vec::new(), None)
                 .unwrap();
-            session
-                .append(Event::Assistant {
+            let user = session.records().last().unwrap();
+            let response = pi_rs::Record {
+                version: user.version,
+                id: user.id + 1,
+                parent: Some(user.id),
+                timestamp: None,
+                run_id: None,
+                event: Event::Assistant {
                     content: "previous answer".into(),
                     invocations: Vec::new(),
                     request_id: None,
@@ -4865,9 +4868,17 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
                         input_tokens: 3950,
                         output_tokens: 5,
                     }),
-                })
+                },
+            };
+            drop(session);
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&journal)
                 .unwrap();
+            serde_json::to_writer(&mut file, &response).unwrap();
+            writeln!(file).unwrap();
         }
+        Session::open_existing(&journal).unwrap();
     }
     let retained_text = migrating && !with_image;
     let edited_text = "redacted text prompt";

@@ -7195,9 +7195,12 @@ with the current model's resize profile. The preflight hook has yet to run at
 that boundary, so queued next-turn messages remain pending. If a preflight
 plan was already saved for an accepted direct RPC image prompt or an
 extension image prompt, Workbench records that plan's queued next-turn messages
-and hook messages in that order after the image prompt. Migration retries and
-session resume reuse those entries by ID. They remain in the conversation for
-`get_messages` and subsequent turns. A later switch
+and hook messages in that order after the image prompt. If abort interrupts
+delivery, Workbench retains any remaining admitted messages from the journal
+without running more message hooks. Edits already committed remain in place.
+Migration retries and session resume use the same IDs to deliver each message
+once. The messages remain in the conversation for `get_messages` and
+subsequent turns. A later switch
 during `agent_start` can change the model used for the first request while the
 request and transcript keep the prepared images. When a run is cancelled during
 replay of a prior `turn_end`, automatic pre-start compaction, or

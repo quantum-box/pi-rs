@@ -33,7 +33,10 @@ pub(crate) enum ImagePromptSource<'a> {
         prompt: ImagePrompt,
         edit_unless_cancelled: Option<&'a CancellationToken>,
     },
-    Prepared(u64),
+    Prepared {
+        record: u64,
+        cancel: &'a CancellationToken,
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -3644,10 +3647,36 @@ mod tests {
     async fn migration_failure_preserves_admitted_images_and_completed_preflight() {
         use std::sync::atomic::AtomicUsize;
 
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum AbortOrder {
+            None,
+            BeforeFailure,
+            AfterFailure,
+        }
+
         struct Migration {
             attempts: AtomicUsize,
             continued: AtomicBool,
             retry_succeeds: bool,
+            abort_order: AbortOrder,
+            cancel: CancellationToken,
+            custom_hook_calls: AtomicUsize,
+        }
+
+        fn delivered_inputs(session: &Session, run_id: Uuid) -> Vec<&str> {
+            session
+                .records()
+                .iter()
+                .filter(|record| record.run_id == Some(run_id))
+                .filter_map(|record| match &record.event {
+                    Event::UserWithImages { content, .. } => Some(content.as_str()),
+                    Event::CustomMessageDelivered { message, .. } => match &message.content {
+                        crate::ContextContent::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
         }
 
         #[async_trait::async_trait]
@@ -3661,6 +3690,9 @@ mod tests {
                 _: Option<&ExtensionState>,
             ) -> ExtensionResult<Option<ExtensionState>> {
                 if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 || !self.retry_succeeds {
+                    if self.abort_order == AbortOrder::BeforeFailure {
+                        self.cancel.cancel();
+                    }
                     return Err("migration failed".into());
                 }
                 Ok(None)
@@ -3681,6 +3713,30 @@ mod tests {
                 })
             }
 
+            fn handles_custom_message_lifecycle(&self) -> bool {
+                self.abort_order != AbortOrder::None
+            }
+
+            async fn custom_message_lifecycle(
+                &self,
+                event: &crate::CustomMessageLifecycleEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<Option<CustomMessage>> {
+                self.custom_hook_calls.fetch_add(1, Ordering::SeqCst);
+                if self.abort_order == AbortOrder::AfterFailure
+                    && let crate::CustomMessageLifecycleEvent::End { message } = event
+                    && matches!(&message.content, crate::ContextContent::Text(text) if text == "startup supplement")
+                {
+                    // The queued supplement was already committed. Abort during
+                    // delivery of the saved hook message and discard this edit.
+                    self.cancel.cancel();
+                    let mut edited = message.clone();
+                    edited.content = crate::ContextContent::Text("edit after abort".into());
+                    return Ok(Some(edited));
+                }
+                Ok(None)
+            }
+
             fn handles_agent_before_settle(&self) -> bool {
                 true
             }
@@ -3697,12 +3753,16 @@ mod tests {
             }
         }
 
-        for (compact, retry_succeeds, direct) in [
-            (false, true, false),
-            (false, false, false),
-            (true, false, false),
-            (false, true, true),
-            (false, false, true),
+        for (compact, retry_succeeds, direct, abort_order) in [
+            (false, true, false, AbortOrder::None),
+            (false, false, false, AbortOrder::None),
+            (true, false, false, AbortOrder::None),
+            (false, true, true, AbortOrder::None),
+            (false, false, true, AbortOrder::None),
+            (false, false, false, AbortOrder::BeforeFailure),
+            (false, false, true, AbortOrder::BeforeFailure),
+            (false, false, false, AbortOrder::AfterFailure),
+            (false, false, true, AbortOrder::AfterFailure),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("session.jsonl");
@@ -3722,10 +3782,14 @@ mod tests {
             )
             .unwrap();
 
+            let cancel = CancellationToken::new();
             let migration = Arc::new(Migration {
                 attempts: AtomicUsize::new(0),
                 continued: AtomicBool::new(false),
                 retry_succeeds,
+                abort_order,
+                cancel: cancel.clone(),
+                custom_hook_calls: AtomicUsize::new(0),
             });
             let mut registry = Registry::default();
             registry.register(migration.clone()).unwrap();
@@ -3740,7 +3804,6 @@ mod tests {
             };
             let run_id = Uuid::new_v4();
             let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
-            let cancel = CancellationToken::new();
             let mut committed_count = 0;
             let mut observe = |event: crate::AgentEvent<'_>| {
                 if let crate::AgentEvent::Notification(Notification::Committed(record)) = event
@@ -3800,10 +3863,91 @@ mod tests {
             assert_eq!(committed_count, 1);
             assert_eq!(
                 migration.attempts.load(Ordering::SeqCst),
-                if compact { 1 } else { 2 }
+                if compact || abort_order != AbortOrder::None {
+                    1
+                } else {
+                    2
+                }
             );
             let initial_request_count = usize::from(retry_succeeds);
             assert_eq!(requests.lock().unwrap().len(), initial_request_count);
+            let expected_image_text = if direct {
+                "admitted image"
+            } else {
+                "admitted image prepared"
+            };
+            if abort_order != AbortOrder::None {
+                assert!(cancel.is_cancelled(), "{abort_order:?}");
+                assert!(!migration.continued.load(Ordering::SeqCst));
+                assert_eq!(
+                    migration.custom_hook_calls.load(Ordering::SeqCst),
+                    if abort_order == AbortOrder::BeforeFailure {
+                        0
+                    } else {
+                        4
+                    },
+                    "{abort_order:?}"
+                );
+                let expected = [
+                    expected_image_text,
+                    "queued supplement",
+                    "startup supplement",
+                ];
+                assert_eq!(
+                    delivered_inputs(&journal, run_id),
+                    expected,
+                    "{abort_order:?}"
+                );
+
+                if abort_order == AbortOrder::AfterFailure {
+                    // Reopen an interrupted checkpoint before the second
+                    // supplement reached the journal, then fail migration again.
+                    let delivered = journal
+                        .records()
+                        .iter()
+                        .position(|record| {
+                            matches!(record.event, Event::CustomMessageDelivered { id, .. } if id == next_turn)
+                        })
+                        .unwrap();
+                    let mut interrupted =
+                        Session::from_records(journal.records()[..=delivered].to_vec()).unwrap();
+                    assert_eq!(interrupted.pending_before_agent_start_run(), Some(run_id));
+                    let resume_cancel = CancellationToken::new();
+                    let mut registry = Registry::default();
+                    registry
+                        .register(Arc::new(Migration {
+                            attempts: AtomicUsize::new(0),
+                            continued: AtomicBool::new(true),
+                            retry_succeeds: false,
+                            abort_order: AbortOrder::BeforeFailure,
+                            cancel: resume_cancel.clone(),
+                            custom_hook_calls: AtomicUsize::new(0),
+                        }))
+                        .unwrap();
+                    let resume = Agent {
+                        registry: &registry,
+                        limits: agent.limits.clone(),
+                        ..agent
+                    };
+                    let resumed = Box::pin(resume.run_correlated_with_prompt_start(
+                        &mut interrupted,
+                        run_id,
+                        None,
+                        &mut inputs,
+                        &resume_cancel,
+                        &mut |_| Ok(()),
+                        &mut |_| {},
+                    ))
+                    .await;
+                    assert!(
+                        matches!(resumed, Err(Error::Extension { .. })),
+                        "{resumed:?}"
+                    );
+                    assert_eq!(delivered_inputs(&interrupted, run_id), expected);
+                    assert_eq!(interrupted.pending_before_agent_start_run(), None);
+                    assert!(requests.lock().unwrap().is_empty());
+                }
+            }
             drop(journal);
 
             let mut reopened = Session::open(&path).unwrap();
@@ -3822,7 +3966,7 @@ mod tests {
                 &mut reopened,
                 Some("next request".into()),
                 &mut mpsc::channel::<String>(1).1,
-                &cancel,
+                &CancellationToken::new(),
                 &mut |_| {},
             ))
             .await
@@ -3847,11 +3991,6 @@ mod tests {
                     }
                     _ => None,
                 });
-                let expected_image_text = if direct {
-                    "admitted image"
-                } else {
-                    "admitted image prepared"
-                };
                 assert_eq!(retained.next(), Some(expected_image_text));
                 if compact {
                     assert_eq!(
