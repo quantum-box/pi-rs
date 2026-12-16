@@ -733,7 +733,11 @@ impl RegularState {
     fn live_prefix_matches(&self, rows: &[Line]) -> bool {
         rows.get(..self.live_prefix.len()).is_some_and(|prefix| {
             prefix.iter().zip(&self.live_prefix).all(|(row, previous)| {
-                row.image == previous.image
+                // A fresh preview needs a flushed frame even when its rows
+                // look identical to rows already in scrollback.
+                (row.edit_preview_frame.is_none()
+                    || row.edit_preview_frame == previous.edit_preview_frame)
+                    && row.image == previous.image
                     && row.background == previous.background
                     && row.spans == previous.spans
             })
@@ -1664,6 +1668,12 @@ impl RadiusIntroSave {
 }
 
 #[derive(Default)]
+struct DrawOutcome {
+    ready_edit_previews: BTreeSet<uuid::Uuid>,
+    redraw: bool,
+}
+
+#[derive(Default)]
 struct View {
     radius_intro: Option<RadiusIntro>,
     live_model_choices: VecDeque<LiveModelChoice>,
@@ -1938,7 +1948,7 @@ impl View {
                 failed: false,
                 finished: false,
                 parts: Vec::new(),
-                numbered_diff: false,
+                numbered_diff: None,
                 render_records: None,
                 render_call_id: None,
                 rendered: tool.rendered.clone(),
@@ -2806,7 +2816,8 @@ impl View {
             return Line::themed(&format!("{status}{rule}"), theme, "border");
         }
         let mut line = Line::themed(status, theme, "warning");
-        line.spans.extend(Line::themed(&rule, theme, "border").spans);
+        line.spans
+            .extend(Line::themed(&rule, theme, "border").spans);
         line
     }
 
@@ -3293,7 +3304,8 @@ impl View {
                             && records.result.is_none()
                             && records.progress > pending.records.progress
                             && records.started == pending.records.started
-                            && records.invocation == pending.records.invocation)) =>
+                            && records.invocation == pending.records.invocation
+                            && records.authorized_edit == pending.records.authorized_edit)) =>
                 {
                     Some((index, *records, rendered))
                 }
@@ -3661,8 +3673,8 @@ impl View {
         let Some(blocks) = update["content"].as_array() else {
             return true;
         };
-        *output = crate::ui::render::strip_shell_ansi(&display_tool_blocks(blocks));
-        *parts = tool_result_parts(&update["content"]);
+        *output = crate::ui::render::strip_shell_ansi(&display_tool_blocks(blocks, false));
+        *parts = tool_result_parts(blocks, false);
         Self::set_shell_progress_notice(name, update, parts);
         if name == "codemode"
             && let Some(text) = codemode_progress_text(&update["details"])
@@ -4530,7 +4542,7 @@ impl View {
                         failed: false,
                         finished: false,
                         parts: Vec::new(),
-                        numbered_diff: false,
+                        numbered_diff: None,
                         render_records: None,
                         render_call_id: None,
                         rendered: None,
@@ -4557,7 +4569,7 @@ impl View {
                             .map(ToolPart::TruncationNotice)
                             .into_iter()
                             .collect(),
-                        numbered_diff: false,
+                        numbered_diff: None,
                         render_records: None,
                         render_call_id: None,
                         rendered: None,
@@ -4698,12 +4710,13 @@ impl View {
             failed: false,
             finished: false,
             parts: Vec::new(),
-            numbered_diff: false,
+            numbered_diff: None,
             render_records: record.map(|invocation| super::backend::ToolRenderRecords {
                 invocation,
                 started: None,
                 result: None,
                 progress: 0,
+                authorized_edit: false,
             }),
             render_call_id: Some(invocation.call.id.clone()),
             rendered: None,
@@ -4727,12 +4740,10 @@ impl View {
             .get(operation)
             .and_then(|partial| partial.details.as_ref())
             .and_then(codemode_progress_text);
-        let mut rendered_parts = match outcome {
+        let structured_blocks = match outcome {
             pi_rs::Outcome::Structured { data, .. }
-            | pi_rs::Outcome::StructuredWithDetails { data, .. } => {
-                tool_result_parts(&data["content"])
-            }
-            _ => Vec::new(),
+            | pi_rs::Outcome::StructuredWithDetails { data, .. } => data["content"].as_array(),
+            _ => None,
         };
         if let Some(Entry::Tool {
             output,
@@ -4740,6 +4751,7 @@ impl View {
             finished,
             parts,
             name,
+            arguments,
             numbered_diff,
             ..
         }) = self
@@ -4748,41 +4760,74 @@ impl View {
             .rev()
             .find(|entry| matches!(entry, Entry::Tool { id, .. } if id == operation))
         {
-            if name == "read"
-                && let pi_rs::Outcome::StructuredWithDetails { details, .. } = outcome
-                && let Some(model) = details["imageUnsupportedByModel"].as_str()
-            {
-                rendered_parts.push(ToolPart::Warning(format!(
-                    "[{model} does not support images; it saw a placeholder instead]"
-                )));
-            }
-            rendered_parts.extend(truncation_notice.map(ToolPart::TruncationNotice));
-            *parts = rendered_parts;
-            let diff = match outcome {
-                pi_rs::Outcome::SucceededWithDetails { details, .. }
-                | pi_rs::Outcome::TextResult {
-                    details: Some(details),
-                    is_error: false,
-                    ..
-                } if name == "edit" => details["diff"].as_str().filter(|diff| !diff.is_empty()),
-                pi_rs::Outcome::StructuredWithDetails { data, details, .. }
-                    if name == "edit" && data["isError"] != true =>
-                {
-                    details["diff"].as_str().filter(|diff| !diff.is_empty())
-                }
-                _ => None,
+            let edit_details = if name == "edit" {
+                edit_result_details(outcome)
+            } else {
+                None
             };
-            *numbered_diff = diff.is_some();
-            *output = diff.map_or_else(|| display_tool_result(outcome), str::to_owned);
-            if name == "codemode"
-                && let Some(text) = nested_progress
-            {
-                if parts.is_empty() {
-                    parts.push(ToolPart::Text(output.clone()));
-                }
-                output.insert_str(0, &format!("{text}\n"));
-                parts.insert(0, ToolPart::Text(text));
-            }
+            let diff = edit_details.and_then(|details| details["diff"].as_str());
+            let execution = parts.iter().find_map(|part| match part {
+                ToolPart::EditExecution {
+                    diff_sha256,
+                    display_diff_sha256,
+                    equivalent_patch_sha256,
+                } => Some((
+                    diff_sha256.as_str(),
+                    display_diff_sha256.as_str(),
+                    equivalent_patch_sha256.as_deref(),
+                )),
+                _ => None,
+            });
+            let keep_matching_preview = diff.is_none()
+                && execution.is_some_and(|(executed, _, _)| {
+                    parts.iter().any(|part| {
+                        matches!(part, ToolPart::EditPreview {
+                            diff_sha256: Some(preview),
+                            is_error: false,
+                            omitted: false,
+                            ..
+                        } if preview == executed)
+                    })
+                });
+            let diff = diff.filter(|diff| !diff.is_empty());
+            let authorized_path = parts.iter().find_map(|part| match part {
+                ToolPart::AuthorizedEdit { path, .. } => Some(path.as_str()),
+                _ => None,
+            });
+            let recorded_args = diff
+                .filter(|_| authorized_path.is_none())
+                .and_then(|_| pi_rs::parse_tool_arguments(arguments).ok());
+            let recorded_path = recorded_args.as_ref().and_then(|args| {
+                args.get("path")
+                    .or_else(|| args.get("file_path"))
+                    .and_then(Value::as_str)
+            });
+            let completion = diff.and_then(|_| edit_completion_status(outcome));
+            let patch_path = authorized_path
+                .or(completion.map(|(path, _)| path))
+                .or(recorded_path);
+            let patch = edit_details
+                .and_then(|details| details["patch"].as_str())
+                .filter(|patch| !patch.is_empty())
+                .filter(|patch| {
+                    let redundant = if let Some((_, displayed, equivalent_patch)) = execution {
+                        equivalent_patch.is_some_and(|verified| {
+                            (keep_matching_preview
+                                || diff.is_some_and(|diff| {
+                                    format!("{:x}", Sha256::digest(diff)) == displayed
+                                }))
+                                && format!("{:x}", Sha256::digest(patch.as_bytes())) == verified
+                        })
+                    } else {
+                        diff.zip(patch_path).is_some_and(|(diff, path)| {
+                            pi_rs_workbench::coding::recorded_edit_patch_is_redundant(
+                                path, diff, patch,
+                            )
+                        })
+                    };
+                    !redundant
+                });
+            *numbered_diff = diff.map(str::to_owned);
             *failed = !matches!(
                 outcome,
                 pi_rs::Outcome::Succeeded(_)
@@ -4796,6 +4841,90 @@ impl View {
                         ..
                     }
             ) && !matches!(outcome, pi_rs::Outcome::Structured { data, .. } | pi_rs::Outcome::StructuredWithDetails { data, .. } if data["isError"] != true);
+            let omit_result_text = name == "edit"
+                && *failed
+                && structured_blocks.is_some_and(|blocks| {
+                    parts.iter().any(|part| {
+                        let ToolPart::EditPreview {
+                            text,
+                            is_error: true,
+                            ..
+                        } = part
+                        else {
+                            return false;
+                        };
+                        let diagnostic = blocks
+                            .iter()
+                            .filter(|block| block["type"] == "text")
+                            .filter_map(|block| block["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        *text == diagnostic
+                    })
+                });
+            *output = match structured_blocks {
+                Some(blocks) => display_tool_blocks(blocks, omit_result_text),
+                None if name != "edit" => display_tool_result(outcome),
+                // Keep extension output and a completion status that identifies
+                // a different file from the heading in reopened history.
+                None if completion.is_some_and(|(path, only_status)| {
+                    only_status && authorized_path.or(recorded_path) == Some(path)
+                }) =>
+                {
+                    String::new()
+                }
+                None => outcome.tool_content(),
+            };
+            let mut rendered_parts = structured_blocks.map_or_else(Vec::new, |blocks| {
+                tool_result_parts(blocks, omit_result_text)
+            });
+            if name == "read"
+                && let pi_rs::Outcome::StructuredWithDetails { details, .. } = outcome
+                && let Some(model) = details["imageUnsupportedByModel"].as_str()
+            {
+                rendered_parts.push(ToolPart::Warning(format!(
+                    "[{model} does not support images; it saw a placeholder instead]"
+                )));
+            }
+            rendered_parts.extend(truncation_notice.map(ToolPart::TruncationNotice));
+            if let Some(patch) = patch {
+                rendered_parts.push(ToolPart::EditPatch(patch.to_owned()));
+            }
+            if name == "edit" {
+                for part in std::mem::take(parts) {
+                    if matches!(&part, ToolPart::AuthorizedEdit { .. }) {
+                        rendered_parts.push(part);
+                        continue;
+                    }
+                    if let ToolPart::EditPreview {
+                        text,
+                        is_error,
+                        omitted,
+                        ..
+                    } = &part
+                        && (*omitted || *failed || (keep_matching_preview && !*is_error))
+                    {
+                        let diagnostic = match outcome {
+                            pi_rs::Outcome::Failed(reason) => reason.as_str(),
+                            _ => output.as_str(),
+                        };
+                        if structured_blocks.is_none() && *is_error && text == diagnostic {
+                            output.clear();
+                        }
+                        rendered_parts.push(part);
+                    }
+                }
+            }
+            *parts = rendered_parts;
+            if name == "codemode"
+                && let Some(text) = nested_progress
+            {
+                if parts.is_empty() {
+                    parts.push(ToolPart::Text(output.clone()));
+                }
+                output.insert_str(0, &format!("{text}\n"));
+                parts.insert(0, ToolPart::Text(text));
+            }
             *finished = true;
         }
     }
@@ -4869,7 +4998,7 @@ impl View {
                     failed: false,
                     finished: false,
                     parts: Vec::new(),
-                    numbered_diff: false,
+                    numbered_diff: None,
                     render_records: None,
 render_call_id: None,
                     rendered: None,
@@ -4929,6 +5058,63 @@ render_call_id: None,
                 self.streaming_tools.clear();
             }
             Some("compaction_end") => self.summarizing = false,
+            Some("internal_edit_preview") => {
+                if let Some(operation) = value["operationId"].as_str()
+                    && let Some(Entry::Tool { parts, render_records, rendered, .. }) =
+                        self.lines.iter_mut().rev().find(|entry| {
+                            matches!(entry, Entry::Tool { id, name, finished: false, .. }
+                                if id == operation && name == "edit")
+                        })
+                {
+                    if value["authorizedArgs"] == true {
+                        if let Some(records) = render_records {
+                            records.authorized_edit = true;
+                        }
+                        // Drop any renderer output produced from the original call.
+                        *rendered = None;
+                        parts.retain(|part| !matches!(part, ToolPart::AuthorizedEdit { .. }));
+                        parts.push(ToolPart::AuthorizedEdit {
+                            path: value["path"].as_str().unwrap_or_default().to_owned(),
+                            shell: serde_json::from_value(value["shell"].clone()).unwrap_or_default(),
+                        });
+                    }
+                    if let Some(text) = value["text"].as_str() {
+                        parts.retain(|part| !matches!(part, ToolPart::EditPreview { .. }));
+                        parts.push(ToolPart::EditPreview {
+                            text: text.to_owned(),
+                            is_error: value["isError"] == true,
+                            omitted: value["omitted"] == true,
+                            awaiting_frame: (value["awaitFrame"] == true)
+                                .then(|| operation.parse().ok())
+                                .flatten(),
+                            diff_sha256: value["diffSha256"].as_str().map(str::to_owned),
+                        });
+                    }
+                }
+            }
+            Some("internal_edit_execution_diff") => {
+                if let (Some(operation), Some(digest)) =
+                    (value["operationId"].as_str(), value["diffSha256"].as_str())
+                    && let Some(Entry::Tool { parts, .. }) =
+                        self.lines.iter_mut().rev().find(|entry| {
+                            matches!(entry, Entry::Tool { id, name, finished: false, .. }
+                                if id == operation && name == "edit")
+                        })
+                    && parts.iter().any(|part| matches!(part, ToolPart::AuthorizedEdit { .. }))
+                {
+                    parts.retain(|part| !matches!(part, ToolPart::EditExecution { .. }));
+                    parts.push(ToolPart::EditExecution {
+                        diff_sha256: digest.to_owned(),
+                        display_diff_sha256: value["displayDiffSha256"]
+                            .as_str()
+                            .unwrap_or(digest)
+                            .to_owned(),
+                        equivalent_patch_sha256: value["equivalentPatchSha256"]
+                            .as_str()
+                            .map(str::to_owned),
+                    });
+                }
+            }
             Some("tool_execution_update") => {
                 if !self.render_tool_progress(value) {
                     self.update_tool_progress(value);
@@ -5075,9 +5261,9 @@ render_call_id: None,
                                     failed: false,
                                     finished: false,
                                     parts: Vec::new(),
-                                    numbered_diff: false,
+                                    numbered_diff: None,
                                     render_records: value["record"]["id"].as_u64().map(|invocation| {
-                                        super::backend::ToolRenderRecords { invocation, started: None, result: None, progress: 0 }
+                                        super::backend::ToolRenderRecords { invocation, started: None, result: None, progress: 0, authorized_edit: false }
                                     }),
                                     render_call_id: call["call"]["id"].as_str().map(str::to_owned),
                                     rendered: None,
@@ -5349,7 +5535,9 @@ render_call_id: None,
             .editor_padding()
             .min(width.saturating_sub(1) / 2);
         self.editor_width = width - 2 * padding;
-        self.editor_page = (height * 3 / 10).max(5).min(height - 5);
+        self.editor_page = (height * 3 / 10)
+            .max(5)
+            .min(height.saturating_sub(5).max(1));
         let (mut rows, cursor, column) = self
             .editor
             .visible_rows(self.editor_width, self.editor_page);
@@ -5419,16 +5607,112 @@ render_call_id: None,
         Ok(())
     }
 
-    fn draw(&mut self, args: &Cli, theme: &Theme, busy: bool, keys: &Keys) -> Result<()> {
+    fn apply_regular_overlay(active: &mut Vec<Line>, overlay: Vec<Line>, width: usize) {
+        if !overlay.is_empty() {
+            // Composite only the mutable body. Popup rows must never become history.
+            let covered = 0..overlay.len();
+            let columns = 0..width;
+            for (row, line) in active.iter_mut().enumerate() {
+                if line
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.intersects(row, &covered, &columns))
+                {
+                    line.image = None;
+                }
+            }
+            active.splice(..covered.end.min(active.len()), overlay);
+        }
+    }
+
+    fn take_ready_edit_previews<'a>(
+        entries: &mut [Entry],
+        lines: impl IntoIterator<Item = &'a Line>,
+        covered: bool,
+    ) -> BTreeSet<uuid::Uuid> {
+        let presented: BTreeSet<_> = lines
+            .into_iter()
+            .filter_map(|line| line.edit_preview_frame)
+            .collect();
+        let mut ready = BTreeSet::new();
+        // A picker, dialog or search may keep the preview out of view indefinitely.
+        if covered || !presented.is_empty() {
+            for entry in entries {
+                if let Entry::Tool { parts, .. } = entry {
+                    for part in parts {
+                        if let ToolPart::EditPreview { awaiting_frame, .. } = part
+                            && let Some(operation) = *awaiting_frame
+                            && (covered || presented.contains(&operation))
+                        {
+                            *awaiting_frame = None;
+                            ready.insert(operation);
+                        }
+                    }
+                }
+            }
+        }
+        ready
+    }
+
+    fn fullscreen_edit_preview_top(lines: &[Line], top: usize, height: usize) -> usize {
+        let Some(first) = lines
+            .iter()
+            .position(|line| line.edit_preview_frame.is_some())
+        else {
+            return top;
+        };
+        let operation = lines[first].edit_preview_frame;
+        let preview_rows = lines[first..]
+            .iter()
+            .take(height)
+            .rposition(|line| line.edit_preview_frame == operation)
+            .map_or(0, |last| last + 1);
+        if preview_rows == 0 || (first >= top && first + preview_rows <= top + height) {
+            return top;
+        }
+        // Planned calls can fill the viewport below the edit being previewed.
+        // Leave up to two rows of context without changing the stored scroll position.
+        first
+            .saturating_sub((height - preview_rows).min(2))
+            .min(lines.len().saturating_sub(height))
+    }
+
+    fn draw(
+        &mut self,
+        args: &Cli,
+        theme: &Theme,
+        busy: bool,
+        keys: &Keys,
+    ) -> Result<DrawOutcome> {
         let _strike_budget = crate::ui::strike::frame_budget();
         self.expand_key = keys.first_binding("app.tools.expand");
         if args.tui_mode == Some(TuiMode::Regular) {
-            return self.draw_regular(args, theme, busy, keys, terminal::size()?, || {
-                std::io::stdout().lock()
+            let ready_edit_previews =
+                self.draw_regular(args, theme, busy, keys, terminal::size()?, || {
+                    std::io::stdout().lock()
+                })?;
+            return Ok(DrawOutcome {
+                ready_edit_previews,
+                ..Default::default()
             });
         }
+        self.draw_fullscreen(args, theme, busy, keys, terminal::size, || {
+            std::io::stdout().lock()
+        })
+    }
+
+    fn draw_fullscreen<W: Write>(
+        &mut self,
+        args: &Cli,
+        theme: &Theme,
+        busy: bool,
+        keys: &Keys,
+        mut terminal_size: impl FnMut() -> std::io::Result<(u16, u16)>,
+        open_output: impl FnOnce() -> W,
+    ) -> Result<DrawOutcome> {
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
-        let (width, height) = terminal::size()?;
+        let size = terminal_size()?;
+        let (width, height) = size;
         let width = usize::from(width.max(1));
         if let Some(intro) = &self.radius_intro {
             let hint = |action| crate::ui::keys::binding_hint(keys.first_binding(action));
@@ -5441,9 +5725,8 @@ render_call_id: None,
                 &hint("tui.select.cancel"),
                 theme,
             );
-            let stdout = std::io::stdout();
             let mut output = FrameWriter::new(
-                stdout.lock(),
+                open_output(),
                 !cfg!(windows),
                 synchronized_updates_supported(),
             )?;
@@ -5458,37 +5741,65 @@ render_call_id: None,
                 }
             }
             output.finish()?;
-            return Ok(());
+            return Ok(Default::default());
         }
         self.fullscreen_width = width;
         let scrollbar_mode = args
             .settings
             .string("fullscreenScrollbar")
             .unwrap_or("auto");
-        let body_width = width - usize::from(scrollbar_mode == "always" && width > 1);
-        let height = usize::from(height.max(7));
+        let height = usize::from(height.max(1));
         let hardware_cursor = args.settings.show_hardware_cursor();
-        let (prompt, cursor_row, column) = self.prompt_rows(args, width, height);
-        let prompt_height = prompt.len();
         let dialog = self.dialog().is_some();
         let modal = self.picker.is_some() || dialog;
         let searching = !modal && self.search.is_some();
+        // Errors and omission notices also need visible rows before acknowledgement.
+        let awaiting_edit_preview = self.lines.iter().rev().any(|entry| {
+            matches!(entry, Entry::Tool { finished: false, parts, .. }
+                if parts.iter().any(|part| matches!(part, ToolPart::EditPreview {
+                    awaiting_frame: Some(_), ..
+                })))
+        });
+        let previewing = awaiting_edit_preview && !modal && !searching;
+        // Auto scrollbars normally overlay the last cell. A live edit
+        // preview must keep its authorized filename readable until the
+        // frame is acknowledged, even with zero output padding.
+        let reserve_scrollbar =
+            scrollbar_mode == "always" || (previewing && scrollbar_mode == "auto");
+        let body_width = width - usize::from(reserve_scrollbar && width > 1);
         let min_body = if searching {
             Search::OVERLAY_HEIGHT
         } else if modal {
             3
+        } else if previewing {
+            // Fit the authorized heading and both sides of a replacement.
+            3
         } else {
             1
         };
-        let chrome_space = height.saturating_sub(prompt_height + 2 + min_body);
+        // Give focused controls their rows before fitting the inactive editor
+        // and its borders. In the transcript, keep the editor on screen.
+        let dock_space = if modal || searching {
+            height.saturating_sub(min_body)
+        } else {
+            height
+        };
+        let (mut prompt, cursor_row, column) = self.prompt_rows(args, width, height);
+        prompt.truncate(dock_space);
+        let prompt_height = prompt.len();
+        let top_border = usize::from(height > 1 && dock_space > prompt_height);
+        let bottom_border = usize::from(height > 3 && dock_space > prompt_height + top_border);
+        let dock_height = prompt_height + top_border + bottom_border;
+        let chrome_space = height.saturating_sub(dock_height + min_body);
+        let limit_chrome = height < 7 || modal || searching || previewing;
         let footer_limit = chrome_space.saturating_sub(usize::from(!modal));
         let mut footer = self.footer_lines(args, theme, width, footer_limit, true);
-        if modal || searching {
+        if limit_chrome {
             footer.truncate(footer_limit);
         }
         let header_limit = chrome_space.saturating_sub(footer.len());
         let mut header = self.header_lines(args, theme, width, header_limit, true);
-        if modal || searching {
+        if limit_chrome {
             header.truncate(header_limit);
         }
         let header_rows = header.len();
@@ -5498,7 +5809,7 @@ render_call_id: None,
             picker.clear_mouse_press();
         }
         self.fullscreen_header_rows = header_rows;
-        let available = height.saturating_sub(prompt_height + 2 + header_rows + footer.len());
+        let available = height.saturating_sub(dock_height + header_rows + footer.len());
         // Lay out the focused picker before the dock takes any of its rows.
         let picker = self.picker.as_ref().filter(|_| !dialog);
         let picker_lines =
@@ -5511,7 +5822,7 @@ render_call_id: None,
             let mut below = self.widget_lines(theme, width, pi_rs::WidgetPlacement::BelowEditor);
             below.truncate(
                 height
-                    .saturating_sub(prompt_height + 4 + footer.len())
+                    .saturating_sub(dock_height + 2 + footer.len())
                     .min(widget_space),
             );
             let mut above = self.widget_lines(theme, width, pi_rs::WidgetPlacement::AboveEditor);
@@ -5527,8 +5838,11 @@ render_call_id: None,
             }
             (above, below)
         };
-        let output = self.transcript_options(args, false);
         let body_height = available.saturating_sub(above.len() + below.len());
+        let output = TranscriptOptions {
+            edit_preview_height: previewing.then_some(body_height),
+            ..self.transcript_options(args, false)
+        };
         if let Some(picker) = picker {
             picker.limit_mouse_height(body_height);
         }
@@ -5598,8 +5912,8 @@ render_call_id: None,
             self.picker
                 .as_ref()
                 .and_then(|picker| picker.input_cursor(width, available))
-                .filter(|(row, _)| *row < body_height)
-        };
+        }
+        .filter(|(row, _)| *row < body_height);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
             && let Some(line) = lines.get_mut(row)
@@ -5615,7 +5929,12 @@ render_call_id: None,
             {
                 self.viewport.reveal(rows);
             }
-            self.viewport.top()
+            let top = self.viewport.top();
+            if searching {
+                top
+            } else {
+                Self::fullscreen_edit_preview_top(&lines, top, body_height)
+            }
         };
         let end = (start + body_height).min(lines.len());
         self.panel_rows.clear();
@@ -5658,9 +5977,8 @@ render_call_id: None,
                 cursor_column,
             )
         });
-        let stdout = std::io::stdout();
         let mut out = FrameWriter::new(
-            stdout.lock(),
+            open_output(),
             !cfg!(windows),
             synchronized_updates_supported(),
         )?;
@@ -5693,7 +6011,7 @@ render_call_id: None,
             && (scrollbar_mode == "always"
                 || (scrollbar_mode == "auto"
                     && (self.scrollbar_activity.is_some() || self.scrollbar_dragging)))
-            && let Some(thumb) = self.viewport.scrollbar()
+            && let Some(thumb) = self.viewport.scrollbar_at(start)
         {
             for row in 0..body_height {
                 let (glyph, role) = if thumb.contains(&row) {
@@ -5717,12 +6035,15 @@ render_call_id: None,
             queue!(out, MoveTo(0, (header_rows + body_height + row) as u16))?;
             line.draw(&mut out, width, color_mode)?;
         }
-        let border_row = height - prompt_height - 2 - footer.len() - below.len();
-        queue!(out, MoveTo(0, border_row as u16))?;
-        self.input_border(&status, width, theme)
-            .draw(&mut out, width, color_mode)?;
+        let footer_row = height - footer.len();
+        let prompt_start = footer_row - bottom_border - below.len() - prompt_height;
+        if top_border > 0 {
+            queue!(out, MoveTo(0, (prompt_start - 1) as u16))?;
+            self.input_border(&status, width, theme)
+                .draw(&mut out, width, color_mode)?;
+        }
         for (row, line) in prompt.iter().enumerate() {
-            queue!(out, MoveTo(0, (border_row + 1 + row) as u16))?;
+            queue!(out, MoveTo(0, (prompt_start + row) as u16))?;
             let mut line = Line::themed(line, theme, "text");
             if row == cursor_row && !hardware_cursor && !modal && self.search.is_none() {
                 line.mark_cursor(column);
@@ -5732,13 +6053,14 @@ render_call_id: None,
         for (row, line) in below.iter().enumerate() {
             queue!(
                 out,
-                MoveTo(0, (border_row + 1 + prompt_height + row) as u16)
+                MoveTo(0, (prompt_start + prompt_height + row) as u16)
             )?;
             line.draw(&mut out, width, color_mode)?;
         }
-        let footer_row = height - footer.len();
-        queue!(out, MoveTo(0, (footer_row - 1) as u16))?;
-        Line::themed(&"─".repeat(width), theme, "border").draw(&mut out, width, color_mode)?;
+        if bottom_border > 0 {
+            queue!(out, MoveTo(0, (footer_row - 1) as u16))?;
+            Line::themed(&"─".repeat(width), theme, "border").draw(&mut out, width, color_mode)?;
+        }
         for (row, line) in footer.iter().enumerate() {
             queue!(out, MoveTo(0, (footer_row + row) as u16))?;
             line.draw(&mut out, width, color_mode)?;
@@ -5767,7 +6089,7 @@ render_call_id: None,
         } else if !modal {
             queue!(
                 out,
-                MoveTo(column as u16, (border_row + 1 + cursor_row) as u16)
+                MoveTo(column as u16, (prompt_start + cursor_row) as u16)
             )?;
             if hardware_cursor {
                 queue!(out, Show)?;
@@ -5775,7 +6097,25 @@ render_call_id: None,
         }
         self.write_radius_url_copy(&mut out)?;
         out.finish()?;
-        Ok(())
+        if !awaiting_edit_preview {
+            return Ok(DrawOutcome::default());
+        }
+        // A resize can make the flushed rows land outside the visible transcript.
+        // Keep the acknowledgement pending until a frame at the new size is drawn.
+        if terminal_size().ok() != Some(size) {
+            return Ok(DrawOutcome {
+                redraw: true,
+                ..Default::default()
+            });
+        }
+        Ok(DrawOutcome {
+            ready_edit_previews: Self::take_ready_edit_previews(
+                &mut self.lines,
+                &lines[start..end],
+                body_height > 0 && (modal || searching),
+            ),
+            redraw: false,
+        })
     }
     fn finish_regular(&mut self) -> Result<()> {
         if self.regular.started {
@@ -5849,6 +6189,7 @@ render_call_id: None,
             inline_images: self.inline_image_options(args),
             padding: args.settings.output_padding(),
             expand_key: self.expand_key,
+            edit_preview_height: None,
             mermaid: match (args.settings.mermaid_mode(), streaming) {
                 ("off", _) | ("final", true) => Mermaid::Off,
                 (_, true) => Mermaid::Streaming,
@@ -6083,7 +6424,7 @@ render_call_id: None,
         keys: &Keys,
         (width, height): (u16, u16),
         open_output: impl FnOnce() -> W,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<uuid::Uuid>> {
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         let width = usize::from(width.max(1));
         let screen_rows = usize::from(height.max(1));
@@ -6209,8 +6550,10 @@ render_call_id: None,
         if !committing {
             live_prefix_len = images::history_boundary(&active, hidden);
         }
-        let projected_region =
-            (active.len() - hidden).max(overlay.len()) + widgets.len() + editor_region + below.len();
+        let projected_region = (active.len() - hidden).max(overlay.len())
+            + widgets.len()
+            + editor_region
+            + below.len();
         let projected_rows =
             self.regular.committed_rows + pending.len() + live_prefix_len + projected_region;
         let redraw = redraw
@@ -6226,21 +6569,7 @@ render_call_id: None,
             live_prefix_len = live_prefix_len.max(already_written);
         }
         let live_prefix: Vec<_> = active.drain(..hidden).take(live_prefix_len).collect();
-        if !overlay.is_empty() {
-            // Composite only the mutable body. Popup rows must never become history.
-            let covered = 0..overlay.len();
-            let columns = 0..width;
-            for (row, line) in active.iter_mut().enumerate() {
-                if line
-                    .image
-                    .as_ref()
-                    .is_some_and(|image| image.intersects(row, &covered, &columns))
-                {
-                    line.image = None;
-                }
-            }
-            active.splice(..covered.end.min(active.len()), overlay);
-        }
+        Self::apply_regular_overlay(&mut active, overlay, width);
         active.extend(widgets);
         if !hardware_cursor
             && let Some((row, column)) = modal_cursor
@@ -6284,18 +6613,16 @@ render_call_id: None,
                 .flat_map(render_entry)
             {
                 line.draw(&mut out, width, color_mode)?;
-                self.graphics
-                    .paint_history(&line, &mut out, screen_rows)?;
+                self.graphics.paint_history(&line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
         }
+        let already_written = self.regular.live_prefix.len();
         if committing {
-            let already_written = self.regular.live_prefix.len();
             for line in &pending[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
-                self.graphics
-                    .paint_history(line, &mut out, screen_rows)?;
+                self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
                 self.regular.committed_rows += 1;
             }
@@ -6303,7 +6630,9 @@ render_call_id: None,
             self.regular.live_prefix.clear();
             self.regular.committed = commit_end;
         } else {
-            for line in &live_prefix[self.regular.live_prefix.len()..] {
+            // The overlay replaces only mutable rows. Fresh transcript rows
+            // can reach scrollback even while a picker or dialog is open.
+            for line in &live_prefix[already_written..] {
                 line.draw(&mut out, width, color_mode)?;
                 self.graphics.paint_history(line, &mut out, screen_rows)?;
                 queue!(out, Print("\r\n"))?;
@@ -6376,18 +6705,27 @@ render_call_id: None,
         self.regular.started = true;
         self.write_radius_url_copy(&mut out)?;
         out.finish()?;
-        Ok(())
+        let scrollback = if committing {
+            &pending
+        } else {
+            &self.regular.live_prefix
+        };
+        Ok(Self::take_ready_edit_previews(
+            &mut self.lines,
+            scrollback[already_written..].iter().chain(&active),
+            modal,
+        ))
     }
 }
 
-fn tool_result_parts(content: &Value) -> Vec<ToolPart> {
-    content
-        .as_array()
-        .filter(|blocks| blocks.iter().any(|block| block["type"] == "image"))
-        .into_iter()
-        .flatten()
+fn tool_result_parts(blocks: &[Value], omit_text: bool) -> Vec<ToolPart> {
+    if !blocks.iter().any(|block| block["type"] == "image") {
+        return Vec::new();
+    }
+    blocks
+        .iter()
         .filter_map(|value| match value["type"].as_str() {
-            Some("text") => value["text"]
+            Some("text") if !omit_text => value["text"]
                 .as_str()
                 .map(|text| ToolPart::Text(text.into())),
             Some("image") => {
@@ -6436,11 +6774,11 @@ fn codemode_progress_text(details: &Value) -> Option<String> {
     Some(crate::ui::render::strip_shell_ansi(&lines.join("\n")))
 }
 
-fn display_tool_blocks(blocks: &[Value]) -> String {
+fn display_tool_blocks(blocks: &[Value], omit_text: bool) -> String {
     blocks
         .iter()
         .filter_map(|block| match block["type"].as_str() {
-            Some("text") => block["text"].as_str().map(str::to_owned),
+            Some("text") if !omit_text => block["text"].as_str().map(str::to_owned),
             Some("image") => Some(format!(
                 "[image · {}]",
                 block["mimeType"].as_str().unwrap_or("image")
@@ -6451,22 +6789,74 @@ fn display_tool_blocks(blocks: &[Value]) -> String {
         .join("\n")
 }
 
-fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
-    if let pi_rs::Outcome::SucceededWithDetails { output, details }
-    | pi_rs::Outcome::TextResult {
-        output,
-        details: Some(details),
-        is_error: false,
-    } = outcome
-        && let Some(patch) = details["patch"].as_str().filter(|patch| !patch.is_empty())
-    {
-        return format!("{output}\n{patch}");
+fn edit_result_details(outcome: &pi_rs::Outcome) -> Option<&Value> {
+    if outcome.is_error() {
+        return None;
     }
-    if let pi_rs::Outcome::Structured { data, .. }
-    | pi_rs::Outcome::StructuredWithDetails { data, .. } = outcome
-        && let Some(blocks) = data["content"].as_array()
+    match outcome {
+        pi_rs::Outcome::SucceededWithDetails { details, .. }
+        | pi_rs::Outcome::StructuredWithDetails { details, .. } => Some(details),
+        pi_rs::Outcome::TextResult { details, .. }
+        | pi_rs::Outcome::TextResultWithStructuredContent { details, .. } => details.as_ref(),
+        _ => None,
+    }
+}
+
+fn edit_completion_status(outcome: &pi_rs::Outcome) -> Option<(&str, bool)> {
+    let (output, plain_text) = match outcome {
+        pi_rs::Outcome::SucceededWithDetails { output, .. }
+        | pi_rs::Outcome::TextResult {
+            output,
+            is_error: false,
+            ..
+        } => (output.as_str(), true),
+        pi_rs::Outcome::TextResultWithStructuredContent {
+            output,
+            is_error: false,
+            ..
+        } => (output.as_str(), false),
+        pi_rs::Outcome::StructuredWithDetails { data, .. } if !outcome.is_error() => {
+            let first_text = data["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "text")?;
+            (first_text["text"].as_str()?, false)
+        }
+        _ => return None,
+    };
+    let status = output.lines().next()?;
+    let (count, path) = status
+        .strip_prefix("Successfully replaced ")?
+        .strip_suffix('.')?
+        .split_once(" block(s) in ")?;
+    if path.is_empty()
+        || !matches!(count.as_bytes().first(), Some(b'1'..=b'9'))
+        || !count.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return display_tool_blocks(blocks);
+        return None;
+    }
+    Some((path, plain_text && status == output))
+}
+
+fn tool_result_patch(outcome: &pi_rs::Outcome) -> Option<(&str, &str)> {
+    let (output, details) = match outcome {
+        pi_rs::Outcome::SucceededWithDetails { output, details }
+        | pi_rs::Outcome::TextResult {
+            output,
+            details: Some(details),
+            is_error: false,
+        } => (output, details),
+        _ => return None,
+    };
+    let patch = details["patch"]
+        .as_str()
+        .filter(|patch| !patch.is_empty())?;
+    Some((output, patch))
+}
+
+fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
+    if let Some((output, patch)) = tool_result_patch(outcome) {
+        return format!("{output}\n{patch}");
     }
     outcome.tool_content()
 }
@@ -8705,8 +9095,15 @@ async fn run_terminal(
                     .status_refresh_wait(now, last_frame, frame_interval)
                     .is_zero())
         {
-            view.draw(&args, &theme, busy, &keys)?;
-            dirty = false;
+            let frame = view.draw(&args, &theme, busy, &keys)?;
+            if let Some(active) = &mut worker {
+                for operation in frame.ready_edit_previews {
+                    let _ = active.send(json!({
+                        "type": "edit_preview_ready", "operation_id": operation,
+                    }));
+                }
+            }
+            dirty = frame.redraw;
             last_frame = Instant::now();
             if !radius_startup_checked
                 && !args.trust_pending
@@ -14242,7 +14639,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let models = vec!["relay/query-v2".to_owned(), "gateway/relay/query".to_owned()];
+        let models = vec![
+            "relay/query-v2".to_owned(),
+            "gateway/relay/query".to_owned(),
+        ];
         let mut view = View::default();
         let keys = Keys::default();
 
@@ -14250,13 +14650,37 @@ mod tests {
             ("relay/query", "relay/query-v2"),
             ("query", "gateway/relay/query"),
         ] {
-            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into()).unwrap();
+            finish_model_selector(&mut args, &mut view, None, models.clone(), query.into())
+                .unwrap();
             let picker = view.picker.as_mut().unwrap();
-            assert!(matches!(
-                picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
-                Input::Select(Selection::Model(model)) if model == expected
-            ), "{query}");
+            assert!(
+                matches!(
+                    picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+                    Input::Select(Selection::Model(model)) if model == expected
+                ),
+                "{query}"
+            );
         }
+
+        // A qualified query can find its provider in the full catalog even
+        // when the configured scope only contains a match from another provider.
+        let (provider, id) = super::super::model_selection::qualified_model(
+            "gateway/relay/query",
+            &args.model_profiles,
+        )
+        .unwrap();
+        args.model_scope = vec![super::super::model_selection::ScopedChoice {
+            provider,
+            model: id.to_owned(),
+            thinking: None,
+        }];
+        finish_model_selector(&mut args, &mut view, None, models, "relay/query".into()).unwrap();
+        let picker = view.picker.as_mut().unwrap();
+        assert!(matches!(
+            picker.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+            Input::Select(Selection::Model(model)) if model == "relay/query-v2"
+        ));
+        assert_eq!(args.model_scope[0].qualified(), "gateway/relay/query");
     }
 
     #[test]
@@ -18963,14 +19387,41 @@ exit {exit}
             .expect("built-in command suggestions");
         // Upstream's BUILTIN_SLASH_COMMANDS at 8d3d0b452.
         for command in [
-            "/settings", "/model", "/tree", "/thinking", "/scoped-models", "/export",
-            "/import", "/share", "/bug", "/copy", "/name", "/session", "/changelog",
-            "/hotkeys", "/fork", "/clone", "/trust", "/login", "/logout", "/new",
-            "/compact", "/resume", "/reload", "/quit",
+            "/settings",
+            "/model",
+            "/tree",
+            "/thinking",
+            "/scoped-models",
+            "/export",
+            "/import",
+            "/share",
+            "/bug",
+            "/copy",
+            "/name",
+            "/session",
+            "/changelog",
+            "/hotkeys",
+            "/fork",
+            "/clone",
+            "/trust",
+            "/login",
+            "/logout",
+            "/new",
+            "/compact",
+            "/resume",
+            "/reload",
+            "/quit",
         ] {
-            let found = suggestions.iter().find(|item| item.value == command)
+            let found = suggestions
+                .iter()
+                .find(|item| item.value == command)
                 .unwrap_or_else(|| panic!("missing built-in command {command}"));
-            assert!(found.description.as_deref().is_some_and(|text| !text.is_empty()));
+            assert!(
+                found
+                    .description
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty())
+            );
         }
 
         view.editor.replace("/think".into());
@@ -19304,6 +19755,1115 @@ exit {exit}
     }
 
     #[test]
+    fn edit_preview_releases_on_a_visible_row_or_when_a_modal_covers_it() {
+        use super::*;
+
+        let operation = uuid::Uuid::new_v4();
+        let mut view = View::default();
+        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+            {"operation_id":operation.to_string(),"call":{"id":"call","name":"edit","arguments":"{}"}}
+        ]}}}));
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":operation.to_string(),
+            "text":"-1 before\n+1 after","awaitFrame":true
+        }));
+        let theme = crate::ui::theme::Theme::system();
+        let render =
+            |view: &View| view.lines[0].render(&theme, 80, false, true, Default::default());
+        let mut active = render(&view);
+        assert!(
+            active
+                .iter()
+                .any(|line| line.edit_preview_frame == Some(operation))
+        );
+        let overlay = vec![Line::default(); active.len()];
+        View::apply_regular_overlay(&mut active, overlay, 80);
+        assert!(View::take_ready_edit_previews(&mut view.lines, &active, false).is_empty());
+
+        let uncovered = render(&view);
+        assert_eq!(
+            View::take_ready_edit_previews(&mut view.lines, &uncovered, false),
+            BTreeSet::from([operation])
+        );
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":operation.to_string(),
+            "text":"-1 before\n+1 after","awaitFrame":true
+        }));
+        assert_eq!(
+            View::take_ready_edit_previews(&mut view.lines, &active, true),
+            BTreeSet::from([operation])
+        );
+        let next = render(&view);
+        assert!(View::take_ready_edit_previews(&mut view.lines, &next, false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn four_row_fullscreen_keeps_focused_controls_visible() {
+        use super::*;
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline", "--tui-mode", "fullscreen"]);
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let moves = regex::Regex::new(r"\x1b\[(\d+);\d+H").unwrap();
+        let draw = |view: &mut View| {
+            let mut output = Vec::new();
+            view.draw_fullscreen(&args, &theme, false, &keys, || Ok((80, 4)), || &mut output)
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(
+                moves.captures_iter(&output).all(|position| {
+                    (1..=4).contains(&position[1].parse::<u16>().unwrap())
+                }),
+                "{output:?}"
+            );
+            crate::ui::render::strip_shell_ansi(&output)
+        };
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut view = View::default();
+        view.editor.replace("saved draft".into());
+        let id = uuid::Uuid::new_v4();
+        let request = json!({
+            "type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "Continue?", "message": "Overwrite sample.txt?"
+        });
+        assert!(view.ui_request(&request).unwrap().is_none());
+
+        let frame = draw(&mut view);
+        assert!(frame.contains("Continue?"), "{frame:?}");
+        assert!(frame.contains("Overwrite sample.txt?"), "{frame:?}");
+        let mut spaced = View::default();
+        let mut spaced_request = request.clone();
+        spaced_request["message"] = json!("\n   \nOverwrite sample.txt?");
+        assert!(spaced.ui_request(&spaced_request).unwrap().is_none());
+        let spaced_frame = draw(&mut spaced);
+        assert!(
+            spaced_frame.contains("Overwrite sample.txt?"),
+            "{spaced_frame:?}"
+        );
+        assert!(spaced_frame.contains("› Yes    No"), "{spaced_frame:?}");
+        assert!(frame.contains("› Yes    No"), "{frame:?}");
+        assert!(!frame.contains("Enter confirm"), "{frame:?}");
+        assert!(
+            view.dialog_mut()
+                .unwrap()
+                .input(key(KeyCode::Right), &keys)
+                .is_none()
+        );
+        let frame = draw(&mut view);
+        assert!(frame.contains("Yes  › No"), "{frame:?}");
+        assert_eq!(
+            view.dialog_mut().unwrap().input(key(KeyCode::Enter), &keys),
+            Some(pi_rs::UiResponse::Confirmed(false))
+        );
+        view.cancel_extension_dialog(&request["id"]);
+
+        view.picker = Some(Picker::new(
+            "Report",
+            vec![Item {
+                label: "Cancel report".into(),
+                selection: Selection::CancelBugReport,
+            }],
+        ));
+        let frame = draw(&mut view);
+        assert!(frame.contains("Cancel report"), "{frame:?}");
+        view.picker = None;
+
+        view.search = Some(Search::default());
+        let frame = draw(&mut view);
+        assert!(frame.contains("Find in transcript"), "{frame:?}");
+        assert!(frame.contains("┘"), "{frame:?}");
+        view.search = None;
+
+        let frame = draw(&mut view);
+        assert!(frame.contains("saved draft"), "{frame:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fullscreen_edit_preview_waits_for_a_visible_frame_after_a_resize() {
+        use super::*;
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline", "--tui-mode", "fullscreen"]);
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let operation = uuid::Uuid::new_v4();
+        let mut view = View::default();
+        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+            {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+        ]}}}));
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":operation,
+            "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
+            "text":"-1 before\n+1 after"
+        }));
+
+        let size = Cell::new((80, 4));
+        let draw = |view: &mut View, resize_before_output| {
+            let mut output = Vec::new();
+            let size_queries = Cell::new(0);
+            let frame = view
+                .draw_fullscreen(
+                    &args,
+                    &theme,
+                    true,
+                    &keys,
+                    || {
+                        size_queries.set(size_queries.get() + 1);
+                        Ok(size.get())
+                    },
+                    || {
+                        // The layout is complete, but the frame has yet to be written.
+                        if let Some(new_size) = resize_before_output {
+                            size.set(new_size);
+                        }
+                        &mut output
+                    },
+                )
+                .unwrap();
+            (frame, String::from_utf8(output).unwrap(), size_queries.get())
+        };
+
+        let (stale, output, _) = draw(&mut view, Some((80, 1)));
+        assert!(output.contains("sample.txt"));
+        assert!(stale.ready_edit_previews.is_empty());
+        assert!(stale.redraw);
+
+        for height in [1, 2] {
+            size.set((80, height));
+            let (too_short, output, _) = draw(&mut view, None);
+            assert!(!output.contains("sample.txt"));
+            assert!(too_short.ready_edit_previews.is_empty());
+            assert!(!too_short.redraw);
+        }
+
+        size.set((80, 3));
+        let (visible, output, _) = draw(&mut view, None);
+        assert!(output.contains("sample.txt"));
+        assert_eq!(visible.ready_edit_previews, BTreeSet::from([operation]));
+        assert!(!visible.redraw);
+
+        let (next, _, size_queries) = draw(&mut view, None);
+        assert!(next.ready_edit_previews.is_empty());
+        assert_eq!(size_queries, 1);
+    }
+
+    #[test]
+    fn fullscreen_edit_preview_acknowledges_the_best_frame_even_at_one_column() {
+        use super::*;
+
+        let operation = uuid::Uuid::new_v4();
+        let mut view = View::default();
+        view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+            {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+        ]}}}));
+        let theme = Theme::system();
+        for (width, heading) in [(10, "sample.txt"), (1, "…")] {
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":operation,
+                "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
+                "isError":true,"text":"stream did not contain valid UTF-8"
+            }));
+            let lines = view.lines[0].render(
+                &theme,
+                width,
+                false,
+                true,
+                TranscriptOptions {
+                    edit_preview_height: Some(1),
+                    ..Default::default()
+                },
+            );
+            let top = View::fullscreen_edit_preview_top(&lines, lines.len() - 1, 1);
+            let row: String = lines[top]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(row, heading);
+            assert_eq!(
+                View::take_ready_edit_previews(&mut view.lines, &lines[top..top + 1], false),
+                BTreeSet::from([operation])
+            );
+        }
+    }
+
+    #[test]
+    fn fullscreen_edit_preview_acks_the_standard_heading_when_the_custom_call_is_blank() {
+        use super::*;
+
+        let theme = Theme::system();
+        for call in [
+            json!({"lines":[]}),
+            json!({"lines":[[]]}),
+            json!({"lines":[[{"text":" \t\u{3000}"}]]}),
+        ] {
+            let operation = uuid::Uuid::new_v4();
+            let mut view = View::default();
+            view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":operation,"call":{"id":"call","name":"edit","arguments":"{}"}}
+            ]}}}));
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":operation,
+                "authorizedArgs":true,"path":"sample.txt","awaitFrame":true,
+                "text":"-1 before\n+1 after"
+            }));
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                panic!("expected an edit tool entry");
+            };
+            *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                call: Some(serde_json::from_value(call).unwrap()),
+                ..Default::default()
+            }));
+            let render = |height| {
+                view.lines[0].render(
+                    &theme,
+                    80,
+                    false,
+                    true,
+                    TranscriptOptions {
+                        edit_preview_height: Some(height),
+                        ..Default::default()
+                    },
+                )
+            };
+
+            let lines = render(4);
+            let first = lines
+                .iter()
+                .position(|line| line.edit_preview_frame == Some(operation))
+                .unwrap();
+            // The spacer between the heading and the diff carries no frame ID.
+            assert_eq!(lines[first + 1].edit_preview_frame, None);
+            assert_eq!(lines[first + 3].edit_preview_frame, Some(operation));
+            assert_eq!(
+                View::fullscreen_edit_preview_top(&lines, first - 1, 4),
+                first
+            );
+
+            let lines = render(1);
+            let top = View::fullscreen_edit_preview_top(&lines, lines.len() - 1, 1);
+            let row: String = lines[top]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(row, "edit sample.txt");
+            assert_eq!(
+                View::take_ready_edit_previews(&mut view.lines, &lines[top..top + 1], false),
+                BTreeSet::from([operation])
+            );
+        }
+    }
+
+    #[test]
+    fn settled_edit_only_reuses_a_matching_preview_from_its_execution() {
+        use super::*;
+
+        // Both executions can produce the same display excerpt.
+        let preview = "-1 old\n+1 new\n[Output truncated at 50 KiB]";
+        let same = "preview-full-diff-digest";
+        let different = "changed-full-diff-digest";
+        for (operation, tool, digest, final_diff, keep_preview) in [
+            ("edit-op", "edit", Some(same), None, true),
+            ("edit-op", "edit", Some(different), None, false),
+            ("other", "edit", Some(same), None, false),
+            ("edit-op", "replacement", Some(same), None, false),
+            ("edit-op", "edit", None, None, false),
+            ("edit-op", "edit", Some(same), Some(""), false),
+            ("edit-op", "edit", Some(same), Some("+2 final-diff"), false),
+        ] {
+            let mut view = View::default();
+            view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"duplicate","name":tool,"arguments":"{}"}},
+                {"operation_id":"other","call":{"id":"duplicate","name":"edit","arguments":"{}"}}
+            ]}}}));
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":"edit-op",
+                "authorizedArgs":true,"path":"sample.txt","text":preview,"diffSha256":same,
+            }));
+            if let Some(digest) = digest {
+                view.receive(&json!({
+                    "type":"internal_edit_execution_diff","operationId":operation,"diffSha256":digest,
+                }));
+            }
+            let outcome = final_diff.map_or_else(
+                || pi_rs::Outcome::Succeeded("hook success".into()),
+                |diff| pi_rs::Outcome::SucceededWithDetails {
+                    output: "hook success".into(),
+                    details: json!({"diff":diff}),
+                },
+            );
+            view.finish_tool("edit-op", &outcome, None);
+            for expanded in [false, true] {
+                let rows =
+                    view.lines[0].render(&Theme::system(), 80, expanded, true, Default::default());
+                let text: String = rows
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(
+                    text.matches("+1 new").count(),
+                    usize::from(keep_preview),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("+2 final-diff"),
+                    final_diff == Some("+2 final-diff"),
+                    "{text}"
+                );
+                if final_diff.is_none() {
+                    assert!(text.contains("hook success"), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edit_preview_rewrites_identical_scrollback_for_a_new_frame() {
+        use super::*;
+
+        let diff = Line::themed("+1 updated", &Theme::system(), "toolDiffAdded");
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let mut regular = RegularState {
+            live_prefix: vec![diff.clone()],
+            ..Default::default()
+        };
+        let mut preview = diff.clone();
+        preview.edit_preview_frame = Some(first);
+        assert!(!regular.live_prefix_matches(std::slice::from_ref(&preview)));
+
+        regular.live_prefix[0] = preview.clone();
+        assert!(regular.live_prefix_matches(std::slice::from_ref(&preview)));
+        assert!(regular.live_prefix_matches(&[diff]));
+
+        preview.edit_preview_frame = Some(second);
+        assert!(!regular.live_prefix_matches(&[preview]));
+    }
+
+    #[test]
+    fn authorized_edit_preview_falls_back_for_stale_and_unavailable_rendering() {
+        use super::*;
+
+        let operation_id = uuid::Uuid::new_v4();
+        let operation = operation_id.to_string();
+        let mut view = View::default();
+        view.add_tool(
+            &pi_rs::Invocation {
+                operation_id,
+                call: pi_rs::ToolCall {
+                    id: "call".into(),
+                    name: "edit".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                },
+            },
+            Some(1),
+        );
+        let (_, _, original) = view.next_journal_tool_render().unwrap();
+        let request = uuid::Uuid::new_v4();
+        view.tool_render_attempted
+            .insert(operation.clone(), original);
+        view.tool_render_pending = Some(PendingToolRender {
+            request,
+            operation: operation.clone(),
+            records: original,
+            retried: false,
+        });
+        if let Entry::Tool { rendered, .. } = &mut view.lines[0] {
+            *rendered = Some(Default::default());
+        }
+        view.receive(&json!({
+            "type":"internal_edit_preview", "operationId":operation,
+            "authorizedArgs":true, "path":"b.txt", "shell":"self", "text":"+1 new", "awaitFrame":true
+        }));
+        assert!(matches!(&view.lines[0], Entry::Tool { rendered: None, .. }));
+        assert!(!view.receive_tool_render(json!({
+            "id":request, "rendered":pi_rs::RenderedTool::default(),
+        })));
+        let (_, _, authorized) = view.next_journal_tool_render().unwrap();
+        assert_eq!(
+            authorized,
+            crate::backend::ToolRenderRecords {
+                authorized_edit: true,
+                ..original
+            }
+        );
+        let render = |view: &View| {
+            view.lines[0].render(
+                &Theme::system(),
+                80,
+                false,
+                true,
+                TranscriptOptions {
+                    padding: 1,
+                    ..Default::default()
+                },
+            )
+        };
+        let text = |rows: &[Line]| {
+            rows.iter()
+                .flat_map(|row| &row.spans)
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        let assert_heading = |view: &View| {
+            let rows = render(view);
+            assert!(rows.iter().all(|row| row.background.is_none()));
+            let heading = rows
+                .iter()
+                .map(|row| text(std::slice::from_ref(row)))
+                .find(|row| row.contains("edit b.txt"))
+                .expect("authorized heading");
+            assert!(heading.starts_with("edit b.txt"), "{heading}");
+            assert!(!text(&rows).contains("a.txt"));
+        };
+        assert_heading(&view);
+        assert!(
+            render(&view)
+                .iter()
+                .any(|row| row.edit_preview_frame == Some(operation_id))
+        );
+
+        view.finish_tool(
+            &operation,
+            &pi_rs::Outcome::Succeeded("committed".into()),
+            None,
+        );
+        view.track_tool_render(&operation, 2, false);
+        assert_heading(&view);
+        let request_render = |view: &mut View| {
+            let (_, _, records) = view.next_journal_tool_render().unwrap();
+            assert!(records.authorized_edit && records.result == Some(2));
+            let request = uuid::Uuid::new_v4();
+            view.tool_render_attempted
+                .insert(operation.clone(), records);
+            view.tool_render_pending = Some(PendingToolRender {
+                request,
+                operation: operation.clone(),
+                records,
+                retried: false,
+            });
+            request
+        };
+        let request = request_render(&mut view);
+        let custom = pi_rs::RenderedTool {
+            shell: pi_rs::ToolRenderShell::SelfFramed,
+            call: Some(pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom edit b.txt".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(view.receive_tool_render(json!({"id":request,"rendered":custom})));
+        assert!(text(&render(&view)).contains("custom edit b.txt"));
+
+        view.invalidate_tool_renderings();
+        let request = request_render(&mut view);
+        let shell_only = pi_rs::RenderedTool {
+            shell: pi_rs::ToolRenderShell::SelfFramed,
+            ..Default::default()
+        };
+        assert!(view.receive_tool_render(json!({"id":request,"rendered":shell_only})));
+        assert_heading(&view);
+
+        view.invalidate_tool_renderings();
+        let request = request_render(&mut view);
+        assert!(!view.receive_tool_render(json!({
+            "id":request,"available":false,"rendered":null
+        })));
+        assert!(view.next_journal_tool_render().is_none());
+        assert_heading(&view);
+        assert!(text(&render(&view)).contains("committed"));
+    }
+
+    #[test]
+    fn edit_preview_is_complete_in_both_expansion_states_and_settles_once() {
+        use super::*;
+
+        let mut view = View::default();
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"duplicate","name":"edit","arguments":"{}"}},
+                {"operation_id":"other","call":{"id":"duplicate","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
+        let diff = (1..=12)
+            .map(|i| format!("+{i:2} preview-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let preview = json!({"type":"internal_edit_preview","operationId":"edit-op","text":diff});
+        view.receive(&preview);
+        let theme = crate::ui::theme::Theme::system();
+        let text = |view: &View, index: usize, expanded| {
+            view.lines[index]
+                .render(&theme, 80, expanded, true, Default::default())
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"other",
+            "text":"Edit preview omitted: preview exceeded the time limit.",
+            "omitted":true}),
+        );
+        assert!(text(&view, 1, false).contains("preview exceeded the time limit"));
+        assert!(
+            matches!(&view.lines[1], Entry::Tool { parts, .. } if matches!(
+                parts.as_slice(), [ToolPart::EditPreview { omitted: true, is_error: false, .. }]
+            ))
+        );
+        let collapsed = text(&view, 0, false);
+        assert!(collapsed.contains("preview-12"));
+        assert_eq!(collapsed, text(&view, 0, true));
+        assert!(!text(&view, 1, false).contains("preview-12"));
+
+        view.finish_tool(
+            "edit-op",
+            &pi_rs::Outcome::SucceededWithDetails {
+                output: "done".into(),
+                details: json!({"diff":"+1 final-diff"}),
+            },
+            None,
+        );
+        view.receive(&preview);
+        let finished = text(&view, 0, false);
+        assert_eq!(finished.matches("final-diff").count(), 1);
+        assert!(!finished.contains("preview-"));
+
+        view.receive(
+            &json!({"type":"internal_edit_preview","operationId":"other",
+            "text":"match failed","isError":true}),
+        );
+        view.finish_tool(
+            "other",
+            &pi_rs::Outcome::Failed("match failed".into()),
+            None,
+        );
+        assert_eq!(text(&view, 1, false).matches("match failed").count(), 1);
+    }
+
+    #[test]
+    fn edit_result_hides_only_a_verified_equivalent_patch() {
+        use super::*;
+
+        let built_in = "@@ -1 +1 @@\n-old\n+updated";
+        let rewritten = "@@ -1 +1 @@\n-old\n+rewritten";
+        let newline = "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+old";
+        let numbered = "-1 old\n+1 updated";
+        let built_in_digest = format!("{:x}", Sha256::digest(built_in.as_bytes()));
+        let numbered_digest = format!("{:x}", Sha256::digest(numbered.as_bytes()));
+        let clipped = "-1 old\n ...\n+1 updated\n[Output truncated at 50 KiB]";
+        let clipped_patch = "@@ -1 +1 @@\n-old\n[Output truncated at 50 KiB]";
+        let clipped_patch_digest = format!("{:x}", Sha256::digest(clipped_patch));
+        let clipped_digest = format!("{:x}", Sha256::digest(clipped));
+        let equivalent = Some(built_in_digest.as_str());
+        let equivalent_clipped = Some(clipped_patch_digest.as_str());
+        let matching = Some(numbered_digest.as_str());
+        for (preview_digest, final_diff, patch_digest, patch, keep_preview, keep_patch) in [
+            (matching, None, equivalent, built_in, true, false),
+            (Some("stale"), None, equivalent, built_in, false, true),
+            (None, None, equivalent, built_in, false, true),
+            (matching, None, equivalent, rewritten, true, true),
+            (matching, None, None, newline, true, true),
+            (matching, None, None, built_in, true, true),
+            (None, Some(numbered), equivalent, built_in, false, false),
+            (matching, Some(numbered), equivalent, rewritten, false, true),
+            (matching, Some(numbered), None, newline, false, true),
+            (
+                matching,
+                Some("+1 hook-diff"),
+                equivalent,
+                built_in,
+                false,
+                true,
+            ),
+            (
+                None,
+                Some(clipped),
+                equivalent_clipped,
+                clipped_patch,
+                false,
+                false,
+            ),
+            (
+                None,
+                Some(clipped),
+                equivalent_clipped,
+                rewritten,
+                false,
+                true,
+            ),
+            (
+                None,
+                Some("+1 hook-diff"),
+                equivalent_clipped,
+                clipped_patch,
+                false,
+                true,
+            ),
+        ] {
+            let display_digest = if patch_digest == equivalent_clipped {
+                &clipped_digest
+            } else {
+                &numbered_digest
+            };
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"op","call":{"id":"edit","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":"op",
+                "text":preview_digest.map(|_| numbered),
+                "authorizedArgs":true,"path":"sample.txt","diffSha256":preview_digest,
+            }));
+            view.receive(&json!({
+                "type":"internal_edit_execution_diff","operationId":"op","diffSha256":numbered_digest,
+                "displayDiffSha256":display_digest,"equivalentPatchSha256":patch_digest,
+            }));
+            let mut details = json!({"patch":patch});
+            if let Some(diff) = final_diff {
+                details["diff"] = json!(diff);
+            }
+            view.finish_tool(
+                "op",
+                &pi_rs::Outcome::SucceededWithDetails {
+                    output: "committed".into(),
+                    details,
+                },
+                None,
+            );
+            let Entry::Tool {
+                output,
+                numbered_diff,
+                parts,
+                ..
+            } = &view.lines[0]
+            else {
+                panic!("expected edit entry");
+            };
+            assert_eq!(numbered_diff.as_deref(), final_diff);
+            assert_eq!(output, "committed");
+            let lines = view.lines[0].render(
+                &Theme::system(),
+                80,
+                false,
+                true,
+                Default::default(),
+            );
+            let visible: String = lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(visible.contains("@@ -"), keep_patch, "{visible}");
+            assert_eq!(
+                parts
+                    .iter()
+                    .any(|part| matches!(part, ToolPart::EditPreview { .. })),
+                keep_preview
+            );
+        }
+    }
+
+    #[test]
+    fn restored_edit_renders_equivalent_patches_once_and_keeps_distinct_patches() {
+        use super::*;
+        use clap::Parser;
+        use pi_rs::{Event, Invocation, Outcome, Record, ToolCall};
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let header = "--- sample.txt\n+++ sample.txt\n@@ -1,1 +1,1 @@";
+        let redirected_header = "--- actual.txt\n+++ actual.txt\n@@ -1,1 +1,1 @@";
+        let status = "Successfully replaced 1 block(s) in sample.txt.";
+        let redirected_status = "Successfully replaced 1 block(s) in actual.txt.";
+        let with_note = format!("{status}\nUser output from the result hook.");
+        let redirected_with_note =
+            format!("{redirected_status}\nUser output from the result hook.");
+        let hook_first = format!("User output from the result hook.\n{redirected_status}");
+        let numbered = "-1 old\n+1 new";
+        let cases = [
+            (status, format!("{header}\n-old\n+new\n"), None, ""),
+            (
+                "User output from the result hook.",
+                format!("{header}\n-old\n[Output truncated at 50 KiB]"),
+                None,
+                "User output from the result hook.",
+            ),
+            (
+                redirected_status,
+                format!("{redirected_header}\n-old\n+new\n"),
+                None,
+                redirected_status,
+            ),
+            (
+                with_note.as_str(),
+                format!("{header}\n-old\n+new\n"),
+                None,
+                with_note.as_str(),
+            ),
+            (
+                redirected_with_note.as_str(),
+                format!("{redirected_header}\n-old\n+new\n"),
+                None,
+                redirected_with_note.as_str(),
+            ),
+            (
+                redirected_status,
+                format!("{header}\n-old\n+new\n"),
+                Some("+++ sample.txt"),
+                redirected_status,
+            ),
+            (
+                hook_first.as_str(),
+                format!("{redirected_header}\n-old\n+new\n"),
+                Some("+++ actual.txt"),
+                hook_first.as_str(),
+            ),
+            (
+                status,
+                format!("{header}\n-old\n+hook\n"),
+                Some("+1 hook"),
+                "",
+            ),
+            (
+                status,
+                format!("{header}\n-old\n+new\n\\ No newline at end of file\n"),
+                Some("\\ No newline at end of file"),
+                "",
+            ),
+        ];
+        let cases = cases
+            .into_iter()
+            .flat_map(|(output, patch, retained, expected_output)| {
+                let details = json!({"diff":numbered,"patch":patch,"firstChangedLine":1});
+                let content: Vec<Value> = output
+                    .lines()
+                    .map(|text| json!({"type":"text","text":text}))
+                    .collect();
+                [
+                    (
+                        Outcome::SucceededWithDetails {
+                            output: output.into(),
+                            details: details.clone(),
+                        },
+                        retained,
+                        expected_output,
+                    ),
+                    (
+                        Outcome::StructuredWithDetails {
+                            data: json!({"content":content}),
+                            attachments: Vec::new(),
+                            details: details.clone(),
+                        },
+                        retained,
+                        output,
+                    ),
+                    (
+                        Outcome::TextResultWithStructuredContent {
+                            output: output.into(),
+                            structured_content: json!({"committed":true}),
+                            details: Some(details),
+                            is_error: false,
+                        },
+                        retained,
+                        output,
+                    ),
+                ]
+            });
+        for (outcome, retained, expected_output) in cases {
+            let initial = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+            let mut records = initial.records().to_vec();
+            let operation_id = uuid::Uuid::new_v4();
+            for event in [
+                Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: ToolCall {
+                            id: "edit-call".into(),
+                            name: "edit".into(),
+                            arguments: r#"{"path":"sample.txt","oldText":"old","newText":"new"}"#
+                                .into(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: None,
+                },
+                Event::ToolStarted {
+                    operation_id,
+                    tool_execution: None,
+                },
+                Event::ToolFinished {
+                    operation_id,
+                    outcome,
+                    states: Default::default(),
+                },
+            ] {
+                let last = records.last().unwrap();
+                records.push(Record {
+                    id: last.id + 1,
+                    parent: Some(last.id),
+                    version: last.version,
+                    timestamp: None,
+                    run_id: None,
+                    event,
+                });
+            }
+            let session = Session::from_records(records).unwrap();
+            let mut view = View::default();
+            view.restore_session(&args, &session).unwrap();
+            let edit = view
+                .lines
+                .iter()
+                .find(|entry| matches!(entry, Entry::Tool { name, .. } if name == "edit"))
+                .unwrap();
+            assert!(matches!(edit, Entry::Tool { output, .. } if output == expected_output));
+            for expanded in [false, true] {
+                let visible: String = edit
+                    .render(&Theme::system(), 80, expanded, true, Default::default())
+                    .into_iter()
+                    .flat_map(|line| line.spans.into_iter().map(|span| span.text))
+                    .collect();
+                assert!(visible.contains("+1 new"), "{visible}");
+                for line in expected_output.lines() {
+                    assert!(visible.contains(line), "{visible}");
+                }
+                if let Some(retained) = retained {
+                    assert!(visible.contains(retained), "{visible}");
+                } else {
+                    assert_eq!(visible.matches("-1 old").count(), 1, "{visible}");
+                    assert_eq!(visible.matches("+1 new").count(), 1, "{visible}");
+                    assert!(!visible.contains("@@ -"), "{visible}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edit_preview_error_is_shown_once_with_call_only_or_result_only_renderer() {
+        use super::*;
+
+        let rows = |text: &str| pi_rs::RenderedExtensionRows {
+            lines: vec![vec![pi_rs::UiComponentSpan {
+                text: text.into(),
+                ..Default::default()
+            }]],
+            ..Default::default()
+        };
+        let visible = |view: &View, expanded| {
+            view.lines[0]
+                .render(&Theme::system(), 80, expanded, true, Default::default())
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (shell, call_only, result_only) in [
+            (pi_rs::ToolRenderShell::Default, false, false),
+            (pi_rs::ToolRenderShell::Default, true, false),
+            (pi_rs::ToolRenderShell::Default, false, true),
+            (pi_rs::ToolRenderShell::SelfFramed, false, false),
+        ] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(
+                &json!({"type":"internal_edit_preview","operationId":"edit-op",
+                "text":"edit match failed","isError":true,
+                    "authorizedArgs":true,"path":"example.txt","shell":shell}),
+            );
+            assert_eq!(
+                visible(&view, false).matches("edit match failed").count(),
+                1
+            );
+            view.finish_tool(
+                "edit-op",
+                &pi_rs::Outcome::Failed("edit match failed".into()),
+                None,
+            );
+            assert_eq!(
+                visible(&view, false).matches("edit match failed").count(),
+                1
+            );
+            let Entry::Tool { rendered, .. } = &mut view.lines[0] else {
+                panic!("expected edit entry")
+            };
+            *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                shell,
+                call: call_only.then(|| rows("custom call")),
+                result: result_only.then(|| rows("custom result: edit match failed")),
+            }));
+            for expanded in [false, true] {
+                let text = visible(&view, expanded);
+                assert_eq!(text.contains("custom result:"), result_only, "{text}");
+                assert_eq!(text.contains("custom call"), call_only, "{text}");
+                assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn structured_edit_error_shows_the_preview_diagnostic_once_and_keeps_the_image() {
+        use super::*;
+        use base64::Engine;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut view = View::default();
+        view.receive(
+            &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"edit-op","call":{"id":"edit-call","name":"edit","arguments":"{}"}}
+            ]}}}),
+        );
+        view.receive(&json!({
+            "type":"internal_edit_preview","operationId":"edit-op",
+            "text":"edit match failed","isError":true,
+        }));
+        view.finish_tool(
+            "edit-op",
+            &pi_rs::Outcome::Structured {
+                data: json!({"isError":true,"content":[
+                    {"type":"text","text":"edit match failed"},
+                    {"type":"image","mimeType":"image/png",
+                     "data":base64::engine::general_purpose::STANDARD.encode(png.into_inner())},
+                ]}),
+                attachments: Vec::new(),
+            },
+            None,
+        );
+
+        for expand_tools in [false, true] {
+            let rows = view.lines[0].render(
+                &Theme::system(),
+                80,
+                expand_tools,
+                true,
+                TranscriptOptions {
+                    inline_images: Some((crate::ui::images::Protocol::Kitty, 60)),
+                    ..Default::default()
+                },
+            );
+            let text: String = rows
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(text.matches("edit match failed").count(), 1, "{text}");
+            assert_eq!(rows.iter().any(|line| line.image.is_some()), expand_tools);
+            assert_eq!(
+                text.contains("[image · image/png]"),
+                !expand_tools,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_edit_error_compares_the_joined_text_like_pi() {
+        use super::*;
+
+        for (preview, repeats) in [("no match\ntry again", 1), ("no match", 2)] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"edit-call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":"edit-op",
+                "text":preview,"isError":true,
+            }));
+            view.finish_tool(
+                "edit-op",
+                &pi_rs::Outcome::Structured {
+                    data: json!({"isError":true,"content":[
+                        {"type":"text","text":"no match"},
+                        {"type":"text","text":"try again"},
+                    ]}),
+                    attachments: Vec::new(),
+                },
+                None,
+            );
+            let rows = view.lines[0].render(&Theme::system(), 80, true, true, Default::default());
+            let text: String = rows
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(text.matches("no match").count(), repeats, "{text}");
+            assert_eq!(text.matches("try again").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn omitted_edit_preview_survives_custom_renderer_and_completion() {
+        use super::*;
+
+        for fail in [false, true] {
+            let mut view = View::default();
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"edit-op","call":{"id":"call","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            view.receive(
+                &json!({"type":"internal_edit_preview","operationId":"edit-op",
+                "text":"Edit preview omitted: preview exceeded the time limit.","omitted":true}),
+            );
+            let rows = || pi_rs::RenderedExtensionRows {
+                lines: vec![vec![pi_rs::UiComponentSpan {
+                    text: "custom renderer".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            };
+            if let Entry::Tool { rendered, .. } = &mut view.lines[0] {
+                *rendered = Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                    shell: pi_rs::ToolRenderShell::SelfFramed,
+                    call: Some(rows()),
+                    result: Some(rows()),
+                }));
+            }
+            let visible = |view: &View| {
+                view.lines[0]
+                    .render(&Theme::system(), 80, false, true, Default::default())
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            assert!(visible(&view).contains("preview exceeded the time limit"));
+            let outcome = if fail {
+                pi_rs::Outcome::Failed("edit failed".into())
+            } else {
+                pi_rs::Outcome::Succeeded("done".into())
+            };
+            view.finish_tool("edit-op", &outcome, None);
+            let after = visible(&view);
+            assert_eq!(after.matches("preview exceeded the time limit").count(), 1);
+            assert!(after.contains("custom renderer"));
+        }
+    }
+
+    #[test]
     fn patched_results_render_status_and_details_from_record_events() {
         use super::*;
         let mut view = View::default();
@@ -19312,10 +20872,10 @@ exit {exit}
             view.receive(&json!({"type":"record","record":{"event":{"type":"tool_finished","operation_id":id,"outcome":{"status":"text_result","detail":{"output":"exact", "details":{"diff":"diff output"}, "is_error":is_error}}}}}));
         }
         assert!(
-            matches!(&view.lines[0], Entry::Tool { failed: false, finished: true, output, numbered_diff: true, .. } if output == "diff output")
+            matches!(&view.lines[0], Entry::Tool { failed: false, finished: true, output, numbered_diff: Some(diff), .. } if output == "exact" && diff == "diff output")
         );
         assert!(
-            matches!(&view.lines[1], Entry::Tool { failed: true, finished: true, output, numbered_diff: false, .. } if output == "exact")
+            matches!(&view.lines[1], Entry::Tool { failed: true, finished: true, output, numbered_diff: None, .. } if output == "exact")
         );
     }
 
@@ -21257,6 +22817,7 @@ exit {exit}
             started: Some(2),
             result: None,
             progress: 1,
+            authorized_edit: false,
         };
         let request = uuid::Uuid::new_v4();
         view.tool_render_attempted.insert(operation.clone(), first);
@@ -21374,6 +22935,7 @@ exit {exit}
             started: None,
             result: None,
             progress: 0,
+            authorized_edit: false,
         };
         let request = uuid::Uuid::new_v4();
         view.tool_render_attempted
