@@ -2320,6 +2320,12 @@ impl Profiles {
             .flat_map(|profile| profile.models.iter().map(|model| model.id.as_str()))
     }
 
+    pub(super) fn has_model_override(&self, provider: &Provider, id: &str) -> bool {
+        self.entries
+            .get(provider.id())
+            .is_some_and(|profile| profile.overrides.contains_key(id))
+    }
+
     pub fn model_ids(&self, provider: &Provider) -> Vec<String> {
         if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
             return Vec::new();

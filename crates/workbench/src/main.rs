@@ -3428,25 +3428,26 @@ async fn execute(
         let advertised = catalog
             .and_then(|catalog| catalog.advertised_models.as_deref())
             .unwrap_or_default();
+        let configured_ids = || args.model_profiles.configured_model_ids(&args.provider);
         let exact = |value: &str| {
+            let named = model_selection::unqualified(value, provider);
+            // An explicitly named model can have its own settings on the same URL.
+            let configured = configured_ids().find(|id| *id == named).or_else(|| {
+                available.iter().map(String::as_str).find(|id| {
+                    *id == named && args.model_profiles.has_model_override(&args.provider, id)
+                })
+            });
+            if let Some(id) = configured {
+                return Some(id);
+            }
+
             let Some(id) = model_selection::exact(value, advertised, provider) else {
                 return model_selection::exact(value, available, provider).map(String::as_str);
             };
-            let named = model_selection::unqualified(value, provider);
-            // A spelling from the provider catalog applies to that endpoint.
-            let endpoint = args.endpoint_for(&args.provider);
-            let on_catalog_route = |model: &str| {
-                args.model_endpoint_for(&args.provider, Some(model)) == endpoint
-            };
-            let configured = model_selection::exact(
-                value,
-                args.model_profiles.configured_model_ids(&args.provider),
-                provider,
-            )
-            .filter(|configured| {
-                (configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id))
-                    && (!on_catalog_route(configured) || !on_catalog_route(id))
-            });
+            let configured = model_selection::exact(value, configured_ids(), provider)
+                .filter(|configured| {
+                    configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id)
+                });
             Some(configured.unwrap_or(id))
         };
         let matched = exact(&reference).map(|id| (id, None)).or_else(|| {

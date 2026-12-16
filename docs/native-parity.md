@@ -589,10 +589,11 @@ An explicit retired model ID on a custom relay keeps the command-line
 spelling when no configured or discovered ID matches. For scoped discovery
 on a custom Qwen relay, `--model provider/id` looks for `id` and then the
 literal `provider/id` in the relay's advertised IDs. A matching configured
-model keeps its ID and metadata if either spelling routes to a different
-endpoint from the one queried. When both spellings use the queried endpoint,
-pi-rs sends the advertised spelling and uses that ID's metadata. If the relay
-has no match, the lookup checks the combined catalog. If the complete
+model keeps its ID and request settings even when both spellings use the same
+URL. The explicit `--endpoint` flag still takes precedence over model URLs.
+An exact known ID with model overrides also keeps its spelling and settings.
+Other matches use the advertised ID and its metadata. If the relay has no
+match, the lookup checks the combined catalog. If the complete
 reference has no exact match and ends in a valid thinking suffix, the same
 lookup is repeated without that suffix. Matches use the selected catalog
 entry's spelling. These rules also apply with an explicit `--provider`.

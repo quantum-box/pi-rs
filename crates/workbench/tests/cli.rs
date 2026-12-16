@@ -12140,6 +12140,7 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         ConfiguredBaseInheritedRoute,
         ConfiguredBaseSameRoute,
         ConfiguredBaseAndAdvertisedRoute,
+        OverriddenBase,
     }
 
     let international = "qwen-token-plan-individual";
@@ -12271,6 +12272,13 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::ConfiguredBaseAndAdvertisedRoute,
             ":xhigh",
         ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::OverriddenBase,
+            ":xhigh",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12288,10 +12296,22 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         );
         let use_configured_route =
             matches!(catalog, Catalog::ConfiguredBase) && !matches!(route, Route::Endpoint);
-        let base = match catalog {
-            _ if configured_base || matches!(catalog, Catalog::BundledBase) => "qwen4-max",
-            _ if suffix.is_empty() => "relay-custom",
-            _ => "qwen4-max-preview",
+        let preserve_base = (configured_base && !matches!(catalog, Catalog::ConfiguredBaseAndTag))
+            || matches!(catalog, Catalog::OverriddenBase);
+        let requires_project = matches!(
+            catalog,
+            Catalog::ConfiguredBaseInheritedRoute
+                | Catalog::ConfiguredBaseSameRoute
+                | Catalog::OverriddenBase
+        );
+        let base = if configured_base
+            || matches!(catalog, Catalog::BundledBase | Catalog::OverriddenBase)
+        {
+            "qwen4-max"
+        } else if suffix.is_empty() {
+            "relay-custom"
+        } else {
+            "qwen4-max-preview"
         };
         let advertised_base = base.to_ascii_uppercase();
         let tag = format!("{base}{suffix}");
@@ -12313,8 +12333,10 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             "compat":{"thinkingFormat":"qwen","supportsReasoningEffort":true},
             "thinkingLevelMap":{"low":"low","high":"high"},
         });
-        let mut profile =
-            json!({"modelOverrides":{(full_id.as_str()):reasoning, (tag.as_str()):reasoning}});
+        let mut profile = json!({"modelOverrides":{(full_id.as_str()):reasoning}});
+        if !matches!(catalog, Catalog::BundledBase) {
+            profile["modelOverrides"][tag.as_str()] = reasoning.clone();
+        }
         if matches!(catalog, Catalog::BundledBase) {
             let mut advertised_reasoning = reasoning.clone();
             advertised_reasoning["thinkingLevelMap"]["xhigh"] = json!("xhigh");
@@ -12340,7 +12362,13 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
                 _ => model["baseUrl"] = json!(alternate_url),
             }
             model["thinkingLevelMap"]["xhigh"] = json!("xhigh");
+            if requires_project {
+                model["headers"] = json!({"X-Project":"selected"});
+            }
             let mut models = vec![model];
+            if matches!(catalog, Catalog::ConfiguredBaseSameRoute) {
+                models.insert(0, json!({"id":advertised_base}));
+            }
             if matches!(catalog, Catalog::ConfiguredBaseAndAdvertisedRoute) {
                 let mut alternate = reasoning.clone();
                 alternate["id"] = json!(advertised_base);
@@ -12351,12 +12379,20 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             if !matches!(route, Route::Endpoint) {
                 profile["apiKey"] = json!("fixture");
             }
-
-            // The advertised spelling has its own effort mapping on the provider route.
-            let mut advertised_reasoning = reasoning.clone();
-            advertised_reasoning["thinkingLevelMap"] =
-                json!({"low":"medium","high":null,"xhigh":"max"});
-            profile["modelOverrides"][advertised_base.as_str()] = advertised_reasoning;
+        }
+        if matches!(catalog, Catalog::OverriddenBase) {
+            let mut model = reasoning.clone();
+            model["headers"] = json!({"X-Project":"selected"});
+            model["thinkingLevelMap"]["xhigh"] = json!("xhigh");
+            profile["modelOverrides"][base] = model;
+        }
+        if preserve_base {
+            let mut alternate = reasoning.clone();
+            alternate["thinkingLevelMap"] = json!({"low":"medium","high":null,"xhigh":"max"});
+            if requires_project {
+                alternate["headers"] = json!({"X-Project":"advertised"});
+            }
+            profile["modelOverrides"][advertised_base.as_str()] = alternate;
         }
         let models = json!({"providers":{
             (provider):profile,
@@ -12372,7 +12408,8 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             | Catalog::BundledBase
             | Catalog::ConfiguredBase
             | Catalog::ConfiguredBaseInheritedRoute
-            | Catalog::ConfiguredBaseSameRoute => json!([{"id":advertised_base}]),
+            | Catalog::ConfiguredBaseSameRoute
+            | Catalog::OverriddenBase => json!([{"id":advertised_base}]),
             Catalog::ConfiguredBaseAndTag => json!([{"id":advertised_base}, {"id":full_id}]),
             Catalog::ConfiguredBaseAndAdvertisedRoute => {
                 json!([{"id":advertised_base}, {"id":base}])
@@ -12382,16 +12419,19 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             let mut listed = false;
             handle_proxy_requests(listener, |mut socket, mut reader, first| {
                 let mut length = 0;
+                let mut project = None;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     if line.is_empty() || line == "\r\n" {
                         break;
                     }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap();
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("x-project") {
+                            project = Some(value.trim().to_owned());
+                        }
                     }
                 }
                 if first.starts_with("GET /v1/models ") {
@@ -12415,15 +12455,27 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
                 let accepts_model = if configured_route {
                     configured_base && request["model"] == base
                 } else {
-                    advertised
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|model| model["id"] == request["model"])
+                    (preserve_base && request["model"] == base)
+                        || advertised
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|model| model["id"] == request["model"])
                 };
-                if !accepts_model {
-                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                    return Some((listed, configured_route, request));
+                let status = if requires_project && project.as_deref() != Some("selected") {
+                    Some("403 Forbidden")
+                } else if !accepts_model {
+                    Some("404 Not Found")
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    return Some((listed, configured_route, request, project));
                 }
                 let events = concat!(
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
@@ -12431,7 +12483,7 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
                     "data: [DONE]\n\n"
                 );
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
-                Some((listed, configured_route, request))
+                Some((listed, configured_route, request, project))
             })
         });
 
@@ -12458,7 +12510,7 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
-        let (listed, configured_route, request) = server.join().unwrap();
+        let (listed, configured_route, request, project) = server.join().unwrap();
         if !matches!(scope, Scope::None) {
             assert!(listed, "{command:?}");
         }
@@ -12467,21 +12519,20 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::Full | Catalog::Configured | Catalog::ConfiguredBaseAndTag => {
                 (full_id.as_str(), "low")
             }
-            Catalog::ConfiguredBaseAndAdvertisedRoute => (base, "xhigh"),
-            Catalog::ConfiguredBase if use_configured_route => {
-                (base, if suffix.is_empty() { "low" } else { "xhigh" })
-            }
-            Catalog::ConfiguredBase
-            | Catalog::ConfiguredBaseInheritedRoute
-            | Catalog::ConfiguredBaseSameRoute => (
-                advertised_base.as_str(),
-                if suffix.is_empty() { "medium" } else { "max" },
-            ),
+            Catalog::ConfiguredBaseAndAdvertisedRoute | Catalog::OverriddenBase => (base, "xhigh"),
+            Catalog::ConfiguredBase => (base, if suffix.is_empty() { "low" } else { "xhigh" }),
+            Catalog::ConfiguredBaseInheritedRoute => (base, "low"),
+            Catalog::ConfiguredBaseSameRoute => (base, "high"),
             Catalog::Both | Catalog::ConfiguredAndShort => (tag.as_str(), "low"),
             Catalog::BundledBase if suffix.is_empty() => (advertised_base.as_str(), "low"),
             Catalog::Base | Catalog::BundledBase => (advertised_base.as_str(), "xhigh"),
         };
         assert_eq!(request["model"], expected_id, "{command:?}: {request}");
+        assert_eq!(
+            project.as_deref(),
+            requires_project.then_some("selected"),
+            "{command:?}"
+        );
         assert_eq!(request["enable_thinking"], true, "{command:?}: {request}");
         assert_eq!(
             request["reasoning_effort"], expected_effort,
@@ -12582,7 +12633,7 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
                 json!({"id":"after-switch", "type":"get_state"}),
             ]);
         }
-        if advertised == &["qwen3.8-max", current] {
+        if advertised == ["qwen3.8-max", current] {
             commands.push(json!({"id":"cycle", "type":"cycle_model"}));
         }
         let events = qwen_relay_rpc_events(root.path(), &endpoint, commands);
@@ -12606,7 +12657,7 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
         let after = &response("after")["data"];
         assert_eq!(after["model"]["id"], expected, "{events:?}");
         assert_eq!(after["thinkingLevel"], level, "{events:?}");
-        if advertised == &["qwen3.8-max", current] {
+        if advertised == ["qwen3.8-max", current] {
             let cycled = &response("cycle")["data"];
             assert_eq!(cycled["isScoped"], true, "{events:?}");
             assert_eq!(cycled["model"]["id"], "qwen3.8-max", "{events:?}");
@@ -12659,7 +12710,7 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
             .to_string(),
     )
     .unwrap();
-    let mut session = Session::open(&workspace.join("history.jsonl")).unwrap();
+    let mut session = Session::open(workspace.join("history.jsonl")).unwrap();
     session.set_working_directory(&workspace).unwrap();
     session
         .select_provider_model(Some(provider), saved, None)
