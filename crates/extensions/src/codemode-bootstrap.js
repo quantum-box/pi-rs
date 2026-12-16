@@ -102,7 +102,7 @@
         return invoke(name, args, boundOwner, false, true);
     }, key => {
         if (flat) return flatMember(name, key);
-        if (namespaces.has(name)) return namespace(name)[key];
+        if (!embeddedNamespaces.has(owner) && namespaces.has(name)) return namespace(name)[key];
         return pendingTool(name + "__" + key, owner);
     }, key => {
         // A saved pending path can become a namespace when a child is published.
@@ -118,7 +118,7 @@
     const pendingTool = (name, owner, flat = false) => {
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
-        checkMemberPath("", name, "tools." + name, flat ? owner : undefined);
+        checkMemberPath("", name, "tools." + name, owner);
         return routedTool(name, owner, flat);
     };
     for (const tool of __catalog) {
@@ -146,6 +146,13 @@
         .filter(owner => owner.startsWith("mcp__"))
         .map(owner => owner.slice(5)));
     const mcpServerKeys = new Set([...mcpServers].map(comparable));
+    const embeddedNamespaces = new Map([...mcpServers]
+        .filter(server => server.includes("__"))
+        .map(server => ["mcp__" + server, []]));
+    for (const { name, namespace: owner } of __catalog) {
+        const keys = embeddedNamespaces.get(owner);
+        if (keys && name.startsWith(owner + "__")) keys.push(name.slice(owner.length + 2));
+    }
     const resolveMcpServer = (part, paths, label) => {
         if (mcpServers.has(part)) return part;
         const wanted = comparable(part);
@@ -189,6 +196,7 @@
     const members = (target, names, label, prefix, selectedOwner) => {
         const namespaceOwner = prefix?.slice(0, -2);
         const connectingNamespace = pending.has(namespaceOwner);
+        const embeddedOwner = embeddedNamespaces.has(selectedOwner) ? selectedOwner : undefined;
         // Only registered members contribute fixed alias candidates. Startup
         // arrivals are still exported, but their loose aliases use the live set.
         const candidates = names.filter(name => prefix === undefined || aliases.has(prefix + name))
@@ -202,7 +210,7 @@
                     return Reflect.get(object, key, receiver);
                 }
                 // Only a full flat key identifies a tool across a server boundary.
-                if (prefix) checkMemberPath(prefix, key, label + "." + key);
+                if (prefix) checkMemberPath(prefix, key, label + "." + key, embeddedOwner);
                 // A frozen own member must keep its exported value. Namespace
                 // lookups can still prefer a newly published tool to an inherited method.
                 if (own) return Reflect.get(object, key, receiver);
@@ -210,9 +218,14 @@
                     const name = prefix + key;
                     const published = publishedTool(name, prefix === "", selectedOwner);
                     if (published) return published;
-                    if (prefix === "" && pending.size) {
+                    if (prefix === "") {
                         const owner = pendingOwner(name);
                         if (owner) return pendingTool(name, owner, true);
+                        // An exact flat key can name the entire server without
+                        // exposing it as a chain of namespace segments.
+                        if (embeddedNamespaces.has(name)) {
+                            return namespaceView(name, name, embeddedNamespaces.get(name), embeddedGroups);
+                        }
                     }
                 }
                 // A namespace with no startup members can still receive a tool with an inherited name.
@@ -242,7 +255,7 @@
                     comparable(key.slice(0, split)) === "mcp";
                 // After an MCP server was selected, a known child namespace
                 // owns the rest of a mixed path just as it does a dotted one.
-                if (prefix?.startsWith("mcp__") && prefix !== "mcp__" && split > 0 && !key.includes("___")) {
+                if (!embeddedOwner && prefix?.startsWith("mcp__") && prefix !== "mcp__" && split > 0 && !key.includes("___")) {
                     const child = namespace(prefix + key.slice(0, split));
                     if (child) return child[key.slice(split + 2)];
                 }
@@ -258,14 +271,14 @@
                 // mcpdocs namespace. Otherwise honor the selected parent.
                 const joined = !serverPath && !mcpPath && split !== -1 && matches.length === 1 &&
                     comparable(key.slice(0, split)) !== comparable(matches[0].name.split("__", 1)[0]);
-                if (!flat && joined && prefix !== undefined && !key.includes("___")) {
+                if (!embeddedOwner && !flat && joined && prefix !== undefined && !key.includes("___")) {
                     // A matching namespace still takes precedence over a
                     // sibling's collapsed spelling, including mixed paths.
                     const group = namespace(prefix + key);
                     if (group) return group;
                 }
                 // Within tools.mcp, an explicit server segment owns the remaining path.
-                if (!flat && !joined && split !== -1 && !key.includes("___")) {
+                if (!embeddedOwner && !flat && !joined && split !== -1 && !key.includes("___")) {
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
@@ -273,7 +286,7 @@
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if (selectedOwner !== undefined && !key.includes("___") && published.length) {
-                    for (const name of published) checkMemberPath("", name, label + "." + key);
+                    for (const name of published) checkMemberPath("", name, label + "." + key, embeddedOwner);
                     // Resolve the member against the captured owner's current
                     // catalog, including its names from before registration.
                     return routedTool(prefix + key, selectedOwner, false);
@@ -306,7 +319,7 @@
                     throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if (prefix !== undefined) {
-                    const group = namespace(prefix + key);
+                    const group = embeddedOwner ? undefined : namespace(prefix + key);
                     if (group) return group;
                 }
                 if (connectingNamespace) return pendingTool(prefix + key, namespaceOwner);
@@ -420,6 +433,7 @@
         paths.push([...segments, null]);
     }
     const groups = new Map();
+    const embeddedGroups = new Map();
     const namespace = requested => {
         if (groups.has(requested)) return groups.get(requested);
         // Resolve one segment at a time. Never mix the tools of servers
@@ -453,14 +467,17 @@
         const resolved = candidates[0].slice(0, parts.length);
         checkEmbeddedNamespace(resolved, "tools." + requested);
         const prefix = resolved.join("__");
-        if (groups.has(prefix)) return groups.get(prefix);
         // The same flattened name can spell search._lookup or search_.lookup.
         const selectedOwner = resolved[0] === "mcp" && resolved.length > 1
             ? resolved.slice(0, 2).join("__")
             : undefined;
-        const label = "tools." + prefix;
         const keys = candidates.filter(path => path.at(-1) !== null)
             .map(path => path.slice(parts.length).join("__"));
+        return namespaceView(prefix, selectedOwner, keys);
+    };
+    const namespaceView = (prefix, selectedOwner, keys, cache = groups) => {
+        if (cache.has(prefix)) return cache.get(prefix);
+        const label = "tools." + prefix;
         const group = () => {
             if (!keys.length) {
                 throw new TypeError(label + " is a namespace. Call a tool by name or await api(" + JSON.stringify(prefix) + ").");
@@ -481,7 +498,7 @@
             Object.defineProperty(group, key, { ...member, enumerable: true });
         }
         const view = members(group, keys, label, prefix + "__", selectedOwner);
-        groups.set(prefix, view);
+        cache.set(prefix, view);
         return view;
     };
     // A ready tool may also be a prefix of a pending tool. Calling it still

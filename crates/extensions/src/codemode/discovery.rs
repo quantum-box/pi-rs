@@ -6,9 +6,7 @@ use super::{
     render_api, script_tool_by_name,
 };
 use futures_util::future::join_all;
-use pi_rs_core::{
-    CancellationToken, ExtensionResult, PendingToolNamespace, ScriptToolCatalog, ToolHost,
-};
+use pi_rs_core::{CancellationToken, ExtensionResult, PendingToolNamespace, ToolHost};
 use std::sync::{Arc, Mutex};
 
 type Schemas = BTreeMap<String, Arc<Value>>;
@@ -40,6 +38,8 @@ pub(super) struct Catalog {
     pub(super) original_names: Arc<BTreeMap<String, String>>,
     pub(super) search_names: Arc<BTreeMap<String, String>>,
     pub(super) mcp_names: Arc<BTreeSet<String>>,
+    // An attempt that settled cannot later become connecting in this script.
+    pub(super) settled_namespaces: Arc<BTreeSet<String>>,
 }
 
 impl Catalog {
@@ -462,10 +462,17 @@ impl Discovery {
         let Some(waited) = waited.filter(|_| !self.cancellation.is_cancelled()) else {
             return Err("cancelled while waiting for tools".into());
         };
-        let waited = named.into_iter().zip(waited).collect();
         // A concurrent discovery may have exposed another name while we waited.
         let mut visible = self.visible.lock().expect("visible script tools");
-        let (catalog, connecting) = self.with_arrivals(&mut visible, waited);
+        // A successful wait may already be superseded. Remember that it
+        // settled and use the current catalog to decide what is callable.
+        let settled = Arc::make_mut(&mut visible.settled_namespaces);
+        for (index, result) in named.into_iter().zip(waited) {
+            if result.is_ok() {
+                settled.insert(self.pending[index].name.clone());
+            }
+        }
+        let (catalog, connecting) = self.with_arrivals(&mut visible);
         let Catalog {
             documents,
             schemas,
@@ -550,51 +557,46 @@ impl Discovery {
             .get_mut()
             .expect("visible script tools")
             .clone();
-        let (startup, _) = self.with_arrivals(&mut initial, BTreeMap::new());
+        let (startup, _) = self.with_arrivals(&mut initial);
         let documents = startup.documents.clone();
         *self.visible.get_mut().expect("visible script tools") = startup;
         documents
     }
 
-    fn with_arrivals(
-        &self,
-        visible: &mut Catalog,
-        mut waited: BTreeMap<usize, ExtensionResult<ScriptToolCatalog>>,
-    ) -> (Catalog, Vec<&str>) {
+    fn with_arrivals(&self, visible: &mut Catalog) -> (Catalog, Vec<&str>) {
         let mut connecting = Vec::new();
         if self.pending.is_empty() {
             return (visible.clone(), connecting);
         }
+        let settled = Arc::make_mut(&mut visible.settled_namespaces);
         let mut catalogs = Vec::new();
-        for (i, ns) in self.pending.iter().enumerate() {
-            let catalog = if let Some(Ok(catalog)) = waited.remove(&i) {
-                catalog
-            } else {
-                // Failed waits leave other selectors intact. A capped wait
-                // can still show its namespace as connecting.
-                match self.host.ready_tool_namespace(ns) {
-                    Ok(Some(catalog)) => catalog,
-                    Ok(None) => {
-                        connecting.push(ns.name.as_str());
-                        continue;
-                    }
-                    Err(_) => continue,
+        for ns in &self.pending {
+            match self.host.ready_tool_namespace(ns) {
+                Ok(Some(_)) => {
+                    settled.insert(ns.name.clone());
+                    catalogs.push(ns);
                 }
-            };
-            catalogs.push((ns, catalog));
+                Ok(None) if !settled.contains(&ns.name) => connecting.push(ns.name.as_str()),
+                Ok(None) => {}
+                Err(_) => {
+                    settled.insert(ns.name.clone());
+                }
+            }
         }
 
-        // A named wait or a readiness read can publish a server and change
-        // which tools in another settled catalog are callable.
-        for (ns, catalog) in &mut catalogs {
-            if let Ok(Some(current)) = self.host.ready_tool_namespace(ns) {
-                *catalog = current;
-            }
-            catalog.tools.retain(|tool| {
-                catalog.detached_names.contains(&tool.name)
-                    || tool_member(&tool.name, &ns.name).is_some()
-            });
-        }
+        // A readiness read can publish another server. Recheck the resulting
+        // catalogs before exposing tools, including ones discovered earlier.
+        let catalogs: Vec<_> = catalogs
+            .into_iter()
+            .filter_map(|ns| {
+                let mut catalog = self.host.ready_tool_namespace(ns).ok().flatten()?;
+                catalog.tools.retain(|tool| {
+                    catalog.detached_names.contains(&tool.name)
+                        || tool_member(&tool.name, &ns.name).is_some()
+                });
+                Some((ns, catalog))
+            })
+            .collect();
         let available: BTreeMap<_, BTreeSet<_>> = catalogs
             .iter()
             .map(|(ns, catalog)| {
@@ -613,7 +615,7 @@ impl Discovery {
             .filter(|doc| {
                 available
                     .get(doc.namespace.as_str())
-                    .is_some_and(|names| !names.contains(doc.tool.name.as_str()))
+                    .is_none_or(|names| !names.contains(doc.tool.name.as_str()))
             })
             .map(|doc| doc.tool.name.clone())
             .collect();
@@ -784,7 +786,7 @@ fn render_api_with_pending(
 mod tests {
     use super::*;
     use crate::codemode::ScriptTool;
-    use pi_rs_core::{Outcome, Tool, ToolContext, ToolSpec};
+    use pi_rs_core::{Outcome, ScriptToolCatalog, Tool, ToolContext, ToolSpec};
     use std::time::Duration;
 
     const LONG_SERVER: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef";
@@ -805,6 +807,7 @@ mod tests {
         extra_tool: Option<(&'static str, &'static str)>,
         arrived_on_read: Mutex<Option<String>>,
         withdrawn_on_read: Option<&'static str>,
+        retired_on_read: Option<&'static str>,
         gate: Option<(&'static str, tokio::sync::Semaphore)>,
         waits: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, String, Value)>>,
@@ -838,6 +841,7 @@ mod tests {
                 extra_tool: None,
                 arrived_on_read: Mutex::default(),
                 withdrawn_on_read: None,
+                retired_on_read: None,
                 gate: None,
                 waits: Mutex::default(),
                 calls: Mutex::default(),
@@ -859,6 +863,11 @@ mod tests {
                 "mcp__notes_" => "update__Item__Status",
                 _ => "lookup",
             }
+        }
+
+        fn retired(&self, ns: &PendingToolNamespace) -> bool {
+            self.retired_on_read == Some(ns.name.as_str())
+                && self.arrived_on_read.lock().unwrap().as_deref() == Some(ns.name.as_str())
         }
 
         fn catalog(&self, ns: &PendingToolNamespace) -> ScriptToolCatalog {
@@ -942,6 +951,9 @@ mod tests {
             ns: &PendingToolNamespace,
         ) -> ExtensionResult<Option<ScriptToolCatalog>> {
             assert!(self.servers.contains(ns));
+            if self.retired(ns) {
+                return Ok(None);
+            }
             if let Some((server, ready)) = &self.gate
                 && *server == ns.name
                 && ready.available_permits() == 0
@@ -968,6 +980,9 @@ mod tests {
             self.waits.lock().unwrap().push(ns.name.clone());
             if cancel.is_cancelled() {
                 return Err("cancelled".into());
+            }
+            if self.retired(ns) {
+                return Err("server is no longer available for this attempt".into());
             }
             if ns.name == "mcp__failed" {
                 return Err("server unavailable".into());
@@ -1147,6 +1162,95 @@ mod tests {
                 ("mcp__slow_docs".into(), "lookup".into(), json!({"n":1})),
                 ("mcp__other".into(), "lookup".into(), json!({"n":2})),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exact_flat_namespace_works_for_a_registered_embedded_server() {
+        let host = Late::with_ready_tool(&[], Some(("mcp__docs__v2__update", "mcp__docs__v2")));
+        host.run(
+            r#"
+            const docs = tools.mcp__docs__v2;
+            if (!(await describeTool("mcp__docs__v2__update"))) throw Error("missing tool");
+            if (await docs.update() !== "static") throw Error("wrong registered owner");
+            "#,
+        )
+        .await;
+        assert!(host.waits.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_exact_flat_namespace_works_for_a_pending_embedded_server() {
+        let host = Late::with_servers(&["docs__v2"]);
+        host.run(
+            r#"
+            const docs = tools.mcp__docs__v2;
+            const update = docs.update;
+            if (!(await api({query: "manual"})).includes("still connecting: mcp__docs__v2")) {
+                throw Error("reading the namespace started the connection wait");
+            }
+            if (await update() !== "arrived") throw Error("wrong pending owner");
+            if ((await describeNamespace("mcp__docs__v2"))?.tools[0]?.name !== "mcp__docs__v2__update" ||
+                await docs.update() !== "arrived") throw Error("wrong published owner");
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            vec![("mcp__docs__v2".into(), "update".into(), json!({})); 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_namespace_loses_late_discovery_entries() {
+        let mut host = Late::with_ready_tool(
+            &["docs__v2", "stalled"],
+            Some(("mcp__ready__lookup", "mcp__ready")),
+        );
+        Arc::get_mut(&mut host).unwrap().retired_on_read = Some("mcp__docs__v2");
+        host.run(
+            r#"
+            const owner = "mcp__docs__v2";
+            const key = owner + "__update";
+            const update = tools[key];
+            const pending = await api({query: "manual"});
+            if (!pending.includes("still connecting: " + owner + ", mcp__stalled") ||
+                pending.includes(key)) throw Error(pending);
+            if (await update() !== "arrived") throw Error("wrong pending owner");
+            if ((await describeNamespace(owner))?.tools[0]?.name !== key) throw Error("missing tool");
+            const published = tools[key];
+            if (await published() !== "arrived") throw Error("wrong published owner");
+
+            await tools.read({arrive: owner});
+            for (let i = 0; i < 2; i++) {
+                const answer = await api({query: "manual"});
+                if (!answer.includes("still connecting: mcp__stalled") || answer.includes(owner) ||
+                    !answer.includes("mcp__ready__lookup")) throw Error(answer);
+            }
+            if ((await describeTool(key)) !== undefined ||
+                (await describeNamespace(owner)) !== undefined ||
+                (await searchTools("manual", {namespace: owner})).length !== 0) {
+                throw Error("retired catalog is still discoverable");
+            }
+            for (const call of [update, published, () => tools[key]()]) {
+                let error;
+                try { await call(); } catch (caught) { error = caught; }
+                if (!error?.message.includes("no longer available")) throw Error(String(error));
+            }
+            if (await tools.mcp__ready__lookup() !== "static") throw Error("lost registered tool");
+            "#,
+        )
+        .await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            vec![("mcp__docs__v2".into(), "update".into(), json!({})); 2]
+        );
+        assert!(
+            host.waits
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|owner| owner == "mcp__docs__v2")
         );
     }
 

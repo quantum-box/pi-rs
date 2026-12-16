@@ -1929,9 +1929,11 @@ available to nested calls without adding their schemas to model requests.
 An exact tool name listed in `ALL_TOOLS` or returned by discovery routes to its
 registered owner without waiting for other possible owners. `describeTool` and
 `api` can also look up that exact name without waiting for another server.
-Later discovery replies omit late-arriving tools that a new publication makes
-unavailable. A callable bound to a published name still requires that exact
-name in its captured owner's callable catalog.
+Later discovery replies omit late-arriving tools whose publication was
+withdrawn, including when the server is retired. A retired attempt that the
+script has seen settle no longer appears as connecting. A callable bound to a
+published name still requires that exact name in its captured owner's callable
+catalog.
 The exact name takes precedence over generated and loose aliases in flat
 lookups and within the selected owner in dotted lookups. For example, a
 published `toString` tool is callable as `tools.mcp.docs.toString()` even
@@ -1959,6 +1961,9 @@ ambiguous until the script discovers its published owner.
 Native rejects incomplete or ambiguous matches. Unresolved dotted
 members appended to a flat tool prefix use the same comparison. Crossing an
 embedded `__` in a server name this way requires its exact spelling.
+When `docs__v2` is the only candidate,
+`tools.mcp__docs__v2.update()` can call its
+`update` tool while the server is connecting or after it has published.
 Selecting a server namespace explicitly keeps that server for nested members.
 An `api()` selector such as `mcp.search._lookup` waits only for the named
 server, even when the flattened name could also belong to `search_`. For a
