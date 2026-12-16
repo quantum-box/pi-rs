@@ -3462,8 +3462,9 @@ async fn execute(
                 });
             Some(configured.unwrap_or(id))
         };
-        let matched = resolve(&reference).map(|id| (id, None)).or_else(|| {
-            let (base, thinking) = model_selection::thinking_suffix(&reference)?;
+        let reference = reference.trim();
+        let matched = resolve(reference).map(|id| (id, None)).or_else(|| {
+            let (base, thinking) = model_selection::thinking_suffix(reference)?;
             resolve(base).map(|id| (id, Some(thinking)))
         });
         let level = if let Some((id, thinking)) = matched {

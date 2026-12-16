@@ -12558,6 +12558,13 @@ fn qwen_relay_explicit_model_spelling_controls_request_headers() {
             "qwen-token-plan-individual/QWEN4-MAX",
             None,
         ),
+        (
+            "qwen-token-plan-individual/QWEN4-MAX:high ",
+            &["QWEN4-MAX"],
+            "QWEN4-MAX",
+            None,
+        ),
+        ("  QWEN4-MAX:high  ", &["QWEN4-MAX"], "QWEN4-MAX", None),
         ("qwen4-max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
         ("Qwen4-Max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
         ("relay-unlisted", &["QWEN4-MAX"], "relay-unlisted", None),
