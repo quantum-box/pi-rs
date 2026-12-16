@@ -2846,7 +2846,7 @@ impl crate::extension::Hook for SelectedBeforeHooks {
         context: &crate::extension::Context<'_>,
     ) -> Result<Option<crate::extension::ToolBlockResult>, String> {
         let (value, _) = self
-            .checked_after_tool_blocks(call, result, nested, context, None)
+            .checked_after_tool_blocks(call, result, nested, context, None, true)
             .await?;
         Ok((value != *result).then_some(value))
     }
@@ -2860,6 +2860,7 @@ impl SelectedBeforeHooks {
         nested: bool,
         context: &crate::extension::Context<'_>,
         schema: Option<&serde_json::Value>,
+        limit_replacements: bool,
     ) -> Result<
         (
             crate::extension::ToolBlockResult,
@@ -2888,7 +2889,13 @@ impl SelectedBeforeHooks {
                 nested,
                 context,
                 |candidate| replay_safe::validate_content_hook_result(candidate, required, true),
-                |candidate| replay_safe::validate_content_hook_result(candidate, required, false),
+                |candidate| {
+                    if limit_replacements {
+                        replay_safe::validate_content_hook_result(candidate, required, false)
+                    } else {
+                        replay_safe::validate_content_hook_replacement(candidate, required)
+                    }
+                },
                 required.is_some_and(|d| {
                     matches!(
                         d.code.as_deref(),

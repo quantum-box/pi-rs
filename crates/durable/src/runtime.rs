@@ -28721,7 +28721,7 @@ impl Harness {
                             }
                         }
                         validate_tool_metadata(&c.tool_filters, &mut metadata);
-                        if result.blocks_changed
+                        if (result.blocks_changed || result.metadata_replaced)
                             && serde_json::to_vec(&(
                                 &metadata.details,
                                 &metadata.structured_output,
@@ -28732,7 +28732,7 @@ impl Harness {
                                 > 65_536
                         {
                             return Err(Error::Invalid(
-                                "block-aware tool metadata exceeds limits".into(),
+                                "tool result metadata exceeds limits".into(),
                             ));
                         }
                         if is_pending {
@@ -46554,6 +46554,9 @@ mod scheduler_tests {
             }
         }
 
+        const LARGE_INVALID_DATA_BYTES: usize = 59_000;
+        const BLOCK_NOTE_BYTES: usize = 4096;
+
         #[derive(Clone, Copy)]
         enum Edit {
             Project(u64),
@@ -46565,8 +46568,10 @@ mod scheduler_tests {
             ProjectBlocks(u64),
             PublishBlockAttachments(u64),
             RepairBlockData,
+            RepairLargeData,
+            PublishOversizedData,
             AppendBlock,
-            AppendDiagnostic,
+            AppendDiagnostics(usize),
             RewritePlainText,
             LegacyNote,
             ReplaceWithSameText,
@@ -46644,6 +46649,23 @@ mod scheduler_tests {
                         result.attachments = attachments(value);
                         OutputProvenance::Replaced
                     }
+                    Self::RepairLargeData => {
+                        assert_eq!(result.output, "\r\nnote");
+                        assert_eq!(
+                            result.structured_output,
+                            Some(json!("x".repeat(LARGE_INVALID_DATA_BYTES)))
+                        );
+                        assert_eq!(result.attachments, attachments(2));
+                        result.output = projection(2);
+                        result.structured_output = Some(data(2));
+                        OutputProvenance::Replaced
+                    }
+                    Self::PublishOversizedData => {
+                        let mut value = data(1);
+                        value["padding"] = json!("x".repeat(66_000));
+                        result.structured_output = Some(value);
+                        OutputProvenance::Retained
+                    }
                     Self::ProjectText(value) => {
                         result.output = projection(value);
                         result.is_error = false;
@@ -46674,7 +46696,7 @@ mod scheduler_tests {
                     | Self::PublishBlockAttachments(_)
                     | Self::RepairBlockData
                     | Self::AppendBlock
-                    | Self::AppendDiagnostic
+                    | Self::AppendDiagnostics(_)
                     | Self::LegacyNote
                     | Self::ReplaceWithSameBlocks
                     | Self::Keep => {
@@ -46692,7 +46714,7 @@ mod scheduler_tests {
                         | Self::PublishBlockAttachments(_)
                         | Self::RepairBlockData
                         | Self::AppendBlock
-                        | Self::AppendDiagnostic
+                        | Self::AppendDiagnostics(_)
                         | Self::LegacyNote
                         | Self::ReplaceWithSameBlocks
                 )
@@ -46763,17 +46785,19 @@ mod scheduler_tests {
                             rewritten.output.push(json!({"type":"text", "text":"note"}));
                             OutputProvenance::Retained
                         }
-                        Self::AppendDiagnostic => {
-                            rewritten.diagnostics.push(ToolDiagnostic {
-                                severity: DiagnosticSeverity::Info,
-                                code: Some("block_note".into()),
-                                message: "n".repeat(1024),
-                            });
+                        Self::AppendDiagnostics(count) => {
+                            rewritten
+                                .diagnostics
+                                .extend((0..count).map(|_| ToolDiagnostic {
+                                    severity: DiagnosticSeverity::Info,
+                                    code: Some("block_note".into()),
+                                    message: "n".repeat(BLOCK_NOTE_BYTES),
+                                }));
                             OutputProvenance::Retained
                         }
                         Self::LegacyNote => {
                             return self
-                                .after_tool_blocks(call, result, nested, context)
+                                .after_tool_blocks(&call.clone(), result, nested, context)
                                 .await
                                 .map(|value| value.map(|value| (value, OutputProvenance::Infer)));
                         }
@@ -46790,7 +46814,8 @@ mod scheduler_tests {
             initial_error: bool,
             final_error: bool,
             schema_rejects: bool,
-            large_invalid: bool,
+            invalid_data_bytes: usize,
+            final_oversized: bool,
             block_backed: bool,
             projected_value: Option<u64>,
             attachment_value: Option<u64>,
@@ -46803,7 +46828,8 @@ mod scheduler_tests {
             initial_error: false,
             final_error: false,
             schema_rejects: false,
-            large_invalid: false,
+            invalid_data_bytes: 0,
+            final_oversized: false,
             block_backed: false,
             projected_value: Some(1),
             attachment_value: None,
@@ -46920,11 +46946,30 @@ mod scheduler_tests {
             },
             Case {
                 name: "provenance_large_invalid_raw_metadata_with_block_diagnostic",
-                edits: &[Edit::AppendDiagnostic],
-                large_invalid: true,
+                edits: &[Edit::AppendDiagnostics(1)],
+                invalid_data_bytes: 65_000,
                 schema_rejects: true,
                 projected_value: None,
                 is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_over_budget_metadata_repaired_by_later_hook",
+                edits: &[
+                    Edit::PublishBlockAttachments(2),
+                    Edit::AppendDiagnostics(2),
+                    Edit::AppendNote,
+                    Edit::RepairLargeData,
+                    Edit::AppendNote,
+                ],
+                invalid_data_bytes: LARGE_INVALID_DATA_BYTES,
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_oversized_final_metadata",
+                edits: &[Edit::PublishOversizedData],
+                final_oversized: true,
                 ..projected
             },
             Case {
@@ -46958,17 +47003,17 @@ mod scheduler_tests {
         ] {
             let name = case.name;
             for (checkpointable, reopen) in [(false, false), (true, false), (true, true)] {
-                // This input fits the ordinary metadata budget but exceeds the
-                // checkpointable task's separate 60 KiB receipt limit.
-                if checkpointable && case.large_invalid {
+                // This unrepaired input fits the ordinary metadata budget but
+                // exceeds the checkpointable task's separate 60 KiB receipt limit.
+                if checkpointable && case.invalid_data_bytes >= 60 * 1024 {
                     continue;
                 }
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("db");
                 let release = Arc::new(Semaphore::new(0));
-                let outcome = if case.large_invalid {
+                let outcome = if case.invalid_data_bytes > 0 {
                     Outcome::Structured {
-                        data: json!("x".repeat(65_000)),
+                        data: json!("x".repeat(case.invalid_data_bytes)),
                         attachments: vec![],
                     }
                 } else if case.initial_error {
@@ -47070,9 +47115,24 @@ mod scheduler_tests {
                 .unwrap();
                 let driver = checkpointable.then(|| h.start_tasks(registry.clone()).unwrap());
                 let cancel = CancellationToken::new();
-                h.submit_and_run(id, None, "go".into(), &cancel)
-                    .await
-                    .unwrap();
+                let run = h.submit_and_run(id, None, "go".into(), &cancel).await;
+                if !checkpointable && case.final_oversized {
+                    assert!(matches!(
+                        run,
+                        Err(Error::Invalid(message)) if message == "tool result metadata exceeds limits"
+                    ));
+                    drop(h);
+                    let h = open();
+                    assert!(
+                        !h.conversation(id)
+                            .unwrap()
+                            .messages
+                            .iter()
+                            .any(|message| { matches!(message, Message::Tool { .. }) })
+                    );
+                    continue;
+                }
+                run.unwrap();
                 if let Some(driver) = driver {
                     let task = h
                         .conversation(id)
@@ -47088,6 +47148,16 @@ mod scheduler_tests {
                     .await
                     .unwrap()
                     .unwrap();
+                    if case.final_oversized {
+                        assert!(matches!(
+                            task.state(),
+                            crate::task::TaskState::Failed(reason)
+                                if reason.contains("rich result exceeds size limit")
+                        ));
+                        assert!(h.conversation(id).unwrap().tool_results.is_empty());
+                        driver.shutdown().unwrap();
+                        continue;
+                    }
                     assert!(matches!(task.state(), crate::task::TaskState::Succeeded(_)));
                     assert_eq!(task.checkpoint().phase, "replay-safe-async-after");
                     assert!(h.conversation(id).unwrap().tool_results.is_empty());
@@ -47128,7 +47198,7 @@ mod scheduler_tests {
                         "{}\r\nnote",
                         projection_with_attachments(value, case.attachment_value.unwrap_or(value)),
                     ),
-                    None if case.large_invalid => String::new(),
+                    None if case.invalid_data_bytes > 0 => String::new(),
                     None => outcome.tool_content(),
                 };
                 if case.block_backed {
@@ -47147,9 +47217,15 @@ mod scheduler_tests {
                         Some(binding.message_id),
                         "{context}",
                     );
-                } else if case.large_invalid {
+                } else if case.invalid_data_bytes > 0 && case.projected_value.is_none() {
                     assert!(!text.contains("xxxxxxxx"), "{context}");
-                } else if case.final_error || case.schema_rejects {
+                } else if case.final_error
+                    || case.schema_rejects
+                    || case
+                        .edits
+                        .iter()
+                        .any(|edit| matches!(edit, Edit::AppendDiagnostics(_)))
+                {
                     assert!(text.starts_with(&expected_text), "{context}: {text}");
                 } else {
                     assert_eq!(text, &expected_text, "{context}");
@@ -47169,14 +47245,22 @@ mod scheduler_tests {
                     .map(attachments)
                     .unwrap_or_default();
                 assert_eq!(result.attachments, expected_attachments, "{context}");
-                if case.large_invalid {
+                if let Some(count) = case.edits.iter().find_map(|edit| match edit {
+                    Edit::AppendDiagnostics(count) => Some(*count),
+                    _ => None,
+                }) {
                     assert!(!result.metadata_truncated, "{context}");
-                    let expected_note = "n".repeat(1024);
-                    assert!(
-                        result.diagnostics.iter().any(|diagnostic| {
-                            diagnostic.code.as_deref() == Some("block_note")
-                                && diagnostic.message == expected_note
-                        }),
+                    let expected_note = "n".repeat(BLOCK_NOTE_BYTES);
+                    assert_eq!(
+                        result
+                            .diagnostics
+                            .iter()
+                            .filter(|diagnostic| {
+                                diagnostic.code.as_deref() == Some("block_note")
+                                    && diagnostic.message == expected_note
+                            })
+                            .count(),
+                        count,
                         "{context}"
                     );
                 }

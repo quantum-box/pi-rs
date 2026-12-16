@@ -2723,6 +2723,13 @@ fn foreground_content_lines(
         foreground_block_lines(blocks, color, previous_images, images, &mut lines);
     } else {
         foreground_text_lines(content, color, &mut lines);
+        if message["role"] == "user_with_images"
+            && let Some(native_images) = message["images"].as_array()
+        {
+            for image in native_images {
+                lines.push(foreground_image_line(image, previous_images, images));
+            }
+        }
     }
     lines
 }
@@ -7117,6 +7124,91 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn foreground_user_images_use_the_parent_image_settings() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View {
+            graphics: Renderer::test_with_protocol(Some(images::Protocol::Kitty)),
+            ..View::default()
+        };
+        let mut conversation = Conversation::default();
+        let child = Uuid::new_v4();
+        conversation.open_foreground_view(&mut view, child);
+        let mut request = Value::Null;
+        conversation
+            .refresh_foreground_view(|frame| {
+                request = frame;
+                Ok(())
+            })
+            .unwrap();
+
+        let png = foreground_test_png();
+        let native = |text: &str| {
+            json!(pi_rs::Message::UserWithImages {
+                content: text.into(),
+                images: vec![pi_rs::ImageContent {
+                    data: png.clone(),
+                    mime_type: "image/png".into(),
+                }],
+            })
+        };
+        let mut ordered = native("fallback text");
+        ordered["contentBlocks"] = json!([
+            {"type":"image","data":png,"mimeType":"image/png"},
+            {"type":"text","text":"ordered text"}
+        ]);
+        conversation.event(
+            &mut view,
+            &mut args,
+            json!({
+                "type":"response","command":"get_foreground_subagent","id":request["id"],
+                "success":true,"data":{"conversationId":child,"messages":[
+                    native("native text"), native(""), ordered
+                ]}
+            }),
+        );
+        assert_eq!(
+            conversation
+                .foreground_viewer
+                .as_ref()
+                .unwrap()
+                .images
+                .len(),
+            3
+        );
+
+        let theme = Theme::system();
+        let keys = Keys::default();
+        let settings = tempfile::tempdir().unwrap();
+        let path = settings.path().join("settings.json");
+        for show_images in [true, false] {
+            let content = json!({"terminal":{"showImages":show_images,"imageWidthCells":1}});
+            std::fs::write(&path, content.to_string()).unwrap();
+            args.settings =
+                crate::config::Settings::load_from_paths(settings.path(), false, &path).unwrap();
+            let rows = view.regular_overlay(&args, &theme, 100, 48, 50, &keys).rows;
+            assert_eq!(rows.iter().any(|row| row.image.is_some()), show_images);
+            let text = rows
+                .iter()
+                .flat_map(|row| &row.spans)
+                .map(|span| span.text.as_str())
+                .collect::<String>();
+            assert!(!text.contains(png.as_str()));
+            assert!(!text.contains("fallback text"));
+            if show_images {
+                assert!(text.contains("Usernative textUserUserordered text"));
+                assert!(!text.contains("[image · image/png]"));
+            } else {
+                assert!(text.contains(concat!(
+                    "Usernative text[image · image/png]",
+                    "User[image · image/png]",
+                    "User[image · image/png]ordered text",
+                )));
+                assert_eq!(text.matches("[image · image/png]").count(), 3);
+            }
+        }
+    }
+
+    #[test]
     fn foreground_completed_tool_image_uses_the_parent_image_settings() {
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
         let mut view = View {
@@ -8316,7 +8408,7 @@ for line in sys.stdin:
             }),
         );
         assert!(
-            matches!(&view.lines[..], [Entry::Tool {output, numbered_diff: true, finished: true, ..}] if output == "- old\n+ new")
+            matches!(&view.lines[..], [Entry::Tool {numbered_diff: Some(diff), finished: true, ..}] if diff == "- old\n+ new")
         );
     }
 

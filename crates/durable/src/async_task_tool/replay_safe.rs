@@ -783,10 +783,7 @@ impl crate::extension::Memo for HookMemo<'_, '_> {
     }
 }
 
-fn validate_content_result_with_limit(
-    result: &crate::extension::ToolBlockResult,
-    limit: usize,
-) -> Result<(), String> {
+fn validate_content_result_shape(result: &crate::extension::ToolBlockResult) -> Result<(), String> {
     if crate::content::UserContent::from_yield(
         serde_json::Value::Array(result.output.clone()),
         false,
@@ -832,6 +829,13 @@ fn validate_content_result_with_limit(
     {
         return Err("invalid rich result metadata".into());
     }
+    Ok(())
+}
+
+fn check_content_result_size(
+    result: &crate::extension::ToolBlockResult,
+    limit: usize,
+) -> Result<(), String> {
     if serde_json::to_vec(result).map_err(|e| e.to_string())?.len() > limit {
         return Err("rich result exceeds size limit".into());
     }
@@ -839,7 +843,8 @@ fn validate_content_result_with_limit(
 }
 
 fn validate_content_result(result: &crate::extension::ToolBlockResult) -> Result<(), String> {
-    validate_content_result_with_limit(result, 60 * 1024)
+    validate_content_result_shape(result)?;
+    check_content_result_size(result, 60 * 1024)
 }
 
 fn valid_reported_diagnostics(diagnostics: &[crate::runtime::ToolDiagnostic]) -> bool {
@@ -1018,10 +1023,10 @@ pub(crate) fn validate_content_hook_result(
     required: Option<&crate::runtime::ToolDiagnostic>,
     initial: bool,
 ) -> Result<(), String> {
+    validate_content_hook_replacement(result, required)?;
     // The trusted initial projection may duplicate and JSON-escape a bounded raw
-    // checkpoint. Allow it to reach the first hook; replacements remain subject
-    // to the final result bound before any later hook can observe them.
-    validate_content_result_with_limit(result, if initial { 4 * 65536 } else { 60 * 1024 })?;
+    // checkpoint. Receipts use the smaller limit, including their envelope.
+    check_content_result_size(result, if initial { 4 * 65536 } else { 60 * 1024 })?;
     if !initial
         && serde_json::to_vec(&DurableTaskResult::Rich {
             task_content_v1: result.clone(),
@@ -1032,6 +1037,14 @@ pub(crate) fn validate_content_hook_result(
     {
         return Err("rich result exceeds size limit".into());
     }
+    Ok(())
+}
+
+pub(crate) fn validate_content_hook_replacement(
+    result: &crate::extension::ToolBlockResult,
+    required: Option<&crate::runtime::ToolDiagnostic>,
+) -> Result<(), String> {
+    validate_content_result_shape(result)?;
     if let Some(gate) = required
         && (result.extra.get("isError") != Some(&serde_json::Value::Bool(true))
             || !result.diagnostics.contains(gate)
@@ -2403,7 +2416,7 @@ impl Executor {
                     && matches!(task.owner(), crate::task::TaskOwner::Conversation(_))
                 {
                     return hooks
-                        .checked_after_tool_blocks(&call, &initial, nested, &ctx, schema)
+                        .checked_after_tool_blocks(&call, &initial, nested, &ctx, schema, false)
                         .await;
                 }
                 let (value, reports) = self
