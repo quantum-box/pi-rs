@@ -146,6 +146,7 @@ pub struct OpenAiResponses {
     configuration_update_thinking: bool,
     provider: String,
     headers: reqwest::header::HeaderMap,
+    user_agent: Option<reqwest::header::HeaderValue>,
     sampling: BTreeMap<String, Value>,
     identity_safe_transport: bool,
     cache_retention: CacheRetention,
@@ -442,6 +443,7 @@ impl OpenAiResponses {
             provider_retry: pi_rs_core::ProviderRetry::default(),
             provider: if plan { "openai-chatgpt" } else { "openai" }.into(),
             headers: reqwest::header::HeaderMap::new(),
+            user_agent: pi_rs_core::ClientIdentity::default().native_user_agent()?,
             sampling: BTreeMap::new(),
             cache_retention: CacheRetention::Short,
             explicit_cache_mode: false,
@@ -812,6 +814,12 @@ impl OpenAiResponses {
         } else {
             pi_rs_core::prepare_provider_headers(headers, std::slice::from_ref(&self.token)).await
         }
+    }
+
+    /// Set the fallback User-Agent for model requests with no explicit User-Agent.
+    pub fn with_client_identity(mut self, identity: &pi_rs_core::ClientIdentity) -> Result<Self> {
+        self.user_agent = identity.native_user_agent()?;
+        Ok(self)
     }
 
     pub fn with_headers(mut self, headers: reqwest::header::HeaderMap) -> Self {
@@ -2155,6 +2163,14 @@ impl OpenAiResponses {
         } else {
             None
         };
+        if self.provider != "openai-chatgpt"
+            && self.codex_account.is_none()
+            && let Some(user_agent) = &self.user_agent
+        {
+            headers
+                .entry(reqwest::header::USER_AGENT)
+                .or_insert_with(|| user_agent.clone());
+        }
         let request = self.authenticate(request, headers, self.azure_api_version.as_deref())?;
         let request = match codex_body {
             Some(bytes) => request.body(bytes),

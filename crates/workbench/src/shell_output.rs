@@ -1,7 +1,7 @@
 //! Bounded shell output with a recoverable full transcript.
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use encoding_rs::{CoderResult, Decoder, UTF_8};
 use serde_json::{Value, json};
@@ -294,6 +294,19 @@ struct Spill {
 
 impl Spill {
     fn create_in(directory: &Path) -> io::Result<Self> {
+        // Resolve parent segments through the host filesystem before publishing
+        // a name. A parent after a symlink can lead to a different directory
+        // than lexical normalization would select.
+        let resolved;
+        let directory = if directory
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            resolved = directory.canonicalize()?;
+            resolved.as_path()
+        } else {
+            directory
+        };
         // Allocate an exclusive name and open an ordinary file. A later unlink
         // or tempfile keep() by name could affect a replacement, so the name
         // has no cleanup guard and needs no path-based change on success.

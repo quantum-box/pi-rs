@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,6 +43,7 @@ pub struct Ollama {
     provider: String,
     token: Option<String>,
     headers: HeaderMap,
+    user_agent: Option<HeaderValue>,
     cache_retention: CacheRetention,
     prompt_cache_key_enabled: bool,
     prompt_cache_long: bool,
@@ -270,6 +271,7 @@ impl Ollama {
             provider: "ollama".into(),
             token,
             headers: HeaderMap::new(),
+            user_agent: pi_rs_core::ClientIdentity::default().native_user_agent()?,
             cache_retention: CacheRetention::None,
             prompt_cache_key_enabled: openai_endpoint,
             prompt_cache_long: openai_endpoint && long_prompt_cache(),
@@ -378,6 +380,12 @@ impl Ollama {
             &self.token.iter().cloned().collect::<Vec<_>>(),
         )
         .await
+    }
+
+    /// Set the fallback User-Agent for model requests with no explicit User-Agent.
+    pub fn with_client_identity(mut self, identity: &pi_rs_core::ClientIdentity) -> Result<Self> {
+        self.user_agent = identity.native_user_agent()?;
+        Ok(self)
     }
 
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
@@ -1692,6 +1700,11 @@ impl Ollama {
             }),
         );
         let mut request = self.client.post(self.endpoint.clone());
+        if !self.headers.contains_key(reqwest::header::USER_AGENT)
+            && let Some(user_agent) = &self.user_agent
+        {
+            request = request.header(reqwest::header::USER_AGENT, user_agent.clone());
+        }
         if let Some(headers) = copilot {
             for (name, value) in headers {
                 if !self.headers.contains_key(name) {
