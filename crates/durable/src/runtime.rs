@@ -5188,16 +5188,26 @@ impl TaskImageAdmissionGuard {
         self.cancellation.is_cancelled()
     }
 
-    pub(crate) fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
+    fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
+        self.check_capabilities().map_err(|error| match error {
+            durable_store::Error::CommitCancelled => TaskInputPreparationError::Cancelled,
+            error => error.into(),
+        })
+    }
+
+    // Used under the writer lock as well as during preparation. Only sample
+    // capabilities here. Fitting and provider admission validation run outside SQLite.
+    pub(crate) fn check_capabilities(&mut self) -> Result<(), durable_store::Error> {
         if self.is_cancelled() {
-            return Err(TaskInputPreparationError::Cancelled);
+            return Err(durable_store::Error::CommitCancelled);
         }
         // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
-        self.adapter_changed |= self.adapter.image_profile(&self.model) != self.profile
+        self.adapter_changed = self.adapter_changed
+            || self.adapter.image_profile(&self.model) != self.profile
             || !self.adapter.supports_durable_blocks()
             || (self.requires_tool_blocks && !self.adapter.supports_durable_tool_blocks());
         if self.is_cancelled() {
-            return Err(TaskInputPreparationError::Cancelled);
+            return Err(durable_store::Error::CommitCancelled);
         }
         if self.adapter_changed {
             return Err(self.conflict());
@@ -5205,11 +5215,10 @@ impl TaskImageAdmissionGuard {
         Ok(())
     }
 
-    fn conflict(&self) -> TaskInputPreparationError {
+    fn conflict(&self) -> durable_store::Error {
         durable_store::Error::Conflict {
             key: self.conversation_key.clone(),
         }
-        .into()
     }
 }
 
@@ -6616,7 +6625,7 @@ impl Harness {
                     return Err(TaskInputPreparationError::Cancelled);
                 }
                 if current.is_none_or(|entry| entry.version != version) {
-                    return Err(guard.conflict());
+                    return Err(guard.conflict().into());
                 }
                 Err(TaskInputPreparationError::Rejected(error.to_string()))
             }
