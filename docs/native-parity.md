@@ -4525,13 +4525,18 @@ last attached image. After sending or clearing the draft, run the command again
 for the remaining inputs. Moving through the same conversation with `/tree`
 keeps unsent text and images. A successful fork carries ordinary draft text
 and images into the new session and drops only content withdrawn from the
-source. A failed fork keeps the draft and any pending confirmation in the source
+source. If a clipboard read is in progress, confirm the fork again after the
+paste finishes. Pasted images stay in the editor until an explicit send. A
+failed fork keeps the draft and any pending confirmation in the source
 conversation. The companion removes each restored input or the whole draft
-after the TUI confirms receipt. Restoring withdrawn content starts a new undo
-history. Later draft edits can be undone. Sending withdrawn content clears that
-undo history so undo cannot resend it. If the companion refuses the submission,
-withdrawn text and images retain their origin when restored alongside newer
-draft content.
+after the TUI confirms receipt.
+
+As in upstream Pi, sending a draft starts a new undo history. This applies to
+ordinary prompts, queued inputs and restored drafts as soon as the TUI sends
+the request, including while it awaits acknowledgement. When the companion
+refuses a submission, its text and images return alongside any newer draft
+content and form the starting point for undo. Withdrawn text and images keep
+their source conversation when restored. Later text edits can be undone.
 A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
