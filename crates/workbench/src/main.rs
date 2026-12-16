@@ -2585,7 +2585,7 @@ async fn run_cli(
                 args.settings.string("defaultModel"),
             )
         };
-        let provider_prefix = |model: &str| {
+        let provider_prefix = |args: &Cli, model: &str| {
             model
                 .split_once('/')
                 .and_then(|(prefix, _)| args.model_profiles.provider(prefix))
@@ -2594,7 +2594,7 @@ async fn run_cli(
             saved_provider.and_then(|name| args.model_profiles.provider(name));
         let configured_provider = explicit_default_provider
             .clone()
-            .or_else(|| configured_model.and_then(provider_prefix))
+            .or_else(|| configured_model.and_then(|model| provider_prefix(&args, model)))
             .unwrap_or_default();
         let managed_worker = matches!(args.command, Some(Command::Serve));
         if !args.model_profiles.google_ai_ultra_enabled()
@@ -2631,7 +2631,7 @@ async fn run_cli(
             None
         };
         let explicit_model_provider = if args.model_explicit {
-            provider_prefix(&args.model)
+            provider_prefix(&args, &args.model)
         } else {
             None
         };
