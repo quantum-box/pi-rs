@@ -35,6 +35,7 @@ pub(super) const TOOL: &str = "pi_model_operation";
 const RESPONSE_LIMIT: usize = 7 * 1024 * 1024;
 const CLASSIFIER_MAX_RETRIES: usize = 2;
 const MAX_SERVER_RETRY_DELAY: Duration = Duration::from_secs(60);
+const CLOUDFLARE_ACCOUNT_PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
 const CLOUDFLARE_TEMPLATE: &str =
     "https://api.cloudflare.com/client/v4/accounts/piaccountplaceholder/ai";
 
@@ -46,7 +47,7 @@ enum Kind {
     Image,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 enum Api {
     #[serde(rename = "openai-decisions")]
     OpenAiDecisions,
@@ -69,6 +70,25 @@ enum Api {
 }
 
 impl Api {
+    fn for_operation(
+        name: &str,
+        kind: Kind,
+        model_api: Option<Self>,
+        provider: &Value,
+    ) -> Option<Self> {
+        model_api
+            .or_else(|| serde_json::from_value(provider["api"].clone()).ok())
+            .or(match (name, kind) {
+                ("typesafe" | "openrouter" | "github-copilot", Kind::Classifier) => {
+                    Some(Self::SystemOne)
+                }
+                ("openai", Kind::Classifier) => Some(Self::OpenAiDecisions),
+                ("openrouter", Kind::Image) => Some(Self::OpenRouterImages),
+                _ => None,
+            })
+            .filter(|api| api.kind() == kind)
+    }
+
     fn kind(self) -> Kind {
         match self {
             Self::SystemOne
@@ -712,12 +732,18 @@ struct OperationDefinition {
     separate_bundled_route: bool,
 }
 
+struct OperationRoute<'a> {
+    definition: &'a Value,
+    api: Option<Api>,
+}
+
 // A declaration replaces an entry in place, or appends to the provider's list.
 fn model_definitions<'a>(
+    name: &str,
     bundled: &Value,
     profile: &'a Value,
     isolated: bool,
-) -> (Vec<OperationDefinition>, Vec<&'a Value>) {
+) -> (Vec<OperationDefinition>, Vec<OperationRoute<'a>>) {
     let mut models: Vec<_> = bundled["models"]
         .as_array()
         .into_iter()
@@ -731,19 +757,23 @@ fn model_definitions<'a>(
         .collect();
     let mut declared_routes = Vec::new();
     for definition in profile["models"].as_array().into_iter().flatten() {
-        if !matches!(definition["type"].as_str(), Some("classifier" | "image")) {
-            continue;
-        }
+        let kind = match definition["type"].as_str() {
+            Some("classifier") => Kind::Classifier,
+            Some("image") => Kind::Image,
+            _ => continue,
+        };
         let mut model = definition.clone();
-        if let Some(previous) = models.iter_mut().find(|entry| {
+        let previous = models.iter_mut().find(|entry| {
             entry.model["type"] == definition["type"] && entry.model["id"] == definition["id"]
-        }) {
+        });
+        let mut keep_bundled = false;
+        if let Some(previous) = &previous {
             // Model headers can use the provider's configured route without changing the API.
             let headers_use_provider_url = profile["baseUrl"].as_str().is_some()
                 && model["headers"]
                     .as_object()
                     .is_some_and(|headers| !headers.is_empty());
-            let keep_bundled = previous.separate_bundled_route
+            keep_bundled = previous.separate_bundled_route
                 && model["api"].is_null()
                 && model["baseUrl"].is_null()
                 && !headers_use_provider_url;
@@ -757,21 +787,24 @@ fn model_definitions<'a>(
             if model["baseUrl"].is_null() && inherit_base {
                 model["baseUrl"] = previous.model["baseUrl"].clone();
             }
-            previous.model = model;
-            previous.declared = true;
-            previous.separate_bundled_route = keep_bundled;
-            if keep_bundled {
-                continue;
-            }
-        } else {
-            models.push(OperationDefinition {
-                model,
-                declared: true,
-                separate_bundled_route: false,
-            });
         }
-        // Preserve superseded configured declarations for credential binding.
-        declared_routes.push(definition);
+        if isolated && !keep_bundled {
+            // Keep each declaration's API so superseded routes still constrain credential binding.
+            let api = serde_json::from_value(model["api"].clone())
+                .ok()
+                .and_then(|model_api| Api::for_operation(name, kind, model_api, profile));
+            declared_routes.push(OperationRoute { definition, api });
+        }
+        let entry = OperationDefinition {
+            model,
+            declared: true,
+            separate_bundled_route: keep_bundled,
+        };
+        if let Some(previous) = previous {
+            *previous = entry;
+        } else {
+            models.push(entry);
+        }
     }
     (models, declared_routes)
 }
@@ -853,11 +886,13 @@ impl Catalogue {
             // Include superseded routes when binding credentials. A typed
             // replacement may inherit a route from an earlier declaration.
             let configured_binding = configured_model_binding(name, profile);
-            let (definitions, declared_routes) = model_definitions(bundled, user_profile, isolated);
+            let (definitions, declared_routes) =
+                model_definitions(name, bundled, user_profile, isolated);
+            let route_definitions = || declared_routes.iter().map(|route| route.definition);
             let inferred_base = if profile["baseUrl"].as_str().is_some() {
                 None
             } else if isolated {
-                unambiguous_model_base(declared_routes)
+                unambiguous_model_base(route_definitions())
             } else if official_base(name).is_none() {
                 profile["models"]
                     .as_array()
@@ -889,19 +924,7 @@ impl Catalogue {
                 }
                 let mut configured: Configured = serde_json::from_value(model.clone())
                     .map_err(|_| Error::Config(format!("invalid model operation for {name}")))?;
-                let Some(api) = configured
-                    .api
-                    .or_else(|| serde_json::from_value(provider["api"].clone()).ok())
-                    .or(match (name.as_str(), kind) {
-                        ("typesafe" | "openrouter" | "github-copilot", Kind::Classifier) => {
-                            Some(Api::SystemOne)
-                        }
-                        ("openai", Kind::Classifier) => Some(Api::OpenAiDecisions),
-                        ("openrouter", Kind::Image) => Some(Api::OpenRouterImages),
-                        _ => None,
-                    })
-                    .filter(|api| api.kind() == kind)
-                else {
+                let Some(api) = Api::for_operation(name, kind, configured.api, provider) else {
                     continue;
                 };
                 if name.is_empty()
@@ -937,15 +960,16 @@ impl Catalogue {
                     .base_url
                     .as_deref()
                     .or_else(|| provider["baseUrl"].as_str());
+                let has_configured_base = configured_base.is_some();
                 let allow_user_model_headers =
-                    !isolated || (!separate_bundled_route && configured_base.is_some());
+                    !isolated || (!separate_bundled_route && has_configured_base);
                 let base = configured_base.or(default_base).ok_or_else(|| {
                     Error::Config(format!("operation provider {name} requires baseUrl"))
                 })?;
                 let cloudflare =
                     name == "cloudflare-workers-ai" && matches!(api, Api::WorkersAiSystemOne);
                 let cloudflare_default = cloudflare
-                    && (base.contains("{CLOUDFLARE_ACCOUNT_ID}")
+                    && (base.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER)
                         || (configured.base_url.is_none() && provider["baseUrl"].is_null()));
                 let endpoint_for = |base: &str| {
                     let (base, endpoint) = operation_endpoints(base, api, cloudflare)?;
@@ -989,10 +1013,29 @@ impl Catalogue {
                         .or(default_base)
                         .or(inferred_base.as_deref().filter(|_| !separate_bundled_route)),
                 };
-                let key_endpoint = key_base
-                    .map(endpoint_for)
-                    .transpose()?
-                    .map(|(_, endpoint)| endpoint);
+                let use_configured_auth = match key_base {
+                    Some(base) => endpoint_for(base)?.1 == endpoint,
+                    None if isolated
+                        && !separate_bundled_route
+                        && has_configured_base
+                        && !declared_routes.is_empty() =>
+                    {
+                        // A base URL and a complete route can resolve to the same endpoint.
+                        let bases = model_binding_bases(route_definitions());
+                        declared_routes.iter().zip(bases).all(|(route, base)| {
+                            route.api == Some(api)
+                                && base
+                                    .filter(|base| {
+                                        !cloudflare
+                                            || base.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER)
+                                                == cloudflare_default
+                                    })
+                                    .and_then(|base| endpoint_for(base).ok())
+                                    .is_some_and(|(_, candidate)| candidate == endpoint)
+                        })
+                    }
+                    None => false,
+                };
                 let inherited: BTreeMap<String, String> = if provider["headers"].is_null() {
                     BTreeMap::new()
                 } else {
@@ -1004,7 +1047,6 @@ impl Catalogue {
                 let mut bundled_headers = BTreeMap::new();
                 // Provider headers can carry credentials under arbitrary names. Bind
                 // all of them to the provider's resolved endpoint, just like its key.
-                let inherit_headers = key_endpoint.as_ref() == Some(&endpoint);
                 for (inherited, header, value) in inherited
                     .into_iter()
                     .map(|(header, value)| (true, header, value))
@@ -1021,7 +1063,7 @@ impl Catalogue {
                         bundled_headers.insert(header.as_str().to_owned(), value.clone());
                     }
                     let send = if inherited {
-                        inherit_headers
+                        use_configured_auth
                     } else {
                         !declared || allow_user_model_headers
                     };
@@ -1046,7 +1088,7 @@ impl Catalogue {
                     .compat
                     .send_image_opt_in_header
                     .or(inherited.send_image_opt_in_header);
-                let api_key = (key_endpoint.as_ref() == Some(&endpoint))
+                let api_key = use_configured_auth
                     .then(|| provider["apiKey"].as_str().map(str::to_owned))
                     .flatten();
                 result.push(Entry {
@@ -1303,14 +1345,13 @@ fn operation_endpoints(value: &str, api: Api, cloudflare: bool) -> Result<(Url, 
         let endpoint = llama_cpp::endpoint(&base, route);
         return Ok((base, endpoint));
     }
-    const PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
-    if value.contains(PLACEHOLDER) {
-        if !cloudflare || value.matches(PLACEHOLDER).count() != 1 {
+    if value.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER) {
+        if !cloudflare || value.matches(CLOUDFLARE_ACCOUNT_PLACEHOLDER).count() != 1 {
             return Err(Error::Config(
                 "invalid Cloudflare account placeholder".into(),
             ));
         }
-        let replaced = value.replace(PLACEHOLDER, "piaccountplaceholder");
+        let replaced = value.replace(CLOUDFLARE_ACCOUNT_PLACEHOLDER, "piaccountplaceholder");
         let (base, endpoint) = endpoints(&replaced, route)?;
         if endpoint != endpoints(CLOUDFLARE_TEMPLATE, route)?.1 {
             return Err(Error::Config(
@@ -6878,14 +6919,25 @@ mod tests {
             ("~liquid/d1-latest", Api::SystemOne, Api::PiDecision),
         ] {
             let kind = bundled_api.kind();
-            for earlier_base in [relay, "https://earlier.invalid/v1"] {
+            let complete = format!("{relay}/{}", bundled_api.route());
+            let query = format!("{complete}?profile=other");
+            for (earlier_base, last_base, earlier_api, unambiguous) in [
+                (relay, relay, None, true),
+                (complete.as_str(), relay, None, true),
+                (relay, complete.as_str(), None, true),
+                ("https://earlier.invalid/v1", relay, None, false),
+                ("https://relay.invalid/v2", relay, None, false),
+                (query.as_str(), relay, None, false),
+                (relay, complete.as_str(), Some(provider_api), false),
+            ] {
+                let last_api = earlier_api.map(|_| bundled_api);
                 let config = json!({"openrouter": {
                     "api": provider_api,
                     "apiKey": "fixture-key",
                     "headers": {"X-Provider": "fixture-provider"},
                     "models": [
-                        {"type": kind, "id": id, "baseUrl": earlier_base},
-                        {"type": kind, "id": id, "baseUrl": relay},
+                        {"type": kind, "id": id, "api": earlier_api, "baseUrl": earlier_base},
+                        {"type": kind, "id": id, "api": last_api, "baseUrl": last_base},
                         {"type": kind, "id": id, "headers": {"X-Model": "fixture-model"}}
                     ]
                 }});
@@ -6896,11 +6948,7 @@ mod tests {
                     .find(|entry| entry.provider == "openrouter" && entry.model.id == id)
                     .unwrap();
                 assert_eq!(replacement.descriptor()["api"], json!(bundled_api));
-                assert_eq!(
-                    replacement.endpoint.as_str(),
-                    format!("{relay}/{}", bundled_api.route())
-                );
-                let unambiguous = earlier_base == relay;
+                assert_eq!(replacement.endpoint.as_str(), complete);
                 assert_eq!(
                     replacement.api_key.as_deref(),
                     unambiguous.then_some("fixture-key")
@@ -6912,10 +6960,116 @@ mod tests {
                 );
                 assert_eq!(headers["x-model"], "fixture-model");
 
-                let different_route = Url::parse(&format!("{earlier_base}/other")).unwrap();
+                let different_route = Url::parse(&format!("{relay}/other")).unwrap();
                 assert!(replacement.configured_headers(&different_route).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn equivalent_model_urls_keep_credentials_scoped_to_the_provider_and_kind() {
+        let id = "black-forest-labs/flux-3-image";
+        let relay = "https://relay.invalid/v1";
+        let complete = "https://relay.invalid/v1/images";
+        for mixed_kinds in [false, true] {
+            let mut models = vec![
+                json!({"type": "image", "id": id, "baseUrl": relay}),
+                json!({"type": "image", "id": id, "baseUrl": complete}),
+            ];
+            if mixed_kinds {
+                models.push(json!({
+                    "type": "classifier", "id": id, "api": "pi-decision", "baseUrl": relay
+                }));
+            }
+            let config = json!({
+                "openrouter": {
+                    "api": "pi-image",
+                    "apiKey": "fixture-key",
+                    "headers": {"X-Provider": "fixture-provider"},
+                    "models": models
+                },
+                "fixture": {
+                    "api": "pi-image",
+                    "models": [
+                        {"type": "image", "id": id, "api": "openrouter-image-generation",
+                         "baseUrl": complete}
+                    ]
+                }
+            });
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let lookup = |provider, kind| {
+                catalogue
+                    .0
+                    .iter()
+                    .find(|entry| {
+                        entry.provider == provider
+                            && entry.model.id == id
+                            && entry.api.kind() == kind
+                    })
+                    .unwrap()
+            };
+            let image = lookup("openrouter", Kind::Image);
+            assert_eq!(image.endpoint.as_str(), complete);
+            assert_eq!(
+                image.api_key.as_deref(),
+                (!mixed_kinds).then_some("fixture-key")
+            );
+            assert_eq!(
+                image
+                    .configured_headers(&image.endpoint)
+                    .get("x-provider")
+                    .map(String::as_str),
+                (!mixed_kinds).then_some("fixture-provider")
+            );
+
+            let other = lookup("fixture", Kind::Image);
+            assert_eq!(other.endpoint, image.endpoint);
+            assert!(other.api_key.is_none());
+            assert!(other.configured_headers(&other.endpoint).is_empty());
+
+            if mixed_kinds {
+                let classifier = lookup("openrouter", Kind::Classifier);
+                assert_eq!(classifier.endpoint.as_str(), format!("{relay}/decision"));
+                assert!(classifier.api_key.is_none());
+                assert!(
+                    classifier
+                        .configured_headers(&classifier.endpoint)
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cloudflare_template_and_literal_account_do_not_share_inferred_credentials() {
+        let id = "@cf/cloudflare/clef";
+        let config = json!({"cloudflare-workers-ai": {
+            "api": "pi-decision",
+            "apiKey": "fixture-key",
+            "headers": {"X-Provider": "fixture-provider"},
+            "models": [
+                {"type": "classifier", "id": id,
+                 "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai"},
+                {"type": "classifier", "id": id, "baseUrl": CLOUDFLARE_TEMPLATE}
+            ]
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let classifier = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "cloudflare-workers-ai" && entry.model.id == id)
+            .unwrap();
+        assert_eq!(
+            classifier.endpoint.as_str(),
+            format!("{CLOUDFLARE_TEMPLATE}/run")
+        );
+        assert!(!classifier.cloudflare_default);
+        assert!(classifier.api_key.is_none());
+        assert!(
+            classifier
+                .configured_headers(&classifier.endpoint)
+                .is_empty()
+        );
     }
 
     #[tokio::test]

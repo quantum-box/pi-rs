@@ -3036,8 +3036,10 @@ replacement retains its bundled route. A bundled replacement that supplies
 model headers can use a configured provider URL while keeping its inherited
 API. User model headers and override headers in these profiles require a
 configured route. The provider key and headers bind to the provider URL or,
-when absent, to a single unambiguous configured model URL. Explicit URLs
-from earlier declarations still count when checking that binding.
+when absent, to a single unambiguous configured model URL. Different URL
+forms also qualify when all configured routes for the provider use the same
+operation API and resolve to the same request endpoint. Explicit URLs from
+earlier declarations still count when checking that binding.
 Overrides merge partial cost rates and nested input
 limits, and support image `output` or classifier `contextWindow` and `compat`.
 Model override headers take precedence at the configured endpoint. Pi-only
