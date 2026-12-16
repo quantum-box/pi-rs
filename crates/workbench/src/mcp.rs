@@ -2036,11 +2036,12 @@ async fn start_stdio_service<T: Transport<RoleClient> + 'static>(
         .expect("MCP startup transport")
         .take()
         .expect("failed MCP discovery returned transport");
+    // Close stdin before respawning. OwnedStdio bounds the grace period
+    // and terminates the process group or job before returning.
+    let _ = first.close().await;
     if let Some(child) = child {
+        // Retry termination and reaping if the transport close failed.
         child.terminate().await?;
-    } else {
-        // Dropping the child transport kills its process group before respawn.
-        let _ = tokio::time::timeout(timeout, first.close()).await;
     }
     drop(first);
     let (next, child) = spawn()?;

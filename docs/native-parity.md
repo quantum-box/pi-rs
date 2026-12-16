@@ -2025,7 +2025,9 @@ discovery reuses the client and its proxy and authentication configuration
 with a fresh MCP transport and no legacy session ID. For stdio, discovery
 first uses the same process. If that attempt fails with a rejection or
 connection loss, an omitted protocol setting permits one fresh process.
-Explicit `"auto"` and a discovery timeout suppress this restart. Each
+Before restarting, native closes the previous process's stdin and gives it
+a bounded grace period, then terminates its group or job and waits for the
+direct child. Explicit `"auto"` and a discovery timeout suppress this restart. Each
 discovery attempt sends one request for 2026-07-28, even if a -32022 rejection
 lists the same revision in `data.supported`. A JSON-RPC rejection can trigger
 the implicit stdio restart. A successful discovery response listing only
