@@ -252,9 +252,16 @@ impl<'a> ResourceMatcher<'a> {
         };
         // An external theme can have a package-relative path beginning with
         // "..". A wildcard must not consume that parent component.
-        let matched = glob.is_match(candidate)
-            && ((self.directory_roots && !candidate.starts_with("../"))
-                || matches_hidden_filter_segments(candidate, self.pattern));
+        let external = candidate.starts_with("../");
+        let matched = if external && self.pattern.contains('{') {
+            // Check each expansion as a unit. An empty alternative can
+            // change which path segment matches a literal parent.
+            matches_hidden_filter_segments(candidate, self.pattern)
+        } else {
+            glob.is_match(candidate)
+                && ((self.directory_roots && !external)
+                    || matches_hidden_filter_segments(candidate, self.pattern))
+        };
         matched != self.negated
             || self
                 .subtree
@@ -281,14 +288,14 @@ fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {
         return true;
     }
     if pattern.contains('{') {
-        if let Some(variants) = expand_diagnostic_braces(pattern) {
+        if let Some(variants) = expand_braces(pattern, candidate.starts_with("../")) {
             return variants
                 .iter()
                 .any(|variant| matches_hidden_filter_segments(candidate, variant));
         }
         // Keep the existing fallback for unresolved hidden-file alternatives.
         // For external paths still check each parent segment, even when a
-        // later brace contains an empty alternative or exceeds our limits.
+        // later brace is outside the supported syntax or expansion limits.
         if !candidate.starts_with("../") {
             return true;
         }
@@ -307,11 +314,15 @@ fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {
             return false;
         };
         let matcher = glob.compile_matcher();
-        let allows_dot = segment.starts_with('.') || segment.starts_with("[.]");
+        let literal_parent = segment == ".."
+            || (segment.contains('{')
+                && expand_braces(segment, true)
+                    .is_some_and(|variants| variants.iter().any(|part| part == "..")));
+        let allows_dot = literal_parent || segment.starts_with('.') || segment.starts_with("[.]");
         for (index, component) in components.iter().enumerate().rev() {
             matched[index + 1] = matched[index]
                 && (allows_dot || !component.starts_with('.'))
-                && (*component != ".." || segment == "..")
+                && (*component != ".." || literal_parent)
                 && matcher.is_match(component);
         }
         matched[0] = false;
@@ -330,7 +341,11 @@ pub const MAX_BRACE_DEPTH: usize = 16;
 // Expand only syntax whose Node semantics we can establish. Bounds apply to
 // the whole expansion, before any filesystem traversal or matcher compilation.
 pub fn expand_diagnostic_braces(pattern: &str) -> Option<Vec<String>> {
-    fn expand(pattern: &str, depth: usize, out: &mut Vec<String>, bytes: &mut usize) -> Option<()> {
+    expand_braces(pattern, false)
+}
+
+fn expand_braces(pattern: &str, allow_empty: bool) -> Option<Vec<String>> {
+    fn expand(pattern: &str, depth: usize, out: &mut Vec<String>, bytes: &mut usize, allow_empty: bool) -> Option<()> {
         if depth > MAX_BRACE_DEPTH || pattern.len() > MAX_BRACE_INPUT {
             return None;
         }
@@ -374,7 +389,7 @@ pub fn expand_diagnostic_braces(pattern: &str) -> Option<Vec<String>> {
             let mut begin = start + 1;
             for stop in separators.into_iter().chain(std::iter::once(end)) {
                 let part = &pattern[begin..stop];
-                if part.is_empty() {
+                if !allow_empty && part.is_empty() {
                     return None;
                 }
                 alternatives.push(part.to_owned());
@@ -481,6 +496,7 @@ pub fn expand_diagnostic_braces(pattern: &str) -> Option<Vec<String>> {
                 depth + 1,
                 out,
                 bytes,
+                allow_empty,
             )?;
         }
         Some(())
@@ -490,7 +506,7 @@ pub fn expand_diagnostic_braces(pattern: &str) -> Option<Vec<String>> {
     }
     let mut out = Vec::new();
     let mut bytes = 0;
-    expand(pattern, 0, &mut out, &mut bytes)?;
+    expand(pattern, 0, &mut out, &mut bytes, allow_empty)?;
     Some(out)
 }
 
