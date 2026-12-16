@@ -683,8 +683,11 @@ retry before the tool runs.
 An owned replay-safe child cancelled while parked or after wake retains
 its subject if the committed wait, execution arguments and park result belong
 to the same attempt. This includes the time between reserving the next
-attempt and recording its execution arguments. Waiting at an admission gate
-does not establish execution intent. Recovery preserves the original attempt
+attempt and recording its execution arguments. If an interrupted wake has
+already replaced the park's argument record, cancellation can use the wake's
+validated arguments when its saved intent identifies the same committed park
+and checkpoint. Waiting at an admission gate does not establish execution
+intent. Recovery preserves the original attempt
 through parked descendants. The abort retry limit counts interrupted aborts
 separately from interrupted tool executions.
 After a wake, an interrupted call can retain a subject from the confirmed
@@ -771,6 +774,10 @@ wakes the parked task. The scheduler preserves the wake reason through recovery
 and exposes it through `DurableTaskHost::registry_wake`. The wait releases the
 worker before the registry is replaced. A tool that parks again can carry the
 original deadline forward in its checkpoint.
+A task-owned replay-safe tool that returns a nil registry publication UUID or a
+negative deadline records a terminal failure with its available subject. The
+waiting parent receives `AsyncTaskResult::Failed`, following [upstream's
+invalid park settlement rule](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/docs/spec.md#L4270-L4282).
 
 A host can authorize a replay-safe checkpointable parent for a catalog of registered
 namespace children with `Registry::set_child_namespace`. The Rust tool

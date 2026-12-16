@@ -4,7 +4,7 @@ use super::{
     DurableTaskHost, DurableTaskResult, DurableToolProgress, DurableToolResume, DurableToolStep,
     DurableWait, ToolIdentity,
 };
-use crate::task::{Checkpoint, Task, WaitFor};
+use crate::task::{Checkpoint, Task, WaitFor, validate_registry_wait};
 use crate::task_scheduler::{AdmissionHandle, Handler, Scheduler, Step};
 use crate::task_tool::{NestedTaskResult, TaskTool};
 use pi_rs_core::{Outcome, Tool, ToolContext, ToolSpec};
@@ -4803,6 +4803,8 @@ impl Handler for Executor {
                         if !self.replay_safe {
                             return Err("registry waits require a replay-safe tool".into());
                         }
+                        validate_registry_wait(*observed, *until_millis)
+                            .map_err(|_| "invalid registry wait")?;
                         WaitFor::RegistryChange {
                             observed: *observed,
                             until_millis: *until_millis,

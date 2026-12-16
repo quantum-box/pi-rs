@@ -21,6 +21,16 @@ pub enum TransitionError {
     BackgroundChild,
 }
 
+pub(crate) fn validate_registry_wait(
+    observed: Uuid,
+    until_millis: i64,
+) -> Result<(), TransitionError> {
+    if observed.is_nil() || until_millis < 0 {
+        return Err(TransitionError::InvalidWait);
+    }
+    Ok(())
+}
+
 impl Task {
     pub fn new(
         id: Uuid,
@@ -288,6 +298,10 @@ impl Task {
         execution == *self
     }
 
+    pub(crate) fn waking_park_attempt(&self) -> Option<Uuid> {
+        self.waking_park_attempt
+    }
+
     pub(crate) fn aborted_park_attempt(&self) -> Option<Uuid> {
         self.aborted_park_attempt
     }
@@ -551,9 +565,8 @@ impl Task {
             observed,
             until_millis,
         } = &condition
-            && (observed.is_nil() || *until_millis < 0)
         {
-            return Err(TransitionError::InvalidWait);
+            validate_registry_wait(*observed, *until_millis)?;
         }
         if let WaitFor::TasksAnyOrRegistry {
             observed,

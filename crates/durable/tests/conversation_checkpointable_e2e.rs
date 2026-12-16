@@ -1204,11 +1204,22 @@ async fn abort_after_wake_reservation_rejects_an_older_park_and_a_replaced_resul
     exercise_parked_child_subjects(ParkAbortTiming::Reserved, true).await;
 }
 
+#[tokio::test]
+async fn abort_after_interrupted_wake_retains_subject_before_and_after_reserving_again() {
+    exercise_parked_child_subjects(ParkAbortTiming::RecoveredWake, false).await;
+}
+
+#[tokio::test]
+async fn abort_after_interrupted_wake_rejects_rewritten_wake_arguments() {
+    exercise_parked_child_subjects(ParkAbortTiming::RecoveredWake, true).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParkAbortTiming {
     Parked,
     Woken,
     Reserved,
+    RecoveredWake,
 }
 
 async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidence: bool) {
@@ -1221,6 +1232,10 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
     };
 
     let wake_before_abort = timing != ParkAbortTiming::Parked;
+    let reserve_before_abort = matches!(
+        timing,
+        ParkAbortTiming::Reserved | ParkAbortTiming::RecoveredWake
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let (options, registry) = live_children_setup(
@@ -1274,7 +1289,7 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
     .await
     .expect("both children should have woken once and parked again");
 
-    if replace_evidence {
+    if replace_evidence && timing != ParkAbortTiming::RecoveredWake {
         for record in &children {
             let id = record.task.id();
             let arguments_key = format!("durable/checkpointable-cancel-subject/{id}/arguments");
@@ -1360,7 +1375,7 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
             }
         }
 
-        if timing == ParkAbortTiming::Reserved {
+        if reserve_before_abort {
             let mut task_scheduler = harness.attach_tasks(registry.clone()).unwrap();
             let mut reserved = Vec::with_capacity(children.len());
             for _ in &children {
@@ -1385,15 +1400,78 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
                 reserved.push(invocation);
             }
 
-            for invocation in &reserved {
-                let id = invocation.task_id();
+            if timing == ParkAbortTiming::RecoveredWake {
+                // Execute both wakes so they record arguments. Reopen with
+                // both reservations still running and their results uncommitted.
+                let completed = tokio::task::spawn_blocking(move || {
+                    reserved
+                        .into_iter()
+                        .map(|invocation| invocation.execute().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap();
+                for parked in &children {
+                    let id = parked.task.id();
+                    let running = tasks.load(id).unwrap().unwrap().task;
+                    assert_eq!(running.state(), &TaskState::Running);
+                    assert_eq!(running.checkpoint(), parked.task.checkpoint());
+                    let wake = serde_json::to_value(&running).unwrap();
+                    let park = serde_json::to_value(&parked.task).unwrap();
+                    let key = format!("durable/checkpointable-cancel-subject/{id}/arguments")
+                        .into_bytes();
+                    let entry = store.get(&key).unwrap().unwrap();
+                    let arguments: Value = serde_json::from_slice(&entry.value).unwrap();
+                    assert_eq!(arguments["attempt"], wake["attempt_id"]);
+                    assert_ne!(arguments["attempt"], park["retired_attempt_id"]);
+                    if replace_evidence {
+                        store
+                            .commit(
+                                &[Check {
+                                    key: key.clone(),
+                                    expected: Expected::Version(entry.version),
+                                }],
+                                &[Mutation::Put {
+                                    key,
+                                    value: entry.value,
+                                }],
+                            )
+                            .unwrap();
+                    }
+                }
+                drop(completed);
+                drop(task_scheduler);
+                drop(harness);
+                harness = Harness::open_paused(&path, options.clone()).unwrap();
+                task_scheduler = harness.attach_tasks(registry.clone()).unwrap();
+                for parked in &children {
+                    let recovered = tasks.load(parked.task.id()).unwrap().unwrap().task;
+                    assert_eq!(recovered.state(), &TaskState::Ready);
+                    assert_eq!(recovered.restarts(), 1);
+                }
+                // Leave one child ready and reserve the other without dispatch.
+                let TickReservation::Invocation(invocation) =
+                    task_scheduler.reserve_tick(0).unwrap()
+                else {
+                    panic!("expected to reserve a recovered wake");
+                };
+                reserved = vec![invocation];
+            }
+
+            for parked in &children {
+                let id = parked.task.id();
+                let expected = if reserved.iter().any(|invocation| invocation.task_id() == id) {
+                    TaskState::Running
+                } else {
+                    TaskState::Ready
+                };
                 harness.request_abort_task(id).unwrap();
                 let marked = tasks.load(id).unwrap().unwrap().task;
-                assert_eq!(marked.state(), &TaskState::Running);
+                assert_eq!(marked.state(), &expected);
                 assert!(marked.abort_requested());
             }
 
-            // Reopen with the committed marks and no executor for either wake.
+            // Reopen with the committed marks and no live wake executor.
             drop(reserved);
             drop(task_scheduler);
             drop(harness);
@@ -1440,7 +1518,7 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
     for record in children {
         let child = tasks.load(record.task.id()).unwrap().unwrap().task;
         assert_eq!(child.state(), &TaskState::Cancelled);
-        if timing == ParkAbortTiming::Reserved {
+        if reserve_before_abort {
             assert_eq!(child.restarts(), 0, "the wake was not an abort attempt");
         }
         let left = child.input()["value"] == "left";

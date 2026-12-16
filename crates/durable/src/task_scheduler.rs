@@ -1292,10 +1292,10 @@ fn aborted_subject_intent_key(id: Uuid) -> Vec<u8> {
     format!("durable/checkpointable-cancel-subject/{id}/aborted").into_bytes()
 }
 
-struct CancelSubjectExecution {
+struct CancelSubjectDispatch {
     task: Task,
     intent_commit: u64,
-    arguments_commit: u64,
+    dispatch_commit: u64,
     checks: [durable_store::Check; 2],
 }
 
@@ -1379,21 +1379,38 @@ impl CancelSubjectIntent {
         store: &durable_store::Store,
         task: &Task,
         arguments_version: u64,
-    ) -> Result<Option<CancelSubjectExecution>, Error> {
+    ) -> Result<Option<CancelSubjectDispatch>, Error> {
+        let Some(dispatch) = self.dispatch_evidence(store, task, self.attempt)? else {
+            return Ok(None);
+        };
+        // The argument record and its dispatch marker must come from the same
+        // checked write. A later replacement of either record loses that link.
+        let arguments_commit = store
+            .commit_for_version(&cancel_subject_intent_key(task.id()), arguments_version)
+            .map_err(task_store::Error::from)?;
+        Ok((arguments_commit == Some(dispatch.dispatch_commit)).then_some(dispatch))
+    }
+
+    fn dispatch_evidence(
+        &self,
+        store: &durable_store::Store,
+        task: &Task,
+        attempt: Uuid,
+    ) -> Result<Option<CancelSubjectDispatch>, Error> {
         let namespace = if task.replay_safe() {
             "durable/replay-safe-async"
         } else {
             "durable/unsafe-park-async"
         };
-        let key = format!("{namespace}/{}/{}/intent", task.id(), self.attempt).into_bytes();
+        let key = format!("{namespace}/{}/{attempt}/intent", task.id()).into_bytes();
         let Some(entry) = store.get(&key).map_err(task_store::Error::from)? else {
             return Ok(None);
         };
         let Ok(intent) = serde_json::from_slice::<Task>(&entry.value) else {
             return Ok(None);
         };
-        if self.attempt.is_nil()
-            || intent.attempt_id() != Some(self.attempt)
+        if attempt.is_nil()
+            || intent.attempt_id() != Some(attempt)
             || intent.state() != &TaskState::Running
             || intent.abort_requested()
             || intent.id() != task.id()
@@ -1410,36 +1427,27 @@ impl CancelSubjectIntent {
         {
             return Ok(None);
         }
-        // The argument record and its dispatch marker must come from the same
-        // checked write. A later replacement of either record loses that link.
-        let dispatch_key = cancel_subject_dispatch_key(task.id(), self.attempt);
+        let dispatch_key = cancel_subject_dispatch_key(task.id(), attempt);
         let Some(dispatch) = store.get(&dispatch_key).map_err(task_store::Error::from)? else {
             return Ok(None);
         };
-        let arguments_key = cancel_subject_intent_key(task.id());
-        let (Some(intent_commit), Some(arguments_commit)) = (
+        let (Some(intent_commit), Some(dispatch_commit)) = (
             store
                 .commit_for_version(&key, entry.version)
                 .map_err(task_store::Error::from)?,
             store
-                .commit_for_version(&arguments_key, arguments_version)
+                .commit_for_version(&dispatch_key, dispatch.version)
                 .map_err(task_store::Error::from)?,
         ) else {
             return Ok(None);
         };
-        if !dispatch.value.is_empty()
-            || intent_commit >= arguments_commit
-            || store
-                .commit_for_version(&dispatch_key, dispatch.version)
-                .map_err(task_store::Error::from)?
-                != Some(arguments_commit)
-        {
+        if !dispatch.value.is_empty() || intent_commit >= dispatch_commit {
             return Ok(None);
         }
-        Ok(Some(CancelSubjectExecution {
+        Ok(Some(CancelSubjectDispatch {
             task: intent,
             intent_commit,
-            arguments_commit,
+            dispatch_commit,
             checks: [
                 durable_store::Check {
                     key,
@@ -1457,12 +1465,12 @@ impl CancelSubjectIntent {
 fn parked_cancel_subject_arguments(
     store: &durable_store::Store,
     task: &Task,
-    attempt: Uuid,
+    park_attempt: Uuid,
 ) -> Result<Option<(Value, Vec<durable_store::Check>)>, Error> {
     if !task.restart_externally_aborted()
         || !task.replay_safe()
         || task.checkpoint().phase != "replay-safe-async-wait"
-        || task.attempt_id() == Some(attempt)
+        || task.attempt_id() == Some(park_attempt)
     {
         return Ok(None);
     }
@@ -1473,21 +1481,37 @@ fn parked_cancel_subject_arguments(
     let Ok(intent) = serde_json::from_slice::<CancelSubjectIntent>(&entry.value) else {
         return Ok(None);
     };
-    if intent.attempt != attempt {
-        return Ok(None);
-    }
     let Some(execution) = intent.execution_evidence(store, task, entry.version)? else {
         return Ok(None);
     };
-    let mut result_key = replay_safe_dispatch_key(task.id(), attempt);
+    let mut checks = Vec::new();
+    let (park, wake_intent_commit) = if intent.attempt == park_attempt {
+        (execution, None)
+    } else {
+        // An interrupted wake can overwrite the park's argument record.
+        // Its validated arguments still belong to this park if the wake
+        // intent carries the same park reservation and checkpoint.
+        if !execution.task.is_task_tool()
+            || execution.task.waking_park_attempt() != Some(park_attempt)
+            || execution.task.checkpoint() != task.checkpoint()
+        {
+            return Ok(None);
+        }
+        let Some(park) = intent.dispatch_evidence(store, task, park_attempt)? else {
+            return Ok(None);
+        };
+        checks.extend(execution.checks);
+        (park, Some(execution.intent_commit))
+    };
+    let mut result_key = replay_safe_dispatch_key(task.id(), park_attempt);
     result_key.extend_from_slice(b"/result");
     let Some(result) = store.get(&result_key).map_err(task_store::Error::from)? else {
         return Ok(None);
     };
-    if !execution.task.is_task_tool()
+    if !park.task.is_task_tool()
         || !crate::async_task_tool::park_subject_result_matches(
             task,
-            attempt,
+            park_attempt,
             &intent.arguments,
             &result.value,
         )
@@ -1496,16 +1520,17 @@ fn parked_cancel_subject_arguments(
     }
 
     // The result and the task's transition to Waiting committed together,
-    // after the validated arguments were bound to this dispatch.
+    // after the park's dispatch and before any wake supplied arguments.
     let Some(result_commit) = store
         .commit_for_version(&result_key, result.version)
         .map_err(task_store::Error::from)?
     else {
         return Ok(None);
     };
-    if execution.arguments_commit >= result_commit
+    if park.dispatch_commit >= result_commit
+        || wake_intent_commit.is_some_and(|commit| commit <= result_commit)
         || store
-            .next_commit_for_key(&task_store::key(task.id()), execution.intent_commit)
+            .next_commit_for_key(&task_store::key(task.id()), park.intent_commit)
             .map_err(task_store::Error::from)?
             != Some(result_commit)
     {
@@ -1520,7 +1545,7 @@ fn parked_cancel_subject_arguments(
     {
         return Ok(None);
     }
-    let mut checks = Vec::from(execution.checks);
+    checks.extend(park.checks);
     checks.extend([
         durable_store::Check {
             key: aborted_key,

@@ -6218,6 +6218,156 @@ mod tests {
         );
     }
 
+    enum RegistryWaitFailureTool {
+        Parent,
+        Child { observed: Uuid, until_millis: i64 },
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for RegistryWaitFailureTool {
+        fn spec(&self) -> ToolSpec {
+            let name = match self {
+                Self::Parent => "registry-wait-parent",
+                Self::Child { .. } => "invalid-registry-wait-child",
+            };
+            ToolSpec {
+                name: name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        fn nested_call_subject(
+            &self,
+            args: &serde_json::Value,
+        ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, serde_json::Value>>>
+        {
+            Ok(args.as_object().cloned())
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DurableAsyncTool for RegistryWaitFailureTool {
+        async fn execute_durable(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+            resume: DurableToolResume,
+            host: &dyn DurableTaskHost,
+        ) -> Result<DurableToolStep, String> {
+            if let Self::Child {
+                observed,
+                until_millis,
+            } = self
+            {
+                return Ok(DurableToolStep::Park {
+                    checkpoint: json!({}),
+                    wait: DurableWait::RegistryChange {
+                        observed: *observed,
+                        until_millis: *until_millis,
+                    },
+                });
+            }
+
+            let Some(checkpoint) = resume.checkpoint else {
+                let child = host
+                    .start_child(
+                        "child",
+                        "invalid-registry-wait-child",
+                        json!({"path":"validated"}),
+                    )
+                    .await?;
+                return Ok(DurableToolStep::Park {
+                    checkpoint: json!({"child":child}),
+                    wait: DurableWait::All(vec![child]),
+                });
+            };
+            let child: AsyncTaskCall =
+                serde_json::from_value(checkpoint["child"].clone()).map_err(|e| e.to_string())?;
+            match host.child_result(&child).await? {
+                Some(AsyncTaskResult::Failed(reason)) => {
+                    Ok(DurableToolStep::Complete(Outcome::Succeeded(reason)))
+                }
+                other => Err(format!("unexpected child result: {other:?}")),
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_registry_wait_records_child_failure_and_wakes_parent() {
+        use crate::task::TaskState;
+
+        for (case, observed, until_millis) in [
+            ("nil observation", Uuid::nil(), 100),
+            ("negative deadline", Uuid::new_v4(), -1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = StandaloneNoHooksHost::open(
+                dir.path().join("tasks.sqlite"),
+                Registry::default(),
+                UnhookedAuthorization::standalone_only(),
+            )
+            .unwrap();
+            let child = host
+                .register_replay_safe_durable_tool(
+                    Arc::new(RegistryWaitFailureTool::Child {
+                        observed,
+                        until_millis,
+                    }),
+                    "invalid-registry-wait-child-v1",
+                    1,
+                    vec![],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let parent = host
+                .register_replay_safe_durable_tool(
+                    Arc::new(RegistryWaitFailureTool::Parent),
+                    "registry-wait-parent-v1",
+                    1,
+                    vec![child],
+                    ReplaySafeAuthorization::host_attests_replay_safe(),
+                )
+                .unwrap();
+            let root = host.start_replay_safe_root(&parent, json!({}), 3).unwrap();
+            let mut scheduler = host.into_scheduler_for_test();
+            for _ in 0..12 {
+                if scheduler.get(root).unwrap().unwrap().is_terminal() {
+                    break;
+                }
+                let progressed = scheduler
+                    .tick(0)
+                    .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                assert!(progressed, "{case}: scheduler stopped before settlement");
+            }
+
+            let child = scheduler
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|task| task.owner() == &TaskOwner::Task(root))
+                .expect("child was not persisted");
+            assert_eq!(
+                child.state(),
+                &TaskState::Failed("invalid registry wait".into()),
+                "{case}"
+            );
+            let subject = Ok(json!({"path":"validated"}).as_object().unwrap().clone());
+            assert_eq!(child.nested_tool_subject(), Some(&subject), "{case}");
+            let outcome =
+                serde_json::to_value(Outcome::Succeeded("invalid registry wait".into())).unwrap();
+            assert_eq!(
+                scheduler.get(root).unwrap().unwrap().state(),
+                &TaskState::Succeeded(outcome),
+                "{case}"
+            );
+        }
+    }
+
     struct RegistryWaitTool;
 
     #[async_trait::async_trait]
