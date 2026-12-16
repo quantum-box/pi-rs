@@ -8298,19 +8298,28 @@ fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
     }});
     std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
 
-    let accept_get = |route: &str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error)
-                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
+    let accept_get = |master: &mut File, route: &str| {
+        let mut received = None;
+        read_terminal_output_until(
+            master,
+            Duration::from_secs(10),
+            route,
+            &mut Vec::new(),
+            |_| match listener.accept() {
+                Ok((socket, _)) => {
+                    received = Some(socket);
+                    true
                 }
-                result => panic!("expected GET {route}: {result:?}"),
-            }
-        };
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    false
+                }
+                Err(error) => panic!("expected GET {route}: {error}"),
+            },
+            String::new,
+        );
+        let socket = received.expect("expected a catalog request");
         prepare_gate(&socket);
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
@@ -8367,24 +8376,30 @@ fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
     // prepares the account cache before the next command exercises relay fallback.
     submit_model_query(&mut master, "fixture/vendor/decoy");
     reply(
-        accept_get("/v1/models/user"),
+        accept_get(&mut master, "/v1/models/user"),
         "200 OK",
         r#"{"data":[{"id":"openai/gpt-6.2-sol"}]}"#,
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !home.path().join("openrouter-models.json").is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "account catalog was not published"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // The parent publishes the account cache on its UI thread. Drain the
+    // selection redraws so bounded PTYs cannot block that thread.
+    let cache = home.path().join("openrouter-models.json");
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(5),
+        "account catalog publication",
+        |_| cache.is_file(),
+        String::new,
+    );
 
     submit_model_query(&mut master, "fixture/initial");
     wait_for_fixture_frame(&mut master, home.path(), "regular", "Model: initial");
     let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
-    reply(accept_get("/v1/models/user"), "404 Not Found", "{}");
-    let relay = accept_get("/v1/models");
+    reply(
+        accept_get(&mut master, "/v1/models/user"),
+        "404 Not Found",
+        "{}",
+    );
+    let relay = accept_get(&mut master, "/v1/models");
 
     master.write_all(b"/model refresh9").unwrap();
     wait_for_widget_frame(&mut master, |frame| {
