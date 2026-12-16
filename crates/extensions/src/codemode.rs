@@ -1654,10 +1654,10 @@ fn install_globals(
         cancellation: cancellation.clone(),
     };
     // The turn registry can predate a publication by an earlier script.
-    let startup = if live {
+    let (startup, startup_original_names) = if live {
         discovery.snapshot_startup()
     } else {
-        documents.clone()
+        (documents.clone(), pre_registration_names.clone())
     };
     let catalogue: Vec<_> = startup
         .iter()
@@ -1675,6 +1675,7 @@ fn install_globals(
                     "name": name,
                     "description": document.tool.description,
                     "namespace": document.namespace,
+                    "preRegistrationName": startup_original_names.get(name),
                     "arrived": true,
                 })
             }
@@ -1889,6 +1890,7 @@ fn install_globals(
                                 "ok": true,
                                 "value": lookup.answer,
                                 "publishedOwners": lookup.published_owners,
+                                "publishedOriginalNames": lookup.published_original_names,
                                 "withdrawnRegistered": lookup.withdrawn_registered,
                             }),
                             Err(error) => json!({"ok":false,"error":error}),

@@ -56,6 +56,7 @@
     // Keep exact bindings for names the script has seen, even if withdrawn.
     const publishedOwners = new Map();
     let livePublishedOwners = new Map();
+    let liveOriginalNames = new Map();
     let withdrawnMcpTools = new Set();
     // Only namespace names reach JavaScript. The Rust host retains the
     // original connection attempt across awaits, replacement and cancellation.
@@ -97,13 +98,29 @@
         if (selectedOwner !== undefined && owner !== selectedOwner) return undefined;
         return owner !== undefined && (flat || name.startsWith(owner + "__")) ? owner : undefined;
     };
+    const atOrBelow = (name, path) => name === path || name.startsWith(path + "__");
     const hasPublishedChild = (path, selectedOwner) => {
         for (const [name, owner] of livePublishedOwners) {
             if (!withdrawnMcpTools.has(name) && (selectedOwner === undefined || owner === selectedOwner) &&
-                (name === path || name.startsWith(path + "__"))) return true;
+                atOrBelow(name, path)) return true;
         }
         return false;
     };
+    function* embeddedMemberPaths(owner) {
+        for (const owners of [registered, livePublishedOwners]) {
+            for (const [name, candidateOwner] of owners) {
+                if (candidateOwner === owner && !withdrawnMcpTools.has(name)) yield name;
+            }
+        }
+        for (const [original, candidates] of scopedAliases.get(owner)?.members ?? []) {
+            if (!withdrawnMcpTools.has(original) &&
+                candidates.some(name => !withdrawnMcpTools.has(name))) yield original;
+        }
+        for (const [name, original] of liveOriginalNames) {
+            if (livePublishedOwners.get(name) === owner && original.startsWith(owner + "__") &&
+                !withdrawnMcpTools.has(name) && !withdrawnMcpTools.has(original)) yield original;
+        }
+    }
     const routedTool = (name, owner, flat, boundOwner) => memberPath((args = {}) => {
         // Discovery can bind a cached path. Keep that owner once bound.
         boundOwner ??= publishedOwner(name, flat, flat ? undefined : owner);
@@ -123,8 +140,15 @@
         // A saved pending path can become a namespace when a child is published.
         // An exact tool at that path keeps its normal function properties.
         const selectedOwner = flat ? undefined : owner;
-        return boundOwner === undefined && publishedOwner(name, flat, selectedOwner) === undefined &&
-            hasPublishedChild(name + "__" + key, selectedOwner);
+        if (boundOwner !== undefined || publishedOwner(name, flat, selectedOwner) !== undefined) return false;
+        const child = name + "__" + key;
+        if (flat || !embeddedNamespaces.has(owner)) return hasPublishedChild(child, selectedOwner);
+        let hasChild = false;
+        for (const path of embeddedMemberPaths(owner)) {
+            if (path === name) return false;
+            if (atOrBelow(path, child)) hasChild = true;
+        }
+        return hasChild;
     });
     const publishedTool = (name, flat, selectedOwner) => {
         const owner = publishedOwner(name, flat, selectedOwner);
@@ -133,7 +157,8 @@
     const toolPath = (name, owner, flat = false) => {
         // Reading a member must not start discovery, make a call, or create
         // a thenable. The member may itself have more path segments.
-        checkMemberPath("", name, "tools." + name, owner);
+        // An explicit embedded namespace already fixed the server boundary.
+        if (flat || !embeddedNamespaces.has(owner)) checkMemberPath("", name, "tools." + name, owner);
         return routedTool(name, owner, flat);
     };
     const scopedAlias = (name, owner) => {
@@ -156,6 +181,7 @@
         if (tool.arrived) {
             publishedOwners.set(tool.name, tool.namespace);
             livePublishedOwners.set(tool.name, tool.namespace);
+            if (tool.preRegistrationName) liveOriginalNames.set(tool.name, tool.preRegistrationName);
             continue;
         }
         tools[tool.name] = (args = {}) => invoke(tool.name, args);
@@ -251,8 +277,8 @@
                 if (!own && (key === "then" || key === "toJSON")) {
                     return Reflect.get(object, key, receiver);
                 }
-                // Only a full flat key identifies a tool across a server boundary.
-                if (prefix) checkMemberPath(prefix, key, label + "." + key, embeddedOwner);
+                // An exact embedded namespace treats the rest as a member path.
+                if (prefix && !embeddedOwner) checkMemberPath(prefix, key, label + "." + key);
                 // A frozen own member must keep its exported value. Namespace
                 // lookups can still prefer a newly published tool to an inherited method.
                 if (own) return Reflect.get(object, key, receiver);
@@ -330,11 +356,13 @@
                     const parent = namespace(prefix + key.slice(0, split));
                     if (parent) return parent[key.slice(split + 2)];
                 }
-                if (prefix !== undefined && requiresExactName(prefix, wanted)) {
+                if (prefix !== undefined && !embeddedOwner && requiresExactName(prefix, wanted)) {
                     throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
                 }
                 if (selectedOwner !== undefined && !key.includes("___") && published.length) {
-                    for (const name of published) checkMemberPath("", name, label + "." + key, embeddedOwner);
+                    if (!embeddedOwner) {
+                        for (const name of published) checkMemberPath("", name, label + "." + key);
+                    }
                     // Resolve the member against the captured owner's current
                     // catalog, including its names from before registration.
                     return routedTool(prefix + key, selectedOwner, false);
@@ -352,7 +380,7 @@
                         // the whole name without traversing a server path.
                         const wholeMcpName = split === -1 && (prefix === "" || prefix === "mcp__") &&
                             owner?.startsWith("mcp__") && (prefix + name).startsWith(owner + "__");
-                        if (!wholeMcpName) checkMemberPath(prefix, name, label + "." + key);
+                        if (!wholeMcpName && !embeddedOwner) checkMemberPath(prefix, name, label + "." + key);
                         if (publishedName !== undefined) {
                             if (!aliasablePublished.has(publishedName)) {
                                 throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
@@ -596,6 +624,7 @@
         if (!reply.ok) throw new Error(reply.error);
         // Rust reports the names still visible after this discovery.
         livePublishedOwners = new Map(Object.entries(reply.publishedOwners));
+        liveOriginalNames = new Map(Object.entries(reply.publishedOriginalNames ?? {}));
         withdrawnMcpTools = new Set(reply.withdrawnRegistered);
         for (const [name, owner] of livePublishedOwners) publishedOwners.set(name, owner);
         rebuildAliasRules();
