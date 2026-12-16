@@ -1748,7 +1748,11 @@ fn configured_skills_load_existing_paths_after_resolving_parents() {
         .find(|reply| reply["id"] == "commands")
         .unwrap();
     let commands = reply["data"]["commands"].as_array().unwrap();
-    for name in ["skill:settings-skill", "skill:home-skill", "skill:glob-skill"] {
+    for name in [
+        "skill:settings-skill",
+        "skill:home-skill",
+        "skill:glob-skill",
+    ] {
         assert!(
             commands.iter().any(|command| command["name"] == name),
             "{name}: {reply}"
