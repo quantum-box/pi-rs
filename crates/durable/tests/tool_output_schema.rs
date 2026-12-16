@@ -4,9 +4,14 @@ use pi_rs_core::{
     ToolCall, ToolContext, ToolSpec,
 };
 use pi_rs_durable::{
+    async_task_tool::{
+        DurableAsyncTool, DurableTaskHost, DurableToolResume, DurableToolStep,
+        ReplaySafeAuthorization, ReplaySafeConversationHooksAuthorization,
+        register_conversation_replay_safe_durable_tool_with_selected_hooks,
+    },
     extension::{
-        Context, Extension, Hook, OutputProvenance, ToolBlockResult, ToolCall as HookCall,
-        ToolResult,
+        Context, Extension, ExtensionIdentity, Hook, OutputProvenance, ToolBlockResult,
+        ToolCall as HookCall, ToolResult,
     },
     keyed_tool::{KeyedHost, KeyedTool, KeyedToolAdapter},
     model::{ProviderAdapter, ProviderAttempt, ProviderResultRequest},
@@ -116,6 +121,40 @@ impl Tool for Reply {
                 details: json!({"secret":"metadata-secret"}),
             },
         }
+    }
+}
+
+struct CheckpointableReply {
+    reply: Reply,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl Tool for CheckpointableReply {
+    fn spec(&self) -> ToolSpec {
+        self.reply.spec()
+    }
+
+    async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+        unreachable!("conversation must dispatch the checkpointable tool")
+    }
+}
+
+#[async_trait::async_trait]
+impl DurableAsyncTool for CheckpointableReply {
+    async fn execute_durable(
+        &self,
+        arguments: Value,
+        context: ToolContext,
+        _: DurableToolResume,
+        _: &dyn DurableTaskHost,
+    ) -> Result<DurableToolStep, String> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.release.notified())
+            .await
+            .map_err(|_| "checkpointable reply was not released".to_owned())?;
+        Ok(DurableToolStep::Complete(
+            self.reply.invoke(arguments, context).await,
+        ))
     }
 }
 
@@ -568,6 +607,160 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
             structured,
             "mode {mode}, follow-ups {follow_ups:?}, block-backed {block_backed}",
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn checkpointable_string_replacement_validates_schema_after_resume() {
+    let data = image_shaped_data();
+    let output = format!("{}\r\nnote", image_shaped_outcome().tool_content());
+    for (mode, schema_valid, structured) in [(2, true, true), (2, false, false), (9, true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = model("job");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let make_extension = || Extension {
+            name: "replace-result".into(),
+            hooks: vec![Arc::new(ReplaceResult {
+                output: output.clone(),
+                structured_output: Some(data.clone()),
+            })],
+            ..Default::default()
+        };
+        let identity =
+            ExtensionIdentity::new(1, "replace-v1".into(), vec!["hook-v1".into()]).unwrap();
+        let names = ["replace-result".to_owned()];
+        let mut extensions = pi_rs_durable::extension::Registry::default();
+        extensions
+            .install_identified(make_extension(), identity.clone())
+            .unwrap();
+        let mut registry = pi_rs_durable::task_scheduler::Registry::default();
+        let adapter = register_conversation_replay_safe_durable_tool_with_selected_hooks(
+            &mut registry,
+            Arc::new(CheckpointableReply {
+                reply: Reply {
+                    mode,
+                    calls: calls.clone(),
+                },
+                release: release.clone(),
+            }),
+            "job",
+            1,
+            vec![],
+            &extensions.snapshot(),
+            &names,
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+            ReplaySafeConversationHooksAuthorization::host_attests_hooks_replay_safe(),
+        )
+        .unwrap();
+        let open = || {
+            let mut options = opts(model.clone(), mode, calls.clone());
+            options.tools = vec![adapter.register()];
+            let h = Harness::open_paused(&path, options).unwrap();
+            h.install_identified_extension(make_extension(), identity.clone())
+                .unwrap();
+            h
+        };
+        let id;
+        {
+            let mut h = open();
+            let driver = h.start_tasks(registry.clone()).unwrap();
+            id = h.create_conversation(config()).unwrap();
+            h.select_extensions(id, names.to_vec()).unwrap();
+            let required = if schema_valid { "content" } else { "value" };
+            h.set_tool_output_schema(
+                id,
+                "job".into(),
+                Some(json!({"type":"object", "required":[required]})),
+            )
+            .unwrap();
+            h.submit_and_run(id, None, "go".into(), &cancel)
+                .await
+                .unwrap();
+            let task_id = h
+                .conversation(id)
+                .unwrap()
+                .tool_attempt()
+                .unwrap()
+                .operation_id;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            release.notify_one();
+            let task = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                driver.wait_for_task(task_id, &cancel),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(task.checkpoint().phase, "replay-safe-async-after");
+            assert!(matches!(
+                task.state(),
+                pi_rs_durable::task::TaskState::Succeeded(_)
+            ));
+            // The task's after-hook result is durable. The conversation still
+            // needs to publish it to the transcript and continue generation.
+            assert!(h.conversation(id).unwrap().tool_results.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            driver.shutdown().unwrap();
+        }
+        {
+            let mut h = open();
+            let driver = h.start_tasks(registry).unwrap();
+            h.resume_conversation(id, &cancel).await.unwrap();
+            driver.shutdown().unwrap();
+        }
+
+        let h = open();
+        let c = h.conversation(id).unwrap();
+        assert_eq!(c.tool_results.len(), 1);
+        let result = &c.tool_results[0];
+        assert_eq!(
+            result.structured_output.as_ref(),
+            schema_valid.then_some(&data)
+        );
+        assert!(result.content_block_id.is_none());
+        assert!(!result.is_error);
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.code.as_deref() == Some("invalid_structured_output")
+                })
+                .count(),
+            usize::from(!schema_valid)
+        );
+        let messages: Vec<_> = c
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool {
+                    content,
+                    is_structured,
+                    ..
+                } => Some((content, *is_structured)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 1);
+        let (content, is_structured) = messages[0];
+        assert_eq!(
+            is_structured,
+            Some(structured),
+            "mode {mode}, schema valid {schema_valid}"
+        );
+        if schema_valid {
+            assert_eq!(content, &output);
+        } else {
+            assert!(content.starts_with(&format!("{output}\n<harness>")));
+            assert!(
+                content
+                    .contains("structured output missing or does not match the configured schema")
+            );
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
