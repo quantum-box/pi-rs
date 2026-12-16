@@ -642,8 +642,9 @@ for a bundled ID on the same route. The selection keeps the bundled limits
 and capabilities, and the session records the original ID so a resume can
 resolve the current relay spelling. If a scoped `--model` uses the relay's
 catalog at startup, a session switch or `new_session` can refresh its spelling
-on the original endpoint. The original ID is used when the list has that
-exact spelling or offers no unique match on the same route.
+on the original endpoint. A proxy change triggers this lookup even if the
+model scope names only other providers. The original ID is used when the
+list has that exact spelling or offers no unique match on the same route.
 A case-insensitive configured match has precedence over the advertised
 spelling when both use the same route.
 For a reference without an exact match, conflicting endpoints or authorization,
@@ -9986,8 +9987,10 @@ hooks can attach images after admission, and a model switch can tighten
 the limits. In-budget bytes and previously delivered messages stay
 unchanged. A more permissive model cannot recover pixels removed at
 admission. Disabling `images.autoResize` also disables the delivery check.
-A terminal test covers an image added by an input hook, a live switch
-and the resulting request and journal in both display modes.
+The worker uses one applied profile throughout a delivery batch even if
+another model is selected while a message hook runs. Tests cover images
+queued by RPC and by a terminal input hook, a live switch and the bytes
+in the provider request and the journal.
 [Pi's queued input handling](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/coding-agent/src/core/agent-session.ts#L1245-L1262)
 
 Loopback checks covered a raw RPC prompt,

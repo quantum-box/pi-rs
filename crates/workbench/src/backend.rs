@@ -441,6 +441,8 @@ struct LiveModelRun {
     session_id: Uuid,
     args: Cli,
     control: pi_rs::LiveModelControl,
+    // An applied selection can explicitly have no resize profile.
+    applied_image_profile: Arc<Mutex<Option<Option<ImageResizeProfile>>>>,
     rpc_adopted: Option<Arc<Mutex<Option<AdoptedModel>>>>,
     latest: Option<(
         Arc<pi_rs::LiveModelSelection>,
@@ -462,9 +464,30 @@ impl LiveModelRun {
             session_id,
             args: args.clone(),
             control: pi_rs::LiveModelControl::default(),
+            applied_image_profile: Default::default(),
             rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
             latest: None,
         }
+    }
+
+    fn stage_selection(
+        &mut self,
+        args: Cli,
+        selection: Arc<pi_rs::LiveModelSelection>,
+        adapter: super::image_policy::WorkbenchModel,
+        reported_thinking: bool,
+    ) {
+        let image_profile = args.model_image_resize();
+        let applied = self.applied_image_profile.clone();
+        // Only the journal owner adopts a selection. Later selections cannot
+        // change the image limits of the request currently delivering a batch.
+        self.control.select_for_model_on_apply(
+            selection.clone(),
+            args.saved_relay_model().map(str::to_owned),
+            move || *applied.lock().expect("live image profile") = Some(image_profile),
+        );
+        self.latest = Some((selection, adapter, reported_thinking));
+        self.args = args;
     }
 }
 
@@ -520,10 +543,14 @@ struct ActiveModelRun {
 
 impl ControlState {
     fn queued_image_profile(&self) -> Option<ImageResizeProfile> {
-        match self.live_model.as_ref().filter(|run| run.latest.is_some()) {
-            Some(run) => run.args.model_image_resize(),
-            None => self.input_image_profile,
-        }
+        self.live_model
+            .as_ref()
+            .and_then(|run| {
+                *run.applied_image_profile
+                    .lock()
+                    .expect("live image profile")
+            })
+            .unwrap_or(self.input_image_profile)
     }
 
     fn rpc_model_run(&self, generation: u64) -> Option<&ActiveModelRun> {
@@ -4941,10 +4968,7 @@ async fn select_live_model(
     } else {
         serde_json::Value::Null
     };
-    live.control
-        .select_for_model(selection.clone(), args.saved_relay_model().map(str::to_owned));
-    live.latest = Some((selection, adapter, reported_thinking));
-    live.args = args;
+    live.stage_selection(args, selection, adapter, reported_thinking);
     // Keep the acknowledgement ordered before the run's settlement event.
     control_response("select_live_model", Some(json!(request_id)), Ok(response));
     Ok(true)
@@ -6774,6 +6798,190 @@ mod share_context_tests {
 #[cfg(test)]
 mod message_host_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_image_batch_uses_the_applied_model_during_a_live_switch() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use clap::Parser;
+        use pi_rs::{Event, ImageContent, Message, Model, ModelEvent, ModelRequest, ModelStream};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<ModelRequest>>);
+
+        #[async_trait::async_trait]
+        impl Model for Capture {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                self.0.lock().unwrap().push(request);
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::open(root.path().join("session.jsonl")).unwrap();
+        session
+            .set_queue_mode(InputKind::Steer, QueueMode::All)
+            .unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(40, 20)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let original = ImageContent {
+            data: STANDARD.encode(png.into_inner()),
+            mime_type: "image/png".into(),
+        };
+        let (sender, mut inputs) = mpsc::channel(2);
+        for text in ["first", "second"] {
+            sender
+                .try_send(AgentInput::Message(QueuedMessage {
+                    input: pi_rs::QueuedInput {
+                        id: Uuid::new_v4(),
+                        kind: InputKind::Steer,
+                        content: text.into(),
+                    },
+                    images: vec![original.clone()],
+                }))
+                .unwrap_or_else(|_| panic!("fixture queue should have space"));
+        }
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--model", "initial"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"ollama": {"models": [
+                {"id": "initial", "inputLimits": {"images": {"resize": {"maxWidth": 40}}}},
+                {"id": "delivery", "inputLimits": {"images": {"resize": {"maxWidth": 24}}}},
+                {"id": "next", "inputLimits": {"images": {"resize": {"maxWidth": 16}}}}
+            ]}}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider("ollama").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        let adapter = runtime::model_client(&args, false, true).unwrap();
+        let live = LiveModelRun::new(&args, false, session.session_id(), None);
+        session.set_live_model_control(live.control.clone());
+        let state = Arc::new(Mutex::new(ControlState {
+            input_image_profile: args.model_image_resize(),
+            live_model: Some(live),
+            ..Default::default()
+        }));
+        let model = Arc::new(Capture::default());
+        let stage = |name: &str| {
+            let mut selected = args.clone();
+            selected.model = name.into();
+            let selection = Arc::new(pi_rs::LiveModelSelection {
+                adapter: model.clone(),
+                provider: None,
+                request_provider: "ollama".into(),
+                model: selected.model.clone(),
+                thinking: None,
+                limits: Default::default(),
+            });
+            state
+                .lock()
+                .unwrap()
+                .live_model
+                .as_mut()
+                .unwrap()
+                .stage_selection(selected, selection, adapter.clone(), false);
+        };
+        stage("delivery");
+
+        let first_prepared = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let prepare = {
+            let state = state.clone();
+            let first_prepared = first_prepared.clone();
+            let release_first = release_first.clone();
+            move |mut text, mut images| {
+                let profile = state.lock().unwrap().queued_image_profile();
+                let first_prepared = first_prepared.clone();
+                let release_first = release_first.clone();
+                async move {
+                    resize_extension_images(&mut text, &mut images, profile, true).await?;
+                    if text == "first" {
+                        first_prepared.notify_one();
+                        release_first.notified().await;
+                    }
+                    Ok((text, images))
+                }
+            }
+        };
+        let registry = pi_rs::Registry::default();
+        let agent = pi_rs::Agent {
+            model: model.as_ref(),
+            model_name: "initial",
+            registry: &registry,
+            system_prompt: "",
+            limits: Default::default(),
+        };
+        let cancel = CancellationToken::new();
+        let mut observe = |_: pi_rs::Notification<'_>| {};
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                pi_rs::with_admitted_queue_image_preparer(
+                    prepare,
+                    Box::pin(agent.run_correlated(
+                        &mut session,
+                        Uuid::new_v4(),
+                        Some("start".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observe,
+                    )),
+                ),
+                async {
+                    first_prepared.notified().await;
+                    stage("next");
+                    release_first.notify_one();
+                },
+            )
+        })
+        .await
+        .expect("queued delivery and model switch should complete");
+        assert_eq!(result.unwrap(), "done");
+
+        let requests = model.0.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one request");
+        };
+        assert_eq!(request.model, "delivery");
+        let sent: Vec<_> = request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::UserWithImages { content, images } => Some((content, images)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        for (_, images) in &sent {
+            let [image] = images.as_slice() else {
+                panic!("expected one attachment");
+            };
+            let bytes = STANDARD.decode(&image.data).unwrap();
+            assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 24);
+        }
+        let recorded = session
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::UserWithImages {
+                    content, images, ..
+                } => Some((content, images)),
+                _ => None,
+            });
+        assert!(recorded.eq(sent));
+    }
 
     #[tokio::test]
     async fn extension_images_keep_original_data_when_auto_resize_is_disabled() {

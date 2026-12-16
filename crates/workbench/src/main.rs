@@ -2544,21 +2544,25 @@ impl Cli {
             .flatten();
     }
 
-    fn refresh_explicit_qwen_relay_selection(&mut self) {
-        let (Some(mut selection), Some(model)) = (
-            self.cli_selection.clone(),
-            self.cli_qwen_relay_model.as_deref(),
-        ) else {
-            return;
-        };
+    fn explicit_qwen_relay_selection(&self) -> Option<(&InitialSelection, &str)> {
+        let selection = self.cli_selection.as_ref()?;
+        let model = self.cli_qwen_relay_model.as_deref()?;
         let provider = &selection.provider;
-        if self.model_scope_patterns.is_empty()
-            || !model_selection::keeps_relay_catalog(self, provider)
-            || self.endpoint_for(provider) != selection.endpoint
-            || self.initial_model_endpoint.as_deref() != Some(selection.endpoint.as_str())
-        {
+        (model_selection::keeps_relay_catalog(self, provider)
+            && self.endpoint_for(provider) == selection.endpoint
+            && self.initial_model_endpoint.as_deref() == Some(selection.endpoint.as_str()))
+        .then_some((selection, model))
+    }
+
+    fn refresh_explicit_qwen_relay_selection(&mut self) {
+        if self.model_scope_patterns.is_empty() {
             return;
         }
+        let Some((selection, model)) = self.explicit_qwen_relay_selection() else {
+            return;
+        };
+        let mut selection = selection.clone();
+        let provider = &selection.provider;
 
         // The CLI reference already resolved to an ID at startup. Only refresh its relay spelling.
         selection.relay_model_override = self
@@ -2726,6 +2730,18 @@ impl Cli {
             SelectionDiscovery::Idle if discarded_ollama_catalog => SelectionDiscovery::Ollama,
             retry => retry,
         };
+        // The explicit model can use a separate provider from the cycling scope.
+        let explicit_relay_provider = (proxy_changed || discovery == SelectionDiscovery::Proxy)
+            .then(|| self.explicit_qwen_relay_selection())
+            .flatten()
+            .filter(|(selection, model)| {
+                patterns.iter().any(|pattern| !pattern.trim().is_empty())
+                    && self.saved_qwen_model_needs_catalog(&selection.provider, model)
+                    && !self
+                        .model_profiles
+                        .has_model_override(&selection.provider, model)
+            })
+            .map(|(selection, _)| selection.provider.clone());
         if !degraded
             && (discovery != SelectionDiscovery::Idle
                 || saved_relay_provider.is_some()
@@ -2777,8 +2793,11 @@ impl Cli {
                                     provider == Provider::Ollama
                                 }
                             };
-                        let workspace_probe =
-                            refresh && (in_scope || needs_default || retired_default);
+                        let workspace_probe = refresh
+                            && (in_scope
+                                || needs_default
+                                || retired_default
+                                || explicit_relay_provider.as_ref() == Some(&provider));
                         if (workspace_probe || saved_relay)
                             && !selected
                                 .iter()

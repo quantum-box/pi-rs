@@ -25,6 +25,7 @@ pub(crate) struct StagedSelection {
     pub selection: Arc<LiveModelSelection>,
     recorded_model: Option<String>,
     journaled: bool,
+    on_apply: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl StagedSelection {
@@ -42,7 +43,11 @@ impl StagedSelection {
                 .as_deref()
                 .unwrap_or(&self.selection.model),
             observe,
-        )
+        )?;
+        if let Some(on_apply) = &self.on_apply {
+            on_apply();
+        }
+        Ok(())
     }
 }
 
@@ -70,7 +75,18 @@ impl LiveModelControl {
         selection: Arc<LiveModelSelection>,
         recorded_model: Option<String>,
     ) {
-        self.stage(selection, recorded_model, false);
+        self.stage(selection, recorded_model, false, None);
+    }
+
+    /// Publish associated host settings when the session applies this selection.
+    #[doc(hidden)]
+    pub fn select_for_model_on_apply(
+        &self,
+        selection: Arc<LiveModelSelection>,
+        recorded_model: Option<String>,
+        on_apply: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.stage(selection, recorded_model, false, Some(Arc::new(on_apply)));
     }
 
     fn stage(
@@ -78,11 +94,13 @@ impl LiveModelControl {
         selection: Arc<LiveModelSelection>,
         recorded_model: Option<String>,
         journaled: bool,
+        on_apply: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         *self.0.selection.lock().expect("live model control") = Some(StagedSelection {
             selection,
             recorded_model,
             journaled,
+            on_apply,
         });
     }
 
@@ -173,7 +191,7 @@ impl LiveModelControl {
             result
         };
         complete(result.map(|()| {
-            self.stage(selection, None, true);
+            self.stage(selection, None, true, None);
             session.extension_states()
         }));
     }

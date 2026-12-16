@@ -6876,6 +6876,201 @@ mod tests {
     }
 
     #[test]
+    fn qwen_explicit_model_refreshes_after_a_proxy_change_outside_its_scope() {
+        use super::super::model_selection;
+        use std::io::BufReader;
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_EXPLICIT_QWEN_RELAY_PROXY_REFRESH";
+        if std::env::var_os(FIXTURE).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "rpc::tests::qwen_explicit_model_refreshes_after_a_proxy_change_outside_its_scope",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", home.path())
+                .current_dir(home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const ORIGINAL: &str = "qwen3.6-flash";
+        const OLD: &str = "QWEN3.6-FLASH";
+        const NEW: &str = "Qwen3.6-Flash";
+        const BASE: &str = "http://127.0.0.1:1/v1";
+        const KEY: &str = "invalid-fixture-key";
+        let home = super::super::config::agent_dir().canonicalize().unwrap();
+        let settings = home.join("settings.json");
+        let start_proxy = |listener: TcpListener, id: &'static str| {
+            listener.set_nonblocking(true).unwrap();
+            std::fs::write(
+                &settings,
+                json!({"httpProxy":format!("http://{}", listener.local_addr().unwrap())})
+                    .to_string(),
+            )
+            .unwrap();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "missing catalog request for {id}"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                let read_line = |reader: &mut BufReader<_>| {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    line
+                };
+                let mut request = read_line(&mut reader);
+                if request.starts_with("CONNECT 127.0.0.1:1 ") {
+                    while read_line(&mut reader) != "\r\n" {}
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .unwrap();
+                    request = read_line(&mut reader);
+                }
+                assert!(
+                    request.starts_with("GET /v1/models ")
+                        || request.starts_with(&format!("GET {BASE}/models ")),
+                    "{request}"
+                );
+                let mut authorized = false;
+                loop {
+                    let line = read_line(&mut reader);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("authorization")
+                    {
+                        authorized = value.trim().strip_prefix("Bearer ") == Some(KEY);
+                    }
+                }
+                assert!(authorized, "expected the Qwen relay credential");
+                let body = json!({"data":[{"id":id}]}).to_string();
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            })
+        };
+
+        let startup_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refreshed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let startup_proxy = start_proxy(startup_listener, OLD);
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--no-trust",
+            "--no-extensions",
+            "--provider",
+            PROVIDER,
+            "--model",
+            ORIGINAL,
+            "--models",
+            "ollama/fixture",
+        ]);
+        args.workspace = home.clone();
+        args.session = home.join("launch.jsonl");
+        args.settings =
+            super::super::config::Settings::load_from_paths(&home, false, &settings).unwrap();
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                (PROVIDER): {"baseUrl":BASE, "apiKey":KEY},
+                "ollama": {"baseUrl":"http://ollama.invalid", "models":[{"id":"fixture"}]}
+            }
+        }))
+        .unwrap();
+        let provider = args.model_profiles.provider(PROVIDER).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).to_owned();
+        args.initial_connection = Some((provider.clone(), args.endpoint.clone()));
+        args.connection_explicit = true;
+        args.model_explicit = true;
+
+        // Use the startup catalog lookup and resolve the command-line reference.
+        let lookup = args.clone();
+        let catalog = model_selection::discover_models(move || async move {
+            model_selection::catalog(&lookup, lookup.provider.clone(), true).await
+        })
+        .unwrap();
+        startup_proxy.join().unwrap();
+        let catalog = args.complete_catalog(&catalog, 0).unwrap();
+        args.remember_advertised_models(catalog);
+        let (choice, relay_override) = args
+            .explicit_qwen_relay_choice(ORIGINAL, args.advertised_models(&provider).unwrap())
+            .unwrap();
+        args.model = choice.model;
+        args.model_is_literal = true;
+        args.model_profiles.relay_model_override = relay_override;
+        let catalogs = model_selection::cached_catalogs(&args);
+        args.resolve_model_scope(vec![args.models.clone().unwrap()], &catalogs);
+        args.bind_initial_model_endpoint();
+        args.remember_initial_selection();
+        assert_eq!(args.model, OLD);
+        assert_eq!(args.recorded_model(), ORIGINAL);
+
+        let empty_session = home.join("empty.jsonl");
+        let mut session = Session::open(&empty_session).unwrap();
+        session.set_working_directory(&home).unwrap();
+        drop(session);
+        let refreshed_proxy = start_proxy(refreshed_listener, NEW);
+        let response = command(
+            &json!({"type":"switch_session","sessionPath":empty_session}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(response["cancelled"], false);
+        assert_eq!(args.provider, provider);
+        assert_eq!(args.model, NEW);
+        assert_eq!(args.recorded_model(), ORIGINAL);
+        assert_eq!(args.advertised_models(&provider).unwrap(), [NEW]);
+        assert_eq!(
+            args.model_endpoint_for(&provider, Some(&args.model)),
+            format!("{BASE}/chat/completions")
+        );
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].provider, Provider::Ollama);
+        assert_eq!(args.model_scope[0].model, "fixture");
+        refreshed_proxy.join().unwrap();
+    }
+
+    #[test]
     fn qwen_explicit_scoped_model_refreshes_only_a_unique_alias_on_its_route() {
         const PROVIDER: &str = "qwen-token-plan-individual";
         const ORIGINAL: &str = "qwen3.6-flash";

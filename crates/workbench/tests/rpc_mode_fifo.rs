@@ -4124,6 +4124,182 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     server.join().unwrap();
 }
 
+#[test]
+fn rpc_queued_attachments_use_the_model_selected_before_delivery() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::GenericImageView;
+    use pi_rs::{Event, InputKind, Session};
+    use std::io::Cursor;
+    use std::net::TcpListener;
+
+    const CAPTION: &str = "RPC follow-up with images";
+    const COMPLETION: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("session.jsonl");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        root.join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[
+                {"id":"initial","input":["text","image"],"contextWindow":128000,
+                 "inputLimits":{"images":{"resize":{"maxWidth":24,"maxHeight":24}}}},
+                {"id":"narrow","input":["text","image"],"contextWindow":128000,
+                 "inputLimits":{"images":{"resize":{"maxWidth":16,"maxHeight":24}}}}
+            ]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let args = [
+        "--offline",
+        "--no-skills",
+        "--no-extensions",
+        "--provider",
+        "fixture",
+        "--model",
+        "initial",
+        "--session",
+        journal.to_str().unwrap(),
+    ];
+
+    let images = [(40, 20), (12, 36)].map(|(width, height)| {
+        let rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 128]));
+        let mut png = Cursor::new(Vec::new());
+        rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(png.into_inner())})
+    });
+    let dimensions = |data: &str| {
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .dimensions()
+    };
+
+    let mut rpc = Rpc::start_inner(root, false, &args);
+    rpc.send(json!({"type":"follow_up","id":"attach","message":CAPTION,"images":images}));
+    let reply = rpc.response("attach");
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(reply["data"]["disposition"], "queued", "{reply}");
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+
+    let admitted = Session::snapshot(&journal).unwrap().queued_inputs();
+    let [queued] = admitted.as_slice() else {
+        panic!("expected a single queued RPC follow-up");
+    };
+    assert_eq!(queued.input.kind, InputKind::FollowUp);
+    assert_eq!(queued.input.content, CAPTION);
+    let [landscape, portrait] = queued.images.as_slice() else {
+        panic!("expected two admitted images");
+    };
+    assert_eq!(dimensions(&landscape.data), (24, 12));
+    assert_eq!(dimensions(&portrait.data), (8, 24));
+
+    // Public RPC model selection requires an idle worker. Reopen the admitted
+    // queue with the terminal-managed worker to exercise its live selection.
+    let mut worker_args = args.to_vec();
+    worker_args.extend(["--terminal-managed-worker", "--stdin-control", "serve"]);
+    let mut worker = Rpc::start_inner(root, false, &worker_args);
+    let (wire, requests) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (first, request) = read_loopback_request(&listener);
+        wire.send(request).unwrap();
+        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        write_loopback_response(first, "200 OK", "text/event-stream", COMPLETION);
+
+        let (next, request) = read_loopback_request(&listener);
+        wire.send(request).unwrap();
+        write_loopback_response(next, "200 OK", "text/event-stream", COMPLETION);
+    });
+
+    worker.send(json!({"type":"prompt","content":"Start the run on the initial model"}));
+    let first = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(first["model"], "initial", "{first}");
+    assert!(!first["messages"].to_string().contains(CAPTION), "{first}");
+    let selection = uuid::Uuid::new_v4().to_string();
+    worker.send(json!({
+        "type":"select_live_model","id":selection,"provider":"fixture","model":"narrow",
+        "reported_thinking":false
+    }));
+    let selected = worker.response(&selection);
+    assert_eq!(selected["success"], true, "{selected}");
+    release.send(()).unwrap();
+
+    let second = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(second["model"], "narrow", "{second}");
+    let user = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|message| message["role"] == "user")
+        .unwrap();
+    let [caption, first_image, second_image] = user["content"].as_array().unwrap().as_slice()
+    else {
+        panic!("expected a caption and two delivered images: {user}");
+    };
+    assert_eq!(caption["text"], CAPTION);
+    let request_data = [first_image, second_image].map(|part| {
+        part["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap()
+    });
+    assert_eq!(dimensions(request_data[0]), (16, 8));
+    assert_eq!(request_data[1], portrait.data);
+
+    loop {
+        let event = worker.next();
+        assert_ne!(event["type"], "error", "{event}");
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    worker.send(json!({"type":"shutdown"}));
+    assert!(worker.child.wait().unwrap().success());
+    server.join().unwrap();
+
+    let session = Session::snapshot(&journal).unwrap();
+    assert!(session.queued_inputs().is_empty());
+    let delivered: Vec<_> = session
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::UserWithImages {
+                content,
+                images,
+                input_id: Some(id),
+                ..
+            } if *id == queued.input.id => {
+                assert_eq!(content, CAPTION);
+                Some(images.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    let [images] = delivered.as_slice() else {
+        panic!("expected one delivery of the queued RPC follow-up");
+    };
+    assert_eq!(images.len(), 2);
+    for (image, data) in images.iter().zip(request_data) {
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.data, data);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn rpc_resumed_extension_follow_ups_notify_image_and_text_in_queue_order() {
