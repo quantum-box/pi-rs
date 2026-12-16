@@ -3986,7 +3986,9 @@ impl CodingTool {
         .await
         .map_err(|error| Error::Config(error.to_string()))??;
         // Notify the host in the caller's task only after a successful write.
-        if let (Some((operation, observe)), Some((full_diff, display, patch))) = (observation, digests) {
+        if let (Some((operation, observe)), Some((full_diff, display, patch))) =
+            (observation, digests)
+        {
             observe(operation, &full_diff, &display, patch.as_deref());
         }
         Ok(outcome)
@@ -4105,7 +4107,10 @@ impl CodingTool {
         observer: Option<EditDiffObserver>,
     ) -> Outcome {
         let observation = observer.map(|observe| (context.operation_id, observe));
-        match self.invoke_local_mutation(args, &context.cancellation, observation).await {
+        match self
+            .invoke_local_mutation(args, &context.cancellation, observation)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(Error::Cancelled) => Outcome::Failed("Operation aborted".into()),
             Err(error) => Outcome::Failed(edit_error_text(error)),
@@ -4115,7 +4120,12 @@ impl CodingTool {
     #[cfg(test)]
     fn edit(&self, args: &Value) -> Result<Outcome> {
         self.local_mutation_path(args)?;
-        self.edit_cancellable(args.clone(), &pi_rs::CancellationToken::new(), None, |_, _, _, _| {})
+        self.edit_cancellable(
+            args.clone(),
+            &pi_rs::CancellationToken::new(),
+            None,
+            |_, _, _, _| {},
+        )
     }
 
     fn edit_access_error(&self, error: Error, display_path: &str) -> Error {
@@ -4181,9 +4191,15 @@ impl CodingTool {
         if !self.unrestricted && output.len() as u64 > MAX_FILE_BYTES {
             return Err(Error::Config("edited file exceeds 4 MiB".into()));
         }
-        let outcome = edit_success(&display_path, &original, &output, count, |full, display, patch| {
-            observe_diff(&display_path, full, display, patch);
-        });
+        let outcome = edit_success(
+            &display_path,
+            &original,
+            &output,
+            count,
+            |full, display, patch| {
+                observe_diff(&display_path, full, display, patch);
+            },
+        );
         if self.text(&path)? != original {
             return Err(Error::Config(
                 "file changed while preparing edits; read it again".into(),
@@ -9459,24 +9475,36 @@ mod tests {
             shell: ShellConfig::default(),
             kind: Kind::Edit(None),
         };
-        let result = editor.invoke_local_mutation(
-            args,
-            &pi_rs::CancellationToken::new(),
-            Some((uuid::Uuid::nil(), |operation, full, shown, patch| {
-                assert_eq!(operation, uuid::Uuid::nil());
-                OBSERVED.set((full.to_owned(), shown.to_owned(), patch.map(str::to_owned))).unwrap();
-            })),
-        ).await.unwrap();
+        let result = editor
+            .invoke_local_mutation(
+                args,
+                &pi_rs::CancellationToken::new(),
+                Some((uuid::Uuid::nil(), |operation, full, shown, patch| {
+                    assert_eq!(operation, uuid::Uuid::nil());
+                    OBSERVED
+                        .set((full.to_owned(), shown.to_owned(), patch.map(str::to_owned)))
+                        .unwrap();
+                })),
+            )
+            .await
+            .unwrap();
         let Outcome::SucceededWithDetails { output, details } = result else {
             panic!("expected a successful edit with details");
         };
-        assert_eq!(output, "Successfully replaced 1 block(s) in meeting notes.md.");
+        assert_eq!(
+            output,
+            "Successfully replaced 1 block(s) in meeting notes.md."
+        );
         assert_eq!(details["diff"], preview);
         let patch = details["patch"].as_str().unwrap();
         assert!(patch.starts_with("--- meeting notes.md\n+++ meeting notes.md\n"));
         assert_eq!(
             OBSERVED.get().unwrap(),
-            &(edit_diff_sha256(&preview), edit_diff_sha256(&preview), Some(edit_diff_sha256(patch))),
+            &(
+                edit_diff_sha256(&preview),
+                edit_diff_sha256(&preview),
+                Some(edit_diff_sha256(patch))
+            ),
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         assert!(!root.path().join("meeting\u{3000}notes.md").exists());
