@@ -156,6 +156,13 @@ pub enum Error {
     DocumentFrameTooLarge,
     InvalidDocumentLifecycle,
 }
+impl Error {
+    /// A callback panicked while SQLite was executing a guarded operation.
+    pub fn is_callback_panic(&self) -> bool {
+        matches!(self, Self::Storage(rusqlite::Error::UnwindingPanic))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
