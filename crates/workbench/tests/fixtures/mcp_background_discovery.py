@@ -27,9 +27,21 @@ AUTH_CANARY = "fixture-secret-in-auth-challenge"
 
 
 def stdio(root, mode):
+    if mode == "exclusive-list":
+        import fcntl
+
+        lock = (root / "server.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            (root / "overlapping-process").touch()
+            return
+        # Keep the lock for the lifetime of this process.
+
     gate = {
         "ready": None,
         "list": "tools/list",
+        "exclusive-list": "tools/list",
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
         "reconnect-success": "tools/list",
@@ -71,6 +83,11 @@ def stdio(root, mode):
             timestamp = root / "gate-timestamp"
             timestamp.write_text(str(time.monotonic()))
             timestamp.rename(root / "gated")
+            if mode == "exclusive-list":
+                sys.stdin.read()
+                (root / "closing-stdio").touch()
+                wait_for(root / "release", 10)
+                return
             wait_for(root / "release", 30)
             if mode == "fail":
                 return
@@ -824,9 +841,11 @@ def check_manager(cli, scenario):
 
 
 def check_manager_enable(cli, scenario):
+    reenable = scenario == "manager-enable-after-stdio-close"
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        configure(root, exposure="deferred", mode="list", ready=True)
+        mode = "exclusive-list" if reenable else "list"
+        configure(root, exposure="deferred", mode=mode, ready=True)
         config = root / "mcp.json"
         value = json.loads(config.read_text())
         value["mcpServers"]["slow"]["enabled"] = False
@@ -874,7 +893,22 @@ def check_manager_enable(cli, scenario):
                     screen = json.dumps(detail, ensure_ascii=False)
                     assert "Status · connecting" in screen and "Exposure · direct" in screen, detail
 
-                    if scenario == "manager-enable-disable":
+                    if reenable:
+                        worker.reply(detail, "toggle")
+                        detail = worker.dialog(title)
+                        assert "Status · disabled" in json.dumps(detail, ensure_ascii=False), detail
+                        wait_for(root / "closing-stdio", 2)
+                        worker.reply(detail, "toggle")
+                        detail = worker.dialog(title)
+                        assert "Status · connecting" in json.dumps(detail, ensure_ascii=False), detail
+                        worker.assert_dialog_stays_open(detail)
+                        (root / "release").touch()
+                        detail = worker.dialog(title, previous=detail)
+                        screen = json.dumps(detail, ensure_ascii=False)
+                        assert "Status · connected" in screen and "Tools · 1" in screen, detail
+                        assert not (root / "overlapping-process").exists()
+                        assert int((root / "pid").read_text()) != pid
+                    elif scenario == "manager-enable-disable":
                         worker.reply(detail, "toggle")
                         detail = worker.dialog(title)
                         screen = json.dumps(detail, ensure_ascii=False)
@@ -911,7 +945,7 @@ def check_manager_enable(cli, scenario):
                     assert len(requests) == 1, requests
                     request = requests[0][1]
                     assert ("mcp__slow__hello" in offered(request)) == (
-                        scenario == "manager-enable-exposure"
+                        reenable or scenario == "manager-enable-exposure"
                     ), request
                     process.stdin.close()
                     assert process.wait(timeout=5) == 0
@@ -1077,6 +1111,111 @@ def check_cancelled_oauth_probe(cli):
                             process.kill()
                             process.wait()
                         worker.reader.join()
+        finally:
+            mcp.shutdown()
+            thread.join()
+
+
+def check_configuration_failure_cleanup(cli):
+    initializing = threading.Event()
+    deleting = threading.Event()
+    release_delete = threading.Event()
+
+    class Mcp(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/mcp"
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if request["method"] == "notifications/initialized":
+                assert self.headers["Mcp-Session-Id"] == "fixture-config"
+                initializing.set()
+                deleting.wait(8)
+                return
+            assert request["method"] == "initialize", request
+            body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                },
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Mcp-Session-Id", "fixture-config")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            assert self.path == "/mcp"
+            assert self.headers.get("Mcp-Session-Id") == "fixture-config"
+            deleting.set()
+            assert release_delete.wait(4), "the fixture DELETE response was never released"
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), Mcp,
+    ) as mcp:
+        root = Path(directory)
+        configure(root, mode="list")
+        base = f"http://127.0.0.1:{mcp.server_port}"
+        config = root / "mcp.json"
+        value = json.loads(config.read_text())
+        value["mcpServers"]["http"] = {"url": base + "/mcp", "oauth": False}
+        config.write_text(json.dumps(value))
+        (root / "settings.json").write_text(json.dumps({
+            "radiusIntroShown": True,
+            "codemode": {"mode": "invalid"},
+        }))
+        # The dependency holds configuration in foreground discovery until the
+        # HTTP server has assigned a session and received initialized.
+        extension = root / "depends-on-stdio.py"
+        extension.write_text('''#!/usr/bin/env python3
+import json
+import sys
+
+assert json.load(sys.stdin)["type"] == "describe"
+print(json.dumps({"version": 1, "response": {"Ok": {
+    "id": "depends-on-stdio", "dependencies": ["mcp-slow"], "tools": [], "commands": [],
+}}}))
+''')
+        extension.chmod(0o755)
+        args = command(cli, root, base + "/v1/chat/completions") + [
+            "--extension", str(extension), "--session", str(root / "session.jsonl"), "serve",
+        ]
+        thread = threading.Thread(target=mcp.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    wait_for(root / "gated", 5)
+                    assert initializing.wait(3), "HTTP startup never reached initialized"
+                    (root / "release").touch()
+                    assert deleting.wait(3), "configuration failure did not close the HTTP session"
+                    try:
+                        process.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        raise AssertionError("configuration returned before DELETE settled")
+                    release_delete.set()
+                    stdout, stderr = process.communicate(timeout=5)
+                    assert process.returncode != 0, (stdout, stderr)
+                    assert "codemode.mode must be on or only" in stderr, (stdout, stderr)
+                finally:
+                    (root / "release").touch()
+                    release_delete.set()
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
         finally:
             mcp.shutdown()
             thread.join()
@@ -1616,6 +1755,8 @@ if __name__ == "__main__":
             check_startup_auth_notice(cli)
         elif scenario == "cancelled-oauth-probe":
             check_cancelled_oauth_probe(cli)
+        elif scenario == "configuration-failure-cleanup":
+            check_configuration_failure_cleanup(cli)
         elif scenario == "delayed-first-prompt":
             check_late_first_prompt(cli)
         elif scenario.startswith("handled-"):

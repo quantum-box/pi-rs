@@ -1896,6 +1896,9 @@ manager shows the connection progress and the latest failure. Exposure
 changes saved in the manager apply to the pending connection. The catalog checks the current
 configuration before adopting the connection. Disabling a pending server
 cancels its connection attempt and removes it from the model's catalog.
+If an initialized stdio server is still listing tools when disabled, enabling
+it again waits for the previous child process to exit. A runtime configuration
+error cancels pending discovery and waits for startup cleanup before returning.
 
 In model tool order, native gives the outstanding catalog up to
 ten seconds (capped by the model timeout) after argument preparation and

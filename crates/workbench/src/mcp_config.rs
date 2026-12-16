@@ -693,9 +693,15 @@ impl BackgroundDiscovery {
             .then(|| self.readiness())
     }
 
-    pub fn cancel(&mut self) -> tokio::task::JoinHandle<()> {
+    pub(super) fn close(mut self) -> impl Future<Output = ()> + Send {
         self.cancel.cancel();
-        self.task.take().expect("MCP startup task")
+        let task = self.task.take().expect("MCP startup task");
+        async move {
+            let _ = task.await;
+            if let Some(Ok(server)) = self.result() {
+                server.close_unpublished().await;
+            }
+        }
     }
 }
 

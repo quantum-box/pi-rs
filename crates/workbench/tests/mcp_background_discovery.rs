@@ -206,3 +206,15 @@ fn mcp_manager_discards_an_enable_attempt_after_a_transport_edit() {
 fn mcp_manager_can_disable_a_server_while_enabling_it() {
     run_fixture("manager-enable-disable");
 }
+
+#[cfg(unix)]
+#[test]
+fn mcp_manager_waits_for_stdio_exit_before_reenabling() {
+    run_fixture("manager-enable-after-stdio-close");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_configuration_failure_closes_pending_http_startup() {
+    run_fixture("configuration-failure-cleanup");
+}

@@ -559,6 +559,16 @@ impl Connection {
             .close_with_timeout(TRANSPORT_CLOSE_LIMIT)
             .await;
     }
+
+    async fn close_startup(&self) {
+        if self.config.command.is_some() {
+            // rmcp closes stdin and reaps the child in the service task.
+            // Keep that join until it finishes so a replacement can start safely.
+            let _ = self.service.lock().await.close().await;
+        } else {
+            self.close_transport().await;
+        }
+    }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -603,7 +613,7 @@ async fn listen_for_tool_changes(service: &RunningService<RoleClient, NativeClie
     });
 }
 
-/// Holds an HTTP connection until discovery succeeds or startup cleanup finishes.
+/// Holds an initialized connection until discovery succeeds or startup cleanup finishes.
 #[doc(hidden)]
 pub struct McpStartupConnection {
     cancel: pi_rs::CancellationToken,
@@ -632,7 +642,7 @@ impl McpStartupConnection {
             .expect("MCP startup connection")
             .take();
         if let Some(connection) = connection {
-            connection.close_transport().await;
+            connection.close_startup().await;
         }
     }
 }
@@ -1144,9 +1154,7 @@ impl McpExtension {
             closed: AtomicBool::new(false),
             page_outputs: std::sync::Mutex::new(VecDeque::new()),
         });
-        if config.command.is_none()
-            && let Some(startup) = startup
-        {
+        if let Some(startup) = startup {
             *startup.connection.lock().expect("MCP startup connection") = Some(connection.clone());
             if startup.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -1551,6 +1559,12 @@ impl McpExtension {
     pub async fn close(&self) {
         self.retire();
         self.connection.close_transport().await;
+    }
+
+    #[doc(hidden)]
+    pub async fn close_unpublished(&self) {
+        self.retire();
+        self.connection.close_startup().await;
     }
     pub fn tool_count(&self) -> usize {
         self.tools.len()

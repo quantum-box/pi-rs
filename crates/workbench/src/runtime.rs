@@ -1776,15 +1776,9 @@ impl LiveMcpCatalog {
     fn close_startup_in_background(
         &self,
         name: String,
-        mut attempt: mcp_config::BackgroundDiscovery,
+        attempt: mcp_config::BackgroundDiscovery,
     ) {
-        let task = attempt.cancel();
-        self.spawn_close_task(name, async move {
-            let _ = task.await;
-            if let Some(Ok(server)) = attempt.result() {
-                server.close().await;
-            }
-        });
+        self.spawn_close_task(name, attempt.close());
     }
 
     async fn wait_for_first_model(&self, budget: Duration) {
@@ -2540,6 +2534,11 @@ async fn configure_after(
         .await?
     };
     let mut mcp_connections = std::mem::take(&mut discovered.connected);
+    // Keep pending attempts available for cleanup until the runtime is ready.
+    let mut startups = McpStartups {
+        pending: std::mem::take(&mut discovered.background),
+        ..McpStartups::default()
+    };
     let result = async {
         let only_code = match args.settings.value()["codemode"]["mode"]
             .as_str()
@@ -2661,7 +2660,7 @@ async fn configure_after(
         )
         .await?;
         discovered.sign_in.extend(extra.sign_in);
-        discovered.background.extend(extra.background);
+        startups.pending.extend(extra.background);
 
         let configured_count = mcp_connections.len();
         if extra.connected.is_empty() {
@@ -2730,25 +2729,21 @@ async fn configure_after(
         for connection in &mcp_connections[configured_count..] {
             registry.register(connection.clone())?;
         }
-        let mut startups = McpStartups {
-            pending: std::mem::take(&mut discovered.background),
-            failed: discovered
-                .sign_in
-                .iter()
-                .map(|pending| {
-                    (
-                        pending.name.clone(),
-                        FailedMcpStartup {
-                            reconnecting: false,
-                            exposure: mcp_config::StartupExposure::from_config(&pending.config),
-                            sign_in: Some(pending.clone()),
-                            diagnostic: None,
-                        },
-                    )
-                })
-                .collect(),
-            ..McpStartups::default()
-        };
+        startups.failed = discovered
+            .sign_in
+            .iter()
+            .map(|pending| {
+                (
+                    pending.name.clone(),
+                    FailedMcpStartup {
+                        reconnecting: false,
+                        exposure: mcp_config::StartupExposure::from_config(&pending.config),
+                        sign_in: Some(pending.clone()),
+                        diagnostic: None,
+                    },
+                )
+            })
+            .collect();
         let ready_start = mcp_connections.len();
         mcp_connections.extend(startups.take_ready(|_, _, result| result));
         let startup = startups.rows();
@@ -2776,30 +2771,7 @@ async fn configure_after(
             &startup,
         )?;
         report_mcp_demotions(&[], &mcp_connections);
-        let catalog = Arc::new(LiveMcpCatalog {
-            args: args.clone(),
-            builtin_tool_search,
-            resources: std::sync::Mutex::new(local_resources.clone()),
-            configured_namespaces: discovered.configured_namespaces.clone(),
-            state: std::sync::Mutex::new(McpCatalogState {
-                servers: mcp_connections.clone(),
-                declarations: mcp_config::effective_registered_configs(
-                    &registry.registered_mcp_servers(),
-                    &discovered.configured_namespaces,
-                ),
-                installed_ids: mcp_connections
-                    .iter()
-                    .map(|server| server.id().to_owned())
-                    .collect(),
-            }),
-            startups: std::sync::Mutex::new(startups),
-            allow_background: share_services.is_none(),
-            refresh: tokio::sync::Mutex::new(()),
-            closing: Default::default(),
-        });
-        registry.set_refresher(catalog.clone());
         let mut provider = model_client(args, super::thinking::reported(args).is_some(), true)?;
-        provider.mcp_catalog = Some(catalog.clone());
         set_read_image_policy(
             &read_image_model,
             &args.model_profiles,
@@ -2824,6 +2796,29 @@ async fn configure_after(
         if let Some((_, Some(enabled))) = live_controls {
             retry_settings.enabled = enabled;
         }
+        let catalog = Arc::new(LiveMcpCatalog {
+            args: args.clone(),
+            builtin_tool_search,
+            resources: std::sync::Mutex::new(local_resources.clone()),
+            configured_namespaces: discovered.configured_namespaces.clone(),
+            state: std::sync::Mutex::new(McpCatalogState {
+                servers: mcp_connections.clone(),
+                declarations: mcp_config::effective_registered_configs(
+                    &registry.registered_mcp_servers(),
+                    &discovered.configured_namespaces,
+                ),
+                installed_ids: mcp_connections
+                    .iter()
+                    .map(|server| server.id().to_owned())
+                    .collect(),
+            }),
+            startups: std::sync::Mutex::new(std::mem::take(&mut startups)),
+            allow_background: share_services.is_none(),
+            refresh: tokio::sync::Mutex::new(()),
+            closing: Default::default(),
+        });
+        registry.set_refresher(catalog.clone());
+        provider.mcp_catalog = Some(catalog.clone());
         Ok(Runtime {
             retry: pi_rs::RetryControl::new(retry_settings),
             auto_compaction: pi_rs::AutoCompactionControl::new(
@@ -2857,8 +2852,16 @@ async fn configure_after(
     }
     .await;
     if result.is_err() {
-        futures_util::future::join_all(mcp_connections.iter().map(|connection| connection.close()))
-            .await;
+        let pending = startups
+            .pending
+            .into_values()
+            .map(mcp_config::BackgroundDiscovery::close);
+        tokio::join!(
+            futures_util::future::join_all(pending),
+            futures_util::future::join_all(
+                mcp_connections.iter().map(|connection| connection.close_unpublished()),
+            ),
+        );
     }
     result
 }
