@@ -15054,6 +15054,82 @@ fn qwen_relay_retirement_uses_an_alternate_route_only_when_explicitly_scoped() {
     }
 }
 
+#[test]
+fn qwen_relay_scope_prefers_a_single_exact_advertised_id_over_an_alternate_route() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const LOWER: &str = "qwen4-max";
+    const UPPER: &str = "QWEN4-MAX";
+    let advertised = [LOWER, "relay-replacement"];
+
+    for (reference, expected, path_prefix, credential, max_tokens) in [
+        (LOWER, LOWER, "/v1", "Bearer fixture-relay", 8192),
+        (
+            UPPER,
+            UPPER,
+            "/alternate/v1",
+            "Bearer fixture-alternate",
+            4096,
+        ),
+        (
+            "Qwen4-Max",
+            UPPER,
+            "/alternate/v1",
+            "Bearer fixture-alternate",
+            4096,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":PROVIDER, "defaultModel":"qwen4-max-preview"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(PROVIDER):{
+                "baseUrl":format!("{origin}/v1"), "apiKey":"fixture-relay",
+                "models":[{
+                    "id":UPPER, "baseUrl":format!("{origin}/alternate/v1"),
+                    "headers":{"Authorization":"Bearer fixture-alternate"},
+                    "maxTokens":4096, "reasoning":true,
+                }],
+                "modelOverrides":{(LOWER):{"maxTokens":8192}},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let scope = format!("{PROVIDER}/{reference}:low");
+        let flags = ["--models", scope.as_str()];
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(advertised.to_vec())],
+        );
+        let states = saved_session_states(saved_model_rpc(root.path(), &flags, &[]));
+        for (phase, state) in ["startup", "new_session"].into_iter().zip(states) {
+            assert_eq!(state["model"]["id"], expected, "{scope} {phase}: {state}");
+            assert_eq!(
+                state["model"]["maxTokens"], max_tokens,
+                "{scope} {phase}: {state}"
+            );
+            assert_eq!(state["thinkingLevel"], "low", "{scope} {phase}: {state}");
+        }
+        catalog.join().unwrap();
+
+        let (path, authorization, body) =
+            qwen_relay_print_request(root.path(), &flags, listener, &advertised);
+        assert!(
+            path.starts_with(&format!("POST {path_prefix}/chat/completions ")),
+            "{scope}: {path}"
+        );
+        assert_eq!(authorization.as_deref(), Some(credential), "{scope}");
+        assert_eq!(body["model"], expected, "{scope}: {body}");
+        assert_eq!(body["max_tokens"], max_tokens, "{scope}: {body}");
+    }
+}
+
 fn qwen_relay_print_request(
     root: &std::path::Path,
     flags: &[&str],

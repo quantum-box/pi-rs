@@ -605,11 +605,12 @@ If the relay confirms retirement, the first available scoped model takes
 precedence over the provider fallback. A literal ID in `--models` or
 `enabledModels` can select its configured model-specific URL and settings.
 Literal matching prefers the exact spelling and accepts a case-insensitive
-match when no exact spelling exists. The automatic relay fallback stays on the
-provider URL. Exact scope matches preserve distinct spellings advertised by
-the relay on the selected route. When discovery
-remains unavailable, RPC `set_model` can return to a retired relay model
-retained at startup or in the scope.
+match when no exact spelling exists. At startup and in RPC `new_session`,
+an exact ID advertised by the relay uses its own URL and settings, even if a
+differently cased configured model has a separate URL and the relay advertises
+only one spelling. The automatic relay fallback stays on the provider URL.
+When discovery remains unavailable, RPC `set_model` can return to a retired
+relay model retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
 settings. Model listings show the relay compatibility metadata for advertised
 retired IDs without adding entries.
@@ -9038,8 +9039,11 @@ definitions and explicit overrides retain their usual precedence. When a model
 is selected during a reply, the terminal worker applies the same account
 catalog snapshot as the parent. Cycling models during a reply uses the account
 catalog and scope of the pending or most recently accepted model selection.
-Cycling skips candidates excluded by the cached catalog of the account they
-would use, while keeping explicit local model definitions eligible.
+Terminal and RPC cycling check candidates against the cached catalog for the
+account each candidate would use, while keeping explicit local model definitions
+eligible. RPC cycling skips excluded candidates and continues in scope order.
+It uses the existing snapshot for these checks and restores the matching catalog
+when it selects a model on that account.
 A refresh that completes during a reply still allows steering and follow-up
 input in the active session. Before sending, the terminal checks the queued
 message against the 8 MiB serialized size limit,

@@ -169,7 +169,9 @@ pub(super) fn run(
         if transition.is_some() {
             let boundary = accepted.load(Ordering::Acquire);
             while received < boundary {
-                let Ok(line) = receiver.recv() else { break; };
+                let Ok(line) = receiver.recv() else {
+                    break;
+                };
                 received += 1;
                 let request = match parse_request(&line?) {
                     Ok(request) => request,
@@ -208,35 +210,40 @@ pub(super) fn run(
             let result = preparation.poll();
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
-                let result = result.and_then(|PreparedTransition { mut next, resume_id }| {
-                    let (reason, session_id) = match resume_id {
-                        Some(id) => (pi_rs::SessionStartReason::Resume, id),
-                        None => {
-                            let parent = request["parentSession"]
-                                .as_str()
-                                .filter(|path| !path.is_empty());
-                            (
-                                pi_rs::SessionStartReason::New,
-                                finish_new_session(&mut next, parent)?,
-                            )
-                        }
-                    };
-                    let replaced = Worker::transition_rpc(
-                        &mut worker,
-                        &args,
-                        &next,
-                        reason,
-                        Some(session_id),
-                    )?;
-                    if !replaced {
-                        super::backend::check_startup_session(
-                            &Session::snapshot(&next.session)?,
+                let result = result.and_then(
+                    |PreparedTransition {
+                         mut next,
+                         resume_id,
+                     }| {
+                        let (reason, session_id) = match resume_id {
+                            Some(id) => (pi_rs::SessionStartReason::Resume, id),
+                            None => {
+                                let parent = request["parentSession"]
+                                    .as_str()
+                                    .filter(|path| !path.is_empty());
+                                (
+                                    pi_rs::SessionStartReason::New,
+                                    finish_new_session(&mut next, parent)?,
+                                )
+                            }
+                        };
+                        let replaced = Worker::transition_rpc(
+                            &mut worker,
+                            &args,
+                            &next,
+                            reason,
                             Some(session_id),
                         )?;
-                    }
-                    let previous = std::mem::replace(&mut args, next);
-                    Ok((replaced, previous))
-                });
+                        if !replaced {
+                            super::backend::check_startup_session(
+                                &Session::snapshot(&next.session)?,
+                                Some(session_id),
+                            )?;
+                        }
+                        let previous = std::mem::replace(&mut args, next);
+                        Ok((replaced, previous))
+                    },
+                );
                 match result {
                     Ok((replaced, previous)) => {
                         let start = PendingStart::Replacement {
@@ -476,11 +483,15 @@ pub(super) fn run(
             .filter(|drain| drain.contains(received));
         let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
         let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
-        let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
+        let clear_with_reads_pending = pending_inputs
+            .iter()
+            .any(|pending| pending.clears_after_read);
         let clear_pending = pending_inputs
             .iter()
             .any(|pending| pending.request["type"] == "clear_queue")
-            || deferred.iter().any(|request| request["type"] == "clear_queue");
+            || deferred
+                .iter()
+                .any(|request| request["type"] == "clear_queue");
         // Wait until every stdin line has been routed before starting EOF grace.
         let eof_waiting_for_clear = clear_pending
             && input_eof.load(Ordering::Acquire)
@@ -563,7 +574,7 @@ pub(super) fn run(
                 Ok(line) => {
                     received += 1;
                     line?
-                },
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected)
                     if model_queries.is_empty()
@@ -874,7 +885,9 @@ pub(super) fn run(
                     for read in reads {
                         response(
                             &read.request,
-                            Err(Error::Config(format!("could not send session read: {error}"))),
+                            Err(Error::Config(format!(
+                                "could not send session read: {error}"
+                            ))),
                         )?;
                     }
                     response(&pending.request, Err(error))?;
@@ -1206,7 +1219,11 @@ pub(super) fn run(
                 )?);
             }
             (Some(previous), Ok(data)) if replaced => {
-                pending_start = Some(PendingStart::Replacement { request, data, previous });
+                pending_start = Some(PendingStart::Replacement {
+                    request,
+                    data,
+                    previous,
+                });
             }
             (_, result) => response(&request, result)?,
         }
@@ -1459,7 +1476,9 @@ fn cancel_startup_operations(
 
 fn emit_thinking_change(previous: &Cli, args: &Cli) -> Result<()> {
     if previous.thinking.as_deref().unwrap_or("off") != args.thinking.as_deref().unwrap_or("off") {
-        emit(json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}))?;
+        emit(
+            json!({"type":"thinking_level_changed","level":args.thinking.as_deref().unwrap_or("off")}),
+        )?;
     }
     Ok(())
 }
@@ -2493,22 +2512,7 @@ fn command_cancellable(
             let models = available_models(args, true)?;
             Ok(Some(models.list_response(args)))
         }
-        "cycle_model" => {
-            let available = available_models(args, false)?;
-            let Some(next) = super::model_selection::next_model(args, &available.choices, false)
-            else {
-                return Ok((Some(Value::Null), None));
-            };
-            args.change_model(
-                next.provider,
-                next.model,
-                next.thinking,
-                pi_rs::ModelSelectSource::Cycle,
-            )?;
-            Ok(Some(
-                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":args.has_model_scope()}),
-            ))
-        }
+        "cycle_model" => cycle_model(args, cancelled),
         "get_available_thinking_levels" => {
             Ok(Some(json!({"levels":super::thinking::available(args)})))
         }
@@ -2706,8 +2710,8 @@ fn command_cancellable(
                             .model_profiles
                             .llama_router(current.endpoint_for(&selected))
                             .is_some();
-                    let retained = retained
-                        .then(|| (model_value(&current, &selected, &candidate), None));
+                    let retained =
+                        retained.then(|| (model_value(&current, &selected, &candidate), None));
                     if !probe && !generated_router {
                         return Ok((retained, None));
                     }
@@ -3434,6 +3438,55 @@ fn available_models(args: &Cli, include_details: bool) -> Result<AvailableModels
     available_models_at(args.clone(), include_details, next_model_generation(args))
 }
 
+fn cycle_model(
+    args: &mut Cli,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<Value>> {
+    let check_cancelled = || {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+    let mut choices = available_models(args, false)?.choices;
+    super::openrouter_catalog::filter_cycle_candidates(args, &mut choices);
+    let mut route_error = None;
+    loop {
+        check_cancelled()?;
+        let Some(next) = super::model_selection::next_model(args, &choices, false) else {
+            return route_error.map_or(Ok(Some(Value::Null)), Err);
+        };
+        let prepared = args.prepare_model_change(
+            next.provider.clone(),
+            next.model.clone(),
+            next.thinking.clone(),
+            pi_rs::ModelSelectSource::Cycle,
+            super::ModelChangeMode::Idle,
+        );
+        check_cancelled()?;
+        match prepared {
+            Ok(selected) if next.in_openrouter_catalog(&selected) => {
+                selected.record_model_selection(&mut selected.open_session()?)?;
+                *args = selected;
+                return Ok(Some(json!({
+                    "model": model_value(args, &args.provider, &args.model),
+                    "thinkingLevel": args.thinking.as_deref().unwrap_or("off"),
+                    "isScoped": args.has_model_scope(),
+                })));
+            }
+            // The matching catalog can become available while preparing the destination.
+            Ok(_) => {}
+            Err(error @ Error::Config(_)) if next.provider.id() == "openrouter" => {
+                route_error.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+        choices.retain(|choice| choice.provider != next.provider || choice.model != next.model);
+    }
+}
+
 fn scoped_cycle_choice_available(
     args: &Cli,
     choice: &super::model_selection::ScopedChoice,
@@ -4155,9 +4208,15 @@ mod tests {
         assert_eq!(stats["cost"], 0.125);
         let summary = super::super::sessions::summary(&path, &session);
         let breakdown = super::super::sessions::usage_breakdown(&session, &summary);
-        assert_eq!(serde_json::to_value(breakdown).unwrap(), json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}]));
+        assert_eq!(
+            serde_json::to_value(breakdown).unwrap(),
+            json!([{"key":"Tools/summaries","tokens":9,"cost":0.125}])
+        );
         assert_eq!(summary.total_tokens, 9);
-        assert_eq!(serde_json::to_value(summary.operation_usage).unwrap(), usage);
+        assert_eq!(
+            serde_json::to_value(summary.operation_usage).unwrap(),
+            usage
+        );
         assert_eq!(summary.output_tokens, 3);
         let (messages, _) = super::super::rpc_messages::snapshot(&session);
         let results: Vec<_> = messages
@@ -5896,14 +5955,8 @@ mod tests {
         session
             .append_user_with_images("fixture".into(), vec![], None)
             .unwrap();
-        let created_id = sessions::fork(
-            &session,
-            &source,
-            session.head(),
-            &destination,
-            root.path(),
-        )
-        .unwrap();
+        let created_id =
+            sessions::fork(&session, &source, session.head(), &destination, root.path()).unwrap();
         drop(session);
 
         let replacement = Session::open(&replacement_path).unwrap();
@@ -5915,7 +5968,9 @@ mod tests {
         std::fs::rename(&replacement_path, &destination).unwrap();
 
         let error = switch_session_with_id(&mut args, &destination, Some(created_id)).unwrap_err();
-        assert!(matches!(error, Error::Session(message) if message == "journal session ID changed"));
+        assert!(
+            matches!(error, Error::Session(message) if message == "journal session ID changed")
+        );
         assert_eq!(args.session, source);
         assert_eq!(std::fs::read(&destination).unwrap(), replacement_bytes);
         assert_eq!(Session::snapshot(&moved).unwrap().session_id(), created_id);
@@ -6089,7 +6144,8 @@ mod tests {
             }))
             .unwrap()
         };
-        args.apply_model_profiles(profiles("first-fixture")).unwrap();
+        args.apply_model_profiles(profiles("first-fixture"))
+            .unwrap();
         let listing = |args: &Cli, models: &[&str]| {
             let mut catalog = super::super::model_selection::Catalog::static_models(
                 args,
@@ -6122,15 +6178,20 @@ mod tests {
         assert!(available_models(&args, false).unwrap().choices.is_empty());
         command(&json!({"type":"new_session"}), &mut args, &mut None).unwrap();
         assert!(args.model_scope.is_empty());
-        assert!(!args.discovered_models.iter().any(|(id, model)| {
-            id == provider.id() && model == "relay-beta"
-        }));
+        assert!(
+            !args
+                .discovered_models
+                .iter()
+                .any(|(id, model)| { id == provider.id() && model == "relay-beta" })
+        );
 
         let old_credential = listing(&args, &["relay-beta"]);
-        args.apply_model_profiles(profiles("second-fixture")).unwrap();
+        args.apply_model_profiles(profiles("second-fixture"))
+            .unwrap();
         assert!(args.advertised_models(&provider).is_none());
         old_credential.list_response(&mut args);
-        args.apply_model_profiles(profiles("first-fixture")).unwrap();
+        args.apply_model_profiles(profiles("first-fixture"))
+            .unwrap();
         assert!(is_empty_catalog(&args));
 
         let old_endpoint = listing(&args, &["relay-beta"]);
@@ -6671,7 +6732,10 @@ mod tests {
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
             return;
         }
 
@@ -6740,7 +6804,9 @@ mod tests {
                     request
                 };
                 let read_http_request = |socket: &mut std::net::TcpStream| {
-                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
                     let mut line = read_request(socket);
                     let tunneled = line.starts_with("CONNECT ");
                     if !same_proxy && tunneled {
@@ -6931,9 +6997,13 @@ mod tests {
                 restore_catalogs: args.complete_catalogs.clone(),
                 ..Default::default()
             };
-            let listing = command(&json!({"type":"get_available_models"}), &mut args, &mut None)
-                .unwrap()
-                .unwrap();
+            let listing = command(
+                &json!({"type":"get_available_models"}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
             let listed: Vec<_> = listing["models"]
                 .as_array()
                 .unwrap()
@@ -6983,7 +7053,8 @@ mod tests {
                 args.initial_connection = Some((Provider::Ollama, args.endpoint.clone()));
             }
             if !same_profile {
-                args.apply_model_profiles(profiles("second-fixture")).unwrap();
+                args.apply_model_profiles(profiles("second-fixture"))
+                    .unwrap();
             }
             if !same_proxy && !proxy_switch {
                 let settings = target.join("settings.json");
@@ -6998,9 +7069,11 @@ mod tests {
             }
 
             if proxy_switch {
-                assert!(listing["models"].as_array().unwrap().iter().any(|row| {
-                    row["provider"] == "relay" && row["id"] == "relay-advertised"
-                }));
+                assert!(
+                    listing["models"].as_array().unwrap().iter().any(|row| {
+                        row["provider"] == "relay" && row["id"] == "relay-advertised"
+                    })
+                );
                 args.models = Some("ollama/relay-fixture-*,relay/*".into());
                 args.no_trust = false;
                 args.trust = true;
@@ -7156,7 +7229,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["fast"]
         );
-        assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Workspace);
+        assert_eq!(
+            args.selection_discovery_retry,
+            SelectionDiscovery::Workspace
+        );
         std::thread::sleep(Duration::from_millis(200));
         args.refresh_workspace_selection_with_timeout(Duration::from_secs(2), None)
             .unwrap();
@@ -7492,6 +7568,108 @@ mod tests {
             .unwrap();
         assert_eq!(cycled["model"]["id"], SAVED_QWEN);
         assert_eq!(cycled["thinkingLevel"], "low");
+    }
+
+    #[test]
+    fn rpc_cycle_model_checks_the_destination_openrouter_account() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        const BROKEN: &str = "fixture/invalid-header";
+        const ALTERNATE_URL: &str = "https://eu.openrouter.ai/api/v1";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "apiKey": "fixture-a",
+                "models": [
+                    {"id": ALTERNATE, "baseUrl": ALTERNATE_URL,
+                     "headers": {"Authorization": "Bearer fixture-b"}},
+                    {"id": BROKEN, "headers": {"X-Fixture": "invalid\nvalue"}}
+                ]
+            }}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED): {"maxTokens": 23456}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        let catalog = args.model_profiles.openrouter_snapshot().unwrap().clone();
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+        let scoped = crate::model_selection::Catalog::static_models(
+            &args,
+            args.provider.clone(),
+            args.model_profiles.model_ids(&args.provider),
+        );
+        args.resolve_model_scope(
+            [ALTERNATE, MASKED, BROKEN, ALLOWED]
+                .map(|id| format!("openrouter/{id}"))
+                .to_vec(),
+            &[scoped],
+        );
+
+        command(
+            &json!({"type": "set_model", "provider": "openrouter", "modelId": ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap();
+        assert!(!args.model_profiles.has_openrouter_catalog());
+        let alternate_endpoint = args.model_endpoint_for(&args.provider, Some(ALTERNATE));
+        assert!(alternate_endpoint.starts_with(ALTERNATE_URL));
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(|choice| choice.model.as_str())
+                .collect::<Vec<_>>(),
+            [ALTERNATE, MASKED, BROKEN, ALLOWED]
+        );
+
+        let request = json!({"type": "cycle_model"});
+        let original_selection = Session::snapshot(&args.session).unwrap().model_selection();
+        assert!(matches!(
+            command_cancellable(&request, &mut args, &mut None, Some(&AtomicBool::new(true))),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(args.model, ALTERNATE);
+        assert_eq!(
+            Session::snapshot(&args.session).unwrap().model_selection(),
+            original_selection
+        );
+
+        let session = std::mem::replace(&mut args.session, directory.path().to_owned());
+        assert!(command(&request, &mut args, &mut None).is_err());
+        args.session = session;
+        assert_eq!(args.model, ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+        assert_eq!(cycled["model"]["id"], ALLOWED);
+        assert_eq!(cycled["model"]["maxTokens"], 23456);
+        assert_eq!(cycled["isScoped"], true);
+        assert_eq!(args.model_profiles.openrouter_snapshot(), Some(&catalog));
+        assert_eq!(args.model_token().as_deref(), Some("fixture-a"));
+        assert_eq!(
+            Session::snapshot(&args.session)
+                .unwrap()
+                .model_selection()
+                .unwrap()
+                .0,
+            ALLOWED
+        );
     }
 
     #[test]

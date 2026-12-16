@@ -446,6 +446,8 @@ pub struct Catalog {
     pub models: Vec<String>,
     // Alternate routes selectable by literal ID during scope resolution.
     pub(super) scope_literal_models: Vec<String>,
+    // Relay spellings shadowed by alternate routes in automatic fallback.
+    pub(super) scope_exact_relay_models: Vec<String>,
     aliases: Vec<(String, String)>,
     ranks: BTreeMap<String, f64>,
     pub(super) llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
@@ -462,6 +464,7 @@ impl Catalog {
             client: None,
             models,
             scope_literal_models: Vec::new(),
+            scope_exact_relay_models: Vec::new(),
             aliases,
             ranks,
             llama_chat: Default::default(),
@@ -475,7 +478,19 @@ impl Catalog {
             .iter()
             .chain(&self.scope_literal_models)
             .filter(|model| model.eq_ignore_ascii_case(id))
+            .chain(
+                self.scope_exact_relay_models
+                    .iter()
+                    .filter(|model| model.as_str() == id),
+            )
             .min_by_key(|model| is_qwen_token_plan(&self.provider) && model.as_str() != id)
+    }
+
+    pub(super) fn is_scope_only_model(&self, id: &str) -> bool {
+        self.scope_literal_models
+            .iter()
+            .chain(&self.scope_exact_relay_models)
+            .any(|model| model == id)
     }
 
     pub(super) async fn discovered_radius_catalog(
@@ -872,6 +887,7 @@ async fn catalog_with_client(
         client,
         models,
         scope_literal_models: Vec::new(),
+        scope_exact_relay_models: Vec::new(),
         aliases,
         ranks,
         llama_chat,
@@ -1077,6 +1093,7 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 client,
                 models,
                 scope_literal_models: Vec::new(),
+                scope_exact_relay_models: Vec::new(),
                 aliases,
                 ranks,
                 llama_chat,
@@ -2158,6 +2175,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
                 scope_literal_models: Vec::new(),
+                scope_exact_relay_models: Vec::new(),
                 aliases: Vec::new(),
                 ranks: Default::default(),
                 llama_chat: Default::default(),
@@ -2178,6 +2196,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
                 scope_literal_models: Vec::new(),
+                scope_exact_relay_models: Vec::new(),
                 aliases: vec![("exact".into(), "alias".into())],
                 ranks: Default::default(),
                 llama_chat: Default::default(),

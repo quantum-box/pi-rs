@@ -1820,15 +1820,30 @@ impl Cli {
         {
             let mut confirmed =
                 model_selection::Catalog::static_models(self, provider.clone(), models.clone());
+            let endpoint = self.endpoint_for(provider);
             // A provider-wide model list cannot confirm a separate route.
             confirmed.scope_literal_models.extend(
                 self.model_profiles
                     .configured_model_ids(provider)
-                    .filter(|id| {
-                        self.model_endpoint_for(provider, Some(id)) != self.endpoint_for(provider)
-                    })
+                    .filter(|id| self.model_endpoint_for(provider, Some(id)) != endpoint)
                     .map(str::to_owned),
             );
+            if let Some(advertised) = self.advertised_models(provider) {
+                // A differently cased alternate route can own the folded ID
+                // for automatic fallback. Keep the exact relay spelling in scope.
+                confirmed.scope_exact_relay_models = advertised
+                    .iter()
+                    .filter(|id| {
+                        !models.contains(id)
+                            && self.model_endpoint_for(provider, Some(id)) == endpoint
+                            && confirmed
+                                .scope_literal_models
+                                .iter()
+                                .any(|configured| configured.eq_ignore_ascii_case(id))
+                    })
+                    .cloned()
+                    .collect();
+            }
             if let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| &catalog.provider == provider)
@@ -1845,19 +1860,14 @@ impl Cli {
     }
 
     fn scoped_relay_fallback_allowed(
-        &self,
         choice: &model_selection::ScopedChoice,
         provider: &Provider,
         fallback: Option<&[String]>,
+        catalog: Option<&model_selection::Catalog>,
     ) -> bool {
         &choice.provider != provider
             || fallback.is_none_or(|ids| ids.contains(&choice.model))
-            // The rebuilt Qwen scope includes alternate routes only for
-            // explicitly named, configured model IDs.
-            || (self.cli_selection.is_none()
-                && model_selection::is_qwen_token_plan(provider)
-                && self.model_endpoint_for(provider, Some(&choice.model))
-                    != self.endpoint_for(provider))
+            || catalog.is_some_and(|catalog| catalog.is_scope_only_model(&choice.model))
     }
 
     fn restore_branch_selection(
@@ -2632,11 +2642,15 @@ impl Cli {
                 && verified_model.is_some()
                 && self.explicit_endpoint_for(&provider).is_some());
         self.resolve_model_scope(patterns, &catalogs);
+        let requested_catalog = catalogs
+            .iter()
+            .find(|catalog| &catalog.provider == requested_provider);
         let mut choices = self.model_scope.iter().filter(|choice| {
-            self.scoped_relay_fallback_allowed(
+            Self::scoped_relay_fallback_allowed(
                 choice,
                 requested_provider,
                 custom_fallback.as_deref(),
+                requested_catalog,
             )
         });
         let chosen = if explicit_scope
@@ -3828,7 +3842,12 @@ async fn execute(
     }
     if !args.model_explicit {
         let choices = args.model_scope.iter().filter(|choice| {
-            args.scoped_relay_fallback_allowed(choice, &args.provider, custom_fallback.as_deref())
+            Cli::scoped_relay_fallback_allowed(
+                choice,
+                &args.provider,
+                custom_fallback.as_deref(),
+                catalog,
+            )
         });
         let first_in_scope = || {
             choices
