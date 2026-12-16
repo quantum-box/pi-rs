@@ -1,16 +1,21 @@
 //! Path input normalization used by Pi's local file tools.
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use pi_rs::{Error, Result};
-use unicode_normalization::UnicodeNormalization;
 
-pub(super) fn normalize(value: &str) -> Result<PathBuf> {
-    input(value, home().as_deref().map(Path::new))
-}
+pub(super) use normalize_plain as normalize;
 
 /// Normalize a filesystem path while preserving its spaces.
 pub fn normalize_plain(value: &str) -> Result<PathBuf> {
-    plain_input(value, home().as_deref().map(Path::new))
+    #[cfg(unix)]
+    {
+        normalize_unix_path(value, |name| std::env::var_os(name), unix_account_home)
+    }
+    #[cfg(not(unix))]
+    {
+        plain_input(value, home().as_deref().map(Path::new))
+    }
 }
 
 /// Normalize an upstream Pi session-directory override.
@@ -23,7 +28,7 @@ pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
     #[cfg(unix)]
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .or_else(std::env::home_dir);
+        .or_else(unix_account_home);
     #[cfg(not(unix))]
     let home = std::env::home_dir();
     if value == "~" {
@@ -109,7 +114,67 @@ fn is_home_relative(value: &str) -> bool {
     value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\"))
 }
 
-fn home() -> Option<std::ffi::OsString> {
+#[cfg(unix)]
+fn normalize_unix_path(
+    value: &str,
+    variable: impl Fn(&str) -> Option<OsString>,
+    system_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf> {
+    if !is_home_relative(value) {
+        return plain_input(value, None);
+    }
+    let home = variable("HOME")
+        .or_else(|| variable("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(system_home);
+    plain_input(value, home.as_deref())
+}
+
+#[cfg(unix)]
+pub fn unix_account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    lookup_unix_account_home(|uid, buffer| {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // On success pw_dir points into buffer. Copy it before buffer is reused.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status != 0 {
+            return Err(status);
+        }
+        if result.is_null() {
+            return Ok(None);
+        }
+        let dir = unsafe { std::ffi::CStr::from_ptr((*result).pw_dir) };
+        Ok(Some(OsString::from_vec(dir.to_bytes().to_vec())))
+    })
+}
+
+#[cfg(unix)]
+fn lookup_unix_account_home(
+    mut lookup: impl FnMut(libc::uid_t, &mut [u8]) -> std::result::Result<Option<OsString>, libc::c_int>,
+) -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let mut size = 1024;
+    loop {
+        match lookup(uid, &mut vec![0; size]) {
+            Ok(home) => return home.map(PathBuf::from),
+            Err(libc::ERANGE) if size < 1024 * 1024 => size *= 2,
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn home() -> Option<OsString> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
     #[cfg(not(windows))]
@@ -117,23 +182,8 @@ fn home() -> Option<std::ffi::OsString> {
     home
 }
 
-pub(super) fn input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
-    input_with_policy(value, home, false)
-}
-
 pub(super) fn remote_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
-    input_with_policy(value, home, true)
-}
-
-fn input_with_policy(value: &str, home: Option<&Path>, remote: bool) -> Result<PathBuf> {
-    let value: String = value
-        .chars()
-        .map(|ch| match ch {
-            '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
-            ch => ch,
-        })
-        .collect();
-    plain_input_with_policy(&value, home, remote)
+    plain_input_with_policy(value, home, true)
 }
 
 pub(super) fn plain_input(value: &str, home: Option<&Path>) -> Result<PathBuf> {
@@ -215,31 +265,93 @@ pub(super) fn resolve_remote(root: &Path, input: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn read_candidates(path: &Path) -> Vec<PathBuf> {
-    let value = path.to_string_lossy();
-    static AM_PM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let am_pm = AM_PM.get_or_init(|| regex::Regex::new(r" (?i:(AM|PM))\.").expect("AM/PM pattern"));
-    let decomposed: String = value.nfd().collect();
-    let mut candidates = vec![path.to_owned()];
-    for candidate in [
-        am_pm.replace_all(&value, "\u{202f}$1.").into_owned(),
-        decomposed.clone(),
-        value.replace('\'', "\u{2019}"),
-        decomposed.replace('\'', "\u{2019}"),
-    ] {
-        let candidate = PathBuf::from(candidate);
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    }
-    candidates
+#[cfg(test)]
+type LookupProbeHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+pub(super) static LOOKUP_PROBE_HOOK: std::sync::Mutex<Option<(PathBuf, LookupProbeHook)>> =
+    std::sync::Mutex::new(None);
+
+/// Choose an existing name for a file. The subsequent file operation owns
+/// any access errors, so the common single-name case needs no extra stat.
+pub(super) fn existing(root: &Path, value: &str) -> Result<(String, PathBuf)> {
+    lookup(root, value, None, Probe::File)
 }
 
-pub(super) fn read_variant(path: PathBuf) -> PathBuf {
-    read_candidates(&path)
+pub(super) enum Probe {
+    File,
+    Search,
+}
+
+pub(super) fn lookup(
+    root: &Path,
+    value: &str,
+    cancellation: Option<&pi_rs::CancellationToken>,
+    probe: Probe,
+) -> Result<(String, PathBuf)> {
+    let cancelled = || cancellation.is_some_and(pi_rs::CancellationToken::is_cancelled);
+    let spellings = pi_rs_file_url::tool_spellings(value);
+    let mut candidates = Vec::with_capacity(spellings.len());
+    for spelling in spellings {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let path = resolve(root, &normalize(&spelling)?);
+        if !candidates.iter().any(|(_, tried)| *tried == path) {
+            candidates.push((spelling, path));
+        }
+    }
+    // A single resolved name goes directly to the tool's normal operation.
+    // For alternatives, a dangling symlink is an entry too. Only ENOENT
+    // permits trying another name.
+    if candidates.len() > 1 {
+        for (index, (_, path)) in candidates.iter().enumerate() {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let result = std::fs::symlink_metadata(path);
+            #[cfg(test)]
+            {
+                // Let tests pause before the lookup handles the lstat result.
+                let hook = LOOKUP_PROBE_HOOK
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(root, _)| path.starts_with(root))
+                    .map(|(_, hook)| hook.clone());
+                if let Some(hook) = hook {
+                    hook(path);
+                }
+            }
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if matches!(probe, Probe::Search) => {
+                    return Err(lookup_failure(path, &e, "lstat"));
+                }
+                _ => return Ok(candidates.swap_remove(index)),
+            }
+        }
+    }
+    // When nothing existed, name the original in the diagnostic.
+    candidates
         .into_iter()
-        .find(|candidate| candidate.exists())
-        .unwrap_or(path)
+        .next()
+        .ok_or_else(|| Error::Config("empty path candidate list".into()))
+}
+
+pub(super) fn lookup_failure(path: &Path, error: &std::io::Error, operation: &str) -> Error {
+    let reason = match error.kind() {
+        std::io::ErrorKind::NotADirectory => "ENOTDIR: not a directory",
+        std::io::ErrorKind::PermissionDenied => "EACCES: permission denied",
+        _ => return Error::Config(format!("Could not check {}: {error}", path.display())),
+    };
+    Error::Config(format!(
+        "Could not check {0}: {reason}, {operation} '{0}'",
+        path.display()
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -321,6 +433,80 @@ mod tests {
         assert!(validate_file_url_path("/tmp/a%252Fb", false).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_home_paths_use_the_account_home_when_both_variables_are_unset() {
+        let account_home = Path::new("/account/home");
+        for (input, expected) in [
+            ("~", account_home.to_owned()),
+            ("~/report.txt", account_home.join("report.txt")),
+        ] {
+            let path = normalize_unix_path(input, |_| None, || Some(account_home.to_owned()));
+            assert_eq!(path.unwrap(), expected);
+        }
+        assert!(matches!(
+            normalize_unix_path("~/report.txt", |_| None, || None),
+            Err(Error::Config(message)) if message == "home directory is unavailable"
+        ));
+        for input in ["./~/report.txt", "~other/report.txt"] {
+            let path = normalize_unix_path(
+                input,
+                |_| panic!("literal paths should not query environment variables"),
+                || panic!("literal paths should not query the account home"),
+            );
+            assert_eq!(path.unwrap(), Path::new(input));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_account_home_retries_the_effective_uid_lookup() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let uid = unsafe { libc::geteuid() };
+        let home = OsString::from_vec(b"/account/home-\xff".to_vec());
+        let mut sizes = Vec::new();
+        let resolved = normalize_unix_path(
+            "~/report.txt",
+            |_| None,
+            || {
+                lookup_unix_account_home(|queried_uid, buffer| {
+                    assert_eq!(queried_uid, uid);
+                    sizes.push(buffer.len());
+                    if sizes.len() == 1 {
+                        return Err(libc::ERANGE);
+                    }
+                    Ok(Some(home.clone()))
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sizes, [1024, 2048]);
+        assert_eq!(resolved, PathBuf::from(home).join("report.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_home_paths_preserve_environment_precedence_and_empty_home() {
+        for (home, profile, expected) in [
+            (Some("/env/home"), Some("/env/profile"), "/env/home"),
+            (None, Some("/env/profile"), "/env/profile"),
+            (Some(""), Some("/env/profile"), ""),
+        ] {
+            let path = normalize_unix_path(
+                "~",
+                |name| match name {
+                    "HOME" => home.map(OsString::from),
+                    "USERPROFILE" => profile.map(OsString::from),
+                    _ => panic!("unexpected variable: {name}"),
+                },
+                || panic!("a set variable should take precedence over the account home"),
+            );
+            assert_eq!(path.unwrap(), Path::new(expected));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn home_path_rejects_drive_prefix_after_repeated_separators() {
@@ -331,11 +517,11 @@ mod tests {
     #[test]
     fn windows_file_url_decodes_idn_unc_host() {
         assert_eq!(
-            input("file://xn--n3h/share/a%20b", None).unwrap(),
+            plain_input("file://xn--n3h/share/a%20b", None).unwrap(),
             PathBuf::from(r"\\☃\share\a b")
         );
         assert_eq!(
-            input("file:///C:/hello", None).unwrap(),
+            plain_input("file:///C:/hello", None).unwrap(),
             PathBuf::from(r"C:\hello")
         );
     }
@@ -350,11 +536,11 @@ mod tests {
         let escaped = file_url.replace("folder/note.txt", "folder%2Fnote.txt");
         assert_ne!(escaped, file_url);
         assert!(
-            matches!(input(&escaped, None), Err(Error::Config(message)) if message.contains("encoded"))
+            matches!(plain_input(&escaped, None), Err(Error::Config(message)) if message.contains("encoded"))
         );
-        assert_eq!(input(&file_url, None).unwrap(), nested);
+        assert_eq!(plain_input(&file_url, None).unwrap(), nested);
         assert_eq!(
-            input(&format!("{file_url}?ignored=%2F#%FF"), None).unwrap(),
+            plain_input(&format!("{file_url}?ignored=%2F#%FF"), None).unwrap(),
             nested
         );
     }
@@ -363,29 +549,32 @@ mod tests {
     fn normalizes_tool_paths_without_stripping_at_or_trimming() {
         let home = Path::new("/home/example");
         assert_eq!(
-            input("@some\u{202f}file", Some(home)).unwrap(),
-            Path::new("@some file")
+            plain_input("@some\u{202f}file", Some(home)).unwrap(),
+            Path::new("@some\u{202f}file")
         );
         assert_eq!(
-            input("@@literal", Some(home)).unwrap(),
+            plain_input("@@literal", Some(home)).unwrap(),
             Path::new("@@literal")
         );
         assert_eq!(
-            input(" spaced ", Some(home)).unwrap(),
+            plain_input(" spaced ", Some(home)).unwrap(),
             Path::new(" spaced ")
         );
-        assert_eq!(input("~", Some(home)).unwrap(), home);
-        assert_eq!(input("~/notes", Some(home)).unwrap(), home.join("notes"));
+        assert_eq!(plain_input("~", Some(home)).unwrap(), home);
         assert_eq!(
-            input("~someone/notes", Some(home)).unwrap(),
+            plain_input("~/notes", Some(home)).unwrap(),
+            home.join("notes")
+        );
+        assert_eq!(
+            plain_input("~someone/notes", Some(home)).unwrap(),
             Path::new("~someone/notes")
         );
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("space name");
         let url = reqwest::Url::from_file_path(&file).unwrap();
-        assert_eq!(input(url.as_str(), None).unwrap(), file);
-        assert!(input("~/notes", None).is_err());
-        assert!(input("file://%invalid", None).is_err());
+        assert_eq!(plain_input(url.as_str(), None).unwrap(), file);
+        assert!(plain_input("~/notes", None).is_err());
+        assert!(plain_input("file://%invalid", None).is_err());
     }
 
     #[test]
@@ -426,12 +615,57 @@ mod tests {
     #[test]
     fn local_tool_input_normalizes_mixed_case_shell_prefixes() {
         assert_eq!(
-            input("/MnT/c/notes\u{202f}file.txt", None).unwrap(),
-            Path::new("C:\\notes file.txt")
+            plain_input("/MnT/c/notes\u{202f}file.txt", None).unwrap(),
+            Path::new("C:\\notes\u{202f}file.txt")
         );
         assert_eq!(
-            input("/CYGDRIVE/d/notes.txt", None).unwrap(),
+            plain_input("/CYGDRIVE/d/notes.txt", None).unwrap(),
             Path::new("D:\\notes.txt")
+        );
+    }
+
+    #[test]
+    fn variants_are_scoped_to_the_input_and_fallback_preserves_its_spelling() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("work's　copy");
+        let other = directory.path().join("work’s copy");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("notes file"), "other root").unwrap();
+        let requested = "notes\u{a0}file";
+        assert_eq!(
+            existing(&root, requested).unwrap(),
+            (requested.to_owned(), root.join(requested))
+        );
+        std::fs::write(root.join("notes file"), "plain").unwrap();
+        assert_eq!(
+            existing(&root, requested).unwrap(),
+            ("notes file".to_owned(), root.join("notes file"))
+        );
+        std::fs::write(root.join(requested), "exact").unwrap();
+        assert_eq!(existing(&root, requested).unwrap().1, root.join(requested));
+        let token = pi_rs::CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            lookup(&root, requested, Some(&token), Probe::File),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_or_non_directory_blocks_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a b"), "plain").unwrap();
+        let link = root.path().join("a　b");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        assert_eq!(existing(root.path(), "a　b").unwrap().1, link);
+        std::fs::create_dir(root.path().join("some dir")).unwrap();
+        std::fs::write(root.path().join("some dir/file"), "plain").unwrap();
+        std::fs::write(root.path().join("some　dir"), "file").unwrap();
+        assert_eq!(
+            existing(root.path(), "some　dir/file").unwrap().1,
+            root.path().join("some　dir/file")
         );
     }
 
@@ -442,18 +676,16 @@ mod tests {
         let curly = directory.path().join("Capture d’ecran.png");
         std::fs::write(&exact, "exact").unwrap();
         std::fs::write(&curly, "curly").unwrap();
-        assert_eq!(read_variant(exact.clone()), exact);
+        let find = |name: &str| existing(directory.path(), name).unwrap().1;
+        assert_eq!(find("Capture d'ecran.png"), exact);
         std::fs::remove_file(&exact).unwrap();
-        assert_eq!(read_variant(exact), curly);
+        assert_eq!(find("Capture d'ecran.png"), curly);
         let screenshot = directory.path().join("Screenshot 10.00.00\u{202f}PM.png");
         std::fs::write(&screenshot, "screenshot").unwrap();
-        assert_eq!(
-            read_variant(directory.path().join("Screenshot 10.00.00 PM.png")),
-            screenshot
-        );
+        assert_eq!(find("Screenshot 10.00.00 PM.png"), screenshot);
         let decomposed = directory.path().join("Capture d’e\u{301}cran.png");
         std::fs::write(&decomposed, "decomposed").unwrap();
-        let result = read_variant(directory.path().join("Capture d'écran.png"));
+        let result = find("Capture d'écran.png");
         assert_eq!(std::fs::read_to_string(result).unwrap(), "decomposed");
     }
 }

@@ -54,6 +54,7 @@ struct FixtureChanges {
 
 #[derive(Default)]
 struct ExclusiveSession {
+    stalled_initialized: Option<CancellationToken>,
     deleting: CancellationToken,
     release_delete: CancellationToken,
     deleted: AtomicBool,
@@ -126,6 +127,18 @@ async fn reply_to_mcp(
             body.len(),
         );
         return socket.write_all(response.as_bytes()).await;
+    }
+    if request["method"] == "notifications/initialized"
+        && session_id == "fixture-old"
+        && let Some(stalled) = changes
+            .exclusive_session
+            .as_ref()
+            .and_then(|session| session.stalled_initialized.as_ref())
+    {
+        stalled.cancel();
+        // Wait for the cancelled HTTP request to close its side of the socket.
+        assert_eq!(socket.read(&mut [0; 1]).await?, 0);
+        return Ok(());
     }
     let mut session_header = "";
     let result = match request["method"].as_str() {
@@ -331,7 +344,7 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
     use pi_rs::RegistryRefresher as _;
     let scenario = async {
         assert!(catalog.refresh(&registry).await.unwrap().is_none());
-        catalog.wait_for_first_model(Duration::from_secs(8)).await;
+        catalog.first_model_wait_deadline(Duration::from_secs(8));
         registry
             .register_mcp_server("fixture-owner", server("old"))
             .unwrap();
@@ -721,7 +734,7 @@ async fn manager_reconnect_publishes_the_updated_registration() {
         let mut registry = Registry::default();
         registry.register(Arc::new(Owner)).unwrap();
         let _: pi_rs_workbench::mcp::ServerConfig = register(&mut registry, "old");
-        catalog.wait_for_first_model(Duration::from_secs(5)).await;
+        catalog.first_model_wait_deadline(Duration::from_secs(5));
         registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         let old_tool = format!("mcp__{name}__old");
         assert!(registry.has_tool(&old_tool));
@@ -1076,7 +1089,7 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
         );
         assert!(wait.err().unwrap().contains("no longer available"));
 
-        catalog.wait_for_first_model(Duration::from_secs(8)).await;
+        catalog.first_model_wait_deadline(Duration::from_secs(8));
         let updated = catalog
             .refresh(&replacement)
             .await
@@ -2110,6 +2123,128 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
     }
 }
 
+#[tokio::test]
+async fn first_model_request_uses_current_direct_mcp_registrations() {
+    use pi_rs::{ModelEvent, ModelRequest, SessionBuilder};
+
+    struct Owner;
+    impl Extension for Owner {
+        fn id(&self) -> &str {
+            "fixture-owner"
+        }
+    }
+
+    struct FixtureModel {
+        replacement: bool,
+        called: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<pi_rs::ModelStream> {
+            assert!(!self.called.swap(true, Ordering::SeqCst));
+            let has_tool = |name| request.tools.iter().any(|tool| tool.name == name);
+            assert!(!has_tool("mcp__sample__old"));
+            assert_eq!(has_tool("mcp__sample__replacement"), self.replacement);
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text("done".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    for replacement in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stalled = CancellationToken::new();
+        let changes = Arc::new(FixtureChanges {
+            exclusive_session: Some(ExclusiveSession {
+                stalled_initialized: Some(stalled.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let peer = serve_mcp_fixture(listener, Default::default(), changes.clone());
+        let transport = changes.exclusive_session.as_ref().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+        args.workspace = workspace.path().into();
+        let catalog = Arc::new(LiveMcpCatalog {
+            args,
+            builtin_tool_search: false,
+            resources: Default::default(),
+            configured_namespaces: Default::default(),
+            state: std::sync::Mutex::new(McpCatalogState {
+                servers: Vec::new(),
+                declarations: Default::default(),
+                installed_ids: Default::default(),
+            }),
+            startups: Default::default(),
+            allow_background: true,
+            refresh: tokio::sync::Mutex::new(()),
+            closing: Default::default(),
+        });
+        let register = |registry: &mut Registry, path: &str| {
+            registry
+                .register_mcp_server(
+                    "fixture-owner",
+                    pi_rs::McpServerDeclaration {
+                        name: "sample".into(),
+                        config: json!({
+                            "url":format!("{url}/{path}"),"oauth":false,
+                            "exposure":"direct","timeout":30
+                        }),
+                    },
+                )
+                .unwrap();
+        };
+
+        use pi_rs::RegistryRefresher as _;
+        let scenario = async {
+            let mut registry = Registry::default();
+            registry.register(Arc::new(Owner)).unwrap();
+            registry.set_refresher(catalog.clone());
+            register(&mut registry, "old");
+            registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+            stalled.cancelled().await;
+
+            assert!(registry.unregister_mcp_server("fixture-owner", "sample"));
+            if replacement {
+                register(&mut registry, "replacement");
+            }
+            let model = Arc::new(FixtureModel {
+                replacement,
+                called: AtomicBool::new(false),
+            });
+            let mut session = SessionBuilder::new(model.clone(), "fixture")
+                .registry(registry)
+                .limits(Limits {
+                    model_timeout: Duration::from_secs(10),
+                    ..Limits::default()
+                })
+                .in_memory()
+                .unwrap();
+            let (answer, ()) = tokio::join!(session.prompt("First prompt"), async {
+                transport.deleting.cancelled().await;
+                transport.release_delete.cancel();
+            });
+            assert_eq!(answer.unwrap(), "done");
+            assert!(model.called.load(Ordering::SeqCst));
+            assert_eq!(transport.reinitializing.is_cancelled(), replacement);
+        };
+        // The stale initialized POST never completes on its own before the
+        // discovery deadline. Cancellation has to start the old session's DELETE.
+        let result = tokio::time::timeout(Duration::from_secs(7), scenario).await;
+        transport.release_delete.cancel();
+        catalog.close().await;
+        peer.abort();
+        result.expect("first prompt waited for a withdrawn MCP registration");
+        assert!(transport.deleted.load(Ordering::SeqCst));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
     use pi_rs::{LifecycleEvent, McpServerDeclaration, ModelEvent, SessionBuilder};
@@ -2221,7 +2356,7 @@ async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
         Some("connecting")
     );
     let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
-        .registry(registry)
+        .registry(registry.clone())
         .limits(limits.clone())
         .in_memory()
         .unwrap();
@@ -2231,7 +2366,8 @@ async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
     let started = tokio::time::Instant::now();
     let deadline = started + limits.model_timeout + Duration::from_millis(250);
     let answer = tokio::time::timeout_at(deadline, async {
-        catalog.wait_for_first_model(limits.model_timeout).await;
+        catalog.first_model_wait_deadline(limits.model_timeout);
+        let _ = catalog.refresh(&registry).await.unwrap();
         assert!(started.elapsed() >= limits.model_timeout);
         session.prompt("Continue while MCP connects").await
     })

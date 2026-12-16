@@ -1020,9 +1020,30 @@ fn offline_package_update_is_a_noop_but_checks_requested_source() {
 fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     let root = tempfile::tempdir().unwrap();
     let prompts = root.path().join("custom");
+    let prompts_url = format!("{}%20", reqwest::Url::from_file_path(&prompts).unwrap());
+    #[cfg(unix)]
+    {
+        let decoy = root.path().join("custom ");
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(decoy.join("space-decoy.md"), "Wrong directory").unwrap();
+    }
     std::fs::create_dir_all(prompts.join("nested")).unwrap();
     std::fs::write(prompts.join("nested/deep.md"), "Nested").unwrap();
     std::fs::write(prompts.join("top.md"), "Top level").unwrap();
+    for (name, content) in [
+        ("review.md", "Explicit file"),
+        (" review.md", "Leading space"),
+        ("review[1].md", "Literal brackets"),
+        ("review1.md", "Glob decoy"),
+        ("url[1] notes.md", "File URL"),
+        ("missing1.md", "Missing URL decoy"),
+    ] {
+        std::fs::write(root.path().join(name), content).unwrap();
+    }
+    let prompt_url = reqwest::Url::from_file_path(root.path().join("url[1] notes.md")).unwrap();
+    let missing_url = reqwest::Url::from_file_path(root.path().join("missing[1].md")).unwrap();
+    let plain_missing_url =
+        reqwest::Url::from_file_path(root.path().join("missing url.md")).unwrap();
     std::fs::write(
         prompts.join("unicode-space.md"),
         "---\nother: value\n---\n\u{0085}\nvisible",
@@ -1068,8 +1089,27 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
             "--no-prompt-templates",
             "--prompt-template",
         ])
-        .arg(&prompts)
-        .args(["--mode", "rpc"])
+        .arg(&prompts_url)
+        .args([
+            "--prompt-template",
+            "review.md ",
+            "--prompt-template",
+            " review.md ",
+            "--prompt-template",
+            "review[1].md ",
+            "--prompt-template",
+            prompt_url.as_str(),
+            "--prompt-template",
+            missing_url.as_str(),
+            "--prompt-template",
+            "missing-parent/../missing.md",
+            "--prompt-template",
+            plain_missing_url.as_str(),
+            "--prompt-template",
+            "missing.md",
+            "--mode",
+            "rpc",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1095,6 +1135,12 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     input.flush().unwrap();
     let (wire, response) = loop {
         let (wire, event) = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            !event["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(": prompt template path does not exist")),
+            "resource diagnostics belong on stderr, got {wire}"
+        );
         if event["id"] == "commands" {
             break (wire, event);
         }
@@ -1111,6 +1157,10 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         ("unicode-bom", "visible".to_owned()),
         ("unicode-cut", format!("{}�...", "x".repeat(59))),
         ("two-boms", "\u{feff}---".to_owned()),
+        ("review", "Explicit file".to_owned()),
+        (" review", "Leading space".to_owned()),
+        ("review[1]", "Literal brackets".to_owned()),
+        ("url[1] notes", "File URL".to_owned()),
     ] {
         let command = commands
             .iter()
@@ -1124,7 +1174,7 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         .expect("builtin plan command provenance");
     assert_eq!(builtin["sourceInfo"]["source"], "builtin");
     assert_eq!(builtin["sourceInfo"]["scope"], "user");
-    for name in ["top", ".hidden", "ignored"] {
+    for name in ["top", ".hidden", "ignored", "review"] {
         assert!(
             commands
                 .iter()
@@ -1133,7 +1183,12 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         );
     }
     assert!(
-        !commands.iter().any(|command| command["name"] == "deep"),
+        !commands.iter().any(|command| {
+            matches!(
+                command["name"].as_str(),
+                Some("deep" | "review1" | "missing1" | "space-decoy")
+            )
+        }),
         "{response}"
     );
     #[cfg(unix)]
@@ -1147,11 +1202,20 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     drop(input);
     let result = child.wait_with_output().unwrap();
     reader.join().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(!stderr.contains("missing-parent"), "{stderr}");
+    for name in ["missing.md", "missing url.md", "missing[1].md"] {
+        let warning = format!("{name}: prompt template path does not exist");
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.ends_with(&warning))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
 }
 
 fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStream>, String) {
@@ -1632,6 +1696,287 @@ fn malformed_settings_keep_other_scope_package_resources_in_rpc() {
             "{reply}"
         );
     }
+}
+
+#[test]
+fn configured_skills_load_existing_paths_after_resolving_parents() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home[12]");
+    for (base, name) in [
+        (root.path(), "settings-skill"),
+        (home.as_path(), "home-skill"),
+        (root.path(), "glob-skill"),
+        (root.path(), "surviving-skill"),
+        (home.as_path(), "home-surviving-skill"),
+    ] {
+        let directory = base.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Skill fixture\n---\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({
+            "skills": [
+                "absent[1]/../settings-skill/SKILL.md",
+                "~//absent[1]/../home-skill/SKILL.md",
+                "glob-*/SKILL.md",
+                "absent[1]/../surviving-*/SKILL.md",
+                "~//absent[1]/../home-surviving-*/SKILL.md",
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = isolated_cli_command(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+        .args(["--mode", "rpc", "--no-extensions", "--no-context-files"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id": "commands", "type": "get_commands"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("absent[1]"), "{stderr}");
+    let reply = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|reply| reply["id"] == "commands")
+        .unwrap();
+    let commands = reply["data"]["commands"].as_array().unwrap();
+    for name in [
+        "skill:settings-skill",
+        "skill:home-skill",
+        "skill:glob-skill",
+        "skill:surviving-skill",
+        "skill:home-surviving-skill",
+    ] {
+        assert!(
+            commands.iter().any(|command| command["name"] == name),
+            "{name}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn home_relative_resources_preserve_literal_home_components() {
+    let root = tempfile::tempdir().unwrap();
+    let home_parent = root.path().join("home[12]");
+    let home = home_parent.join("profile[34]");
+    std::fs::create_dir_all(home.join("literal[1]")).unwrap();
+    let missing = [
+        (home.join("missing-template.md"), "prompt template"),
+        (
+            home_parent.join("missing-parent-template.md"),
+            "prompt template",
+        ),
+        (home_parent.join("missing-skill.md"), "skill"),
+    ];
+    let skill = home_parent.join("leaving-home");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: leaving-home\ndescription: Skill fixture\n---\n",
+    )
+    .unwrap();
+    let mut home_with_separator = home.as_os_str().to_owned();
+    home_with_separator.push(std::path::MAIN_SEPARATOR_STR);
+    let prompts = [
+        ("~/prompts/*.md", "prompts", "review"),
+        ("~//other/*.md", "other", "triage"),
+        ("~/dir//x*.md", "dir", "x-ray"),
+    ];
+    for (_, dir, name) in prompts {
+        let dir = home.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.md")), "Prompt fixture").unwrap();
+    }
+    let unmatched = ["no-match-*/../valid.md", "~/no-match-*/../valid.md"];
+    for dir in [root.path(), home.as_path()] {
+        std::fs::write(dir.join("valid.md"), "Parent glob must stay unmatched").unwrap();
+    }
+
+    let cli = || {
+        let mut command = isolated_cli_command(root.path());
+        command
+            .env("HOME", &home_with_separator)
+            .env("USERPROFILE", &home_with_separator)
+            .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+            .args(["--no-extensions", "--no-context-files"]);
+        command
+    };
+    for pattern in unmatched {
+        let output = cli()
+            .args(["--print", "--prompt-template", pattern])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{pattern}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr
+                .replace("\\\\", "/")
+                .contains("no-match-*/../valid.md\" matched no files"),
+            "{pattern}: {stderr}"
+        );
+    }
+
+    for configured in [false, true] {
+        let mut command = cli();
+        command.args(["--mode", "rpc"]);
+        if configured {
+            let patterns: Vec<_> = prompts
+                .iter()
+                .map(|(pattern, _, _)| *pattern)
+                .chain(unmatched)
+                .collect();
+            std::fs::write(
+                root.path().join("settings.json"),
+                json!({"prompts": patterns}).to_string(),
+            )
+            .unwrap();
+        } else {
+            command.arg("--no-prompt-templates");
+            for (pattern, _, _) in prompts {
+                command.args(["--prompt-template", pattern]);
+            }
+            command.args([
+                "--prompt-template",
+                "~/literal[1]/../missing-template.md",
+                "--prompt-template",
+                "~/literal[1]/../../missing-parent-template.md",
+                "--skill",
+                "~/literal[1]/../../missing-skill.md",
+                "--skill",
+                "~//../leaving-*/SKILL.md",
+            ]);
+        }
+
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"id": "commands", "type": "get_commands"})
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{configured}: {output:?}");
+        if !configured {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for (path, kind) in &missing {
+                let warning = format!("{}: {kind} path does not exist", path.display());
+                assert_eq!(
+                    stderr
+                        .lines()
+                        .filter(|line| line.ends_with(&warning))
+                        .count(),
+                    1,
+                    "Expected one warning for {}: {stderr}",
+                    path.display()
+                );
+                assert!(!stdout.contains(&format!("{kind} path does not exist")));
+            }
+        }
+        let reply = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == "commands")
+            .unwrap();
+        let commands = reply["data"]["commands"].as_array().unwrap();
+        for (pattern, _, name) in prompts {
+            assert!(
+                commands.iter().any(|command| command["name"] == name),
+                "{configured}: {pattern}: {reply}"
+            );
+        }
+        assert!(
+            commands.iter().all(|command| command["name"] != "valid"),
+            "{configured}: {reply}"
+        );
+        if !configured {
+            assert!(
+                commands
+                    .iter()
+                    .any(|command| command["name"] == "skill:leaving-home"),
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_extension_package_resolves_doubled_home_separator() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let package_name = root.path().file_name().unwrap().to_str().unwrap();
+    let package = home.join(package_name);
+    std::fs::create_dir_all(package.join("prompts")).unwrap();
+    std::fs::write(
+        package.join("pi-package.json"),
+        r#"{"pi":{"prompts":["prompts"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(package.join("prompts/home-package.md"), "Package prompt").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_RS_HOME", root.path().join("agent"))
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+        .args(["--mode", "rpc", "--extension"])
+        .arg(format!("~//{package_name}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id":"commands","type":"get_commands"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|reply| reply["id"] == "commands")
+        .unwrap();
+    assert!(
+        reply["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "home-package"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -13110,14 +13455,20 @@ fn rpc_discovered_prompt_reports_extension_source() {
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let extension = root.path().join("fixture.js");
-    let prompt = root.path().join("discovered.md");
+    let extension_path = "native\u{3000}extensions/fixture.js";
+    let extension = root.path().join(extension_path);
+    let prompt = root.path().join("my\u{3000}prompts/discovered.md");
+    let other_prompt = root.path().join("my prompts/discovered.md");
+    for path in [&extension, &prompt, &other_prompt] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
     std::fs::write(&prompt, "---\ndescription: discovered prompt\n---\nHello").unwrap();
+    std::fs::write(&other_prompt, "Different prompt").unwrap();
     std::fs::write(&extension, r##"#!/usr/bin/env python3
 import json, sys
 request=json.load(sys.stdin)
 if request['type']=='describe': result={'id':'fixture','dependencies':[],'commands':[],'tools':[],'resource_discovery_hook':True}
-elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['discovered.md'],'themePaths':[]}
+elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['missing/../my\u3000prompts/discovered.md'],'themePaths':['missing-theme.json']}
 else: result=None
 print(json.dumps({'version':1,'response':{'Ok':result}}))
 "##).unwrap();
@@ -13134,15 +13485,21 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 "--offline",
                 "--extension",
             ])
-            .arg(&extension)
+            .arg(extension_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let mut input = child.0.stdin.take().unwrap();
     let output = child.0.stdout.take().unwrap();
+    let mut stderr = child.0.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        text
+    });
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -13160,6 +13517,10 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     let response = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = receiver.recv_timeout(remaining).unwrap();
+        assert!(
+            !event.to_string().contains("missing-theme.json"),
+            "resource warnings belong on stderr: {event}"
+        );
         if event["id"] == "commands" {
             break event;
         }
@@ -13174,7 +13535,8 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         command["sourceInfo"],
         json!({
             "path":prompt.canonicalize().unwrap(), "source":"extension:fixture",
-            "scope":"temporary", "origin":"top-level", "baseDir":root.path().canonicalize().unwrap()
+            "scope":"temporary", "origin":"top-level",
+            "baseDir":extension.parent().unwrap().canonicalize().unwrap()
         })
     );
     writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
@@ -13188,7 +13550,19 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         std::thread::sleep(Duration::from_millis(10));
     };
     reader.join().unwrap();
-    assert!(status.success(), "RPC process exited with {status}");
+    let stderr = stderr_reader.join().unwrap();
+    assert!(
+        status.success(),
+        "RPC process exited with {status}: {stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.ends_with("missing-theme.json was not found"))
+            .count(),
+        1,
+        "{stderr}"
+    );
 }
 
 // Workers inherit the CLI's process group. Executable extensions have their own

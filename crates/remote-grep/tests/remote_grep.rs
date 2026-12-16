@@ -18,7 +18,10 @@ struct Backend {
 impl GrepOperations for Backend {
     async fn is_directory(&self, path: &Path) -> Result<bool> {
         if path.ends_with("missing") {
-            return Err(Error::Config("missing".into()));
+            return Err(Error::Io(std::io::ErrorKind::NotFound.into()));
+        }
+        if path.ends_with("offline") {
+            return Err(Error::Config("offline".into()));
         }
         Ok(!path.ends_with("file.rs"))
     }
@@ -177,6 +180,9 @@ async fn grep_enforces_paths_limits_and_line_truncation() {
     );
     assert!(
         matches!(tool.invoke(json!({"pattern":"x","path":"missing"}),context()).await,Outcome::Failed(text) if text.contains("Path not found"))
+    );
+    assert!(
+        matches!(tool.invoke(json!({"pattern":"x","path":"offline"}),context()).await,Outcome::Failed(text) if text.contains("Could not check") && text.contains("offline"))
     );
     assert!(
         matches!(tool.invoke(json!({"pattern":"escape"}),context()).await,Outcome::Failed(text) if text.contains("outside"))

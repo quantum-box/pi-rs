@@ -1098,8 +1098,11 @@ async fn custom_http02_sdk_client_keeps_extensions_with_and_without_headers() {
         runtime_components::RuntimeComponents,
     };
     use aws_smithy_types::{body::SdkBody, config_bag::ConfigBag};
+    use pi_rs_core::{ClientIdentity, UserAgentMode};
     #[derive(Debug)]
-    struct InjectExtension;
+    struct InjectExtension {
+        user_agent: Option<&'static str>,
+    }
     impl Intercept for InjectExtension {
         fn name(&self) -> &'static str {
             "http02-extension"
@@ -1116,6 +1119,13 @@ async fn custom_http02_sdk_client_keeps_extensions_with_and_without_headers() {
             request
                 .extensions_mut()
                 .insert(String::from("caller-extension"));
+            if let Some(user_agent) = self.user_agent {
+                assert!(request.headers().contains_key(http02::header::USER_AGENT));
+                request.headers_mut().insert(
+                    http02::header::USER_AGENT,
+                    http02::HeaderValue::from_static(user_agent),
+                );
+            }
             *context.request_mut() = HttpRequest::try_from(request)?;
             Ok(())
         }
@@ -1123,6 +1133,8 @@ async fn custom_http02_sdk_client_keeps_extensions_with_and_without_headers() {
     #[derive(Debug, Clone)]
     struct Connector {
         custom: bool,
+        suffix: &'static str,
+        explicit_agent: Option<&'static str>,
         seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl HttpConnector for Connector {
@@ -1137,6 +1149,32 @@ async fn custom_http02_sdk_client_keeps_extensions_with_and_without_headers() {
                     Some("caller-extension")
                 );
                 assert_eq!(request.headers().get("x-custom").is_some(), this.custom);
+                let agents: Vec<_> = request
+                    .headers()
+                    .get_all(http02::header::USER_AGENT)
+                    .iter()
+                    .collect();
+                assert_eq!(agents.len(), 1);
+                let agent = agents[0].to_str().unwrap();
+                if let Some(explicit) = this.explicit_agent {
+                    assert_eq!(agent, explicit);
+                } else {
+                    let sdk = if this.suffix.is_empty() {
+                        agent
+                    } else {
+                        agent.strip_suffix(this.suffix).unwrap()
+                    };
+                    let parts: Vec<_> = sdk.split(' ').collect();
+                    assert_eq!(parts.len(), 3, "{agent}");
+                    assert!(parts[0].starts_with("aws-sdk-rust/"));
+                    assert!(parts[1].starts_with("os/"));
+                    assert!(parts[2].starts_with("lang/rust/"));
+                }
+                let aws_agent = request.headers()["x-amz-user-agent"].to_str().unwrap();
+                assert!(aws_agent.starts_with("aws-sdk-rust/"));
+                assert!(aws_agent.contains(" app/fixture-app"));
+                assert!(!aws_agent.contains("pi-rs"));
+                assert!(!aws_agent.contains("ignored-reserved"));
                 this.seen.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(HttpResponse::new(
                     400.try_into().unwrap(),
@@ -1145,10 +1183,74 @@ async fn custom_http02_sdk_client_keeps_extensions_with_and_without_headers() {
             })
         }
     }
-    for custom in [false, true] {
+    enum ExplicitAgent {
+        Adapter(&'static str),
+        SdkClient(&'static str),
+    }
+
+    let cases = [
+        (
+            None,
+            None,
+            concat!(" pi-rs/", env!("CARGO_PKG_VERSION"), " pi-rs-sdk"),
+        ),
+        (
+            Some((None, Some("9.9.9"), Some("embedder/4.5"))),
+            None,
+            " pi-rs/9.9.9 embedder/4.5",
+        ),
+        (Some((None, Some("9.9.9"), Some(""))), None, " pi-rs/9.9.9"),
+        (
+            Some((Some(UserAgentMode::Short), None, Some("embedded"))),
+            None,
+            " pi-rs embedded",
+        ),
+        (
+            Some((Some(UserAgentMode::Short), None, Some(""))),
+            None,
+            " pi-rs",
+        ),
+        (
+            Some((
+                Some(UserAgentMode::Custom("acme/1.0 (fixture)".into())),
+                None,
+                Some("ignored"),
+            )),
+            None,
+            " acme/1.0 (fixture)",
+        ),
+        (
+            Some((Some(UserAgentMode::Custom(String::new())), None, None)),
+            None,
+            "",
+        ),
+        (None, Some(ExplicitAgent::Adapter("caller/2")), ""),
+        (None, Some(ExplicitAgent::Adapter("")), ""),
+        (
+            None,
+            Some(ExplicitAgent::SdkClient("aws-sdk-rust/1.0 custom-proxy/2")),
+            "",
+        ),
+        (
+            Some((Some(UserAgentMode::Short), None, None)),
+            Some(ExplicitAgent::SdkClient(
+                "aws-sdk-rust/0.0.fixture os/fixture lang/rust/0.0.fixture",
+            )),
+            "",
+        ),
+    ];
+    for (identity, explicit_agent, suffix) in cases {
+        let (adapter_agent, sdk_client_agent) = match explicit_agent {
+            Some(ExplicitAgent::Adapter(value)) => (Some(value), None),
+            Some(ExplicitAgent::SdkClient(value)) => (None, Some(value)),
+            None => (None, None),
+        };
+        let custom = identity.is_some() || adapter_agent.is_some();
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connector = Connector {
             custom,
+            suffix,
+            explicit_agent: adapter_agent.or(sdk_client_agent),
             seen: seen.clone(),
         };
         let http_client = http_client_fn(move |_, _| SharedHttpConnector::new(connector.clone()));
@@ -1158,16 +1260,38 @@ async fn custom_http02_sdk_client_keeps_extensions_with_and_without_headers() {
             .credentials_provider(aws_credential_types::Credentials::new(
                 "test", "secret", None, None, "test",
             ))
+            .app_name(aws_types::app_name::AppName::new("fixture-app").unwrap())
             .http_client(http_client)
-            .interceptor(InjectExtension)
+            .interceptor(InjectExtension {
+                user_agent: sdk_client_agent,
+            })
             .build();
         let mut headers = http::HeaderMap::new();
         if custom {
             headers.insert("x-custom", http::HeaderValue::from_static("private"));
         }
-        let model = Bedrock::new(aws_sdk_bedrockruntime::Client::from_conf(config))
+        if let Some(agent) = adapter_agent {
+            headers.insert(
+                http::HeaderName::from_bytes(b"UsEr-AgEnT").unwrap(),
+                http::HeaderValue::from_static(agent),
+            );
+            headers.insert(
+                "x-amz-user-agent",
+                http::HeaderValue::from_static("ignored-reserved"),
+            );
+        }
+        let mut model = Bedrock::new(aws_sdk_bedrockruntime::Client::from_conf(config))
             .with_headers(headers)
             .unwrap();
+        if let Some((mode, version, client)) = identity {
+            model = model
+                .with_client_identity(&ClientIdentity {
+                    version: version.map(str::to_owned),
+                    user_agent: mode,
+                    client: client.map(str::to_owned),
+                })
+                .unwrap();
+        }
         let result = model
             .stream(ModelRequest {
                 model: "test-model".into(),

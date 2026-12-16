@@ -3133,7 +3133,7 @@ pub trait RegistryRefresher: Send + Sync {
         self.refresh(current).await
     }
 
-    /// Wait for optional discovery before a model request.
+    /// Prepare or wait for optional discovery before the model catalog refresh.
     async fn wait_for_model(&self, _budget: Duration) {}
 
     /// Whether this call needs a new catalog at its position in the tool turn.

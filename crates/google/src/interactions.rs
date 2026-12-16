@@ -112,7 +112,7 @@ impl Google {
             Progress::WaitingForModel,
         );
         let request_builder = self
-            .authenticate(self.client.post(url))
+            .model_post(url)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&body);
         let send = || async {

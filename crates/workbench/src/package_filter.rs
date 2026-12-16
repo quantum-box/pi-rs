@@ -152,13 +152,20 @@ pub fn votes(
 
 #[doc(hidden)]
 pub fn normalize_filter_home(home: &Path, suffix: &str) -> PathBuf {
+    normalize_filter_path(&join_filter_home(home, suffix))
+}
+
+#[doc(hidden)]
+pub fn join_filter_home(home: &Path, suffix: &str) -> PathBuf {
     // Node's path.join does not let a later absolute component replace home.
     let mut joined = home.as_os_str().to_owned();
     if !joined.is_empty() {
-        joined.push("/");
+        joined.push(std::path::MAIN_SEPARATOR_STR);
     }
+    #[cfg(windows)]
+    let suffix = suffix.replace('/', "\\");
     joined.push(suffix);
-    normalize_filter_path(Path::new(&joined))
+    PathBuf::from(joined)
 }
 
 #[doc(hidden)]
@@ -204,6 +211,20 @@ pub fn matches_resource(
 ) -> Result<bool> {
     let (pattern, _) = resolve_filter_pattern(pattern, exact, home)?;
     Ok(ResourceMatcher::new(&pattern, exact, directory_roots).matches(path, root))
+}
+
+/// Match a package theme, including package-relative spellings of external files.
+#[doc(hidden)]
+pub fn matches_package_theme(
+    path: &Path,
+    root: &Path,
+    pattern: &str,
+    exact: bool,
+    directory_roots: bool,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<bool> {
+    let (pattern, _) = resolve_filter_pattern(pattern, exact, home)?;
+    Ok(ResourceMatcher::new(&pattern, exact, directory_roots).matches_package_theme(path, root))
 }
 
 pub(crate) fn resolve_filter_pattern(
@@ -259,6 +280,88 @@ pub(crate) fn resolve_filter_pattern(
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_theme_filters_keep_relative_paths_on_the_same_volume() {
+        for (root, same_volume, other_volume, absolute) in [
+            (
+                r"C:\package",
+                r"\\?\C:\shared\theme.json",
+                r"D:\shared\theme.json",
+                "D:/shared/theme.json",
+            ),
+            (
+                r"\\server\share\package",
+                r"\\server\share\shared\theme.json",
+                r"\\server\other\shared\theme.json",
+                "//server/other/shared/theme.json",
+            ),
+            (
+                r"C:\Work\package",
+                r"\\?\c:\work\shared\theme.json",
+                r"D:\work\shared\theme.json",
+                "D:/work/shared/theme.json",
+            ),
+            (
+                r"\\Server\Share\Work\package",
+                r"\\?\UNC\server\share\work\shared\theme.json",
+                r"\\server\other\work\shared\theme.json",
+                "//server/other/work/shared/theme.json",
+            ),
+        ] {
+            let root = Path::new(root);
+            let same_volume = Path::new(same_volume);
+            let other_volume = Path::new(other_volume);
+            for directory_roots in [false, true] {
+                let matches = |path: &Path, pattern: &str, exact| {
+                    matches_package_theme(path, root, pattern, exact, directory_roots, || None)
+                        .unwrap()
+                };
+                assert!(matches(same_volume, "../shared/theme.json", true));
+                assert!(matches(same_volume, "../shared/*.json", false));
+                assert!(!matches(other_volume, "../shared/theme.json", true));
+                assert!(!matches(other_volume, "../shared/*.json", false));
+                assert!(matches(other_volume, absolute, true));
+            }
+        }
+    }
+
+    #[test]
+    fn package_theme_unc_filters_keep_verbatim_suffixes_relative_to_the_share() {
+        let theme = Path::new(r"\\?\UNC\server\share\work\shared.\theme.json");
+        for root in [
+            r"\\?\UNC\SERVER\Share\Work\package",
+            r"//SERVER/SHARE/Work/package",
+        ] {
+            let root = Path::new(root);
+            let matches = |pattern, exact| {
+                matches_package_theme(theme, root, pattern, exact, false, || None).unwrap()
+            };
+            assert!(matches("../shared./theme.json", true));
+            assert!(matches("../shared./*.json", false));
+            assert!(!matches("../shared/theme.json", true));
+        }
+
+        let share = Path::new(r"\\?\UNC\SERVER\Share");
+        assert!(
+            matches_package_theme(theme, share, "work/shared./theme.json", true, false, || {
+                None
+            })
+            .unwrap()
+        );
+        let different_share = Path::new(r"\\?\UNC\SERVER\Other\Work\package");
+        assert!(
+            !matches_package_theme(
+                theme,
+                different_share,
+                "../shared./theme.json",
+                true,
+                false,
+                || None
+            )
+            .unwrap()
+        );
+    }
 
     #[test]
     fn exact_overrides_accept_plain_and_verbatim_unc_paths() {
