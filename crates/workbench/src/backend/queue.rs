@@ -120,9 +120,9 @@ impl Processor {
                     images,
                 };
                 let result = async {
-                    if message.images.is_empty()
-                        && self.active_input_command(&message.input.content).await?
-                    {
+                    // Keep the original draft for the queue when command lookup misses.
+                    let command = message.input.content.trim_matches(crate::resources::is_prompt_space);
+                    if message.images.is_empty() && self.active_input_command(command).await? {
                         return Ok(());
                     }
                     if let Some(message) = self.prepare(message, InputSource::Interactive).await? {
@@ -265,9 +265,13 @@ impl Processor {
                 .await
                 .map_err(|_| Error::Config("resource discovery stopped".into()))?;
         }
-        if let Some(name) = message
-            .input
-            .content
+        let content = message.input.content.as_str();
+        let command = if source == InputSource::Interactive {
+            content.trim_matches(crate::resources::is_prompt_space)
+        } else {
+            content
+        };
+        if let Some(name) = command
             .strip_prefix('/')
             .and_then(|text| text.split_whitespace().next())
             && self
@@ -279,6 +283,17 @@ impl Processor {
             return Err(Error::Config(
                 "an extension command cannot be queued".into(),
             ));
+        }
+        // Match idle TUI submission before running input hooks. Unknown commands
+        // and RPC messages must retain their original text, including whitespace.
+        if command != content
+            && self
+                .resources
+                .lock()
+                .expect("resource catalog")
+                .has_prompt_command(command)
+        {
+            message.input.content = command.to_owned();
         }
         if self.registry.has_input_hooks() {
             let streaming = {
@@ -667,6 +682,62 @@ mod tests {
             let result = host.append_usage(record).await;
             *self.result.lock().unwrap() = Some(result);
             Ok(pi_rs::InputAction::Continue)
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_commands_expand_only_recognized_interactive_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        let prompt = root.path().join("greet.md");
+        let skill = root.path().join("sample/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: sample\ndescription: Example\n---\nRead carefully").unwrap();
+        std::fs::write(&prompt, "Hello $1").unwrap();
+        let mut args = <crate::Cli as clap::Parser>::parse_from([
+            "pi", "--no-skills", "--no-prompt-templates", "--no-themes",
+        ]);
+        args.workspace = root.path().into();
+        args.session = root.path().join("session.jsonl");
+        let session = args.open_session().unwrap();
+        let resources = crate::resources::Resources::load_with_discovered(
+            &args,
+            &pi_rs::DiscoveredResources {
+                skill_paths: vec![skill],
+                prompt_paths: vec![prompt],
+                theme_paths: vec![],
+            },
+        ).unwrap();
+        let (_ready, resources_ready) = tokio::sync::watch::channel(true);
+        let processor = Processor {
+            commands: mpsc::channel(1).0,
+            inputs: mpsc::channel(1).0,
+            active: Default::default(),
+            snapshot: Arc::new(Mutex::new(SessionSnapshot::from_session(&session, false))),
+            resources: Arc::new(Mutex::new(resources)),
+            resources_ready,
+            registry: Registry::default(),
+            lifecycle_timeout: Duration::from_secs(5),
+            rpc_selection_hooks: None,
+            trace: false,
+        };
+        for kind in [InputKind::Steer, InputKind::FollowUp] {
+            for (source, draft, expected) in [
+                (InputSource::Interactive, " /greet \"two words\"  ", "Hello two words"),
+                (InputSource::Interactive, " /skill:sample  ", "Read carefully"),
+                (InputSource::Interactive, " /skill:missing  ", " /skill:missing  "),
+                (InputSource::Rpc, " /greet world  ", " /greet world  "),
+            ] {
+                let message = QueuedMessage {
+                    input: QueuedInput { id: Uuid::new_v4(), kind, content: draft.into() },
+                    images: vec![],
+                };
+                let actual = processor.prepare(message, source).await.unwrap().unwrap();
+                if draft.contains("skill:sample") {
+                    assert!(actual.input.content.contains(expected), "{:?}", actual.input.content);
+                } else {
+                    assert_eq!(actual.input.content, expected);
+                }
+            }
         }
     }
 
