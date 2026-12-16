@@ -1,8 +1,8 @@
 //! Standalone checkpointable tools with an explicitly registered replay policy.
 use super::{
-    AsyncTaskCall, AsyncTaskResult, DurableAsyncTool, DurableParkCancel, DurableTaskHost,
-    DurableTaskResult, DurableToolProgress, DurableToolResume, DurableToolStep, DurableWait,
-    ToolIdentity,
+    AsyncTaskCall, AsyncTaskResult, CodeModeToolDiscovery, DurableAsyncTool, DurableParkCancel,
+    DurableTaskHost, DurableTaskResult, DurableToolProgress, DurableToolResume, DurableToolStep,
+    DurableWait, ToolIdentity,
 };
 use crate::task::{Checkpoint, Task, WaitFor};
 use crate::task_scheduler::{AdmissionHandle, Handler, Scheduler, Step};
@@ -315,7 +315,7 @@ fn register_with_policy(
     let has_hook = hook.is_some();
     let handler: Arc<dyn Handler> = Arc::new(Executor {
         stateful: None,
-        tool,
+        tool: tool.clone(),
         identity,
         implementation: implementation.into(),
         version,
@@ -339,7 +339,9 @@ fn register_with_policy(
         has_hook,
     )?;
     Ok(Arc::new(
-        TaskTool::new(spec, kind, replay_safe, version, handler).with_deferred_arguments(),
+        TaskTool::new(spec, kind, replay_safe, version, handler)
+            .with_deferred_arguments()
+            .with_script_discovery(tool.as_ref()),
     ))
 }
 
@@ -483,7 +485,7 @@ pub(super) fn register_conversation_candidate(
     let has_conversation_cancel = conversation_cancel.is_some();
     let handler: Arc<dyn Handler> = Arc::new(Executor {
         stateful,
-        tool,
+        tool: tool.clone(),
         identity,
         implementation: implementation.into(),
         version,
@@ -497,8 +499,9 @@ pub(super) fn register_conversation_candidate(
         conversation_identity,
         woken_identity: None,
     });
-    let mut adapter =
-        TaskTool::new(spec, kind, replay_safe, version, handler).with_deferred_arguments();
+    let mut adapter = TaskTool::new(spec, kind, replay_safe, version, handler)
+        .with_deferred_arguments()
+        .with_script_discovery(tool.as_ref());
     if has_hook {
         adapter = adapter.with_conversation_hooks(
             selection.clone().ok_or("missing selection")?,
@@ -1529,9 +1532,27 @@ impl DurableTaskHost for Host<'_, '_> {
     }
 
     fn code_mode_namespaces(&self) -> Result<Vec<pi_rs_core::CodeModeNamespace>, String> {
-        self.admission
-            .code_mode_namespaces()
-            .map_err(|error| error.to_string())
+        Ok(self.code_mode_tool_discovery()?.namespaces)
+    }
+
+    fn code_mode_tool_discovery(&self) -> Result<CodeModeToolDiscovery, String> {
+        let mut discovery = self
+            .admission
+            .code_mode_tool_discovery()
+            .map_err(|error| error.to_string())?;
+        // Direct children take precedence over namespace children with the same
+        // public name when the VM dispatches a call.
+        for (name, tool) in self.children {
+            discovery.tool_namespaces.remove(name);
+            discovery.original_names.remove(name);
+            if let Some(namespace) = tool.script_tool_namespace() {
+                discovery.tool_namespaces.insert(name.clone(), namespace);
+            }
+            if let Some(original) = tool.script_tool_original_name() {
+                discovery.original_names.insert(name.clone(), original);
+            }
+        }
+        Ok(discovery)
     }
 
     fn supports_code_mode_start(&self) -> bool {

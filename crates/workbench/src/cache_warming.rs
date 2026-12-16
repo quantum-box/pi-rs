@@ -10,8 +10,8 @@ use std::time::Duration;
 use futures_util::{StreamExt, task::AtomicWaker};
 use pi_rs::{
     AgentInput, CacheRetention, CacheWarmingAction, CacheWarmingDecision, CacheWarmingPhase, Event,
-    Model, ModelEvent, ModelMetadata, ModelRequest, Notification, Registry, ResolvedModelIdentity,
-    Session, Usage, UsageReport,
+    Model, ModelEvent, ModelMetadata, ModelRequest, ModelResourceReaderOrigins, Notification,
+    Registry, ResolvedModelIdentity, Session, Usage, UsageReport,
 };
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use uuid::Uuid;
@@ -284,7 +284,12 @@ fn cache_warming_model(args: &Cli) -> pi_rs::Result<WorkbenchModel> {
 }
 
 impl<'a> Capture<'a> {
-    pub fn new(args: &'a Cli, prompt: bool, controller: Controller) -> Self {
+    pub fn new(
+        args: &'a Cli,
+        prompt: bool,
+        controller: Controller,
+        mcp_catalog: Option<Arc<runtime::LiveMcpCatalog>>,
+    ) -> Self {
         let policy = if prompt {
             Policy::load(args).map(Arc::new)
         } else {
@@ -294,7 +299,10 @@ impl<'a> Capture<'a> {
             .as_ref()
             .ok()
             .and_then(|_| cache_warming_model(args).ok())
-            .map(Arc::new);
+            .map(|mut model| {
+                model.mcp_catalog = mcp_catalog;
+                Arc::new(model)
+            });
         Self {
             args,
             controller,
@@ -425,8 +433,6 @@ impl<'a> Capture<'a> {
             refreshing: None,
         }));
         self.context = Some(context.clone());
-        let mut request = request.clone();
-        request.max_output_tokens = 1;
         let candidate = Candidate {
             path: self.args.session.clone(),
             workspace: self.args.workspace.clone(),
@@ -435,7 +441,7 @@ impl<'a> Capture<'a> {
                 provider: self.args.provider.id().into(),
                 model: request.model.clone(),
             },
-            request,
+            request: ReplayRequest::capture(request),
             model: model.clone(),
             mode: Mode::load,
             registry: self.registry.clone(),
@@ -580,12 +586,60 @@ impl Controller {
     }
 }
 
+struct ReplayRequest {
+    request: ModelRequest,
+    reader_origins: ModelResourceReaderOrigins,
+}
+
+impl ReplayRequest {
+    fn capture(request: &ModelRequest) -> Self {
+        let mut request = request.clone();
+        request.max_output_tokens = 1;
+        Self {
+            request,
+            reader_origins: ModelResourceReaderOrigins::capture(),
+        }
+    }
+
+    async fn refresh(
+        &self,
+        model: &dyn Model,
+        session: Uuid,
+        external_id: &str,
+    ) -> Option<(Usage, ModelMetadata)> {
+        self.reader_origins
+            .scope(async {
+                let mut stream = model
+                    .stream_in_session_with_identity(
+                        Uuid::new_v4(),
+                        session,
+                        external_id,
+                        self.request.clone(),
+                    )
+                    .await
+                    .ok()?;
+                let mut metadata = ModelMetadata::default();
+                while let Some(event) = stream.next().await {
+                    match event.ok()? {
+                        ModelEvent::Metadata(value) => metadata = value,
+                        ModelEvent::Complete {
+                            usage: Some(usage), ..
+                        } => return Some((usage, metadata)),
+                        _ => {}
+                    }
+                }
+                None
+            })
+            .await
+    }
+}
+
 struct Candidate {
     path: PathBuf,
     workspace: PathBuf,
     session: Uuid,
     identity: ResolvedModelIdentity,
-    request: ModelRequest,
+    request: ReplayRequest,
     model: Arc<dyn Model>,
     mode: fn(&Path) -> Option<Mode>,
     registry: Option<Arc<Registry>>,
@@ -743,32 +797,14 @@ impl Candidate {
     }
 
     async fn refresh(&self, external_id: &str) -> Option<(Usage, ModelMetadata)> {
-        let mut stream = self
-            .model
-            .stream_in_session_with_identity(
-                Uuid::new_v4(),
-                self.session,
-                external_id,
-                self.request.clone(),
-            )
-            .await
-            .ok()?;
-        let mut metadata = ModelMetadata::default();
-        while let Some(event) = stream.next().await {
-            match event.ok()? {
-                ModelEvent::Metadata(value) => metadata = value,
-                ModelEvent::Complete {
-                    usage: Some(usage), ..
-                } => {
-                    metadata
-                        .resolved_model
-                        .get_or_insert_with(|| self.identity.clone());
-                    return Some((usage, metadata));
-                }
-                _ => {}
-            }
-        }
-        None
+        let (usage, mut metadata) = self
+            .request
+            .refresh(self.model.as_ref(), self.session, external_id)
+            .await?;
+        metadata
+            .resolved_model
+            .get_or_insert_with(|| self.identity.clone());
+        Some((usage, metadata))
     }
 }
 
@@ -859,6 +895,164 @@ mod tests {
         }))
         .unwrap();
         assert!(Mode::from_loaded(&settings).is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_replay_carries_shortened_mcp_reader_origin_outside_the_request() {
+        use pi_rs::{
+            ContextChange, ContextRequest, Extension, ExtensionResult, ExtensionState,
+            ImageContent, Invocation, Message, Outcome, Record, ToolCall,
+        };
+        use serde_json::json;
+
+        const READER: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+
+        struct FormatArguments;
+        #[async_trait::async_trait]
+        impl Extension for FormatArguments {
+            fn id(&self) -> &str {
+                "format-arguments"
+            }
+
+            fn context(
+                &self,
+                request: &mut ContextRequest<'_>,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<ContextChange> {
+                for message in request.messages.iter_mut() {
+                    if let Message::Assistant { calls, .. } = message {
+                        for call in calls {
+                            let args: serde_json::Value =
+                                serde_json::from_str(&call.arguments).unwrap();
+                            call.arguments = serde_json::to_string_pretty(&args).unwrap();
+                        }
+                    }
+                }
+                Ok(ContextChange::Changed)
+            }
+        }
+
+        struct ImageModel(bool);
+
+        #[async_trait::async_trait]
+        impl Model for ImageModel {
+            async fn stream(&self, mut request: ModelRequest) -> pi_rs::Result<ModelStream> {
+                tokio::task::yield_now().await;
+                super::super::mcp_model_content::project_tool_results(
+                    &mut request,
+                    [],
+                    &Default::default(),
+                );
+                let Message::Tool { content, .. } = request
+                    .messages
+                    .iter()
+                    .find(|message| matches!(message, Message::Tool { .. }))
+                    .unwrap()
+                else {
+                    unreachable!()
+                };
+                let images = pi_rs::extract_tool_images(content.clone()).1;
+                if self.0 {
+                    assert_eq!(
+                        images,
+                        [ImageContent {
+                            data: "YQ==".into(),
+                            mime_type: "image/png".into(),
+                        }]
+                    );
+                } else {
+                    assert!(images.is_empty());
+                }
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: Some(Usage {
+                            input_tokens: 1,
+                            output_tokens: 1,
+                        }),
+                    }),
+                ])))
+            }
+        }
+
+        let operation_id = Uuid::new_v4();
+        let events = [
+            Event::Created {
+                session_id: Uuid::new_v4(),
+            },
+            Event::Assistant {
+                content: String::new(),
+                invocations: vec![Invocation {
+                    operation_id,
+                    call: ToolCall {
+                        id: "read".into(),
+                        name: READER.into(),
+                        arguments: json!({"uri":"mock://image"}).to_string(),
+                    },
+                }],
+                usage: None,
+                request_id: None,
+            },
+            Event::ToolStarted {
+                operation_id,
+                tool_execution: None,
+            },
+            Event::ToolFinished {
+                operation_id,
+                outcome: Outcome::Structured {
+                    data: json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]}),
+                    attachments: vec![],
+                },
+                states: Default::default(),
+            },
+        ];
+        let records = (0_u64..)
+            .zip(events)
+            .map(|(index, event)| Record {
+                timestamp: None,
+                run_id: None,
+                version: 3,
+                id: index + 1,
+                parent: (index > 0).then_some(index),
+                event,
+            })
+            .collect();
+        let journal = Session::from_records_with_metadata(
+            records,
+            [(4, json!({"piRsResourceReader":READER}))].into(),
+        )
+        .unwrap();
+        let session_id = journal.session_id();
+        let mut sdk = pi_rs::SessionBuilder::new(Arc::new(ImageModel(true)), "fixture")
+            .extension(Arc::new(FormatArguments))
+            .unwrap()
+            .build(journal)
+            .unwrap();
+
+        let mut captured = None;
+        sdk.prompt_with_observer("Review the image", &mut |notification| {
+            if let Notification::Request(request) = notification {
+                captured = Some(ReplayRequest::capture(request));
+            }
+        })
+        .await
+        .unwrap();
+        let captured = captured.unwrap();
+        assert!(
+            !serde_json::to_string(&captured.request)
+                .unwrap()
+                .contains("piRsResourceReader")
+        );
+
+        // A sibling request with the same body has no access to the replay's provenance.
+        let unrelated = ReplayRequest::capture(&captured.request);
+        let (replayed, unrelated) = tokio::join!(
+            captured.refresh(&ImageModel(true), session_id, "fixture"),
+            unrelated.refresh(&ImageModel(false), session_id, "fixture"),
+        );
+        assert!(replayed.is_some());
+        assert!(unrelated.is_some());
     }
 
     #[tokio::test]
@@ -1043,7 +1237,7 @@ mod tests {
             let candidate = Candidate {
             path: path.clone(), workspace: root.path().to_owned(), session: id,
             identity: ResolvedModelIdentity { provider: "fixture".into(), model: "model".into() },
-            request: ModelRequest { model: "model".into(), messages: vec![], tools: vec![], max_output_tokens: 1 },
+            request: ReplayRequest::capture(&ModelRequest { model: "model".into(), messages: vec![], tools: vec![], max_output_tokens: 1 }),
             model: model.clone(), mode: idle_mode, registry: None,
             policy: Arc::new(Policy { delay: Duration::from_millis(20), late_margin: Duration::from_secs(1), retention: CacheRetention::Short,
                 price: Some(serde_json::from_value(serde_json::json!({"input":10.0,"output":1.0,"cacheRead":1.0,"cacheWrite":20.0})).unwrap()) }),
@@ -1128,12 +1322,12 @@ mod tests {
                 provider: "fixture".into(),
                 model: "model".into(),
             },
-            request: ModelRequest {
+            request: ReplayRequest::capture(&ModelRequest {
                 model: "model".into(),
                 messages: vec![],
                 tools: vec![],
                 max_output_tokens: 1,
-            },
+            }),
             model: model.clone(),
             mode: idle_mode,
             registry: None,
@@ -1258,12 +1452,12 @@ mod tests {
                 provider: "fixture".into(),
                 model: "model".into(),
             },
-            request: ModelRequest {
+            request: ReplayRequest::capture(&ModelRequest {
                 model: "model".into(),
                 messages: vec![],
                 tools: vec![],
                 max_output_tokens: 1,
-            },
+            }),
             model: Arc::new(FlakyRefresh {
                 attempts: AtomicUsize::new(0),
                 retry_started: tokio::sync::Notify::new(),

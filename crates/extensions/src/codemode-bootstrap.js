@@ -51,6 +51,7 @@
     };
     const tools = Object.create(null);
     const aliases = new Map();
+    const registered = new Map();
     for (const tool of __catalog) {
         const call = async (args = {}) => {
             const result = JSON.parse(await __call_tool(tool.name, JSON.stringify(args)));
@@ -59,13 +60,251 @@
         };
         tools[tool.name] = call;
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
+        if (tool.namespace) registered.set(tool.name, tool.namespace);
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
     }
     for (const [alias, original] of aliases) {
         if (!(alias in tools)) tools[alias] = original === null ? () => { throw new Error("ambiguous tool alias"); } : tools[original];
     }
-    globalThis.tools = Object.freeze(tools);
+    const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const comparablePath = name => name.split("__").map(comparable).join("__");
+    const mcpServers = new Set([...registered.values()]
+        .filter(owner => owner.startsWith("mcp__"))
+        .map(owner => owner.slice(5)));
+    const mcpServerKeys = new Set([...mcpServers].map(comparable));
+    const resolveMcpServer = (part, paths, label) => {
+        if (mcpServers.has(part)) return part;
+        const wanted = comparable(part);
+        const matches = new Set([...mcpServers].filter(server => comparable(server) === wanted));
+        // Keep path-based lookups for host tools without registration metadata.
+        for (const path of paths) {
+            if (comparable(path[1]) === wanted) matches.add(path[1]);
+        }
+        if (matches.size > 1) {
+            throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
+        }
+        return matches.values().next().value;
+    };
+    const checkEmbeddedNamespace = (parts, label) => {
+        if (!embeddedServers.size || parts.length < 3) return;
+        const path = parts.map(comparable).join("__");
+        for (const server of embeddedServers) {
+            const owner = comparablePath(server);
+            if (path === owner || path.startsWith(owner + "__")) {
+                throw new TypeError("Ambiguous namespace " + label + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+    };
+    const checkMemberPath = (prefix, key, label) => {
+        if (embeddedServers.size && prefix !== undefined) {
+            checkEmbeddedNamespace((prefix + key).split("__"), label);
+        }
+    };
+    // Aliases and namespaces are lookups only. Keep enumeration and 'in'
+    // checks tied to the actual exported members.
+    const members = (target, names, label, prefix, owner) => {
+        const candidates = names.map(name => ({ name, key: comparable(name) }));
+        return new Proxy(Object.freeze(target), {
+            get(object, key, receiver) {
+                if (typeof key !== "string") return Reflect.get(object, key, receiver);
+                if (Object.hasOwn(object, key)) {
+                    // Only the full flat key identifies the tool across a server boundary.
+                    if (prefix) checkMemberPath(prefix, key, label + "." + key);
+                    return Reflect.get(object, key, receiver);
+                }
+                if (key in Object.prototype || key === "then" || key === "toJSON") {
+                    return Reflect.get(object, key, receiver);
+                }
+                // Check the supplied boundary before resolving the parent or normalizing a member.
+                checkMemberPath(prefix, key, label + "." + key);
+                if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
+                const wanted = comparable(key);
+                const matches = candidates.filter(item => item.key === wanted);
+                const split = prefix === undefined ? -1 : key.indexOf("__");
+                const serverPath = prefix === "mcp__" && (split !== -1 || mcpServerKeys.has(wanted));
+                const mcpPath = prefix === "" && split !== -1 && mcpServers.size > 0 &&
+                    comparable(key.slice(0, split)) === "mcp";
+                // After an MCP server was selected, a known child namespace
+                // owns the rest of a mixed path just as it does a dotted one.
+                if (prefix?.startsWith("mcp__") && prefix !== "mcp__" && split > 0 && !key.includes("___")) {
+                    const child = namespace(prefix + key.slice(0, split));
+                    if (child) return child[key.slice(split + 2)];
+                }
+                // A flat tool such as web-search may be spelled Web__Search.
+                // Resolve that spelling before traversing a coincidental web
+                // namespace, but never choose between two matching tools.
+                const flat = !serverPath && !mcpPath && matches.some(item => !item.name.includes("__"));
+                if (flat && split !== -1 && matches.length > 1) {
+                    throw new TypeError("Ambiguous tool " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                // If the caller joined segments (McpDocs__ListUsers),
+                // the sole whole-name match wins over an unrelated
+                // mcpdocs namespace. Otherwise honor the selected parent.
+                const joined = !serverPath && !mcpPath && split !== -1 && matches.length === 1 &&
+                    comparable(key.slice(0, split)) !== comparable(matches[0].name.split("__", 1)[0]);
+                if (!flat && joined && prefix !== undefined && !key.includes("___")) {
+                    // A matching namespace still takes precedence over a
+                    // sibling's collapsed spelling, including mixed paths.
+                    const group = namespace(prefix + key);
+                    if (group) return group;
+                }
+                // Within tools.mcp, an explicit server segment owns the remaining path.
+                if (!flat && !joined && split !== -1 && !key.includes("___")) {
+                    const parent = namespace(prefix + key.slice(0, split));
+                    if (parent) return parent[key.slice(split + 2)];
+                }
+                if (prefix !== undefined && requiresExactName(prefix, wanted)) {
+                    throw new TypeError("Ambiguous namespace " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                if (!serverPath && !mcpPath && (flat || !key.includes("___")) && matches.length === 1 &&
+                    (prefix === undefined || aliases.get(prefix + matches[0].name) !== null)) {
+                    const name = matches[0].name;
+                    checkMemberPath(prefix, name, label + "." + key);
+                    return object[name];
+                }
+                if (prefix !== undefined && key.includes("___")) {
+                    throw new TypeError("Ambiguous tool path " + label + "." + key + ". Use an exact name from ALL_TOOLS.");
+                }
+                if (prefix !== undefined) {
+                    const group = namespace(prefix + key);
+                    if (group) return group;
+                }
+                if (key in object) return Reflect.get(object, key, receiver);
+                const suggestions = matches.length ? matches : candidates.filter(item =>
+                    wanted && (item.key.includes(wanted) || wanted.includes(item.key)));
+                let message = label + "." + key + " does not exist.";
+                if (suggestions.length) {
+                    message += " Did you mean " + suggestions.slice(0, 5).map(item => label + "." + item.name).join(", ") + "?";
+                } else if (names.length <= 20) {
+                    message += " Available: " + names.join(", ") + ".";
+                }
+                if (prefix !== undefined) {
+                    const path = owner ? owner + "." + prefix.slice(owner.length + 2) + key :
+                        serverPath && split !== -1 ? "mcp." + key : prefix + key;
+                    message += " await api(" + JSON.stringify(path) + ") shows the APIs it may mean.";
+                }
+                throw new TypeError(message + " Check for a member with " + JSON.stringify(key) + " in " + label + ".");
+            },
+        });
+    };
+    // A run of three underscores can end the server name or start the
+    // tool name. Keep that flat key callable, but avoid guessing a split.
+    // Reserve aliases relative to each real parent. Flattening the entire
+    // path could shadow an unrelated server such as docs__v2 vs docsv2.
+    const exactOnly = new Set();
+    const embeddedAliases = new Set();
+    const requiresExactName = (prefix, key) => exactOnly.has(prefix + key) ||
+        (embeddedAliases.size > 0 && embeddedAliases.has(comparablePath(prefix) + key));
+    const embeddedServers = new Set();
+    const identifiers = [];
+    const namespaces = new Set();
+    for (const name of aliases.keys()) {
+        // A server name is one registered identifier. Do not turn a
+        // separator inside it into a child of an unrelated server.
+        const owner = registered.get(name) ?? registered.get(aliases.get(name));
+        if (owner?.startsWith("mcp__")) {
+            const server = owner.slice(5);
+            if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) {
+                if (server.includes("__")) {
+                    embeddedServers.add(owner);
+                    // A server may also be spelled by a different server's
+                    // child path. Reserve the alias at each boundary.
+                    if (name.startsWith(owner + "__")) {
+                        for (let i = owner.indexOf("__", 5); i !== -1; i = owner.indexOf("__", i + 2)) {
+                            const parent = comparablePath(owner.slice(0, i + 2));
+                            embeddedAliases.add(parent + comparable(name.slice(i + 2)));
+                        }
+                    }
+                }
+                exactOnly.add(comparable(name));
+                exactOnly.add("mcp__" + comparable(name.slice(5)));
+                exactOnly.add("mcp__" + comparable(server));
+                continue;
+            }
+            // A shortened name may truncate the server itself. Only names
+            // under the literal owner can contribute members to its view.
+            if (!name.startsWith(owner + "__")) continue;
+        }
+        const boundary = name.indexOf("___");
+        if (boundary === -1) {
+            identifiers.push(name);
+            for (let i = name.indexOf("__"); i !== -1; i = name.indexOf("__", i + 2)) {
+                namespaces.add(name.slice(0, i));
+            }
+            continue;
+        }
+        const parts = name.split(/_{2,}/);
+        let parent = "";
+        for (const [i, part] of parts.entries()) {
+            exactOnly.add(parent + comparable(parts.slice(i).join("")));
+            // Either side of the delimiter may carry extra underscores.
+            // The registered MCP prefix itself is always literal.
+            if (parent.length + part.length >= boundary && !(i === 0 && name.startsWith("mcp__"))) {
+                exactOnly.add(parent + comparable(part));
+            }
+            // Stop at the first ambiguous boundary. An _lab sibling
+            // cannot reserve members under an exactly selected lab.
+            if (parent.length > boundary) break;
+            parent += part + "__";
+        }
+    }
+    const paths = identifiers.map(name => name.split("__"));
+    const groups = new Map();
+    const namespace = requested => {
+        if (groups.has(requested)) return groups.get(requested);
+        // Resolve one segment at a time. Never mix the tools of servers
+        // whose names differ only in punctuation or letter case.
+        let candidates = paths;
+        const parts = requested.split("__");
+        for (const [i, part] of parts.entries()) {
+            const nested = candidates.filter(path => path.length > i + 1);
+            if (!nested.length) return undefined;
+            candidates = nested.filter(path => path[i] === part);
+            if (candidates.length) continue;
+            const parent = i ? nested[0].slice(0, i).join("__") + "__" : "";
+            const wanted = comparable(part);
+            if (requiresExactName(parent, wanted)) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
+            if (i === 1 && nested[0][0] === "mcp") {
+                const server = resolveMcpServer(part, nested, "tools." + requested);
+                candidates = nested.filter(path => path[i] === server);
+            } else {
+                candidates = nested.filter(path => comparable(path[i]) === wanted);
+            }
+            if (!candidates.length) return undefined;
+            if (candidates.some(path => path[i] !== candidates[0][i])) {
+                throw new TypeError("Ambiguous namespace tools." + requested + ". Use an exact name from ALL_TOOLS.");
+            }
+        }
+        // A nested tool prefix like docs.v2 can spell the registered
+        // server docs__v2. A namespace view cannot disambiguate that
+        // path, so require an exact flat tool name before dispatch.
+        const resolved = candidates[0].slice(0, parts.length);
+        checkEmbeddedNamespace(resolved, "tools." + requested);
+        const prefix = resolved.join("__");
+        if (groups.has(prefix)) return groups.get(prefix);
+        const label = "tools." + prefix;
+        const keys = candidates.map(path => path.slice(parts.length).join("__"));
+        const group = () => {
+            throw new TypeError(label + " is a namespace, not a tool: call one of its tools, " +
+                label + "." + keys[0] + "(args). await api(" + JSON.stringify(prefix) + ") shows them.");
+        };
+        // Function metadata must not shadow nested namespaces.
+        delete group.name;
+        delete group.length;
+        for (const key of keys) {
+            Object.defineProperty(group, key, { value: tools[prefix + "__" + key], enumerable: true });
+        }
+        const owner = resolved[0] === "mcp" && resolved.length > 1
+            ? resolved.slice(0, 2).join("__")
+            : undefined;
+        const view = members(group, keys, label, prefix + "__", owner);
+        groups.set(prefix, view);
+        return view;
+    };
+    globalThis.tools = members(tools, identifiers, "tools", "");
     globalThis.ALL_TOOLS = Object.freeze(__catalog.map(({ name, description }) => Object.freeze({ name, description })));
     globalThis.searchTools = async (...args) => {
         // Normalize public arguments through the same JSON boundary as Pi.
@@ -205,7 +444,7 @@
         if (!reply.ok) throw new Error(reply.error);
         return reply.value;
     };
-    globalThis.models = Object.freeze({
+    const models = {
         getModelsOfType: (...args) => listModels(false, false, ...args),
         getAvailableOfType: (...args) => listModels(true, false, ...args),
         getModelOfType: async (...args) => {
@@ -217,7 +456,8 @@
         },
         classify: (model, context, options) => modelOperation("classify", model, context, options),
         generateImages: (model, context, options) => modelOperation("generateImages", model, context, options),
-    });
+    };
+    globalThis.models = members(models, Object.keys(models), "models");
     const exitToken = Symbol("exit");
     globalThis.exit = () => { throw exitToken; };
     globalThis.__run = async action => {
