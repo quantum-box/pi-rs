@@ -28684,7 +28684,7 @@ impl Harness {
                         return Err(Error::Invalid("block-aware after-tool hook failed".into()));
                     }
                     result
-                        .validate_runtime_block_limits()
+                        .validate_runtime_block_content_limits()
                         .map_err(Error::Invalid)?;
                     let mut block_result = result.result;
                     let leading_output = result.leading;
@@ -28721,6 +28721,20 @@ impl Harness {
                             }
                         }
                         validate_tool_metadata(&c.tool_filters, &mut metadata);
+                        if result.blocks_changed
+                            && serde_json::to_vec(&(
+                                &metadata.details,
+                                &metadata.structured_output,
+                                &metadata.attachments,
+                                &metadata.diagnostics,
+                            ))?
+                            .len()
+                                > 65_536
+                        {
+                            return Err(Error::Invalid(
+                                "block-aware tool metadata exceeds limits".into(),
+                            ));
+                        }
                         if is_pending {
                             c.tool_results.push(metadata);
                         } else if let Some(existing) = c
@@ -46545,10 +46559,14 @@ mod scheduler_tests {
             Project(u64),
             ProjectText(u64),
             ProjectAfterLegacy(u64),
+            ProjectAfterAttachmentChange(u64),
             PublishMetadata(u64),
             PublishBlockMetadata(u64),
             ProjectBlocks(u64),
+            PublishBlockAttachments(u64),
+            RepairBlockData,
             AppendBlock,
+            AppendDiagnostic,
             RewritePlainText,
             LegacyNote,
             ReplaceWithSameText,
@@ -46573,9 +46591,13 @@ mod scheduler_tests {
         }
 
         fn projection(value: u64) -> String {
+            projection_with_attachments(value, value)
+        }
+
+        fn projection_with_attachments(value: u64, attachment_value: u64) -> String {
             Outcome::Structured {
                 data: data(value),
-                attachments: attachments(value),
+                attachments: attachments(attachment_value),
             }
             .tool_content()
         }
@@ -46600,14 +46622,22 @@ mod scheduler_tests {
             ) -> Result<Option<(ToolResult, OutputProvenance)>, String> {
                 let mut result = result.clone();
                 let provenance = match *self {
-                    Self::Project(value) | Self::ProjectAfterLegacy(value) => {
+                    Self::Project(value)
+                    | Self::ProjectAfterLegacy(value)
+                    | Self::ProjectAfterAttachmentChange(value) => {
                         if matches!(self, Self::ProjectAfterLegacy(_)) {
                             assert_eq!(result.output, "plain (legacy)");
                         }
                         if value == 2 {
                             assert_eq!(result.output, projection(1));
                             assert_eq!(result.structured_output, Some(data(1)));
-                            assert_eq!(result.attachments, attachments(1));
+                            let attachment_value =
+                                if matches!(self, Self::ProjectAfterAttachmentChange(_)) {
+                                    2
+                                } else {
+                                    1
+                                };
+                            assert_eq!(result.attachments, attachments(attachment_value));
                         }
                         result.output = projection(value);
                         result.structured_output = Some(data(value));
@@ -46641,7 +46671,10 @@ mod scheduler_tests {
                     }
                     Self::PublishBlockMetadata(_)
                     | Self::ProjectBlocks(_)
+                    | Self::PublishBlockAttachments(_)
+                    | Self::RepairBlockData
                     | Self::AppendBlock
+                    | Self::AppendDiagnostic
                     | Self::LegacyNote
                     | Self::ReplaceWithSameBlocks
                     | Self::Keep => {
@@ -46656,14 +46689,23 @@ mod scheduler_tests {
                     self,
                     Self::PublishBlockMetadata(_)
                         | Self::ProjectBlocks(_)
+                        | Self::PublishBlockAttachments(_)
+                        | Self::RepairBlockData
                         | Self::AppendBlock
+                        | Self::AppendDiagnostic
                         | Self::LegacyNote
                         | Self::ReplaceWithSameBlocks
                 )
             }
 
             fn supports_runtime_tool_block_metadata(&self) -> bool {
-                matches!(self, Self::PublishBlockMetadata(_) | Self::ProjectBlocks(_))
+                matches!(
+                    self,
+                    Self::PublishBlockMetadata(_)
+                        | Self::ProjectBlocks(_)
+                        | Self::PublishBlockAttachments(_)
+                        | Self::RepairBlockData
+                )
             }
 
             async fn after_tool_blocks_with_provenance(
@@ -46699,8 +46741,34 @@ mod scheduler_tests {
                                 .insert("attachments".into(), json!(attachments(value)));
                             OutputProvenance::Replaced
                         }
+                        Self::PublishBlockAttachments(value) => {
+                            assert!(!result.extra.contains_key("structuredOutput"));
+                            assert_eq!(result.extra.get("attachments"), Some(&json!([])));
+                            rewritten
+                                .extra
+                                .insert("attachments".into(), json!(attachments(value)));
+                            OutputProvenance::Infer
+                        }
+                        Self::RepairBlockData => {
+                            assert!(!result.extra.contains_key("structuredOutput"));
+                            assert_eq!(result.extra.get("attachments"), Some(&json!([])));
+                            rewritten.output = vec![json!({
+                                "type": "text",
+                                "text": projection_with_attachments(2, 1),
+                            })];
+                            rewritten.extra.insert("structuredOutput".into(), data(2));
+                            OutputProvenance::Replaced
+                        }
                         Self::AppendBlock => {
                             rewritten.output.push(json!({"type":"text", "text":"note"}));
+                            OutputProvenance::Retained
+                        }
+                        Self::AppendDiagnostic => {
+                            rewritten.diagnostics.push(ToolDiagnostic {
+                                severity: DiagnosticSeverity::Info,
+                                code: Some("block_note".into()),
+                                message: "n".repeat(1024),
+                            });
                             OutputProvenance::Retained
                         }
                         Self::LegacyNote => {
@@ -46722,8 +46790,10 @@ mod scheduler_tests {
             initial_error: bool,
             final_error: bool,
             schema_rejects: bool,
+            large_invalid: bool,
             block_backed: bool,
             projected_value: Option<u64>,
+            attachment_value: Option<u64>,
             is_structured: bool,
         }
 
@@ -46733,8 +46803,10 @@ mod scheduler_tests {
             initial_error: false,
             final_error: false,
             schema_rejects: false,
+            large_invalid: false,
             block_backed: false,
             projected_value: Some(1),
+            attachment_value: None,
             is_structured: true,
         };
         let repaired = Case {
@@ -46829,6 +46901,33 @@ mod scheduler_tests {
                 ..projected
             },
             Case {
+                name: "provenance_block_attachments_preserve_unvalidated_data",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::PublishBlockAttachments(2),
+                    Edit::ProjectAfterAttachmentChange(2),
+                    Edit::AppendNote,
+                ],
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_block_data_preserves_hidden_attachments",
+                edits: &[Edit::Project(1), Edit::RepairBlockData, Edit::AppendNote],
+                projected_value: Some(2),
+                attachment_value: Some(1),
+                ..projected
+            },
+            Case {
+                name: "provenance_large_invalid_raw_metadata_with_block_diagnostic",
+                edits: &[Edit::AppendDiagnostic],
+                large_invalid: true,
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
                 name: "provenance_final_block_invalid",
                 edits: &[Edit::ProjectBlocks(1), Edit::AppendNote],
                 schema_rejects: true,
@@ -46859,10 +46958,20 @@ mod scheduler_tests {
         ] {
             let name = case.name;
             for (checkpointable, reopen) in [(false, false), (true, false), (true, true)] {
+                // This input fits the ordinary metadata budget but exceeds the
+                // checkpointable task's separate 60 KiB receipt limit.
+                if checkpointable && case.large_invalid {
+                    continue;
+                }
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("db");
                 let release = Arc::new(Semaphore::new(0));
-                let outcome = if case.initial_error {
+                let outcome = if case.large_invalid {
+                    Outcome::Structured {
+                        data: json!("x".repeat(65_000)),
+                        attachments: vec![],
+                    }
+                } else if case.initial_error {
                     Outcome::Failed("original failure".into())
                 } else {
                     Outcome::Succeeded("plain".into())
@@ -47015,7 +47124,11 @@ mod scheduler_tests {
                 let (index, text, is_structured) = results[0];
                 assert_eq!(is_structured, Some(case.is_structured), "{context}");
                 let expected_text = match case.projected_value {
-                    Some(value) => format!("{}\r\nnote", projection(value)),
+                    Some(value) => format!(
+                        "{}\r\nnote",
+                        projection_with_attachments(value, case.attachment_value.unwrap_or(value)),
+                    ),
+                    None if case.large_invalid => String::new(),
                     None => outcome.tool_content(),
                 };
                 if case.block_backed {
@@ -47034,6 +47147,8 @@ mod scheduler_tests {
                         Some(binding.message_id),
                         "{context}",
                     );
+                } else if case.large_invalid {
+                    assert!(!text.contains("xxxxxxxx"), "{context}");
                 } else if case.final_error || case.schema_rejects {
                     assert!(text.starts_with(&expected_text), "{context}: {text}");
                 } else {
@@ -47048,11 +47163,23 @@ mod scheduler_tests {
                     .map(data);
                 assert_eq!(result.structured_output, expected_data, "{context}");
                 let expected_attachments = case
-                    .projected_value
+                    .attachment_value
+                    .or(case.projected_value)
                     .filter(|_| !case.schema_rejects)
                     .map(attachments)
                     .unwrap_or_default();
                 assert_eq!(result.attachments, expected_attachments, "{context}");
+                if case.large_invalid {
+                    assert!(!result.metadata_truncated, "{context}");
+                    let expected_note = "n".repeat(1024);
+                    assert!(
+                        result.diagnostics.iter().any(|diagnostic| {
+                            diagnostic.code.as_deref() == Some("block_note")
+                                && diagnostic.message == expected_note
+                        }),
+                        "{context}"
+                    );
+                }
                 assert_eq!(
                     result
                         .diagnostics
