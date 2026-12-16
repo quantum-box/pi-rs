@@ -248,12 +248,10 @@ impl CodeModeDispatch {
                     Some("classify" | "generateImages")
                 );
             let namespace = self.namespace_for(&call.name);
-            if let Some((child, deadline)) = host.admitted_code_mode_child(
-                &key,
-                namespace.as_deref(),
-                &call.name,
-                &call.arguments,
-            )? {
+            if let Some((child, deadline)) = host
+                .admitted_code_mode_child(&key, namespace.as_deref(), &call.name, &call.arguments)
+                .await?
+            {
                 if !model_operation {
                     self.record_child_deadline(host, id, deadline.unwrap_or(new_deadline))
                         .await?;
@@ -320,7 +318,8 @@ impl CodeModeDispatch {
                             Some(&namespace),
                             &call.name,
                             &call.arguments,
-                        )?
+                        )
+                        .await?
                         .ok_or("Code Mode namespace admission is missing")?;
                     if admitted.task_id() != admitted_call.task_id() {
                         return Err("Code Mode namespace child changed at admission".into());
