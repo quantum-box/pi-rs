@@ -11937,41 +11937,25 @@ fn cycle_model(
     worker: &mut Option<Worker>,
     reverse: bool,
 ) -> Result<()> {
-    use super::model_selection::{ScopedChoice, next_model_from, qualified_model};
     view.supersede_model_selection();
-    let current = view.model_choice(args);
-    let discovered;
-    let choices = if !args.has_model_scope() {
-        if view.available_models.is_empty() {
-            start_model_picker(args, view, ModelListIntent::Cycle { reverse });
-            return Ok(());
-        }
-        discovered = view
-            .available_models
-            .iter()
-            .filter_map(|model| qualified_model(model, &args.model_profiles))
-            .map(|(provider, model)| ScopedChoice {
-                provider,
-                model: model.to_owned(),
-                thinking: None,
-            })
-            .collect::<Vec<_>>();
-        discovered.as_slice()
-    } else {
-        args.model_scope.as_slice()
-    };
-    let Some(choice) = next_model_from(args, (&current.provider, &current.model), choices, reverse)
-    else {
-        let text = if !args.has_model_scope() {
-            "Only one model available"
-        } else {
+    let live_worker = worker.as_mut().filter(|worker| worker.busy);
+    let live = live_worker.as_ref().map(|_| view.prepare_live_choice(args));
+    let current = live.as_ref().unwrap_or(args);
+    if !current.has_model_scope() && view.available_models.is_empty() {
+        start_model_picker(args, view, ModelListIntent::Cycle { reverse });
+        return Ok(());
+    }
+    let Some(choice) = next_cycle_model(current, args, &view.available_models, reverse) else {
+        let text = if current.has_model_scope() {
             "Only one model in scope"
+        } else {
+            "Only one model available"
         };
         view.show_status(args.tui_mode, text.into());
         return Ok(());
     };
-    if let Some(worker) = worker.as_mut().filter(|worker| worker.busy) {
-        let selected = view.prepare_live_choice(args).prepare_model_change(
+    if let (Some(worker), Some(current)) = (live_worker, live) {
+        let selected = current.prepare_model_change(
             choice.provider,
             choice.model,
             choice.thinking,
@@ -11993,6 +11977,41 @@ fn cycle_model(
     }
     view.show_status(args.tui_mode, model_cycle_status(args, None));
     Ok(())
+}
+
+fn next_cycle_model(
+    current: &Cli,
+    catalog_owner: &Cli,
+    models: &[String],
+    reverse: bool,
+) -> Option<super::model_selection::ScopedChoice> {
+    use super::model_selection::{ScopedChoice, next_model, qualified_model};
+
+    if current.has_model_scope() {
+        return next_model(current, &current.model_scope, reverse);
+    }
+    // The view keeps discovery results for the settled selection. Use the
+    // live account's rows for this cycle without replacing the view's cache.
+    let mut rebased;
+    let models = if current.model_profiles.openrouter_snapshot()
+        != catalog_owner.model_profiles.openrouter_snapshot()
+    {
+        rebased = models.to_vec();
+        replace_openrouter_models(&mut rebased, &openrouter_model_ids(current));
+        rebased.as_slice()
+    } else {
+        models
+    };
+    let choices: Vec<_> = models
+        .iter()
+        .filter_map(|model| qualified_model(model, &current.model_profiles))
+        .map(|(provider, model)| ScopedChoice {
+            provider,
+            model: model.to_owned(),
+            thinking: None,
+        })
+        .collect();
+    next_model(current, &choices, reverse)
 }
 
 fn model_cycle_status(args: &Cli, reasoning: Option<bool>) -> String {
@@ -15686,6 +15705,107 @@ mod tests {
         assert_eq!(args.model, "after");
         assert!(view.live_model_choices.is_empty());
     }
+
+    #[test]
+    fn live_cycle_uses_the_scope_for_the_pending_and_accepted_openrouter_route() {
+        use super::*;
+        use clap::Parser;
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "apiKey": "fixture-a",
+                "models": [{"id": ALTERNATE, "headers": {"Authorization": "Bearer fixture-b"}}]
+            }}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+
+        let mut view = View {
+            available_models: [ALTERNATE, ALLOWED]
+                .map(|id| format!("openrouter/{id}"))
+                .to_vec(),
+            ..View::default()
+        };
+        let catalogs =
+            crate::model_selection::catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(
+            [ALTERNATE, MASKED, ALLOWED]
+                .map(|id| format!("openrouter/{id}"))
+                .to_vec(),
+            &catalogs,
+        );
+        assert_eq!(args.model_scope.len(), 2);
+
+        let selected = view
+            .prepare_live_choice(&args)
+            .prepare_model_change(
+                args.provider.clone(),
+                ALTERNATE.into(),
+                None,
+                pi_rs::ModelSelectSource::Set,
+                crate::ModelChangeMode::Live,
+            )
+            .unwrap();
+        let id = uuid::Uuid::new_v4();
+        view.live_model_choices.push_back(LiveModelChoice {
+            id,
+            selected,
+            status: "Model: fixture/alternate".into(),
+            persist: None,
+        });
+
+        for accepted in [false, true] {
+            if accepted {
+                view.accept_model_choice(&json!({"id": id, "success": true}), &mut args);
+            }
+            let current = view.prepare_live_choice(&args);
+            assert_eq!(current.model, ALTERNATE);
+            assert!(!current.model_profiles.has_openrouter_catalog());
+            assert_eq!(
+                next_cycle_model(&current, &args, &view.available_models, false)
+                    .unwrap()
+                    .model,
+                MASKED
+            );
+            assert!(args.model_profiles.has_openrouter_catalog());
+            assert_eq!(args.model_scope.len(), 2);
+        }
+    }
+
+    #[test]
+    fn unscoped_live_cycle_replaces_openrouter_rows_from_the_old_catalog() {
+        use super::*;
+        use clap::Parser;
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        let mut args = Cli::parse_from(["pi", "--offline", "--model", "local"]);
+        args.model_profiles = crate::model_profiles::Profiles::default();
+        let current = Cli {
+            model_profiles: args
+                .model_profiles
+                .with_openrouter_catalog(Some(&json!({(ALLOWED): {}})))
+                .unwrap(),
+            ..args.clone()
+        };
+        let rows = ["ollama/local".into(), format!("openrouter/{MASKED}")];
+
+        let next = next_cycle_model(&current, &args, &rows, false).unwrap();
+        assert_eq!(next.qualified(), format!("openrouter/{ALLOWED}"));
+        assert_eq!(rows[1], format!("openrouter/{MASKED}"));
+    }
+
     #[test]
     fn live_router_acknowledgement_adopts_the_worker_level_and_events() {
         use super::*;
