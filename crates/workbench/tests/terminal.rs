@@ -9970,14 +9970,20 @@ fn startup_openrouter_refresh_preserves_streaming_queues() {
     let cache = home.join("openrouter-models.json");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !cache.is_file() {
-        assert!(Instant::now() < deadline, "startup catalog was not published");
+        assert!(
+            Instant::now() < deadline,
+            "startup catalog was not published"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 
     master.write_all(b"queued steering\r").unwrap();
     master.write_all(b"queued follow-up\x11").unwrap();
     output_until(&mut master, |text| {
-        assert!(!text.contains("cannot redirect controls for an active session"), "{text}");
+        assert!(
+            !text.contains("cannot redirect controls for an active session"),
+            "{text}"
+        );
         pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
             let queued = session.queued_inputs();
             [
@@ -9986,9 +9992,9 @@ fn startup_openrouter_refresh_preserves_streaming_queues() {
             ]
             .into_iter()
             .all(|(kind, text)| {
-                queued.iter().any(|message| {
-                    message.input.kind == kind && message.input.content == text
-                })
+                queued
+                    .iter()
+                    .any(|message| message.input.kind == kind && message.input.content == text)
             })
         })
     });
