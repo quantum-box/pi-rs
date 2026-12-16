@@ -4829,9 +4829,18 @@ fn bounded_numbered_edit_diff(diff: String) -> String {
         [Some(first), Some(second)] if second >= cutoff => {
             // Keep the first row of each kind even if one side alone fills the output budget.
             let gap = "\n ...\n";
-            let budget = (MAX_OUTPUT_BYTES - gap.len()) / 2;
-            let head = output_prefix(diff[first..second].trim_end_matches('\n'), budget);
-            let tail = output_prefix(&diff[second..], MAX_OUTPUT_BYTES - gap.len() - head.len());
+            let budget = MAX_OUTPUT_BYTES - gap.len();
+            let head_text = diff[first..second].trim_end_matches('\n');
+            let tail_text = &diff[second..];
+            // Give each side half first, then transfer bytes it could not use.
+            let tail = output_prefix(tail_text, budget.div_ceil(2));
+            let head = output_prefix(head_text, budget - tail.len());
+            let tail = output_prefix(tail_text, budget - head.len());
+            let focused = focus_long_edit_rows(head_text, tail_text, head.len(), tail.len());
+            let (head, tail) = match &focused {
+                Some((head, tail)) => (head.as_str(), tail.as_str()),
+                None => (head, tail),
+            };
             format!("{head}{gap}{tail}{OUTPUT_TRUNCATED}")
         }
         [None, Some(first)] if first >= cutoff => {
@@ -4841,6 +4850,52 @@ fn bounded_numbered_edit_diff(diff: String) -> String {
         }
         _ => bounded(diff),
     }
+}
+
+// Both slices start at a numbered change row. Show the first differing
+// bytes when both rows are clipped inside a long common prefix.
+fn focus_long_edit_rows(
+    head: &str,
+    tail: &str,
+    head_limit: usize,
+    tail_limit: usize,
+) -> Option<(String, String)> {
+    fn row_parts(text: &str) -> Option<(&str, &str)> {
+        let row = text.split('\n').next()?;
+        let (_, content) = row.get(1..)?.trim_start_matches(' ').split_once(' ')?;
+        Some(row.split_at(row.len() - content.len()))
+    }
+
+    let (head_gutter, head_content) = row_parts(head)?;
+    let (tail_gutter, tail_content) = row_parts(tail)?;
+    if head_gutter.len() + head_content.len() <= head_limit
+        || tail_gutter.len() + tail_content.len() <= tail_limit
+    {
+        return None;
+    }
+    let shared = head_content
+        .bytes()
+        .zip(tail_content.bytes())
+        .take_while(|(head, tail)| head == tail)
+        .count();
+    if shared < (head_limit - head_gutter.len()).min(tail_limit - tail_gutter.len())
+        || (shared == head_content.len() && shared == tail_content.len())
+    {
+        return None;
+    }
+    let mut start = shared.saturating_sub(24);
+    while !head_content.is_char_boundary(start) {
+        start -= 1;
+    }
+    let excerpt = |gutter: &str, content: &str, limit: usize| {
+        let marker = "… ";
+        let content = output_prefix(&content[start..], limit - gutter.len() - marker.len());
+        format!("{gutter}{marker}{content}")
+    };
+    Some((
+        excerpt(head_gutter, head_content, head_limit),
+        excerpt(tail_gutter, tail_content, tail_limit),
+    ))
 }
 
 fn operation_timeout(
@@ -7985,15 +8040,28 @@ mod tests {
 
     #[test]
     fn large_numbered_edit_diff_keeps_first_removed_and_added_rows() {
-        // Even one changed line can fill the byte budget before the other side starts.
+        let long = format!(
+            "{}LONG-SIDE-MARKER{}",
+            "猫".repeat(10_240),
+            "猫".repeat(10_240)
+        );
+        // Return unused bytes to either side, regardless of marker order.
         for (first, second) in [('-', '+'), ('+', '-')] {
-            let long = "猫".repeat(MAX_OUTPUT_BYTES / 2);
-            let diff = format!("{first}1 {long}\n{second}1 short side");
-            let preview = bounded_numbered_edit_diff(diff);
-            assert!(preview.starts_with(&format!("{first}1 猫")));
-            assert!(preview.contains(&format!("\n{second}1 short side")));
-            assert!(preview.ends_with(OUTPUT_TRUNCATED));
-            assert!(preview.len() <= MAX_OUTPUT_BYTES + OUTPUT_TRUNCATED.len());
+            for (first_text, second_text) in [(long.as_str(), "short"), ("short", long.as_str())] {
+                let diff = format!("{first}1 {first_text}\n{second}1 {second_text}");
+                let preview = bounded_numbered_edit_diff(diff);
+                let body = preview.strip_suffix(OUTPUT_TRUNCATED).unwrap();
+                assert!(body.starts_with(&format!("{first}1 ")));
+                assert!(body.contains(&format!("\n{second}1 ")));
+                assert!(body.contains("LONG-SIDE-MARKER"));
+                let short_row = if first_text == "short" {
+                    format!("{first}1 short")
+                } else {
+                    format!("{second}1 short")
+                };
+                assert!(body.lines().any(|line| line == short_row));
+                assert!((MAX_OUTPUT_BYTES - 2..=MAX_OUTPUT_BYTES).contains(&body.len()));
+            }
         }
 
         let diff = format!(" 1 {}\n+2 added", "context".repeat(MAX_OUTPUT_BYTES));
@@ -8001,6 +8069,20 @@ mod tests {
         assert!(preview.contains("\n+2 added"));
         assert!(preview.ends_with(OUTPUT_TRUNCATED));
         assert!(preview.len() <= MAX_OUTPUT_BYTES + OUTPUT_TRUNCATED.len());
+    }
+
+    #[test]
+    fn long_edit_rows_show_the_change_after_a_shared_prefix() {
+        let common = "猫".repeat(10_240);
+        let suffix = "犬".repeat(10_240);
+        let diff = format!("- 1 {common}前{suffix}\n+ 1 {common}後{suffix}");
+        let preview = bounded_numbered_edit_diff(diff);
+        let body = preview.strip_suffix(OUTPUT_TRUNCATED).unwrap();
+        let rows: Vec<_> = body.lines().collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with("- 1 … ") && rows[0].contains("猫前犬"));
+        assert!(rows[2].starts_with("+ 1 … ") && rows[2].contains("猫後犬"));
+        assert!(body.len() <= MAX_OUTPUT_BYTES);
     }
 
     #[test]

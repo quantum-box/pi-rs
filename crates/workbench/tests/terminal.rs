@@ -16974,6 +16974,11 @@ fn tool_model_before_reply(
 
 fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    configure_edit_preview_command(&mut command, root, endpoint);
+    command
+}
+
+fn configure_edit_preview_command(command: &mut Command, root: &std::path::Path, endpoint: &str) {
     command
         .current_dir(root)
         .env("PI_RS_HOME", root.join("home"))
@@ -16991,7 +16996,6 @@ fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
             "--endpoint",
             endpoint,
         ]);
-    command
 }
 
 fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
@@ -17335,59 +17339,103 @@ fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
 
 fn large_edit_keeps_both_sides_before_and_after_execution_in_both_modes() {
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
-    let old = "old".to_owned() + &"x".repeat(60 * 1024);
+    let old = format!(
+        "old {} OLD-MARKER {}",
+        "x".repeat(30 * 1024),
+        "y".repeat(30 * 1024)
+    );
+    let original = format!("{old}\n");
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("large.txt");
-        std::fs::write(&path, format!("{old}\n")).unwrap();
+        let release = root.path().join("release-preview-ack");
+        std::fs::write(&path, &original).unwrap();
         let (endpoint, server) = edit_preview_model(
             vec![json!({"path":"large.txt","oldText":old,"newText":"new-long-line"})],
             1,
         );
-        let mut command = edit_preview_command(root.path(), &endpoint);
-        command.args(["--tui-mode", mode, "--no-session"]);
-        // Fit the bounded excerpt in the transcript so both stages can be checked
-        // in complete frames without scrolling or relying on accumulated output.
-        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 480, 100);
+        // Route the real worker through a proxy that holds only the frame acknowledgement.
+        let proxy = root.path().join("edit-preview-worker.py");
+        std::fs::write(
+            &proxy,
+            root.path(),
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+
+source = sys.stdin.buffer
+release = pathlib.Path(os.environ["PI_RS_TEST_PREVIEW_ACK_RELEASE"])
+with subprocess.Popen([os.environ["PI_RS_TEST_PREVIEW_WORKER"], *sys.argv[1:]],
+                      stdin=subprocess.PIPE) as worker:
+    if "--worker-settings-stdin" in sys.argv:
+        size = source.read(8)
+        assert len(size) == 8
+        settings = source.read(int.from_bytes(size, "big"))
+        assert len(settings) == int.from_bytes(size, "big")
+        worker.stdin.write(size + settings)
+        worker.stdin.flush()
+    for line in source:
+        if json.loads(line)["type"] == "edit_preview_ready":
+            deadline = time.monotonic() + 10
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    worker.terminate()
+                    sys.exit("timed out waiting to forward the edit preview acknowledgement")
+                time.sleep(0.005)
+        worker.stdin.write(line)
+        worker.stdin.flush()
+    worker.stdin.close()
+    sys.exit(worker.wait())
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = terminal_fixture_command(root.path(), "success");
+        configure_edit_preview_command(&mut command, root.path(), &endpoint);
+        command
+            .env("PI_RS_TEST_TERMINAL_WORKER", proxy)
+            .env("PI_RS_TEST_PREVIEW_WORKER", env!("CARGO_BIN_EXE_pi"))
+            .env("PI_RS_TEST_PREVIEW_ACK_RELEASE", &release)
+            .args(["--tui-mode", mode, "--no-session"]);
+        // Leave room for the whole 50 KiB excerpt in both terminal modes.
+        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 480, 140);
         output_until(&mut master, |text| text.contains("Ctrl+O"));
         master.write_all(b"replace the large line\r").unwrap();
 
         let has_one_diff = |text: &str| {
             text.matches("-1 old").count() == 1
+                && text.contains("OLD-MARKER")
                 && text.matches("+1 new-long-line").count() == 1
                 && text.contains("[Output truncated at 50 KiB]")
         };
-        read_terminal_until(
+        let mut output = Vec::new();
+        wait_for_synchronized_frame(
             &mut master,
-            Duration::from_secs(30),
-            "large numbered diff before and after dispatch",
-            |text| {
-                let live = completed_frame(text, |frame| {
-                    let plain = completion_terminal_text(frame);
-                    !plain.contains("Edit fixture finished") && has_one_diff(&plain)
-                });
-                let settled = completed_frame(text, |frame| {
-                    let plain = completion_terminal_text(frame);
-                    plain.contains("Edit fixture finished") && has_one_diff(&plain)
-                });
-                live && settled
-            },
-            || format!("terminal mode: {mode}"),
+            &mut output,
+            "large numbered diff before dispatch",
+            |frame| has_one_diff(&completion_terminal_text(frame)),
         );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{mode}");
+        std::fs::write(&release, "").unwrap();
 
-        master.write_all(b"\x0f").unwrap();
-        read_terminal_until(
+        let settled_diff = |frame: &str| {
+            let plain = completion_terminal_text(frame);
+            assert!(!plain.contains("Edit preview omitted"), "{mode}");
+            plain.contains("Edit fixture finished") && has_one_diff(&plain)
+        };
+        wait_for_synchronized_frame(
             &mut master,
-            Duration::from_secs(10),
+            &mut output,
+            "large numbered diff after execution",
+            settled_diff,
+        );
+        master.write_all(b"\x0f").unwrap();
+        wait_for_synchronized_frame(
+            &mut master,
+            &mut output,
             "large numbered diff after expansion",
-            |text| {
-                completed_frame(text, |frame| {
-                    let plain = completion_terminal_text(frame);
-                    plain.contains("Edit fixture finished") && has_one_diff(&plain)
-                })
-            },
-            || format!("terminal mode: {mode}"),
+            |frame| frame.contains("Tool output: expanded") && settled_diff(frame),
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "new-long-line\n");
         server.join().unwrap();

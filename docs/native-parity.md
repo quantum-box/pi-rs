@@ -4069,7 +4069,10 @@ frame, timeout, or cancellation.
 If the diff exceeds the space beneath its heading, the live frame shows a
 numbered excerpt including both additions and deletions when present. The
 preview and execution result share the 50 KiB numbered diff limit and retain
-both kinds of changes when present. The user's scroll position is preserved. A picker,
+both kinds of changes when present. When one side uses less of the byte budget,
+the other side can use the remainder. If two clipped change rows share a long
+prefix that would hide their first difference, the excerpt starts near that
+difference. The user's scroll position is preserved. A picker,
 dialog, or active fullscreen transcript search lets a covered edit proceed
 after the frontend draws the current view. Fresh scrollback rows can still show
 the preview in regular mode. If the frontend does not respond within two seconds,
@@ -4133,7 +4136,9 @@ The fullscreen picker test serves a local model list
 while the fixture holds the tool calls, then verifies that both a standalone
 edit and a short-deadline Codemode edit finish with the picker open.
 A worker protocol check holds the frame acknowledgement to verify that the
-file has not changed and that cancellation prevents mutation.
+file has not changed and that cancellation prevents mutation. A PTY fixture
+holds the same acknowledgement to check the long-line excerpt before mutation,
+then checks that it remains visible after execution and after expanding output.
 
 ### Terminal input and redraw checkpoint
 
