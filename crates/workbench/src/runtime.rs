@@ -665,7 +665,7 @@ impl Runtime {
                 .expect("MCP startups")
                 .deferred_polls
                 .remove(&request.name);
-            catalog.set_tool_name_owners(tool_name_owners);
+            catalog.record_publication(tool_name_owners);
             self.registry = registry;
             self.system_prompt = system_prompt;
             catalog.state.lock().expect("MCP catalog").servers = servers;
@@ -739,12 +739,8 @@ impl Runtime {
     ) -> Result<()> {
         let catalog = self.catalog.clone();
         let _mutation = catalog.refresh.lock().await;
-        mcp_config::check_manager_connection(
-            args,
-            &self.registry.registered_mcp_servers(),
-            name,
-            config,
-        )?;
+        let registrations = self.registry.registered_mcp_servers();
+        mcp_config::check_manager_connection(args, &registrations, name, config)?;
         if cancel.is_cancelled() {
             return Err(pi_rs::Error::Cancelled);
         }
@@ -755,18 +751,7 @@ impl Runtime {
         }
         self.mcp_sign_in.retain(|pending| pending != name);
         self.mcp_auth_required.remove(name);
-        let attempt = mcp_config::BackgroundDiscovery::reconnect(
-            args.clone(),
-            name.into(),
-            config.clone(),
-            catalog.wait_for_close(name),
-        );
-        catalog
-            .startups
-            .lock()
-            .expect("MCP startups")
-            .pending
-            .insert(name.into(), attempt);
+        catalog.queue_manager_reconnect(args, name, config, &registrations);
         Ok(())
     }
 
@@ -815,7 +800,8 @@ impl Runtime {
             Err(pi_rs::Error::Cancelled) => return Err(pi_rs::Error::Cancelled),
             Err(error) => {
                 check_config()?;
-                let failure = FailedMcpStartup::new(name, config, &error, true);
+                let declaration = catalog.declared_configs(&registrations).remove(name);
+                let failure = FailedMcpStartup::new(name, config, &error, true, declaration);
                 if let Some(pending) = &failure.sign_in {
                     self.mcp_auth_required.insert(name.into(), pending.clone());
                 } else {
@@ -841,7 +827,7 @@ impl Runtime {
             registry.register(replacement.clone())?;
             let prompt = catalog.select_mcp_tools(&mut registry, &servers, None)?;
             tool_name_owners.remember(&replacement);
-            catalog.set_tool_name_owners(tool_name_owners);
+            catalog.record_publication(tool_name_owners);
             self.registry = registry;
             self.system_prompt = prompt;
             let declaration = catalog.declared_configs(&self.registry).remove(name);
@@ -1407,8 +1393,12 @@ pub(super) struct LiveMcpCatalog {
     closing: std::sync::Mutex<Vec<McpCloseTask>>,
 }
 
+fn mcp_namespace_key(name: &str) -> String {
+    name.replace('-', "_")
+}
+
 struct McpCloseTask {
-    name: String,
+    namespace: String,
     task: tokio::task::JoinHandle<()>,
     finished: CancellationToken,
 }
@@ -1481,6 +1471,7 @@ struct McpStartups {
     first_model_refreshed: bool,
     deferred_polls: std::collections::BTreeMap<String, McpCatalogPoll>,
     published_tool_names: McpToolNameOwners,
+    earlier_catalogs: Vec<std::sync::Weak<McpExtension>>,
 }
 
 struct McpCatalogPoll {
@@ -1505,6 +1496,7 @@ impl Drop for McpCatalogPoll {
 }
 
 struct FailedMcpStartup {
+    declaration: Option<serde_json::Value>,
     reconnecting: bool,
     exposure: mcp_config::StartupExposure,
     sign_in: Option<mcp_config::PendingSignIn>,
@@ -1517,6 +1509,7 @@ impl FailedMcpStartup {
         config: &pi_rs_workbench::mcp::ServerConfig,
         error: &pi_rs::Error,
         reconnecting: bool,
+        declaration: Option<serde_json::Value>,
     ) -> Self {
         let sign_in = match error {
             pi_rs::Error::AuthorizationRequired { challenge, .. } => {
@@ -1529,6 +1522,7 @@ impl FailedMcpStartup {
             _ => None,
         };
         Self {
+            declaration,
             reconnecting,
             diagnostic: sign_in
                 .is_none()
@@ -1612,8 +1606,13 @@ impl McpStartups {
             match finish(&name, &attempt, result) {
                 Ok(server) => connected.push(server),
                 Err(error) => {
-                    let failure =
-                        FailedMcpStartup::new(&name, &attempt.config, &error, attempt.reconnecting);
+                    let failure = FailedMcpStartup::new(
+                        &name,
+                        &attempt.config,
+                        &error,
+                        attempt.reconnecting,
+                        attempt.declaration.clone(),
+                    );
                     self.failed.insert(name, failure);
                 }
             }
@@ -1764,12 +1763,46 @@ impl LiveMcpCatalog {
         }
     }
 
+    fn queue_manager_reconnect(
+        &self,
+        args: &Cli,
+        name: &str,
+        config: &pi_rs_workbench::mcp::ServerConfig,
+        registrations: &[pi_rs::RegisteredMcpServer],
+    ) {
+        let mut attempt = mcp_config::BackgroundDiscovery::reconnect(
+            args.clone(),
+            name.into(),
+            config.clone(),
+            self.wait_for_close(name),
+        );
+        attempt.declaration =
+            mcp_config::effective_registered_configs(registrations, &self.configured_namespaces)
+                .remove(name);
+        self.startups
+            .lock()
+            .expect("MCP startups")
+            .pending
+            .insert(name.into(), attempt);
+    }
+
     fn stop_startup(&self, name: &str) {
+        let namespace = mcp_namespace_key(name);
         let mut startups = self.startups.lock().expect("MCP startups");
-        startups.failed.remove(name);
-        startups.deferred_polls.remove(name);
-        if let Some(attempt) = startups.pending.remove(name) {
-            self.close_startup_in_background(name.into(), attempt);
+        startups
+            .failed
+            .retain(|name, _| mcp_namespace_key(name) != namespace);
+        startups
+            .deferred_polls
+            .retain(|name, _| mcp_namespace_key(name) != namespace);
+        let pending = startups
+            .pending
+            .keys()
+            .find(|name| mcp_namespace_key(name) == namespace)
+            .cloned();
+        if let Some(name) = pending {
+            let attempt = startups.pending.remove(&name).expect("MCP startup attempt");
+            self.close_startup_in_background(name, attempt);
         }
     }
 
@@ -1794,7 +1827,6 @@ impl LiveMcpCatalog {
     }
 
     async fn wait_for_startups(&self, current: &Registry, budget: Duration) {
-        let previous = self.snapshot();
         let declarations = self.declared_configs(current);
         let ready = self
             .startups
@@ -1802,11 +1834,11 @@ impl LiveMcpCatalog {
             .expect("MCP startups")
             .pending
             .iter()
-            .filter(|(name, _)| {
-                previous
-                    .declarations
-                    .get(*name)
-                    .is_none_or(|old| declarations.get(*name) == Some(old))
+            .filter(|(name, attempt)| {
+                attempt
+                    .declaration
+                    .as_ref()
+                    .is_none_or(|started| declarations.get(*name) == Some(started))
             })
             .map(|(_, attempt)| attempt.readiness())
             .collect::<Vec<_>>();
@@ -1843,7 +1875,8 @@ impl LiveMcpCatalog {
     async fn publish_startups(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
-        self.retire_changed_servers(&previous, &self.declared_configs(current));
+        let declarations = self.declared_configs(current);
+        self.retire_changed_servers(&previous, &declarations);
         let mut ready = PendingMcpConnections {
             catalog: self,
             servers: self.take_ready_startups(current),
@@ -1860,9 +1893,16 @@ impl LiveMcpCatalog {
             .collect();
         let prepared = self.prepare_refresh(current, &previous, servers, &ready.servers)?;
         ready.retain_unadopted(&prepared.servers);
-        self.set_tool_name_owners(prepared.tool_name_owners);
+        self.record_publication(prepared.tool_name_owners);
         report_mcp_demotions(&previous.servers, &prepared.servers);
         let mut state = self.state.lock().expect("MCP catalog");
+        for server in &prepared.servers {
+            if let Some(declaration) = declarations.get(&server.server_name) {
+                state
+                    .declarations
+                    .insert(server.server_name.clone(), declaration.clone());
+            }
+        }
         state.servers = prepared.servers;
         state.installed_ids = prepared.installed_ids;
         Ok(Some(prepared.update))
@@ -1876,11 +1916,24 @@ impl LiveMcpCatalog {
             .clone()
     }
 
-    fn set_tool_name_owners(&self, owners: McpToolNameOwners) {
-        self.startups
-            .lock()
-            .expect("MCP startups")
-            .published_tool_names = owners;
+    fn record_publication(&self, owners: McpToolNameOwners) {
+        let previous = self.servers();
+        let mut startups = self.startups.lock().expect("MCP startups");
+        startups.published_tool_names = owners;
+        // An in-flight request can still hold a prior snapshot of this transport.
+        startups
+            .earlier_catalogs
+            .retain(|catalog| catalog.upgrade().is_some_and(|server| !server.is_retired()));
+        for server in previous.iter().filter(|server| !server.is_retired()) {
+            let earlier = Arc::downgrade(server);
+            if !startups
+                .earlier_catalogs
+                .iter()
+                .any(|known| known.ptr_eq(&earlier))
+            {
+                startups.earlier_catalogs.push(earlier);
+            }
+        }
     }
 
     fn snapshot(&self) -> McpCatalogState {
@@ -1923,7 +1976,7 @@ impl LiveMcpCatalog {
         let mut closing = self.closing.lock().expect("MCP shutdown tasks");
         closing.retain(|entry| !entry.task.is_finished());
         closing.push(McpCloseTask {
-            name,
+            namespace: mcp_namespace_key(&name),
             task: tokio::spawn(async move {
                 let _signal = signal;
                 close.await;
@@ -1935,12 +1988,13 @@ impl LiveMcpCatalog {
 
     fn wait_for_close(&self, name: &str) -> impl Future<Output = Result<()>> + Send + use<> {
         // Keep cleanup owned by the catalog if the reconnect is disabled or superseded.
+        let namespace = mcp_namespace_key(name);
         let pending = self
             .closing
             .lock()
             .expect("MCP shutdown tasks")
             .iter()
-            .filter(|entry| entry.name == name)
+            .filter(|entry| entry.namespace == namespace)
             .map(|entry| entry.finished.clone().cancelled_owned())
             .collect::<Vec<_>>();
         async move {
@@ -2123,11 +2177,28 @@ impl LiveMcpCatalog {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
         self.retire_changed_servers(&previous, &self.declared_configs(current));
+        let request_catalogs: Vec<_> = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .earlier_catalogs
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|server| {
+                let registered: Arc<dyn Extension> = (*server).clone();
+                current.contains_extension_instance(&registered)
+            })
+            .collect();
         let mut refreshed = Vec::with_capacity(previous.servers.len());
         let mut catalog = Vec::with_capacity(previous.servers.len());
         for server in &previous.servers {
-            let registered: Arc<dyn pi_rs::Extension> = server.clone();
-            if !server.is_retired() && current.contains_extension_instance(&registered) {
+            let registered: Arc<dyn Extension> = server.clone();
+            if !server.is_retired()
+                && (current.contains_extension_instance(&registered)
+                    || request_catalogs
+                        .iter()
+                        .any(|saved| server.shares_connection(saved)))
+            {
                 let refreshed_server = self.poll_server(server, None).await?;
                 refreshed.push(refreshed_server.clone());
                 catalog.push(refreshed_server);
@@ -2153,7 +2224,7 @@ impl LiveMcpCatalog {
                 *server = registered.clone();
             }
         }
-        self.set_tool_name_owners(prepared.tool_name_owners);
+        self.record_publication(prepared.tool_name_owners);
         report_mcp_demotions(&previous.servers, &catalog);
         let mut state = self.state.lock().expect("MCP catalog");
         state.servers = catalog;
@@ -2173,21 +2244,41 @@ impl LiveMcpCatalog {
                 .get(name)
                 .is_some_and(|old| declarations.get(name) != Some(old))
             {
+                self.startups
+                    .lock()
+                    .expect("MCP startups")
+                    .deferred_polls
+                    .remove(name);
                 self.close_in_background(server.clone());
             }
         }
-        self.retire_changed_startups(&previous.declarations, declarations);
+        self.retire_changed_startups(declarations);
     }
 
     fn retire_changed_startups(
         &self,
-        previous: &std::collections::BTreeMap<String, serde_json::Value>,
         declarations: &std::collections::BTreeMap<String, serde_json::Value>,
     ) {
-        for (name, old) in previous {
-            if declarations.get(name) != Some(old) {
-                self.stop_startup(name);
-            }
+        let mut startups = self.startups.lock().expect("MCP startups");
+        // A replacement can already be connecting while the published catalog
+        // still describes the old registration.
+        let stale = |name: &str, declaration: &Option<serde_json::Value>| {
+            declaration
+                .as_ref()
+                .is_some_and(|started| declarations.get(name) != Some(started))
+        };
+        startups
+            .failed
+            .retain(|name, failure| !stale(name, &failure.declaration));
+        let removed: Vec<_> = startups
+            .pending
+            .iter()
+            .filter(|(name, attempt)| stale(name, &attempt.declaration))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in removed {
+            let attempt = startups.pending.remove(&name).expect("MCP startup attempt");
+            self.close_startup_in_background(name, attempt);
         }
     }
 
@@ -2234,14 +2325,14 @@ impl LiveMcpCatalog {
                 startups
                     .pending
                     .keys()
-                    .cloned()
+                    .map(|name| mcp_namespace_key(name))
                     .collect::<std::collections::BTreeSet<_>>()
             };
             let changed = registrations
                 .into_iter()
                 .filter(|entry| {
                     let name = &entry.server.name;
-                    !connecting.contains(name)
+                    !connecting.contains(&mcp_namespace_key(name))
                         && declarations.get(name).is_some_and(|config| {
                             previous.declarations.get(name) != Some(config)
                                 || previous.servers.iter().any(|server| {
@@ -2292,13 +2383,13 @@ impl LiveMcpCatalog {
             let prepared = self.prepare_refresh(current, &previous, servers, &pending.servers)?;
             let latest = self.declared_configs(current);
             if latest != declarations {
-                self.retire_changed_startups(&declarations, &latest);
+                self.retire_changed_startups(&latest);
                 drop(pending);
                 tokio::task::yield_now().await;
                 continue;
             }
             pending.retain_unadopted(&prepared.servers);
-            self.set_tool_name_owners(prepared.tool_name_owners);
+            self.record_publication(prepared.tool_name_owners);
             report_mcp_demotions(&previous.servers, &prepared.servers);
             *self.state.lock().expect("MCP catalog") = McpCatalogState {
                 declarations,
@@ -2329,17 +2420,24 @@ impl LiveMcpCatalog {
             registry.try_unregister(removed)?;
         }
         let mut tool_name_owners = self.tool_name_owners();
+        let mut batch_names = tool_name_owners.clone();
+        batch_names
+            .reserve_startup_short_names(servers.iter().chain(added).map(Arc::as_ref), |name| {
+                registry.registered_tool(name).is_some()
+            });
         for server in &mut servers {
-            *server = assign_mcp_tool_names(&registry, &tool_name_owners, server.clone());
+            *server = assign_mcp_tool_names(&registry, &batch_names, server.clone());
             if !registry.replace(server.clone())? {
                 registry.register(server.clone())?;
             }
+            batch_names.remember(server);
             tool_name_owners.remember(server);
         }
         for server in added {
-            let candidate = assign_mcp_tool_names(&registry, &tool_name_owners, server.clone());
+            let candidate = assign_mcp_tool_names(&registry, &batch_names, server.clone());
             match registry.register(candidate.clone()) {
                 Ok(()) => {
+                    batch_names.remember(&candidate);
                     tool_name_owners.remember(&candidate);
                     servers.push(candidate);
                 }
@@ -2663,13 +2761,15 @@ async fn configure_after(
         startups.pending.extend(extra.background);
 
         let configured_count = mcp_connections.len();
-        if extra.connected.is_empty() {
+        let mut added = extra.connected;
+        added.extend(startups.take_ready(|_, _, result| result));
+        if added.is_empty() {
             mcp_connections = configured;
         } else {
             // The first composition validates and collects extension declarations.
             // None of its MCP names have been published. Assign names again using
-            // the original snapshots and every synchronously discovered server.
-            mcp_connections.extend(extra.connected);
+            // the original snapshots and every catalog ready for initial publication.
+            mcp_connections.extend(added);
             let (configured, declared) = mcp_connections.split_at_mut(configured_count);
             (registry, tool_name_owners) = compose_startup_extensions(
                 extensions,
@@ -2729,31 +2829,23 @@ async fn configure_after(
         for connection in &mcp_connections[configured_count..] {
             registry.register(connection.clone())?;
         }
-        startups.failed = discovered
-            .sign_in
-            .iter()
-            .map(|pending| {
-                (
-                    pending.name.clone(),
-                    FailedMcpStartup {
-                        reconnecting: false,
-                        exposure: mcp_config::StartupExposure::from_config(&pending.config),
-                        sign_in: Some(pending.clone()),
-                        diagnostic: None,
-                    },
-                )
-            })
-            .collect();
-        let ready_start = mcp_connections.len();
-        mcp_connections.extend(startups.take_ready(|_, _, result| result));
-        let startup = startups.rows();
-
-        for connection in &mut mcp_connections[ready_start..] {
-            *connection =
-                assign_mcp_tool_names(&registry, &tool_name_owners, connection.clone());
-            registry.register(connection.clone())?;
-            tool_name_owners.remember(connection);
+        let declarations = mcp_config::effective_registered_configs(
+            &registry.registered_mcp_servers(),
+            &discovered.configured_namespaces,
+        );
+        for pending in &discovered.sign_in {
+            startups.failed.insert(
+                pending.name.clone(),
+                FailedMcpStartup {
+                    declaration: declarations.get(&pending.name).cloned(),
+                    reconnecting: false,
+                    exposure: mcp_config::StartupExposure::from_config(&pending.config),
+                    sign_in: Some(pending.clone()),
+                    diagnostic: None,
+                },
+            );
         }
+        let startup = startups.rows();
         startups.published_tool_names = tool_name_owners;
         let (selection, documents, hidden) =
             tool_discovery(args, &registry, &mcp_connections, &startup)?;
@@ -2803,10 +2895,7 @@ async fn configure_after(
             configured_namespaces: discovered.configured_namespaces.clone(),
             state: std::sync::Mutex::new(McpCatalogState {
                 servers: mcp_connections.clone(),
-                declarations: mcp_config::effective_registered_configs(
-                    &registry.registered_mcp_servers(),
-                    &discovered.configured_namespaces,
-                ),
+                declarations,
                 installed_ids: mcp_connections
                     .iter()
                     .map(|server| server.id().to_owned())

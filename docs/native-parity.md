@@ -1831,9 +1831,9 @@ MCP tool names that exceed 64 characters after sanitization use Pi's
 eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
 the allowed ASCII characters with one underscore. For short names that
 normalize to the same spelling, pi-rs retains its original tool-only hash to
-keep existing scripts working. Across servers discovered synchronously during
-startup, literal short names take priority over generated aliases. If two
-servers produce the same literal name, the first in startup registration order
+keep existing scripts working. When catalogs are published together, literal
+short names take priority over generated aliases for newly registered tools.
+If two new tools produce the same literal name, the first in registration order
 keeps it. Conflicting tools use the server and tool hash, retrying with a counter
 if necessary. Once published, each name stays bound to its server and remote
 tool for the life of the runtime, including across catalog updates, withdrawal
@@ -7348,7 +7348,10 @@ order. An executable negotiates this access through
 have their own snapshot of the active MCP registrations.
 Workbench reconciles these declarations at its next catalog refresh, before
 preparing the next model request. Workbench waits for the previous connection's
-cleanup before starting a replacement for a changed definition. It
+cleanup before starting a replacement for a changed definition. This also
+applies after withdrawal and re-registration with a spelling that shares the
+same normalized namespace, such as `docs-v2` and `docs_v2`. A manager reconnect
+uses the current declaration while the previous connection closes. Workbench
 retires the connections and tools for removed declarations. A model reply keeps
 the tool identities advertised to its request. A retired endpoint cannot
 receive a queued call, and its replacement appears on the next request.
