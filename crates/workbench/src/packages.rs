@@ -21,8 +21,8 @@ use pi_rs_workbench::package_manifest::{
 };
 use pi_rs_workbench::package_manifest::{
     extension_stem_matches, has_resource_fields, literal_theme_path, local_startup_manifest,
-    manifest_pi, resource_patterns, select_resource_with, select_resource_with_includes,
-    validate_resource_patterns,
+    manifest_pi, order_manifest_extensions, resource_patterns, select_resource_with,
+    select_resource_with_includes, validate_resource_patterns,
 };
 use pi_rs_workbench::package_pattern::{
     has_extglob, has_path_glob, is_literal_theme_source, strip_theme_prefix,
@@ -472,8 +472,11 @@ fn resolve_package_resources(
             }
             continue;
         }
-        let pi_package = local_startup_manifest(&package.root).is_ok_and(|(_, upstream)| upstream);
+        let manifest = local_startup_manifest(&package.root);
+        let pi_package = manifest.as_ref().is_ok_and(|(_, upstream)| *upstream);
         let identity = source_identity(&declaration.source);
+        let autoload = declaration.value["autoload"] != false;
+        let extension_start = extensions.entries.len();
         let mut selected_executables = Vec::new();
         for (name, paths, target) in [
             ("extensions", &package.resources.extensions, &mut extensions),
@@ -485,7 +488,6 @@ fn resolve_package_resources(
                 continue;
             }
             let requested = declaration.value.get(name).and_then(Value::as_array);
-            let autoload = declaration.value["autoload"] != false;
             let diagnostic = if pi_package
                 && name != "themes"
                 && (autoload || requested.is_some_and(|patterns| !patterns.is_empty()))
@@ -560,6 +562,21 @@ fn resolve_package_resources(
                     }
                 }
             }
+        }
+        // Order the package's accepted votes after the existing filters and
+        // path collision checks. Delta entries keep their settings rule order.
+        if autoload
+            && selected_executables.len() > 1
+            && let Ok((manifest, _)) = manifest
+        {
+            let patterns = resource_patterns(manifest_pi(&manifest)?, "extensions")?;
+            order_manifest_extensions(
+                &mut extensions.entries[extension_start..],
+                &package.root,
+                &patterns,
+                filter_home_dir,
+                |vote| &vote.path,
+            );
         }
         if !selected_executables.is_empty()
             && let Some(version) = package.version

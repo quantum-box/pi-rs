@@ -6,8 +6,10 @@ use cap_std::fs::Dir;
 use pi_rs::{Error, Result};
 use serde_json::{Value, json};
 
-use crate::package_filter::normalize_filter_path;
-use crate::package_pattern::is_literal_theme_source;
+use crate::package_filter::{normalize_filter_path, resolve_filter_pattern};
+use crate::package_pattern::{
+    ResourceMatcher, has_extglob, has_path_glob, is_literal_theme_source,
+};
 
 pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
@@ -310,6 +312,67 @@ pub fn resource_glob(
         .backslash_escape(false)
         .allow_unclosed_class(allow_unclosed_class)
         .build()
+}
+
+/// Order selected executables by their first manifest source without changing membership.
+#[doc(hidden)]
+pub fn order_manifest_extensions<T>(
+    entries: &mut [T],
+    root: &Path,
+    patterns: &[String],
+    home: impl Fn() -> Option<PathBuf>,
+    path_of: impl Fn(&T) -> &Path,
+) {
+    let sources: Vec<_> = patterns
+        .iter()
+        .filter(|pattern| !pattern.starts_with(['!', '+', '-']))
+        .filter_map(|pattern| resolve_filter_pattern(pattern, false, &home).ok())
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+    let matchers: Vec<_> = sources
+        .iter()
+        .map(|(pattern, absolute)| {
+            let is_extglob = has_extglob(pattern);
+            let literal = (!has_path_glob(pattern) && !is_extglob)
+                .then(|| normalize_filter_path(&root.join(pattern)));
+            (
+                pattern,
+                literal,
+                *absolute || is_extglob,
+                ResourceMatcher::new(pattern, false, true),
+            )
+        })
+        .collect();
+
+    entries.sort_by_cached_key(|entry| {
+        let path = path_of(entry);
+        let lexical = normalize_filter_path(path);
+        // Prefer actual manifest sources before the native basename and stem
+        // fallbacks, so a root file does not claim an explicitly listed namesake.
+        let position = matchers
+            .iter()
+            .position(|(_, literal, full_match, matcher)| match literal {
+                Some(literal) => lexical.starts_with(literal),
+                None if *full_match => matcher.matches(path, root),
+                None => lexical
+                    .ancestors()
+                    .take_while(|ancestor| *ancestor != root)
+                    .any(|ancestor| matcher.matches_relative_glob(ancestor, root)),
+            })
+            .or_else(|| {
+                matchers.iter().position(|(pattern, _, _, matcher)| {
+                    matcher.matches(path, root) || extension_stem_matches(path, pattern)
+                })
+            });
+        // Glob matches have lexical order. Preserve the existing order for
+        // candidates that were selected only by native overrides.
+        (
+            position.unwrap_or(sources.len()),
+            position.map(|_| path.as_os_str().to_owned()),
+        )
+    });
 }
 
 /// Match the native extension name in addition to its relative path.

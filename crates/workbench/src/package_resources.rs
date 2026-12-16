@@ -10,8 +10,8 @@ use serde_json::Value;
 use crate::package_filter::{self, ResourceLocation};
 use crate::package_manifest::{
     extension_stem_matches, has_resource_fields, is_native_executable, literal_theme_path,
-    local_startup_manifest, manifest_pi, resource_patterns, select_resource_with,
-    select_resource_with_includes, validate_resource_patterns,
+    local_startup_manifest, manifest_pi, order_manifest_extensions, resource_patterns,
+    select_resource_with, select_resource_with_includes, validate_resource_patterns,
 };
 
 use crate::package_pattern::{
@@ -227,9 +227,9 @@ impl PackageResourcePaths {
     }
 
     /// Discover the same paths as [`Self::discover`] with their originating host
-    /// grants. Within each kind, paths are sorted per root and the first grant
-    /// that selects an equal path supplies its provenance. Path equality does
-    /// not resolve symlinks.
+    /// grants. Paths are sorted per root, with manifest sources ordering explicit
+    /// extensions. The first grant that selects an equal path supplies its
+    /// provenance. Path equality does not resolve symlinks.
     pub fn discover_with_provenance(directories: &[PathBuf]) -> Result<PackageResourceProvenance> {
         Self::discover_grants(
             directories.iter().map(|root| DiscoveryGrant {
@@ -393,14 +393,16 @@ impl PackageResourcePaths {
                             }
                         }
                     };
+                let autoload = filters.is_none_or(|filters| filters.autoload);
                 let states = package_filter::states(
                     candidates,
                     filters.and_then(|filters| filters.patterns(kind)),
-                    filters.is_none_or(|filters| filters.autoload),
+                    autoload,
                     |path, pattern, exact| {
                         matches_setting_filter(path, grant, pattern, exact, home)
                     },
                 )?;
+                let output_start = output.len();
                 for (index, enabled) in states {
                     let path = &candidates[index];
                     if decided.record(path, grant, kind) && enabled {
@@ -417,6 +419,20 @@ impl PackageResourcePaths {
                             },
                         });
                     }
+                }
+                if kind == Kind::Extension
+                    && autoload
+                    && explicit
+                    && output.len() - output_start > 1
+                {
+                    let patterns = resource_patterns(pi, name)?;
+                    order_manifest_extensions(
+                        &mut output[output_start..],
+                        root,
+                        &patterns,
+                        || None,
+                        |entry| &entry.path,
+                    );
                 }
             }
         }

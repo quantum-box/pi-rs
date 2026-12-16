@@ -263,25 +263,17 @@ async fn approved_local_install_uses_the_configured_spelling_for_absolute_filter
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::process::Stdio;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use pi_rs_extensions::{NativeExtensionLoader, NativeExtensionSource};
-    use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
-    use pi_rs_workbench::package_resources::{
-        ConfiguredPackageApproval, PackageSettingsLayer, plan_configured_packages,
-        prepare_configured_packages,
-    };
+mod command_fixture {
+    use super::{Path, fs};
     use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
     use tokio::process::{Child, ChildStdout, Command};
     use tokio::time::timeout;
 
-    struct UnusedModel;
+    pub(super) struct UnusedModel;
 
     #[async_trait::async_trait]
     impl pi_rs::Model for UnusedModel {
@@ -290,7 +282,7 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         }
     }
 
-    fn executable(path: &Path, id: &str) {
+    pub(super) fn executable(path: &Path, id: &str) {
         let description = json!({
             "version": 1,
             "response": {"Ok": {
@@ -307,13 +299,13 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
 
     const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-    struct Rpc {
+    pub(super) struct Rpc {
         child: Child,
         output: Lines<BufReader<ChildStdout>>,
     }
 
     impl Rpc {
-        fn start(workspace: &Path, agent: &Path, extensions: &[&Path]) -> Self {
+        pub(super) fn start(workspace: &Path, agent: &Path, extensions: &[&Path]) -> Self {
             let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
             command
                 .current_dir(workspace)
@@ -338,7 +330,7 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
             Self { child, output }
         }
 
-        async fn request(&mut self, kind: &str, id: &str) -> Value {
+        pub(super) async fn request(&mut self, kind: &str, id: &str) -> Value {
             let request = format!("{}\n", json!({"id":id, "type":kind}));
             timeout(RPC_TIMEOUT, async {
                 self.child
@@ -363,7 +355,7 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
             .unwrap_or_else(|_| panic!("RPC did not respond to {id} within {RPC_TIMEOUT:?}"))
         }
 
-        async fn finish(mut self) {
+        pub(super) async fn finish(mut self) {
             drop(self.child.stdin.take());
             let status = timeout(RPC_TIMEOUT, async {
                 while self.output.next_line().await.unwrap().is_some() {}
@@ -374,6 +366,211 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
             assert!(status.success(), "RPC exited with {status}");
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
+    use std::sync::Arc;
+
+    use command_fixture::{Rpc, UnusedModel, executable};
+    use pi_rs_extensions::{NativeExtensionLoader, NativeExtensionSource};
+    use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackageApproval, PackageSettingsLayer, plan_configured_packages,
+        prepare_configured_packages,
+    };
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let project = workspace.join(".pi");
+    let agent = root.join("agent");
+    let package = workspace.join("package");
+    let cache = root.join("cache");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(package.join("extensions")).unwrap();
+    fs::create_dir(&agent).unwrap();
+    fs::create_dir(&cache).unwrap();
+
+    for (path, id) in [
+        ("entry", "root-entry"),
+        ("extensions/entry", "nested-entry"),
+        ("extensions/z-2", "z-two"),
+        ("extensions/z-1", "z-one"),
+        ("extensions/a-2", "a-two"),
+        ("extensions/a-1", "a-one"),
+        ("extensions/a-skip", "excluded"),
+        ("extensions/forced", "forced"),
+    ] {
+        executable(&package.join(path), id);
+    }
+
+    let configured_source = "../package";
+    let packages = [json!(configured_source)];
+    let user_settings = PackageSettingsLayer {
+        base: &agent,
+        packages: &[],
+    };
+    let project_settings = PackageSettingsLayer {
+        base: &project,
+        packages: &packages,
+    };
+    let plan = plan_configured_packages(
+        user_settings,
+        Some(project_settings),
+        None,
+        &[],
+        &[ConfiguredPackageApproval {
+            scope: PackageSettingsScope::Project,
+            configured_source: configured_source.into(),
+            source: PackageSource::Local(package.clone()),
+        }],
+    )
+    .unwrap();
+    assert_eq!(plan.slots.len(), 1);
+    assert!(plan.excluded.is_empty());
+
+    let literals = ["entry", "extensions/entry"];
+    let mixed = [
+        "extensions/z-*",
+        "entry",
+        "extensions/a-*",
+        "extensions/entry",
+        "extensions/z-1",
+        "!extensions/a-skip",
+        "+extensions/forced",
+    ];
+    let mixed_order = [
+        "extensions/z-1",
+        "extensions/z-2",
+        "entry",
+        "extensions/a-1",
+        "extensions/a-2",
+        "extensions/entry",
+        "extensions/forced",
+    ];
+    for (id, manifest, expected) in [
+        ("literals", &literals[..], &literals[..]),
+        ("mixed", &mixed[..], &mixed_order[..]),
+    ] {
+        fs::write(
+            package.join("pi-package.json"),
+            json!({"pi": {"extensions": manifest}}).to_string(),
+        )
+        .unwrap();
+        // Give the duplicate top-level entries a different order from the
+        // package so RPC must use manifest order to assign command suffixes.
+        let top_level: Vec<_> = expected
+            .iter()
+            .rev()
+            .map(|path| format!("{configured_source}/{path}"))
+            .collect();
+        fs::write(
+            project.join("settings.json"),
+            json!({"packages": packages, "extensions": top_level}).to_string(),
+        )
+        .unwrap();
+
+        let generation_cache = cache.join(id);
+        fs::create_dir(&generation_cache).unwrap();
+        let prepared = prepare_configured_packages(
+            &plan,
+            &generation_cache,
+            &PackageInstallPermissions::default(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        let snapshot = ResourceFactory::default()
+            .load_with_prepared_package_command_origins(
+                &ResourceReadGrants::default(),
+                &[],
+                &[],
+                &prepared,
+                None,
+                (user_settings, Some(project_settings)),
+            )
+            .unwrap();
+        let expected_paths: Vec<_> = expected.iter().map(|path| package.join(path)).collect();
+        assert_eq!(
+            snapshot.snapshot.extension_candidates, expected_paths,
+            "{id}"
+        );
+        let loader = NativeExtensionLoader {
+            sources: snapshot
+                .snapshot
+                .extension_candidates
+                .into_iter()
+                .map(|path| NativeExtensionSource::Executable {
+                    path,
+                    flags: Default::default(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let registry = loader
+            .load_with_package_origins(&snapshot.extension_command_origins)
+            .await
+            .unwrap();
+        let mut session = pi_rs::SessionBuilder::new(Arc::new(UnusedModel), "fixture")
+            .registry(registry)
+            .in_memory()
+            .unwrap();
+        let sdk = session.registered_commands_with_source_info();
+        assert_eq!(sdk.len(), expected_paths.len(), "{id}");
+
+        let rpc_agent = agent.join(id);
+        fs::create_dir(&rpc_agent).unwrap();
+        let mut rpc = Rpc::start(&workspace, &rpc_agent, &[]);
+        let response = rpc.request("get_commands", id).await;
+        let rpc_commands: Vec<_> = response["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|command| {
+                command["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("inspect-package-origin"))
+            })
+            .collect();
+        assert_eq!(rpc_commands.len(), expected_paths.len(), "{id}");
+        for (index, ((sdk, rpc), path)) in
+            sdk.iter().zip(rpc_commands).zip(expected_paths).enumerate()
+        {
+            let name = format!("inspect-package-origin:{}", index + 1);
+            let info = json!({
+                "path": path, "source": configured_source, "scope": "project", "origin": "package",
+            });
+            assert_eq!(sdk.command.invocation_name, name, "{id}");
+            assert_eq!(
+                serde_json::to_value(sdk).unwrap()["sourceInfo"],
+                info,
+                "{id}"
+            );
+            assert_eq!(rpc["name"], name, "{id}");
+            assert_eq!(rpc["sourceInfo"], info, "{id}");
+        }
+        rpc.finish().await;
+        session.close().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    use command_fixture::{Rpc, UnusedModel, executable};
+    use pi_rs_extensions::{NativeExtensionLoader, NativeExtensionSource};
+    use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackageApproval, PackageSettingsLayer, plan_configured_packages,
+        prepare_configured_packages,
+    };
+    use serde_json::{Value, json};
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();

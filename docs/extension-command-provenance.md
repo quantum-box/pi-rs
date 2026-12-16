@@ -22,10 +22,15 @@ The `source` identifies the winning settings declaration, `scope` is `user` or
 display. The SDK catalog follows the registry installed at reload acceptance.
 When an enabled package and a top-level entry use the same resolved path spelling,
 the executable takes its place in package order after top-level extensions.
-RPC reports the package declaration's source and scope. For relative entries
-and auto-discovered extensions, RPC preserves a symlinked settings directory's
-spelling when the normalized path resolves to the loaded executable. It falls
-back to the load path's spelling if that path is missing or resolves elsewhere.
+RPC reports the package declaration's source and scope. Native manifests order
+a package's selected executables by their first matching source, with path order
+within each glob. Packages configured with `autoload: false` retain their
+settings rule order.
+
+For relative entries and auto-discovered extensions, RPC preserves a symlinked
+settings directory's spelling when the normalized path resolves to the loaded
+executable. It falls back to the load path's spelling if that path is missing
+or resolves elsewhere.
 A top-level entry using a different symlink to the executable can win through
 settings or discovery and keep its own position, source and scope. An explicit
 `-e` keeps its CLI load position and inherits the winning declaration's source and
