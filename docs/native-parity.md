@@ -4525,13 +4525,18 @@ last attached image. After sending or clearing the draft, run the command again
 for the remaining inputs. Moving through the same conversation with `/tree`
 keeps unsent text and images. A successful fork carries ordinary draft text
 and images into the new session and drops only content withdrawn from the
-source. A failed fork keeps the draft and any pending confirmation in the source
+source. If a clipboard read is in progress, confirm the fork again after the
+paste finishes. Pasted images stay in the editor until an explicit send. A
+failed fork keeps the draft and any pending confirmation in the source
 conversation. The companion removes each restored input or the whole draft
-after the TUI confirms receipt. Restoring withdrawn content starts a new undo
-history. Later draft edits can be undone. Sending withdrawn content clears that
-undo history so undo cannot resend it. If the companion refuses the submission,
-withdrawn text and images retain their origin when restored alongside newer
-draft content.
+after the TUI confirms receipt.
+
+As in upstream Pi, sending a draft starts a new undo history. This applies to
+ordinary prompts, queued inputs and restored drafts as soon as the TUI sends
+the request, including while it awaits acknowledgement. When the companion
+refuses a submission, its text and images return alongside any newer draft
+content and form the starting point for undo. Withdrawn text and images keep
+their source conversation when restored. Later text edits can be undone.
 A pending draft blocks further recoverable withdrawals until confirmed.
 
 SDK and RPC fixtures verify clearing pending input during a blocked summary,
@@ -4764,6 +4769,24 @@ using an isolated replacement launcher, without opening a real browser. Form
 elicitation regressions, workspace tests and all-target Clippy also passed.
 
 ### MCP OAuth checkpoint
+
+Embedding hosts can pass the same `mcp::HttpClients` to
+`mcp_auth::login_configured_with_http_clients` and
+`mcp::McpExtension::connect_with_http_clients`. The optional factory creates
+separate reqwest builders for the resource, OAuth operations with checked
+redirects (registration), and OAuth requests that must stop at redirects. It covers explicit metadata,
+registration, code exchange and refresh, and survives reconnects and scope
+upgrades. MCP applies its own redirect and timeout settings, OAuth resolver
+and configured proxies after the host supplies each builder. Hosts should
+pass proxies and their host names in `HttpClients.options`. The OAuth
+resolver cannot infer proxy host names from a builder. A factory without
+explicit options uses the existing environment proxy rules. The previous
+options-only APIs keep their default builders.
+
+Pi's JavaScript embedding API accepts a fetch function. The Rust hook
+customizes reqwest builders and does not replace individual responses or
+the interactive sign-in flow. Loopback tests exercise both paths. Hosted
+sign-in still requires a test account.
 
 Native HTTP MCP connections now support public-client OAuth authorization.
 `pi mcp add NAME --url URL --oauth` configures a server, and `pi mcp login NAME`

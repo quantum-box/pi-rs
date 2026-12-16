@@ -241,9 +241,6 @@ impl DeferredRestorations {
         mut drafts: Vec<DeferredDraft>,
     ) {
         drafts.sort_by_key(|draft| draft.order);
-        let restores_withdrawal = drafts
-            .iter()
-            .any(|draft| draft.origin.has_withdrawn_content());
         if drafts
             .iter()
             .any(|draft| !draft.message.input.content.is_empty())
@@ -252,9 +249,6 @@ impl DeferredRestorations {
         }
         if drafts.iter().any(|draft| !draft.message.images.is_empty()) {
             self.restore_images(view, image_origins, drafts);
-        }
-        if restores_withdrawal {
-            view.editor.clear_undo_history();
         }
     }
 
@@ -1419,7 +1413,6 @@ impl Conversation {
         }
         self.restored_withdrawal = None;
         view.history_index = None;
-        view.clipboard = None;
     }
 
     fn acknowledge_withdrawal_draft(
@@ -1501,6 +1494,7 @@ impl Conversation {
         if !drafts.is_empty() {
             self.deferred_restorations
                 .restore(view, &mut self.draft_image_origins, drafts);
+            view.editor.clear_undo_history();
         }
         if self.deferred_drafts.is_empty() {
             self.deferred_restorations
@@ -2216,11 +2210,13 @@ impl Conversation {
             text: view.editor.session_bound_ranges().to_vec(),
             images: std::mem::take(&mut self.draft_image_origins),
         };
+        // The pending submission owns the draft once the request has been sent.
+        // Undo starts with an empty editor even before the RPC response arrives.
         view.editor.take();
         if origin.has_withdrawn_content() {
-            // An accepted withdrawal cannot be resent using the editor's undo history.
-            // Until the RPC responds, the pending submission owns the original draft.
             view.editor.forget_sent_withdrawal();
+        } else {
+            view.editor.clear_undo_history();
         }
         view.history_index = None;
         view.draft_images.clear();
@@ -2238,8 +2234,10 @@ impl Conversation {
         mut draft: pi_rs::QueuedMessage,
         mut origin: DraftOrigin,
     ) {
-        let restores_withdrawal = origin.has_withdrawn_content();
         let text = &mut draft.input.content;
+        if text.is_empty() && draft.images.is_empty() {
+            return;
+        }
         if !text.is_empty() {
             if !view.editor.text.is_empty() {
                 let start = text.len();
@@ -2252,10 +2250,8 @@ impl Conversation {
             }
             view.editor.prepend_draft(text, &origin.text);
         }
-        if restores_withdrawal {
-            // Undo can edit the recovered draft, but cannot undo taking ownership of it.
-            view.editor.clear_undo_history();
-        }
+        // A rejected or recovered input is part of the next draft's undo baseline.
+        view.editor.clear_undo_history();
         prepend_draft_images(
             view,
             &mut self.draft_image_origins,
@@ -2387,6 +2383,12 @@ impl Conversation {
                     } else if self.busy() {
                         picker.show_feedback(Err(
                             "Wait for the current turn before changing the session position".into(),
+                        ));
+                    } else if matches!(self.tree_action, TreeAction::Fork)
+                        && view.clipboard.is_some()
+                    {
+                        picker.show_feedback(Err(
+                            "Wait for the clipboard read to finish before forking.".into(),
                         ));
                     } else if matches!(self.tree_action, TreeAction::Checkout)
                         && args.settings.value()["branchSummary"]["skipPrompt"] != true
@@ -3749,6 +3751,17 @@ for line in sys.stdin:
             status(&final_query, operation, "detached"),
         );
         assert_eq!(view.editor.text, "restored\n\nlater");
+        assert!(view.editor.action("tui.editor.undo"));
+        assert_eq!(view.editor.text, "restored\n\nlater");
+        c.submit(&mut view, false, |bytes| {
+            let sent: Value = serde_json::from_slice(bytes)?;
+            assert_eq!(sent["message"], "restored\n\nlater");
+            assert_eq!(sent["images"][0]["data"], "aW1hZ2U=");
+            Ok(())
+        })
+        .unwrap();
+        assert!(view.editor.action("tui.editor.undo"));
+        assert!(view.editor.text.is_empty());
         view.editor
             .replace(format!("/recover-deferred {operation}"));
         assert!(c.start_recovery(&mut view));
@@ -4989,37 +5002,134 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn successful_withdrawal_submission_leaves_no_draft_in_undo_history() {
-        for withdrawn in [false, true] {
-            let mut c = Conversation::default();
-            let mut view = View::default();
-            let mut args = Cli::try_parse_from(["pi"]).unwrap();
-            if withdrawn {
-                let draft = view.draft_message("one message");
-                c.restore_withdrawn_draft(&mut view, draft);
-            } else {
-                view.editor.replace("one message".into());
-            }
-            let mut id = Value::Null;
-            c.submit(&mut view, false, |bytes| {
-                id = serde_json::from_slice::<Value>(bytes).unwrap()["id"].clone();
-                Ok(())
-            })
-            .unwrap();
-            c.event(
-                &mut view,
-                &mut args,
-                json!({"type":"response","command":"prompt",
-                "id":id,"success":true,"data":{"disposition":"started"}}),
-            );
-            assert!(view.editor.action("tui.editor.undo"));
-            assert_eq!(view.editor.text, if withdrawn { "" } else { "one message" });
-            if withdrawn {
+    fn sent_inputs_stay_out_of_undo_before_and_after_acknowledgement() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        for deferred in [false, true] {
+            for withdrawn in [false, true] {
+                let operation = deferred.then(Uuid::new_v4);
+                let mut c = Conversation {
+                    compaction_operation: operation,
+                    deferred_compaction_operation: operation,
+                    ..Default::default()
+                };
+                let mut view = View::default();
+                if withdrawn {
+                    let draft = view.draft_message("one");
+                    c.restore_withdrawn_draft(&mut view, draft);
+                } else {
+                    view.editor.paste("one");
+                }
+                view.editor.paste(" message");
+
+                let mut sent = Value::Null;
+                c.submit(&mut view, false, |bytes| {
+                    sent = serde_json::from_slice(bytes)?;
+                    Ok(())
+                })
+                .unwrap();
+                let command = if deferred {
+                    "durable_defer_compaction_input"
+                } else {
+                    "prompt"
+                };
+                assert_eq!(sent["type"], command);
+                assert_eq!(sent["message"], "one message");
+                assert!(view.editor.action("tui.editor.undo"));
+                assert!(view.editor.text.is_empty());
                 c.submit(&mut view, false, |_| {
-                    panic!("undo must not make a second request")
+                    panic!("undo must not resend a pending draft")
+                })
+                .unwrap();
+
+                let data = if deferred {
+                    json!({"disposition":"deferred","submissionId":sent["submissionId"]})
+                } else {
+                    json!({"disposition":"started"})
+                };
+                c.event(
+                    &mut view,
+                    &mut args,
+                    json!({"type":"response","command":command,
+                        "id":sent["id"],"success":true,"data":data}),
+                );
+                view.editor.paste("later draft");
+                assert!(view.editor.action("tui.editor.undo"));
+                assert!(view.editor.action("tui.editor.undo"));
+                assert!(view.editor.text.is_empty());
+                c.submit(&mut view, false, |_| {
+                    panic!("undo must not resend an accepted draft")
                 })
                 .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn rejected_normal_inputs_keep_text_and_images_in_the_undo_baseline() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        for deferred in [false, true] {
+            let operation = deferred.then(Uuid::new_v4);
+            let mut c = Conversation {
+                compaction_operation: operation,
+                deferred_compaction_operation: operation,
+                ..Default::default()
+            };
+            let mut view = View::default();
+            let original = pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: "YWJj".into(),
+            };
+            let later = pi_rs::ImageContent {
+                mime_type: "image/png".into(),
+                data: "ZGVm".into(),
+            };
+            view.editor.paste("original");
+            view.editor.paste(" draft");
+            view.draft_images.push(original.clone());
+
+            let result = c.submit(&mut view, false, |_| {
+                Err(Error::Config("send failed".into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(view.editor.text, "original draft");
+            assert_eq!(view.draft_images, [original.clone()]);
+            assert!(view.editor.action("tui.editor.undo"));
+            assert_eq!(view.editor.text, "original");
+            view.editor.paste(" draft");
+
+            let mut sent = Value::Null;
+            c.submit(&mut view, false, |bytes| {
+                sent = serde_json::from_slice(bytes)?;
+                Ok(())
+            })
+            .unwrap();
+            view.editor.paste("later draft");
+            view.draft_images.push(later.clone());
+            let mut reply = json!({"type":"response","command":sent["type"],"id":sent["id"],
+                "success":false,"error":"rejected"});
+            if deferred {
+                reply["data"] = json!({"disposition":"rejected","operationId":operation,
+                    "submissionId":sent["submissionId"]});
+            }
+            c.event(&mut view, &mut args, reply);
+
+            let restored = "original draft\n\nlater draft";
+            assert_eq!(view.editor.text, restored);
+            assert_eq!(view.draft_images, [original.clone(), later.clone()]);
+            assert!(view.editor.action("tui.editor.undo"));
+            assert_eq!(view.editor.text, restored);
+            view.editor.paste(" edited");
+            assert!(view.editor.action("tui.editor.undo"));
+            assert_eq!(view.editor.text, restored);
+            c.submit(&mut view, false, |bytes| {
+                let resend: Value = serde_json::from_slice(bytes)?;
+                assert_eq!(resend["message"], restored);
+                assert_eq!(resend["images"][0]["data"], original.data);
+                assert_eq!(resend["images"][1]["data"], later.data);
+                assert_eq!(resend["images"].as_array().unwrap().len(), 2);
+                Ok(())
+            })
+            .unwrap();
         }
     }
 
@@ -7011,6 +7121,73 @@ for line in sys.stdin:
         assert!(conversation.withdrawal_ack_pending);
         assert_eq!(view.editor.text, "existing draft");
         assert_eq!(view.draft_images.len(), 1);
+    }
+
+    #[test]
+    fn fork_confirmation_waits_for_the_clipboard_draft() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let source = Uuid::new_v4();
+        let entry = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let mut c = Conversation {
+            session_id: Some(source.to_string()),
+            tree_action: TreeAction::Fork,
+            ..Default::default()
+        };
+        let mut view = View::default();
+        view.editor.paste("unsent text");
+        let (clipboard, receiver) = mpsc::channel();
+        view.clipboard = Some(receiver);
+        c.show_tree(
+            &mut view,
+            &args,
+            &json!({"success":true,"data":{"leafId":entry,"entries":[
+                {"id":entry,"type":"message","message":{"role":"user","content":"Fork point"}}
+            ]}}),
+            None,
+        );
+        let keys = Keys::default();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            c.pick_tree(&mut view, &args, Some(enter), &keys, |_| {
+                panic!("fork must wait while the clipboard is still being read")
+            })
+            .unwrap()
+        );
+        assert_eq!(c.session_id, Some(source.to_string()));
+        assert!(!c.navigation_pending);
+        assert!(view.picker.is_some());
+        assert!(view.clipboard.is_some());
+
+        let image = pi_rs::ImageContent {
+            mime_type: "image/png".into(),
+            data: "aW1hZ2U=".into(),
+        };
+        clipboard
+            .send(Ok(crate::clipboard::Content::Image(image.clone())))
+            .unwrap();
+        assert!(view.poll_clipboard());
+        assert_eq!(view.draft_images, [image.clone()]);
+        assert!(
+            c.pick_tree(&mut view, &args, Some(enter), &keys, |request| {
+                assert_eq!(request["type"], "fork_at_entry");
+                assert_eq!(request["entryId"], json!(entry));
+                assert!(request.get("images").is_none());
+                assert!(request.get("message").is_none());
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(c.navigation_pending);
+        c.event(
+            &mut view,
+            &mut args,
+            json!({"type":"response","command":"fork_at_entry","success":true,
+                "data":{"sessionId":child,"messages":[]}}),
+        );
+        assert_eq!(c.session_id, Some(child.to_string()));
+        assert_eq!(view.editor.text, "unsent text");
+        assert_eq!(view.draft_images, [image]);
     }
 
     #[test]

@@ -1930,6 +1930,171 @@ fn below_limit_forged_atomic_failure_manifests_fail_closed() {
 }
 
 #[test]
+fn standalone_block_reset_can_fork_at_an_inherited_interior_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (reset, entries) = harness
+        .reset_with_blocks(
+            id,
+            Some("handoff".into()),
+            vec![
+                vec![serde_json::json!({"type":"text","text":"selected"})],
+                vec![serde_json::json!({"type":"text","text":"later"})],
+            ],
+        )
+        .unwrap();
+    let child = harness.fork_by_entry_id(id, entries[1]).unwrap();
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let fork = harness.fork_by_entry_id(child, entries[0]).unwrap();
+    drop(harness);
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let view = harness.conversation(fork).unwrap();
+    assert_eq!(view.resets[0].id, reset);
+    assert_eq!(view.messages.len(), 2);
+    assert_eq!(
+        view.messages[0],
+        Message::User {
+            content: "handoff".into()
+        }
+    );
+    assert_eq!(view.content_blocks.len(), 1);
+    assert_eq!(view.content_blocks[&1].message_id, entries[0]);
+    assert_eq!(
+        view.content_blocks[&1].blocks,
+        [serde_json::json!({"type":"text","text":"selected"})]
+    );
+    let tree = harness
+        .session_tree(&harness.session_entries_start(fork).unwrap())
+        .unwrap();
+    assert!(
+        tree.entries
+            .iter()
+            .any(|entry| entry.entry.id() == entries[0])
+    );
+    assert!(
+        !tree
+            .entries
+            .iter()
+            .any(|entry| entry.entry.id() == entries[1])
+    );
+
+    let selected = tree
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            SessionEntry::Message(message) if message.history.id == entries[0] => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    let position = harness
+        .original_occurrence_position(&selected.history, &selected.message)
+        .unwrap();
+    let origin = position.cursor.transcript_id();
+    let source = crate::transcript::Transcript::new(harness.owner.store(), origin);
+    let (key, _) = source.entry_evidence(&position.cursor).unwrap();
+    let store = harness.owner.store();
+    let value = store.get(&key).unwrap().unwrap();
+    store
+        .commit(
+            &[Check {
+                key: key.clone(),
+                expected: Expected::Version(value.version),
+            }],
+            &[Mutation::Put {
+                key,
+                value: value.value,
+            }],
+        )
+        .unwrap();
+    assert!(harness.fork_by_entry_id(id, entries[0]).is_err());
+    let before_checkout = harness.conversation(child).unwrap().messages;
+    assert!(harness.checkout_session_entry(child, entries[0]).is_err());
+    assert_eq!(
+        harness.conversation(child).unwrap().messages,
+        before_checkout
+    );
+}
+
+#[test]
+fn standalone_block_reset_cut_preserves_inherited_display_fork_boundaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let source = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    harness.reset(source, Some("before reset".into())).unwrap();
+    let (display, later_display) = harness
+        .session_transaction(source, |tx| {
+            Ok((
+                tx.append_entry("display.before_reset", Some(serde_json::json!(1)))?,
+                tx.append_entry("display.later", Some(serde_json::json!(2)))?,
+            ))
+        })
+        .unwrap();
+    let (_, entries) = harness
+        .reset_with_blocks(
+            source,
+            Some("handoff".into()),
+            vec![
+                vec![serde_json::json!({"type":"text","text":"selected"})],
+                vec![serde_json::json!({"type":"text","text":"later"})],
+            ],
+        )
+        .unwrap();
+    let child = harness.fork_by_entry_id(source, entries[0]).unwrap();
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let child_tree = harness
+        .session_tree(&harness.session_entries_start(child).unwrap())
+        .unwrap();
+    assert!(
+        child_tree
+            .entries
+            .iter()
+            .any(|node| node.entry.id() == display)
+    );
+    assert!(
+        child_tree
+            .entries
+            .iter()
+            .any(|node| node.entry.id() == later_display)
+    );
+    let descendant = harness.fork_by_entry_id(child, display).unwrap();
+    drop(harness);
+
+    let harness = Harness::open_paused(&path, options()).unwrap();
+    let result = harness.conversation(descendant).unwrap();
+    assert_eq!(result.application_writes.len(), 1);
+    assert_eq!(result.application_writes[0].id, display);
+    assert_eq!(
+        result.messages,
+        [Message::User {
+            content: "before reset".into()
+        }],
+    );
+    let origin = harness.fork_parent(descendant).unwrap().unwrap();
+    assert_eq!(origin.conversation, child);
+    assert_eq!(origin.source, source);
+    assert_eq!(origin.boundary, ForkBoundary::Display { entry_id: display });
+}
+
+#[test]
 fn limit_failures_keep_staged_reset_path() {
     for restart in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -1977,7 +2142,93 @@ fn limit_failures_keep_staged_reset_path() {
 }
 
 #[test]
+fn checkout_prefix_requires_a_strict_interior_cut_and_checked_lengths() {
+    let append = CheckoutBatch::Append {
+        stable_prefix: 3,
+        added: 2,
+    };
+    let reset = CheckoutBatch::BlockReset { messages: 2 };
+    assert_eq!(append.prefix_lengths(1).unwrap(), (4, 5));
+    assert_eq!(reset.prefix_lengths(1).unwrap(), (1, 2));
+    for batch in [append, reset] {
+        for count in [0, 2, 3] {
+            assert!(matches!(
+                batch.prefix_lengths(count),
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+        }
+    }
+    for stable_prefix in [usize::MAX - 1, usize::MAX] {
+        let batch = CheckoutBatch::Append {
+            stable_prefix,
+            added: 2,
+        };
+        assert!(matches!(
+            batch.prefix_lengths(1),
+            Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+        ));
+    }
+}
+
+#[test]
+fn standalone_block_reset_checkout_keeps_inherited_blocks_and_the_original_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let id = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let selected = vec![serde_json::json!({"type":"text","text":"selected"})];
+    let later = vec![
+        serde_json::json!({"type":"text","text":"later"}),
+        serde_json::json!({"type":"image","mimeType":"image/png","data":"aW1hZ2U="}),
+    ];
+    let (_, entries) = harness
+        .reset_with_blocks(
+            id,
+            Some("handoff".into()),
+            vec![selected.clone(), later.clone()],
+        )
+        .unwrap();
+    let child = harness.fork_by_entry_id(id, entries[1]).unwrap();
+    let draft = harness
+        .navigate_session_entry(child, entries[1])
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.history.id, entries[1]);
+    assert_eq!(draft.blocks, Some(later.clone()));
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let state = harness.conversation(child).unwrap();
+    assert_eq!(state.messages.len(), 2);
+    assert_eq!(state.content_blocks.len(), 1);
+    assert_eq!(state.content_blocks[&1].message_id, entries[0]);
+    assert_eq!(state.content_blocks[&1].blocks, selected);
+    let tree = harness
+        .session_tree(&harness.session_entries_start(child).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(entries[0]));
+    assert!(
+        tree.entries
+            .iter()
+            .any(|entry| entry.entry.id() == entries[1])
+    );
+    harness.checkout_session_entry(child, entries[1]).unwrap();
+    let restored = harness.conversation(child).unwrap();
+    assert_eq!(restored.messages.len(), 3);
+    assert_eq!(restored.content_blocks[&2].blocks, later);
+}
+
+#[test]
 fn atomic_failure_fork_preserves_writes_at_each_reset() {
+    use crate::document::{ConversationDocument, DefinedDocumentFork};
+    use std::num::NonZeroU32;
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let mut h = Harness::open_paused(&path, options()).unwrap();
@@ -1988,6 +2239,14 @@ fn atomic_failure_fork_preserves_writes_at_each_reset() {
             max_output_tokens: 10,
         })
         .unwrap();
+    let document = ConversationDocument {
+        kind: "reset-context".into(),
+        version: NonZeroU32::MIN,
+        initial: serde_json::Map::from_iter([("generation".into(), serde_json::json!(1))]),
+        fork: DefinedDocumentFork::AsOf,
+    };
+    h.session_transaction(id, |tx| tx.edit_defined_document(&document, "", |_| Ok(())))
+        .unwrap();
     h.set_after_failed_run(id, AfterFailedRun::Continue)
         .unwrap();
     h.submit(id, None, "active".into()).unwrap();
@@ -1996,7 +2255,10 @@ fn atomic_failure_fork_preserves_writes_at_each_reset() {
         .reset_with_blocks(
             id,
             Some("first".into()),
-            vec![vec![serde_json::json!({"type":"text","text":"a"})]],
+            vec![
+                vec![serde_json::json!({"type":"text","text":"a"})],
+                vec![serde_json::json!({"type":"text","text":"later in first reset"})],
+            ],
         )
         .unwrap();
     let first_write = h.submit_write(id, None, "app.first".into(), None).unwrap();
@@ -2040,19 +2302,78 @@ fn atomic_failure_fork_preserves_writes_at_each_reset() {
             .unwrap()
             .placed
     );
+    h.session_transaction(id, |tx| {
+        tx.edit_defined_document(&document, "", |value| {
+            value.insert("generation".into(), serde_json::json!(2));
+            Ok(())
+        })
+    })
+    .unwrap();
     drop(h);
     let mut h = Harness::open_paused(&path, options()).unwrap();
     h.set_session_label(id, first_write, Some("first")).unwrap();
     h.set_session_label(id, second_write, Some("second"))
         .unwrap();
-    let fork = h.fork_by_entry_id(id, occurrences[0]).unwrap();
+    let fork = h.fork_by_entry_id(id, occurrences[1]).unwrap();
     let writes = h.conversation(fork).unwrap().application_writes;
     assert_eq!(
         writes.iter().map(|w| w.id).collect::<Vec<_>>(),
         vec![first_write]
     );
     drop(h);
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let partial = h.fork_by_entry_id(fork, occurrences[0]).unwrap();
+    let original_partial = h.fork_by_entry_id(id, occurrences[0]).unwrap();
+    for branch in [partial, original_partial] {
+        let state = h.conversation(branch).unwrap();
+        assert!(state.application_writes.is_empty());
+        assert_eq!(
+            state
+                .resets
+                .iter()
+                .map(|reset| reset.id)
+                .collect::<Vec<_>>(),
+            [first]
+        );
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(
+            state.messages[0],
+            Message::User {
+                content: "first".into()
+            }
+        );
+        let bindings = state.content_blocks.values().collect::<Vec<_>>();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].message_id, occurrences[0]);
+        assert_eq!(
+            bindings[0].blocks,
+            [serde_json::json!({"type":"text","text":"a"})]
+        );
+        let saved = h
+            .session_transaction(branch, |tx| tx.defined_document(&document, ""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.value["generation"], 1);
+    }
+    drop(h);
     let h = Harness::open_paused(&path, options()).unwrap();
+    let prefix = h.session_entries_start(partial).unwrap();
+    let prefix_tree = h.session_tree(&prefix).unwrap();
+    assert!(
+        prefix_tree
+            .entries
+            .iter()
+            .any(|node| node.entry.id() == occurrences[0])
+    );
+    for omitted in [occurrences[1], first_write, second_write] {
+        assert!(
+            !prefix_tree
+                .entries
+                .iter()
+                .any(|node| node.entry.id() == omitted)
+        );
+    }
+    assert!(h.session_labels(&prefix).unwrap().is_empty());
     let history = h.session_entries_start(fork).unwrap();
     let tree = h.session_tree(&history).unwrap();
     let write = tree
@@ -2085,6 +2406,56 @@ fn atomic_failure_fork_preserves_writes_at_each_reset() {
         cursor = page.older;
     }
     assert_eq!(custom, vec![first_write]);
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    h.session_transaction(fork, |tx| {
+        tx.edit_defined_document(&document, "", |value| {
+            value.insert("generation".into(), serde_json::json!(2));
+            Ok(())
+        })
+    })
+    .unwrap();
+    let draft = h
+        .navigate_session_entry(fork, occurrences[1])
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.history.id, occurrences[1]);
+    assert_eq!(
+        draft.blocks.unwrap(),
+        [serde_json::json!({"type":"text","text":"later in first reset"})]
+    );
+    assert!(matches!(
+        h.checkout_session_entry(id, occurrences[0]),
+        Err(Error::Fork(crate::fork::Error::Unsettled))
+    ));
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let state = h.conversation(fork).unwrap();
+    assert_eq!(state.messages.len(), 2);
+    assert_eq!(state.content_blocks[&1].message_id, occurrences[0]);
+    let tree = h
+        .session_tree(&h.session_entries_start(fork).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(occurrences[0]));
+    assert!(
+        tree.entries
+            .iter()
+            .any(|entry| entry.entry.id() == occurrences[1])
+    );
+    assert_eq!(
+        h.session_transaction(fork, |tx| tx.defined_document(&document, ""))
+            .unwrap()
+            .unwrap()
+            .value["generation"],
+        2
+    );
+    h.checkout_session_entry(fork, occurrences[1]).unwrap();
+    assert_eq!(
+        h.conversation(fork).unwrap().content_blocks[&2].message_id,
+        occurrences[1]
+    );
 }
 
 #[test]
