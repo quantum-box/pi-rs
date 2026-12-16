@@ -3140,6 +3140,14 @@ pub struct ResolvedToolNamespace {
     pub extension_id: String,
 }
 
+/// An MCP tool published to scripts after the direct dispatch snapshot.
+pub struct PublishedScriptTool {
+    pub spec: ToolSpec,
+    pub model_declarable: bool,
+    /// Selected for direct declaration before applying the request projections.
+    pub model_selected: bool,
+}
+
 /// Refresh runtime tool definitions at model-request boundaries.
 #[async_trait::async_trait]
 pub trait RegistryRefresher: Send + Sync {
@@ -3150,6 +3158,12 @@ pub trait RegistryRefresher: Send + Sync {
         _current: &Registry,
         _caller: &str,
     ) -> Vec<PendingToolNamespace> {
+        Vec::new()
+    }
+
+    /// Read tools already published to scripts for missing direct call diagnostics.
+    /// This must not wait for a connection, publish pending tools, or change the registry.
+    fn published_script_tools(&self, _current: &Registry) -> Vec<PublishedScriptTool> {
         Vec::new()
     }
 
@@ -4929,10 +4943,25 @@ impl Registry {
         }
 
         let tools = self.tool_snapshot();
+        let published: BTreeMap<_, _> = self
+            .refresher()
+            .into_iter()
+            .flat_map(|refresher| refresher.published_script_tools(self))
+            .filter(|tool| {
+                !tools.contains_key(&tool.spec.name) && !withdrawn.contains(&tool.spec.name)
+            })
+            .map(|tool| (tool.spec.name.clone(), tool))
+            .collect();
         let mut projected: Vec<_> = tools
             .iter()
             .filter(|(name, tool)| !withdrawn.contains(*name) && self.tool_is_active(name, tool))
             .map(|(_, tool)| tool.spec.clone())
+            .chain(
+                published
+                    .values()
+                    .filter(|tool| tool.model_selected)
+                    .map(|tool| tool.spec.clone()),
+            )
             .collect();
         for extension in &self.extensions {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4970,15 +4999,19 @@ impl Registry {
                 tools
                     .get(name)
                     .is_some_and(|tool| tool.tool.is_model_declarable())
+                    || published
+                        .get(name)
+                        .is_some_and(|tool| tool.model_declarable)
             })
             .collect();
         let live_callable;
-        let callable = if withdrawn.is_empty() {
+        let callable = if withdrawn.is_empty() && published.is_empty() {
             callable
         } else {
             live_callable = callable
                 .iter()
                 .filter(|tool| !withdrawn.contains(&tool.name))
+                .chain(published.values().map(|tool| &tool.spec))
                 .cloned()
                 .collect::<Vec<_>>();
             live_callable.as_slice()

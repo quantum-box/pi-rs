@@ -1774,17 +1774,22 @@ async fn codemode_excludes_failed_direct_only_startups_from_namespace_candidates
 
 #[tokio::test]
 async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
-    verify_same_reply_mcp_tool_search(false, false).await;
-    verify_same_reply_mcp_tool_search(false, true).await;
+    verify_same_reply_mcp_discovery(false, Some(false)).await;
+    verify_same_reply_mcp_discovery(false, Some(true)).await;
 }
 
 #[tokio::test]
 async fn codemode_only_keeps_mcp_tools_script_only_after_same_reply_search() {
-    verify_same_reply_mcp_tool_search(true, true).await;
-    verify_same_reply_mcp_tool_search(true, false).await;
+    verify_same_reply_mcp_discovery(true, Some(true)).await;
+    verify_same_reply_mcp_discovery(true, Some(false)).await;
 }
 
-async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
+#[tokio::test]
+async fn codemode_advises_after_same_reply_api_without_tool_search() {
+    verify_same_reply_mcp_discovery(false, None).await;
+}
+
+async fn verify_same_reply_mcp_discovery(only: bool, search_first: Option<bool>) {
     use pi_rs::{
         Message, ModelEvent, ModelRequest, ModelStream, RegistryRefresher as _, SessionBuilder,
         ToolCall,
@@ -1793,10 +1798,14 @@ async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
     use tokio::sync::oneshot;
 
     const REMOTE: &str = "mcp__docs__shared";
+    const DIRECT: &str = "mcp__docs__docs";
+    const EXCLUDED: &str = "mcp__docs__v2__search";
+    const UNAVAILABLE: &str = "Tool did not start: tool is not registered or advertised";
 
     struct FixtureModel {
         release: Mutex<Option<oneshot::Sender<()>>>,
-        script_only_after_search: bool,
+        use_tool_search: bool,
+        script_only: bool,
     }
     #[async_trait::async_trait]
     impl pi_rs::Model for FixtureModel {
@@ -1822,23 +1831,37 @@ async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
             let mut events = Vec::new();
             let calls = if let Some(release) = release {
                 assert!(declares("codemode"));
-                assert!(declares("tool_search"));
+                assert_eq!(declares("tool_search"), self.use_tool_search);
                 assert!(!declares(REMOTE));
                 release.send(()).unwrap();
-                vec![
-                    call(
-                        "script",
+                let mut calls = Vec::new();
+                if !self.use_tool_search {
+                    calls.push(call("before-api", REMOTE, json!({})));
+                }
+                calls.push(call(
+                    "script",
+                    "codemode",
+                    json!({"code":r#"
+                        const declaration = await api("docs");
+                        if (!declaration.includes("mcp__docs__shared")) throw Error(declaration);
+                        text("docs published");
+                    "#}),
+                ));
+                if self.use_tool_search {
+                    calls.push(call("load", "tool_search", json!({"query":"shared"})));
+                    calls.push(call("repeat", "tool_search", json!({"query":"shared"})));
+                }
+                calls.push(call("guessed", REMOTE, json!({})));
+                if !self.use_tool_search {
+                    calls.push(call("guessed-direct", DIRECT, json!({})));
+                    calls.push(call("guessed-excluded", EXCLUDED, json!({})));
+                    calls.push(call(
+                        "script-retry",
                         "codemode",
-                        json!({"code":r#"
-                            const declaration = await api("docs");
-                            if (!declaration.includes("mcp__docs__shared")) throw Error(declaration);
-                            text("docs published");
-                        "#}),
-                    ),
-                    call("load", "tool_search", json!({"query":"shared"})),
-                    call("repeat", "tool_search", json!({"query":"shared"})),
-                    call("guessed", REMOTE, json!({})),
-                ]
+                        json!({"code": format!("return await tools.{REMOTE}({{}})")}),
+                    ));
+                }
+                calls
             } else if let Some((output, is_error)) = result("actual") {
                 assert!(!is_error && output.contains("received"), "{output}");
                 events.push(Ok(ModelEvent::Text("done".into())));
@@ -1846,26 +1869,37 @@ async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
             } else {
                 let (script, is_error) = result("script").unwrap();
                 assert!(!is_error && script.contains("docs published"), "{script}");
-                for (id, expected) in [("load", json!([REMOTE])), ("repeat", json!([]))] {
-                    let (output, is_error) = result(id).unwrap();
-                    assert!(!is_error, "{output}");
-                    let output: serde_json::Value = serde_json::from_str(output).unwrap();
-                    assert_eq!(output["data"]["loaded"], expected);
+                if self.use_tool_search {
+                    for (id, expected) in [("load", json!([REMOTE])), ("repeat", json!([]))] {
+                        let (output, is_error) = result(id).unwrap();
+                        assert!(!is_error, "{output}");
+                        let output: serde_json::Value = serde_json::from_str(output).unwrap();
+                        assert_eq!(output["data"]["loaded"], expected);
+                    }
                 }
-                let (output, is_error) = result("guessed").unwrap();
-                if self.script_only_after_search {
-                    assert!(is_error, "{output}");
+                if self.script_only {
                     let expected = format!(
                         "Tool did not start: Tool {REMOTE} is not available as a direct tool call: call it from a codemode script, as `await tools.{REMOTE}(args)`"
                     );
-                    assert_eq!(output, expected);
+                    assert_eq!(result("guessed"), Some((expected.as_str(), true)));
                     assert!(!declares(REMOTE));
-                    vec![call(
-                        "actual",
-                        "codemode",
-                        json!({"code": format!("return await tools.{REMOTE}({{}})")}),
-                    )]
+                    if self.use_tool_search {
+                        vec![call(
+                            "actual",
+                            "codemode",
+                            json!({"code": format!("return await tools.{REMOTE}({{}})")}),
+                        )]
+                    } else {
+                        for id in ["before-api", "guessed-direct", "guessed-excluded"] {
+                            assert_eq!(result(id), Some((UNAVAILABLE, true)), "{id}");
+                        }
+                        let (output, is_error) = result("script-retry").unwrap();
+                        assert!(!is_error && output.contains("received"), "{output}");
+                        events.push(Ok(ModelEvent::Text("done".into())));
+                        vec![]
+                    }
                 } else {
+                    let (output, is_error) = result("guessed").unwrap();
                     assert!(
                         is_error && output.contains("not registered or advertised"),
                         "{output}"
@@ -1881,22 +1915,24 @@ async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/docs", listener.local_addr().unwrap());
-    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let mcp_events = Arc::new(Mutex::new(Vec::new()));
+    let peer = serve_mcp_fixture(listener, mcp_events.clone(), Default::default());
     let workspace = tempfile::tempdir().unwrap();
-    let mut args = Cli::try_parse_from([
-        "pi",
-        "--offline",
-        "--no-trust",
-        "--tools",
-        "+codemode,+tool_search",
-    ])
-    .unwrap();
+    let use_tool_search = search_first.is_some();
+    let mut options = vec!["pi", "--offline", "--no-trust", "--tools"];
+    if use_tool_search {
+        options.push("+codemode,+tool_search");
+    } else {
+        options.extend(["+codemode", "--exclude-tools", EXCLUDED]);
+    }
+    let mut args = Cli::try_parse_from(options).unwrap();
     args.workspace = workspace.path().into();
 
-    let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(json!({
-        "url":url, "oauth":false, "exposure":"codemode"
-    }))
-    .unwrap();
+    let mut config = json!({"url":url, "oauth":false, "exposure":"codemode"});
+    if !use_tool_search {
+        config["toolExposure"] = json!({"docs":"direct"});
+    }
+    let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(config).unwrap();
     let (release, gate) = oneshot::channel();
     let startup = mcp_config::BackgroundDiscovery::spawn("docs".into(), config.clone(), false, {
         let args = args.clone();
@@ -1907,7 +1943,7 @@ async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
     });
     let catalog = Arc::new(LiveMcpCatalog {
         args,
-        builtin_tool_search: true,
+        builtin_tool_search: use_tool_search,
         resources: Default::default(),
         configured_namespaces: Default::default(),
         state: Mutex::new(McpCatalogState {
@@ -1924,25 +1960,30 @@ async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
         closing: Default::default(),
     });
     let mut registry = Registry::default();
-    let search: Arc<dyn Extension> =
-        Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(vec![]));
-    let codemode: Arc<dyn Extension> = Arc::new(pi_rs_extensions::codemode::Codemode {
+    let codemode = Arc::new(pi_rs_extensions::codemode::Codemode {
         only,
         ..pi_rs_extensions::codemode::Codemode::default()
     });
-    let extensions = if search_first {
-        [search, codemode]
+    if let Some(search_first) = search_first {
+        let search: Arc<dyn Extension> =
+            Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(vec![]));
+        let extensions: [Arc<dyn Extension>; 2] = if search_first {
+            [search, codemode]
+        } else {
+            [codemode, search]
+        };
+        for extension in extensions {
+            registry.register(extension).unwrap();
+        }
     } else {
-        [codemode, search]
-    };
-    for extension in extensions {
-        registry.register(extension).unwrap();
+        registry.register(codemode).unwrap();
     }
     let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
     registry.set_refresher(catalog.clone());
     let model = Arc::new(FixtureModel {
         release: Mutex::new(Some(release)),
-        script_only_after_search: only && search_first,
+        use_tool_search,
+        script_only: !use_tool_search || (only && search_first == Some(true)),
     });
     let mut session = SessionBuilder::new(model, "fixture")
         .registry(registry.clone())
@@ -1957,7 +1998,17 @@ async fn verify_same_reply_mcp_tool_search(only: bool, search_first: bool) {
     peer.abort();
     assert_eq!(result.unwrap().unwrap(), "done");
     assert!(!has_pending);
-    assert!(refreshes_stale_registry);
+    assert_eq!(refreshes_stale_registry, use_tool_search);
+    if !use_tool_search {
+        let mcp_events = mcp_events.lock().unwrap();
+        assert_eq!(
+            mcp_events
+                .iter()
+                .filter(|event| *event == "/docs:call")
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
