@@ -4584,8 +4584,31 @@ the project shadows a different revision of the same source. A project
 filters to the user install, so `pi update` updates the user source and skips
 the project declaration. Project declarations without a matching user package
 remain eligible for update. This follows [upstream package update selection](https://github.com/earendil-works/pi/blob/153cf33133cc682c5a8cfb1c0965d36a4e82d7a0/packages/coding-agent/src/core/package-manager.ts#L1196-L1214).
-pi-rs has no separate package update availability check. Exact duplicate sources
-share a cache and update once. Startup refreshes transient command-line packages.
+Exact duplicate sources share a cache and update once. Startup refreshes
+transient command-line packages.
+
+The native TUI checks configured, installed, unpinned Git packages once at
+startup and displays the upstream warning and `pi update --extensions` hint.
+[Upstream's non-interactive SSH fix](https://github.com/earendil-works/pi/commit/f083a529f37e3db148c1a38d1a7b6bcf97ceedad)
+applies to its package availability check. The native check compares the
+cached commit with the declared remote's `HEAD`, matching native installs.
+It uses the user and trusted project settings after the startup trust decision.
+Project package deltas follow resource resolution to the first usable matching
+user checkout, even if that checkout is pinned. Other selected user checkouts
+remain eligible when they are installed and unpinned. The notification checks
+each cached source once and reads its manifest without scanning the package's
+resource directories. The entire `packages` directory can be a symlink.
+The index and individual checkouts must remain under its resolved root.
+The check honors offline mode and skips transient, local, Cargo,
+pinned and invalid cache entries. Git probes use a ten-second
+overall deadline, at most four concurrent checks, and non-interactive Git and
+SSH. They require a matching cached origin and use the declared transport
+without Git configuration rewrites or HTTP redirects. HTTP(S) probes inherit
+the standard proxy environment variables. Private remotes that require Git
+credential helpers or custom SSH configuration may be skipped.
+The notification shows repository names. Probe failures are silent. Session
+switches, trust changes, reload and exit cancel pending checks. The explicit
+update command, SDK and RPC retain their existing behavior.
 
 ### MCP reconnect checkpoint
 
@@ -4714,6 +4737,24 @@ using an isolated replacement launcher, without opening a real browser. Form
 elicitation regressions, workspace tests and all-target Clippy also passed.
 
 ### MCP OAuth checkpoint
+
+Embedding hosts can pass the same `mcp::HttpClients` to
+`mcp_auth::login_configured_with_http_clients` and
+`mcp::McpExtension::connect_with_http_clients`. The optional factory creates
+separate reqwest builders for the resource, OAuth operations with checked
+redirects (registration), and OAuth requests that must stop at redirects. It covers explicit metadata,
+registration, code exchange and refresh, and survives reconnects and scope
+upgrades. MCP applies its own redirect and timeout settings, OAuth resolver
+and configured proxies after the host supplies each builder. Hosts should
+pass proxies and their host names in `HttpClients.options`. The OAuth
+resolver cannot infer proxy host names from a builder. A factory without
+explicit options uses the existing environment proxy rules. The previous
+options-only APIs keep their default builders.
+
+Pi's JavaScript embedding API accepts a fetch function. The Rust hook
+customizes reqwest builders and does not replace individual responses or
+the interactive sign-in flow. Loopback tests exercise both paths. Hosted
+sign-in still requires a test account.
 
 Native HTTP MCP connections now support public-client OAuth authorization.
 `pi mcp add NAME --url URL --oauth` configures a server, and `pi mcp login NAME`
