@@ -443,7 +443,11 @@ A hook replacement with a matching structured envelope must pass inline image va
 
 **Manual compaction operation identity:** Idle manual compaction exposes a persistent operation ID and running, applied, declined, stale, aborted, or restart-limit status. Admission rejects a pending abort and commits the selected hook identity and running record together; terminal status commits with the corresponding context or abort transition. A recovered summary attempt retains the operation ID while using a new model request ID. Records are not inherited by forks and have no retention policy. Existing recovery-required errors leave the operation running pending reopen or abort. This is an executable identity for the existing idle phase, not an independently scheduled task, and does not enable busy compaction or upstream stale-submission settlement. See [compaction tests](../crates/durable/tests/features.rs).
 
-**Durable terminal manual compaction:** `/compact` and `/compact instructions` use the companion's versioned compaction capability. An older companion reports no capability, so the terminal retains the command in the editor and displays an explanation. While compaction runs, the terminal displays its status; Escape sends an operation-ID-fenced cancellation when the companion supports it. Cancellation currently succeeds only at the persisted provider retry wait, after failed-request usage has been settled; active provider calls and other phases are not cancelled, and the terminal displays the refusal. An older companion is not sent a graph abort as a fallback. Terminal-staged follow-up inputs use the retain-on-abort policy. Completion, failure and cancellation are reported. Unlike upstream, ordinary Enter currently keeps its draft while compacting, and staged inputs need a later explicit prompt to run; automatically releasing only inputs belonging to the completed compaction is not yet supported.
+**Durable terminal manual compaction:** `/compact` and `/compact instructions` use the companion's versioned compaction capability. An older companion reports no capability, so the terminal retains the command in the editor and displays an explanation. While compaction runs, the terminal displays its status; Escape sends an operation-ID-fenced cancellation when the companion supports it. Cancellation currently succeeds only at the persisted provider retry wait, after failed-request usage has been settled; active provider calls and other phases are not cancelled, and the terminal displays the refusal. An older companion is not sent a graph abort as a fallback. Terminal-staged follow-up inputs use the retain-on-abort policy. Completion, failure and cancellation are reported. Without deferred input admission, Enter keeps its draft during compaction, and staged follow-ups wait for the next explicit prompt.
+
+**Durable terminal input during compaction (experimental):** With a companion built with `text-cli,experimental-compaction-deferred`, launch `pi --durable --tui --resume-deferred-compaction-inputs`. Enter stages steering and the configured follow-up key stages a follow-up, matching the upstream key behavior during manual compaction. Durable stores these inputs against the exact operation and sends only the accepted inputs selected at settlement. The terminal immediately puts a definitively rejected input and its original attachments back in the editor, ahead of newer draft content and in submission order with other restored inputs. The editor tracks the separators between restored inputs as the user edits or pastes on either side. Later responses insert text at the tracked positions in submission order and keep the caret with the existing text. If a user edits a separator, replaces the draft, or undoes an edit, subsequent responses insert ahead of the current draft and preserve its text as a unit. The companion identifies the rejection by operation and submission IDs. Unclassified failures, including ambiguous storage errors and older responses without a disposition, leave the draft pending for reconciliation. The terminal retains acknowledged inputs until the operation's outcome is known. It restores detached inputs and keeps activated inputs out of the editor. If compaction ends before the terminal can confirm its outcome, the terminal keeps the original draft and queries the same operation again. Upstream Pi uses an in-memory compaction queue and restores it after a flush failure. [Pi restoration](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5124-L5141) A companion that does not advertise the capability retains its existing manual-compaction input handling. After reopening the conversation, `/recover-deferred` loads the newest detached batch into the editor. If the capability was absent at startup, the command checks again so recovery can begin once the companion has selected the adapter. Optional operation and submission IDs select a specific batch or input. Recovery checks the serialized RPC request for the combined draft, including attachments, against the 4 MiB limit. If the draft would exceed the limit, the editor contents stay intact and the user can retry with a submission ID from the batch. The user sends the recovered draft with Enter. [Protocol and compatibility notes](../experiments/selective-compaction-deferred-proof.md)
+
+A successful compaction reply with `deferredInputAdmission: true` enables deferred input for that operation, including when the terminal opened during recovery of a legacy text run. During compaction, Alt+Up restores ordinary queued inputs and the inputs this foreground terminal successfully withdrew from the active compaction. Within each mode, ordinary inputs precede compaction inputs. Steering comes before follow-ups, followed by the existing draft. The terminal restores the original attachments for withdrawn compaction inputs. Compaction continues while the user edits the restored draft. [Upstream queue restoration](https://github.com/earendil-works/pi/blob/e89292e28adaaff5d033bd1e0bbc4d258d65dcc9/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5042-L5098)
 
 A companion observing a manual compaction admitted by a foreground SDK host reads the underlying status. The storage fence is never an RPC status. A pending retry keeps the operation tracked until settlement or worker failure.
 
@@ -461,7 +465,38 @@ adapter or deferred batch still requires its matching route.
 
 Use `durable_compact_with_retry` to start a foreground operation,
 `durable_defer_compaction_input` to queue input for it and
-`durable_get_deferred_compaction_status` to check its status.
+`durable_get_deferred_compaction_status` to check its status. The compaction
+reply can advertise `deferredInputAdmission: true` after recovery selects an
+adapter. For a combined dequeue, pass `deferredCompaction` with the
+`operationId` and selected `submissionIds` to `clear_queue`. Its
+`deferredCompaction.submissionIds` lists the receipts withdrawn by that commit
+from the active operation and current foreground grant. Only the grant that
+first registered an input can withdraw it. Replaying its submission ID does
+not transfer ownership. Receipts from other grants, earlier hosts and legacy
+indexes remain available for recovery. This scope only withdraws receipts before
+activation.
+
+When the companion advertises `durableDeferredCompactionInputs.parkedRecovery: 1`,
+an opted-in client can send `recoverParkedDeferred: 1` and a non-nil UUID request
+ID on `abort` with `restoreQueue: true`, or on `clear_queue` with
+`includeContent: true`. Abort can restore only the stopped selective run's
+still-queued inputs. A separate dequeue can restore the newest parked batch in
+the current conversation. Inputs already placed in the transcript and inputs
+eligible for delivery on a live selective run are excluded. The original text
+and images are restored when available. Older receipts can use their saved
+prepared blocks. For a parked withdrawal, the optional top-level
+`draftRequestSize` reports the current editor's serialized submission size
+with its newline and the `hasText` and `hasImages` flags. The companion adds
+the parked and ordinary inputs and rejects an oversized mixed withdrawal before
+committing it. Without the field, the companion checks against an empty draft.
+An oversized withdrawal on abort still stops the run. The companion commits
+the withdrawal and its recovery draft
+together. A reply with `parkedWithdrawal` identifies the draft for
+acknowledgement. If the reply is lost, `/recover-withdrawn` opens the saved
+draft after reconnecting. With `partialAcknowledgement: true` and
+`recoverNextParked: 1` on `durable_get_withdrawn_compaction_draft`, a non-nil
+UUID request ID can also withdraw one parked input when there is no saved draft.
+This leaves the remaining queue intact. Restored inputs require an explicit send.
 `durable_compaction_end` can also carry `deferredInputs`. It precedes the
 start of the deferred turn. A failure of that turn does not change an
 applied compaction into a failed one.
