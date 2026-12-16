@@ -1780,7 +1780,9 @@ async fn exercise_live_children_recovery(
         for record in children {
             let task = &record.task;
             let id = task.id();
-            let attempt = task.attempt_id().unwrap();
+            let attempt: uuid::Uuid =
+                serde_json::from_value(serde_json::to_value(task).unwrap()["attempt_id"].clone())
+                    .unwrap();
             let value = task.input()["value"].as_str().unwrap();
             assert_eq!(task.state(), &TaskState::Running);
             assert_eq!(task.checkpoint().phase, "initial");
