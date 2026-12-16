@@ -2508,7 +2508,7 @@ enum TurnEvent {
     ),
     Transformed(
         usize,
-        Result<ToolReply>,
+        Result<BoundedToolReply>,
         Option<u64>,
         Vec<(String, &'static str, String)>,
         bool,
@@ -3127,19 +3127,17 @@ impl Agent<'_> {
                             Some(hook_host),
                         )
                         .await;
-                    let result = match bound_tool_outcome(reply.outcome, output_limit) {
-                        Ok(mut outcome) => {
+                    let result = match BoundedToolReply::new(reply, output_limit) {
+                        Ok(mut bounded) => {
                             if let Some(mut hooks) = message_hooks
                                 && !cancel.is_cancelled()
                             {
-                                outcome =
-                                    hooks.tool(&invocation.call.id, outcome, output_limit).await;
+                                bounded.reply.outcome = hooks
+                                    .tool(&invocation.call.id, bounded.reply.outcome, output_limit)
+                                    .await;
                                 hooks.report_errors(&mut collect);
                             }
-                            Ok(ToolReply {
-                                outcome,
-                                state: reply.state,
-                            })
+                            Ok(bounded)
                         }
                         Err(error) => Err(error),
                     };

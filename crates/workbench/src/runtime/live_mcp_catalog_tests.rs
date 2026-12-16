@@ -7,6 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[derive(Default)]
 struct FixtureChanges {
     hide_old: AtomicBool,
+    reject_listing: AtomicBool,
     ineligible: AtomicBool,
     replace_widget: AtomicBool,
     exclusive_session: Option<ExclusiveSession>,
@@ -70,6 +71,23 @@ async fn reply_to_mcp(
     let mut bytes = vec![0; length];
     socket.read_exact(&mut bytes).await?;
     let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if request["method"] == "tools/list" && changes.reject_listing.load(Ordering::SeqCst) {
+        initialized
+            .lock()
+            .unwrap()
+            .push(format!("{path}:list-error"));
+        let body = json!({
+            "jsonrpc":"2.0",
+            "id":request["id"],
+            "error":{"code":-32603,"message":"fixture rejected the tool catalog recheck"}
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        return socket.write_all(response.as_bytes()).await;
+    }
     let mut session_header = "";
     let result = match request["method"].as_str() {
         Some("initialize") => {
@@ -361,6 +379,118 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         catalog.close().await;
     };
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn live_mcp_catalog_keeps_published_tools_when_a_recheck_fails() {
+    use pi_rs::{Message, ModelEvent, RegistryRefresher as _, SessionBuilder};
+
+    const TOOL: &str = "mcp__sample__old";
+
+    struct FixtureModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: pi_rs::ModelRequest) -> Result<pi_rs::ModelStream> {
+            assert!(request.tools.iter().any(|tool| tool.name == TOOL));
+            let mut events = Vec::new();
+            let calls = if let Some(Message::Tool {
+                content, is_error, ..
+            }) = request
+                .messages
+                .iter()
+                .find(|message| matches!(message, Message::Tool { .. }))
+            {
+                assert!(
+                    !is_error && content.contains("catalog fallback"),
+                    "{content}"
+                );
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                vec![pi_rs::ToolCall {
+                    id: "published-tool".into(),
+                    name: TOOL.into(),
+                    arguments: json!({"value":"catalog fallback"}).to_string(),
+                }]
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/old", listener.local_addr().unwrap());
+    let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let changes = Arc::new(FixtureChanges::default());
+    let peer = serve_mcp_fixture(listener, trace.clone(), changes.clone());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+
+    let scenario = async {
+        let config = serde_json::from_value(json!({
+            "url":url,"oauth":false,"exposure":"direct"
+        }))
+        .unwrap();
+        let server = Arc::new(
+            McpExtension::connect("sample", &config, workspace.path())
+                .await
+                .unwrap(),
+        );
+        let mut registry = Registry::default();
+        registry.register(server.clone()).unwrap();
+        let catalog = Arc::new(LiveMcpCatalog {
+            args,
+            builtin_tool_search: false,
+            resources: Default::default(),
+            configured_namespaces: Default::default(),
+            state: std::sync::Mutex::new(McpCatalogState {
+                installed_ids: [server.id().to_owned()].into(),
+                servers: vec![server],
+                declarations: Default::default(),
+            }),
+            startups: Default::default(),
+            allow_background: true,
+            refresh: tokio::sync::Mutex::new(()),
+            closing: Default::default(),
+        });
+        registry.set_refresher(catalog.clone());
+        let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+            .registry(registry.clone())
+            .limits(Limits {
+                model_timeout: Duration::from_secs(5),
+                ..Limits::default()
+            })
+            .in_memory()
+            .unwrap();
+
+        changes.reject_listing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            session.prompt("Use the published tool").await.unwrap(),
+            "done"
+        );
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [
+                "/old",
+                "/old:list-error",
+                "/old:list-error",
+                "/old:call",
+                "/old:list-error",
+            ]
+        );
+
+        changes.hide_old.store(true, Ordering::SeqCst);
+        changes.reject_listing.store(false, Ordering::SeqCst);
+        let updated = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert!(!updated.has_tool(TOOL));
+        assert!(updated.has_tool("mcp__sample__shared"));
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), scenario).await;
     peer.abort();
     result.unwrap();
 }
