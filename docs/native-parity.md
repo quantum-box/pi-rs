@@ -4071,7 +4071,9 @@ numbered excerpt including both additions and deletions when present. If
 the wrapped rows would hide the first changed text of a replacement, the excerpt
 preserves the line numbers and shows the change within the available columns.
 This applies when a long word moves to a continuation row, including on the
-first removed and added rows of a multiline replacement.
+first removed and added rows of a multiline replacement. When a diff contains
+only additions or only deletions, the excerpt shows the start of the changed
+text beside its line number.
 The preview and execution result share the 50 KiB numbered diff limit and retain
 both kinds of changes when present. When one side uses less of the byte budget,
 the other side can use the remainder. If two clipped change rows share a long
@@ -4092,10 +4094,11 @@ patch when the patch has no end-of-file newline markers. This also applies to
 a byte-limited patch when the numbered excerpt includes all the changed rows
 that survived in the patch. When reopening history, the standard renderer
 uses the completed edit's standard status to identify its executed path when
-available, and otherwise uses the recorded path. It compares the patch headers,
-line positions, and row text with the saved numbered diff. It shows matching
-rows once, including when the patch ends at the output limit. It retains
-patches with extra or changed rows, different file headers, or end-of-file
+available. It checks the first line of the result text or the first text block
+in a structured result, and falls back to the recorded path. It compares the
+patch headers, line positions, and row text with the saved numbered diff. It
+shows matching rows once, including when the patch ends at the output limit.
+It retains patches with extra or changed rows, different file headers, or end-of-file
 newline markers. During live execution it also retains any patch rewritten by a
 result hook. Result text stays visible alongside the numbered diff, including
 structured result content and text added by result hooks. The numbered panel

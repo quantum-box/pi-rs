@@ -6802,13 +6802,25 @@ fn edit_result_details(outcome: &pi_rs::Outcome) -> Option<&Value> {
 }
 
 fn edit_completion_status(outcome: &pi_rs::Outcome) -> Option<(&str, bool)> {
-    let output = match outcome {
+    let (output, plain_text) = match outcome {
         pi_rs::Outcome::SucceededWithDetails { output, .. }
         | pi_rs::Outcome::TextResult {
             output,
             is_error: false,
             ..
-        } => output,
+        } => (output.as_str(), true),
+        pi_rs::Outcome::TextResultWithStructuredContent {
+            output,
+            is_error: false,
+            ..
+        } => (output.as_str(), false),
+        pi_rs::Outcome::StructuredWithDetails { data, .. } if !outcome.is_error() => {
+            let first_text = data["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "text")?;
+            (first_text["text"].as_str()?, false)
+        }
         _ => return None,
     };
     let status = output.lines().next()?;
@@ -6822,7 +6834,7 @@ fn edit_completion_status(outcome: &pi_rs::Outcome) -> Option<(&str, bool)> {
     {
         return None;
     }
-    Some((path, status == output.as_str()))
+    Some((path, plain_text && status == output))
 }
 
 fn tool_result_patch(outcome: &pi_rs::Outcome) -> Option<(&str, &str)> {
@@ -20314,8 +20326,9 @@ exit {exit}
         let with_note = format!("{status}\nUser output from the result hook.");
         let redirected_with_note =
             format!("{redirected_status}\nUser output from the result hook.");
+        let hook_first = format!("User output from the result hook.\n{redirected_status}");
         let numbered = "-1 old\n+1 new";
-        for (output, patch, retained, expected_output) in [
+        let cases = [
             (status, format!("{header}\n-old\n+new\n"), None, ""),
             (
                 "User output from the result hook.",
@@ -20348,6 +20361,12 @@ exit {exit}
                 redirected_status,
             ),
             (
+                hook_first.as_str(),
+                format!("{redirected_header}\n-old\n+new\n"),
+                Some("+++ actual.txt"),
+                hook_first.as_str(),
+            ),
+            (
                 status,
                 format!("{header}\n-old\n+hook\n"),
                 Some("+1 hook"),
@@ -20359,7 +20378,46 @@ exit {exit}
                 Some("\\ No newline at end of file"),
                 "",
             ),
-        ] {
+        ];
+        let cases = cases
+            .into_iter()
+            .flat_map(|(output, patch, retained, expected_output)| {
+                let details = json!({"diff":numbered,"patch":patch,"firstChangedLine":1});
+                let content: Vec<Value> = output
+                    .lines()
+                    .map(|text| json!({"type":"text","text":text}))
+                    .collect();
+                [
+                    (
+                        Outcome::SucceededWithDetails {
+                            output: output.into(),
+                            details: details.clone(),
+                        },
+                        retained,
+                        expected_output,
+                    ),
+                    (
+                        Outcome::StructuredWithDetails {
+                            data: json!({"content":content}),
+                            attachments: Vec::new(),
+                            details: details.clone(),
+                        },
+                        retained,
+                        output,
+                    ),
+                    (
+                        Outcome::TextResultWithStructuredContent {
+                            output: output.into(),
+                            structured_content: json!({"committed":true}),
+                            details: Some(details),
+                            is_error: false,
+                        },
+                        retained,
+                        output,
+                    ),
+                ]
+            });
+        for (outcome, retained, expected_output) in cases {
             let initial = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
             let mut records = initial.records().to_vec();
             let operation_id = uuid::Uuid::new_v4();
@@ -20384,10 +20442,7 @@ exit {exit}
                 },
                 Event::ToolFinished {
                     operation_id,
-                    outcome: Outcome::SucceededWithDetails {
-                        output: output.into(),
-                        details: json!({"diff":numbered,"patch":patch,"firstChangedLine":1}),
-                    },
+                    outcome,
                     states: Default::default(),
                 },
             ] {

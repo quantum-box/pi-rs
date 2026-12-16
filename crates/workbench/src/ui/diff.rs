@@ -146,24 +146,46 @@ pub(super) fn render_numbered_preview(
         return Vec::new();
     }
     let gap = || Line::themed("...", theme, "toolDiffContext");
-    if height >= 2
-        && let (Some((old, old_start)), Some((new, new_start))) = (removed, added)
-        && new > old
-        && (rows[old..new].iter().all(|row| row.kind == Kind::Removed)
-            || (new == old + 2
-                && rows[old + 1].kind == Kind::Text
-                && rows[old + 1].text == " ..."
-                && rows[old].prefix(1)[1..].trim() == rows[new].prefix(1)[1..].trim()))
-        && let Some(focused) = focus_wrapped_replacement(
-            [
-                (&rows[old], &lines[old_start]),
-                (&rows[new], &lines[new_start]),
-            ],
-            width,
-        )
-    {
+    let focused = match (removed, added) {
+        (Some((old, old_start)), Some((new, new_start)))
+            if height >= 2
+                && new > old
+                && (rows[old..new].iter().all(|row| row.kind == Kind::Removed)
+                    || (new == old + 2
+                        && rows[old + 1].kind == Kind::Text
+                        && rows[old + 1].text == " ..."
+                        && rows[old].prefix(1)[1..].trim() == rows[new].prefix(1)[1..].trim())) =>
+        {
+            let shared = rows[old]
+                .text
+                .graphemes(true)
+                .zip(rows[new].text.graphemes(true))
+                .take_while(|(old, new)| old == new)
+                .map(|(glyph, _)| glyph.len())
+                .sum();
+            focus_wrapped_changes(
+                &[
+                    (&rows[old], &lines[old_start]),
+                    (&rows[new], &lines[new_start]),
+                ],
+                shared,
+                width,
+            )
+        }
+        (Some((index, start)), None) | (None, Some((index, start))) => {
+            let row = &rows[index];
+            let first_text = row
+                .text
+                .grapheme_indices(true)
+                .find(|(_, glyph)| !glyph.trim().is_empty())
+                .map_or(0, |(offset, _)| offset);
+            focus_wrapped_changes(&[(row, &lines[start])], first_text, width)
+        }
+        _ => None,
+    };
+    if let Some(focused) = focused {
         let mut excerpt = render_rows(&focused, 1, theme, width, wrap_words, |_, _| {});
-        if height > 2 {
+        if height > focused.len() {
             excerpt.push(gap());
         }
         return excerpt;
@@ -206,25 +228,14 @@ pub(super) fn render_numbered_preview(
     excerpt
 }
 
-fn focus_wrapped_replacement(sides: [(&Row, &Line); 2], width: usize) -> Option<[Row; 2]> {
-    let [(old, _), (new, _)] = sides;
-    let shared = old
-        .text
-        .graphemes(true)
-        .zip(new.text.graphemes(true))
-        .take_while(|(old, new)| old == new)
-        .map(|(glyph, _)| glyph.len())
-        .sum::<usize>();
-    if shared == old.text.len() && shared == new.text.len() {
-        return None;
-    }
+fn focus_wrapped_changes(sides: &[(&Row, &Line)], change: usize, width: usize) -> Option<Vec<Row>> {
     // A word can wrap as a unit even when its first changed grapheme would
     // fit beside the gutter. Check the rows that the excerpt would show.
-    let shows_change = |(row, first_line): (&Row, &Line)| {
-        let change_end = row.text[shared..]
+    if sides.iter().all(|&(row, first_line)| {
+        let change_end = row.text[change..]
             .graphemes(true)
             .next()
-            .map_or(shared, |glyph| shared + glyph.len());
+            .map_or(change, |glyph| change + glyph.len());
         if change_end == 0 {
             return true;
         }
@@ -236,21 +247,22 @@ fn focus_wrapped_replacement(sides: [(&Row, &Line); 2], width: usize) -> Option<
         visible
             .strip_prefix(row.prefix(1).as_str())
             .is_some_and(|text| text.starts_with(&row.text[..change_end]))
-    };
-    if sides.into_iter().all(shows_change) {
+    }) {
         return None;
     }
 
-    let change_width = [&old.text[shared..], &new.text[shared..]]
-        .into_iter()
-        .filter_map(|suffix| suffix.graphemes(true).next())
+    let change_width = sides
+        .iter()
+        .filter_map(|(row, _)| row.text[change..].graphemes(true).next())
         .map(grapheme_width)
-        .max()
-        .unwrap_or(0);
-    // Leave enough cells for the differing grapheme on both sides.
-    let gutter = text_width(&old.prefix(1)).max(text_width(&new.prefix(1)));
+        .max()?;
+    // Leave enough cells for the first changed grapheme on each side.
+    let gutter = sides
+        .iter()
+        .map(|(row, _)| text_width(&row.prefix(1)))
+        .max()?;
     let available = width.checked_sub(gutter)?;
-    let marker = if available >= change_width + text_width("… ") {
+    let marker = if change > 0 && available >= change_width + text_width("… ") {
         "… "
     } else {
         ""
@@ -258,8 +270,8 @@ fn focus_wrapped_replacement(sides: [(&Row, &Line); 2], width: usize) -> Option<
     let available = available - text_width(marker);
     let context_width = (available.checked_sub(change_width)? / 3).min(12);
     let mut cells = 0;
-    let mut start = shared;
-    for (offset, glyph) in old.text[..shared].grapheme_indices(true).rev() {
+    let mut start = change;
+    for (offset, glyph) in sides.first()?.0.text[..change].grapheme_indices(true).rev() {
         cells += grapheme_width(glyph);
         if cells > context_width {
             break;
@@ -288,7 +300,7 @@ fn focus_wrapped_replacement(sides: [(&Row, &Line); 2], width: usize) -> Option<
             explicit_prefix: row.explicit_prefix.clone(),
         }
     };
-    Some([excerpt(old), excerpt(new)])
+    Some(sides.iter().map(|(row, _)| excerpt(row)).collect())
 }
 
 fn numbered_rows(text: &str) -> Vec<Row> {
@@ -492,6 +504,34 @@ mod tests {
                 narrow.iter().map(text).collect::<Vec<_>>(),
                 ["-1 A", "+1 B"]
             );
+        }
+    }
+
+    #[test]
+    fn clipped_numbered_preview_shows_text_in_one_sided_edits() {
+        let theme = Theme::system();
+        let text =
+            |row: &Line| -> String { row.spans.iter().map(|span| span.text.as_str()).collect() };
+        for (gutter, start) in [("+2", "added"), ("-2", "removed")] {
+            for indent in ["", "   "] {
+                let diff = format!(" 1 anchor\n{gutter} {indent}{start}{}", "x".repeat(120));
+                let full = render_numbered(&diff, &theme, 77);
+                assert_eq!(text(&full[1]), gutter);
+
+                for height in [1, 2] {
+                    let preview = render_numbered_preview(&diff, &theme, 77, height);
+                    let first = text(&preview[0]);
+                    assert_eq!(preview.len(), height);
+                    assert!(
+                        first.starts_with(gutter) && first.contains(start),
+                        "{first}"
+                    );
+                    assert!(text_width(&first) <= 77, "{first}");
+                }
+
+                let narrow = render_numbered_preview(&diff, &theme, 4, 1);
+                assert_eq!(text(&narrow[0]), format!("{gutter} {}", &start[..1]));
+            }
         }
     }
 
