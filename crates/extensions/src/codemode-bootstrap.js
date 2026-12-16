@@ -96,7 +96,16 @@
             },
         });
     };
-    const flatMember = (name, member) => exposedTools[name + "__" + member];
+    const flatMember = (name, member) => {
+        const path = name + "__" + member;
+        // Keep comparing flat owners after a partial key reaches a server
+        // boundary. Exact exported and discovered tools still win.
+        if (embeddedNamespaces.has(path) && !Object.hasOwn(flatTools, path) && !publishedOwners.has(path)) {
+            const owner = pendingOwner(path);
+            if (owner) return toolPath(path, owner, true);
+        }
+        return exposedTools[path];
+    };
     const flatPrefix = (name, call) => memberPath((args = {}) => call(args), key => flatMember(name, key));
     const publishedOwner = (name, flat, selectedOwner) => {
         const owner = publishedOwners.get(name);
@@ -229,7 +238,8 @@
         generatedAliases.add(alias);
     }
     const comparablePath = name => name.split("__").map(comparable).join("__");
-    const mcpServers = new Set([...registered.values(), ...publishedOwners.values(), ...pending]
+    const startupOwners = new Set([...registered.values(), ...publishedOwners.values()]);
+    const mcpServers = new Set([...startupOwners, ...pending]
         .filter(owner => owner.startsWith("mcp__"))
         .map(owner => owner.slice(5)));
     const mcpServerKeys = new Set([...mcpServers].map(comparable));
@@ -311,12 +321,14 @@
                     const original = scopedAlias(name, selectedOwner);
                     if (original) return original;
                     if (prefix === "") {
-                        // An exact server key selects that server, even if an
-                        // ancestor could also publish a tool at that path.
-                        if (embeddedNamespaces.has(name)) {
+                        const owner = pendingOwner(name);
+                        // A pending server key can also be a flat prefix of a shorter
+                        // pending owner. Keep it unresolved until a call, unless the
+                        // startup catalog declares a server at or below this boundary.
+                        if (embeddedNamespaces.has(name) && (!owner || !pending.has(name) ||
+                            [...startupOwners].some(candidate => atOrBelow(candidate, name)))) {
                             return namespaceView(name, name, embeddedNamespaces.get(name), embeddedGroups);
                         }
-                        const owner = pendingOwner(name);
                         if (owner) return toolPath(name, owner, true);
                     }
                 }

@@ -35,7 +35,9 @@ const own = [
     ...renamedChildren,
 ];
 
-function fixture(state, { ancestorConnecting = false, local = own, other = foreign } = {}) {
+function fixture(state, {
+    ancestorConnecting = false, local = own, other = foreign, pendingAncestor = [],
+} = {}) {
     const startup = ancestorConnecting ? other : [...other, ancestor];
     const pending = state === "registered" ? [] : [owner];
     if (ancestorConnecting) pending.push(parent);
@@ -63,6 +65,11 @@ function fixture(state, { ancestorConnecting = false, local = own, other = forei
                 await ready.promise;
                 tool = local.find(item => item.name === name);
                 if (!tool && !exact) tool = local.find(item => item.preRegistrationName === name);
+            } else if (flat && pendingAncestor.length > 0) {
+                await ready.promise;
+                const matches = [...local, ...pendingAncestor].filter(item => item.name === name);
+                assert.equal(matches.length, 1, name);
+                [tool] = matches;
             }
             assert.ok(tool, JSON.stringify(calls.at(-1)));
             return JSON.stringify({ ok: true, value: { owner: tool.namespace, name: tool.name, args: JSON.parse(args) } });
@@ -148,6 +155,42 @@ test("an exact server key selects its owner while a shorter server is also pendi
     result(await firstCall, owner, owner + "__ping");
     assert.equal(calls[0].selected, owner);
     assert.equal(calls[0].flat, false);
+});
+
+test("unlisted overlapping pending servers keep both flat path spellings unresolved", async () => {
+    const shorter = declaration(parent, "v2__items__up_date");
+    const { run, calls, discoveries, release } = fixture("connecting", {
+        ancestorConnecting: true,
+        other: [],
+        pendingAncestor: [shorter],
+    });
+    run(`const direct = tools["${owner}"];
+        const mixed = tools["${parent}__v2"].items;
+        const directCall = direct.up_date;
+        const mixedCall = mixed.up_date;`);
+    assert.equal(await run(`(async () => {
+        for (const value of [direct, mixed, directCall, mixedCall]) {
+            if ((await value) !== value || value.then !== undefined || value.toJSON !== undefined ||
+                JSON.stringify({value}) !== "{}" || !String(value).startsWith("function ")) return false;
+        }
+        return true;
+    })()`), true);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(discoveries, []);
+
+    release();
+    for (const callee of ["directCall", "mixedCall"]) {
+        result(await run(callee + "({})"), parent, shorter.name);
+    }
+    const expected = { name: shorter.name, args: {}, selected: owner, flat: true, exact: false };
+    assert.deepEqual(calls, [expected, expected]);
+});
+
+test("a partial flat path cannot enter a registered embedded server", async () => {
+    const { run, calls } = fixture("registered", { ancestorConnecting: true });
+    assert.throws(() => run(`tools["${parent}__v2"].items.up_date`), /Ambiguous namespace/);
+    assert.deepEqual(calls, []);
+    result(await run(`tools["${owner}"].lookup.status({})`), owner, owner + "__lookup__status");
 });
 
 for (const state of ["arrived", "registered"]) {
