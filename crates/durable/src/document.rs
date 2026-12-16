@@ -1725,8 +1725,13 @@ impl Transaction {
         Ok(())
     }
 
-    pub(crate) fn commit_task_graph(&self, store: &Store, version: u64) -> Result<(), Error> {
-        store.commit_task_documents_with_prefix_put_fence(
+    pub(crate) fn commit_task_graph(
+        &self,
+        store: &Store,
+        version: u64,
+        validate: Option<&mut durable_store::CommitValidator<'_>>,
+    ) -> Result<(), Error> {
+        store.commit_task_documents_with_validation(
             &self.checks,
             &self.mutations,
             &self.acquisitions,
@@ -1736,6 +1741,7 @@ impl Transaction {
                 b"runtime/conversation/",
             ],
             version,
+            validate,
         )?;
         Ok(())
     }
@@ -2306,6 +2312,39 @@ pub(crate) struct TaskInputIntent {
     pub admissions: Vec<TaskAdmission>,
 }
 
+impl TaskInputIntent {
+    pub(crate) fn image_cancellation(&self) -> TaskImageCancellation {
+        TaskImageCancellation(
+            self.admissions
+                .iter()
+                .filter_map(|item| match &item.draft {
+                    TaskSubmissionDraft::PreparedInput { cancel, .. } => Some(cancel.clone()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+}
+
+pub(crate) const IMAGE_ADMISSION_INTERRUPTED: &str = "image admission interrupted";
+
+#[derive(Clone, Default)]
+pub(crate) struct TaskImageCancellation(Vec<pi_rs_core::CancellationToken>);
+
+impl TaskImageCancellation {
+    pub(crate) fn new(cancel: &pi_rs_core::CancellationToken) -> Self {
+        Self(vec![cancel.clone()])
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.iter().any(|cancel| cancel.is_cancelled())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TaskAdmission {
     pub request_id: Option<String>,
@@ -2322,10 +2361,40 @@ pub(crate) enum TaskSubmissionDraft {
         options: crate::state::AdmissionOptions,
         entry: Option<crate::input_entry::InputEntry>,
     },
+    PreparedInput {
+        blocks: Vec<Value>,
+        notes: Vec<String>,
+        profile: Option<crate::images::ModelImageProfile>,
+        options: crate::state::AdmissionOptions,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: pi_rs_core::CancellationToken,
+    },
+    ExistingInput,
     Write {
         kind: String,
         data: Option<Value>,
     },
+}
+
+impl TaskSubmissionDraft {
+    fn check_cancellation(&self) -> Result<(), Error> {
+        if matches!(self, Self::PreparedInput { cancel, .. } if cancel.is_cancelled()) {
+            return Err(Error::InvalidSessionAdmission(
+                IMAGE_ADMISSION_INTERRUPTED.into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn prefer_cancellation(&self, error: Error) -> Error {
+        match error {
+            Error::Store(durable_store::Error::Conflict { .. })
+            | Error::Signal(crate::task_store::Error::Store(durable_store::Error::Conflict {
+                ..
+            })) => self.check_cancellation().err().unwrap_or(error),
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2352,6 +2421,7 @@ pub struct TaskDocuments<'a> {
     runtime_config: Option<crate::runtime::Config>,
     task_input: Option<TaskInputIntent>,
     pub(crate) task_input_conflict: Option<Vec<u8>>,
+    image_conflict_cancellation: TaskImageCancellation,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
     pub(crate) cancel_children_on_completion: bool,
     signals: StagedSignals,
@@ -2386,6 +2456,7 @@ pub struct DetachedTaskDocuments {
     runtime_config: Option<crate::runtime::Config>,
     task_input: Option<TaskInputIntent>,
     pub(crate) task_input_conflict: Option<Vec<u8>>,
+    image_conflict_cancellation: TaskImageCancellation,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
     pub(crate) cancel_children_on_completion: bool,
     signals: StagedSignals,
@@ -2426,6 +2497,17 @@ pub struct StagedApplicationEntries<'a> {
 }
 
 impl DetachedTaskDocuments {
+    pub(crate) fn image_cancellation(&self) -> TaskImageCancellation {
+        let mut cancellation = self.task_input.as_ref().map_or_else(
+            TaskImageCancellation::default,
+            TaskInputIntent::image_cancellation,
+        );
+        cancellation
+            .0
+            .extend(self.image_conflict_cancellation.0.iter().cloned());
+        cancellation
+    }
+
     pub(crate) fn task_input_conversation(&self) -> Option<uuid::Uuid> {
         self.task_input.as_ref().map(|intent| intent.conversation)
     }
@@ -2546,6 +2628,7 @@ impl DetachedTaskDocuments {
             runtime_config,
             task_input,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             cancel_children_on_completion,
             signals,
@@ -2571,6 +2654,7 @@ impl DetachedTaskDocuments {
             runtime_config,
             task_input: None,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             cancel_children_on_completion,
             signals,
@@ -2961,6 +3045,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config: None,
             task_input: None,
             task_input_conflict: None,
+            image_conflict_cancellation: TaskImageCancellation::default(),
             task_input_storage: None,
             cancel_children_on_completion: false,
             signals: StagedSignals::new(),
@@ -3004,6 +3089,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config,
             task_input,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             cancel_children_on_completion,
             signals,
@@ -3028,6 +3114,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config,
             task_input,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             cancel_children_on_completion,
             signals,
@@ -3056,6 +3143,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config: None,
             task_input: None,
             task_input_conflict: None,
+            image_conflict_cancellation: TaskImageCancellation::default(),
             task_input_storage: None,
             cancel_children_on_completion: false,
             signals: StagedSignals::new(),
@@ -3389,12 +3477,191 @@ impl<'a> TaskDocuments<'a> {
         }
     }
 
+    /// Prepare and stage user content for the owning conversation together with
+    /// this task step. Processing can be cancelled without staging any input.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks(
+        &mut self,
+        request_id: Option<String>,
+        blocks: Vec<Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), Error> {
+        self.stage_fitted_user_blocks(
+            None, request_id, blocks, admission, options, notify, entry, cancel,
+        )
+        .await
+    }
+
+    /// Prepare and stage user content for an explicitly authorized same-session
+    /// conversation. Any settlement notification must target this task.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_fitted_user_blocks_to_session_conversation(
+        &mut self,
+        target: uuid::Uuid,
+        request_id: Option<String>,
+        blocks: Vec<Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), Error> {
+        self.stage_fitted_user_blocks(
+            Some(target),
+            request_id,
+            blocks,
+            admission,
+            options,
+            notify,
+            entry,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_fitted_user_blocks(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        request_id: Option<String>,
+        blocks: Vec<Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: crate::state::AdmissionOptions,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), Error> {
+        if let Some(entry) = &entry {
+            entry
+                .validate()
+                .map_err(|error| Error::InvalidSessionAdmission(error.to_string()))?;
+        }
+        if target.is_some()
+            && notify
+                .as_ref()
+                .is_some_and(|item| item.task_id != self.task.id())
+        {
+            return Err(Error::InvalidSessionAdmission(
+                "cross-conversation notification must target the submitting task".into(),
+            ));
+        }
+        if !self.keyed_children.is_empty()
+            || self.entries.as_ref().is_some_and(|entry| entry.4)
+            || !self.signals.batch.mutations.is_empty()
+        {
+            return Err(Error::ReadAfterWrite);
+        }
+        if request_id.as_ref().is_some_and(String::is_empty) {
+            return Err(Error::InvalidSessionAdmission("request ID required".into()));
+        }
+        let (conversation, version, snapshot, prior, cross, captured) =
+            if let Some(intent) = &self.task_input {
+                if target.is_some() != intent.cross_conversation
+                    || target.is_some_and(|target| target != intent.conversation)
+                {
+                    return Err(Error::InvalidSessionAdmission(
+                        "all admissions in a step must use the same conversation".into(),
+                    ));
+                }
+                if intent.admissions.len() >= 16 {
+                    return Err(Error::InvalidSessionAdmission(
+                        "at most 16 task admissions per step".into(),
+                    ));
+                }
+                (
+                    intent.conversation,
+                    intent.version,
+                    intent.snapshot.clone(),
+                    intent.admissions.clone(),
+                    intent.cross_conversation,
+                    None,
+                )
+            } else {
+                let captured = self.task_submission_snapshot(target, || {});
+                let captured = self.track_fitted_input_conflict(captured, cancel)?;
+                (
+                    captured.0,
+                    captured.1.version,
+                    captured.1.value.clone(),
+                    Vec::new(),
+                    captured.3,
+                    Some(captured),
+                )
+            };
+        let validator = self.input_validator.ok_or_else(|| {
+            Error::InvalidSessionAdmission("task submission requires an attached harness".into())
+        })?;
+        let result = validator
+            .prepare_task_fitted_draft(
+                conversation,
+                version,
+                &snapshot,
+                &prior,
+                cross,
+                request_id.clone(),
+                blocks,
+                admission,
+                options,
+                notify.clone(),
+                entry,
+                cancel,
+            )
+            .await;
+        if cancel.is_cancelled()
+            && matches!(
+                result,
+                Err(Error::Store(durable_store::Error::Conflict { .. }))
+            )
+        {
+            return Err(Error::InvalidSessionAdmission(
+                IMAGE_ADMISSION_INTERRUPTED.into(),
+            ));
+        }
+        let draft = self
+            .track_fitted_input_conflict(result, cancel)
+            .map_err(|error| self.remember_task_input_error(error))?;
+        draft.check_cancellation()?;
+        let result =
+            self.stage_submission_with_snapshot(target, request_id, draft, notify, captured, || {});
+        self.track_fitted_input_conflict(result, cancel)
+    }
+
+    fn track_fitted_input_conflict<T>(
+        &mut self,
+        result: Result<T, Error>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<T, Error> {
+        if matches!(
+            result,
+            Err(Error::Store(durable_store::Error::Conflict { .. }))
+        ) {
+            self.image_conflict_cancellation.0.push(cancel.clone());
+        }
+        result
+    }
+
     fn stage_submission(
         &mut self,
         target: Option<uuid::Uuid>,
         request_id: Option<String>,
         draft: TaskSubmissionDraft,
         notify: Option<crate::runtime::SubmissionNotify>,
+        after_snapshot: impl FnOnce(),
+    ) -> Result<(), Error> {
+        self.stage_submission_with_snapshot(target, request_id, draft, notify, None, after_snapshot)
+    }
+
+    fn stage_submission_with_snapshot(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        request_id: Option<String>,
+        draft: TaskSubmissionDraft,
+        notify: Option<crate::runtime::SubmissionNotify>,
+        captured: Option<(uuid::Uuid, durable_store::Entry, Vec<Check>, bool)>,
         after_snapshot: impl FnOnce(),
     ) -> Result<(), Error> {
         if !self.keyed_children.is_empty()
@@ -3435,7 +3702,7 @@ impl<'a> TaskDocuments<'a> {
                     }
                     error => error,
                 };
-                return Err(self.remember_task_input_error(error));
+                return Err(self.remember_task_input_error(draft.prefer_cancellation(error)));
             }
             admissions.push(TaskAdmission {
                 request_id,
@@ -3467,12 +3734,16 @@ impl<'a> TaskDocuments<'a> {
                     Err(other) => error = other,
                     Ok(()) => {}
                 }
+                let error = admissions.last().unwrap().draft.prefer_cancellation(error);
                 return Err(self.remember_task_input_error(error));
             }
             if admissions.iter().any(|item| {
                 matches!(
                     item.draft,
-                    TaskSubmissionDraft::Input { .. } | TaskSubmissionDraft::Continue
+                    TaskSubmissionDraft::Input { .. }
+                        | TaskSubmissionDraft::PreparedInput { .. }
+                        | TaskSubmissionDraft::ExistingInput
+                        | TaskSubmissionDraft::Continue
                 )
             }) {
                 let validation = self
@@ -3483,11 +3754,75 @@ impl<'a> TaskDocuments<'a> {
                         )
                     })?
                     .validate_task_input_context(conversation, &snapshot);
-                validation.map_err(|error| self.remember_task_input_error(error))?;
+                validation.map_err(|error| {
+                    let error = admissions.last().unwrap().draft.prefer_cancellation(error);
+                    self.remember_task_input_error(error)
+                })?;
             }
+            admissions.last().unwrap().draft.check_cancellation()?;
             self.task_input.as_mut().unwrap().admissions = admissions;
             return Ok(());
         }
+        let (conversation, record, ancestry_checks, cross_conversation) = match captured {
+            Some(captured) => captured,
+            None => self.task_submission_snapshot(target, after_snapshot)?,
+        };
+        let mut admissions = vec![TaskAdmission {
+            request_id,
+            draft,
+            notify,
+            notification_binding: None,
+        }];
+        let validation = (|| {
+            crate::runtime::validate_task_submissions(
+                self.store,
+                &record.value,
+                &mut admissions,
+                cross_conversation,
+            )?;
+            if matches!(
+                admissions[0].draft,
+                TaskSubmissionDraft::Input { .. }
+                    | TaskSubmissionDraft::PreparedInput { .. }
+                    | TaskSubmissionDraft::ExistingInput
+                    | TaskSubmissionDraft::Continue
+            ) {
+                self.input_validator
+                    .ok_or_else(|| {
+                        Error::InvalidSessionAdmission(
+                            "task submission requires an attached harness".into(),
+                        )
+                    })?
+                    .validate_task_input_context(conversation, &record.value)?;
+            } else if self.input_validator.is_none() {
+                return Err(Error::InvalidSessionAdmission(
+                    "task submission requires an attached harness".into(),
+                ));
+            }
+            Ok(())
+        })();
+        validation.map_err(|error| {
+            self.remember_task_input_error(admissions[0].draft.prefer_cancellation(error))
+        })?;
+        admissions[0].draft.check_cancellation()?;
+        self.task_input = Some(TaskInputIntent {
+            conversation,
+            version: record.version,
+            ancestry_checks,
+            cross_conversation,
+            snapshot: record.value,
+            admissions,
+        });
+        Ok(())
+    }
+
+    /// Capture and authorize a target without staging an admission. Keeping the
+    /// snapshot separate allows fallible preparation before a draft is added.
+    fn task_submission_snapshot(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        after_snapshot: impl FnOnce(),
+    ) -> Result<(uuid::Uuid, durable_store::Entry, Vec<Check>, bool), Error> {
         let mut owner = self.task.owner().clone();
         let mut seen = HashSet::from([self.task.id()]);
         let mut ancestry_checks = Vec::new();
@@ -3567,61 +3902,22 @@ impl<'a> TaskDocuments<'a> {
             .map_err(|error| self.remember_task_input_error(Error::Store(error)))?
             .ok_or_else(|| Error::InvalidSessionAdmission("conversation missing".into()))?;
         after_snapshot();
-        let validation = (|| {
-            if cross_conversation {
-                crate::session_membership::validate_conversation(conversation, &record.value)
-                    .map_err(|_| {
-                        Error::InvalidSessionAdmission(
-                            "target conversation lacks valid authorization evidence".into(),
-                        )
-                    })?;
-            }
-            let state: crate::runtime::Conversation = serde_json::from_slice(&record.value)?;
-            if state.id != conversation || state.abort_requested {
-                return Err(Error::InvalidSessionAdmission(
-                    "conversation is aborting or invalid".into(),
-                ));
-            }
-            let mut admissions = vec![TaskAdmission {
-                request_id,
-                draft,
-                notify,
-                notification_binding: None,
-            }];
-            crate::runtime::validate_task_submissions(
-                self.store,
-                &record.value,
-                &mut admissions,
-                cross_conversation,
+        if cross_conversation {
+            crate::session_membership::validate_conversation(conversation, &record.value).map_err(
+                |_| {
+                    Error::InvalidSessionAdmission(
+                        "target conversation lacks valid authorization evidence".into(),
+                    )
+                },
             )?;
-            if matches!(
-                admissions[0].draft,
-                TaskSubmissionDraft::Input { .. } | TaskSubmissionDraft::Continue
-            ) {
-                self.input_validator
-                    .ok_or_else(|| {
-                        Error::InvalidSessionAdmission(
-                            "task submission requires an attached harness".into(),
-                        )
-                    })?
-                    .validate_task_input_context(conversation, &record.value)?;
-            } else if self.input_validator.is_none() {
-                return Err(Error::InvalidSessionAdmission(
-                    "task submission requires an attached harness".into(),
-                ));
-            }
-            Ok(admissions)
-        })();
-        let admissions = validation.map_err(|error| self.remember_task_input_error(error))?;
-        self.task_input = Some(TaskInputIntent {
-            conversation,
-            version: record.version,
-            ancestry_checks,
-            cross_conversation,
-            snapshot: record.value,
-            admissions,
-        });
-        Ok(())
+        }
+        let state: crate::runtime::Conversation = serde_json::from_slice(&record.value)?;
+        if state.id != conversation || state.abort_requested {
+            return Err(Error::InvalidSessionAdmission(
+                "conversation is aborting or invalid".into(),
+            ));
+        }
+        Ok((conversation, record, ancestry_checks, cross_conversation))
     }
 
     /// Stage a keyed direct child for this invocation. Nothing is persisted until
@@ -4752,7 +5048,7 @@ mod nested_entry_tests {
             matches!(tx.checks.iter().find(|check| check.key == key).unwrap().expected, Expected::VersionBefore(version, when) if version == after.version && when == deadline)
         );
         assert!(matches!(
-            tx.commit_task_graph(&db, db.put_version().unwrap()),
+            tx.commit_task_graph(&db, db.put_version().unwrap(), None),
             Err(Error::Store(durable_store::Error::Conflict { .. }))
         ));
         assert_eq!(
@@ -5967,6 +6263,7 @@ mod detached_task_documents_tests {
             runtime_config: docs.runtime_config.clone(),
             task_input: docs.task_input.clone(),
             task_input_conflict: docs.task_input_conflict.clone(),
+            image_conflict_cancellation: docs.image_conflict_cancellation.clone(),
             task_input_storage: docs.task_input_storage.clone(),
             cancel_children_on_completion: docs.cancel_children_on_completion,
             signals: StagedSignals {

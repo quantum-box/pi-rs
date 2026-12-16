@@ -5150,6 +5150,95 @@ pub(crate) struct PreparedConversationSave {
 pub(crate) struct StagedTaskInput {
     pub(crate) batch: crate::task_store::OwnedBatch,
     pub(crate) start_leases: Vec<durable_store::controls::MutationLease>,
+    pub(crate) image_admission: Option<TaskImageAdmissionGuard>,
+}
+
+pub(crate) struct TaskImageAdmissionGuard {
+    adapter: Arc<dyn crate::model::ProviderAdapter>,
+    model: String,
+    profile: Option<crate::images::ModelImageProfile>,
+    requires_tool_blocks: bool,
+    pub(crate) cancellation: crate::document::TaskImageCancellation,
+    conversation_key: Vec<u8>,
+    adapter_changed: bool,
+}
+
+impl TaskImageAdmissionGuard {
+    fn new(
+        adapter: Arc<dyn crate::model::ProviderAdapter>,
+        state: &Conversation,
+        profile: Option<crate::images::ModelImageProfile>,
+        cancellation: crate::document::TaskImageCancellation,
+    ) -> Self {
+        Self {
+            adapter,
+            model: state.config.model.clone(),
+            profile,
+            requires_tool_blocks: state
+                .content_blocks
+                .keys()
+                .any(|&index| matches!(state.messages.get(index), Some(Message::Tool { .. }))),
+            cancellation,
+            conversation_key: Harness::key(state.id),
+            adapter_changed: false,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
+        self.check_capabilities().map_err(|error| match error {
+            durable_store::Error::CommitCancelled => TaskInputPreparationError::Cancelled,
+            error => error.into(),
+        })
+    }
+
+    // Used under the writer lock as well as during preparation. Only sample
+    // capabilities here. Fitting and provider admission validation run outside SQLite.
+    pub(crate) fn check_capabilities(&mut self) -> Result<(), durable_store::Error> {
+        if self.is_cancelled() {
+            return Err(durable_store::Error::CommitCancelled);
+        }
+        // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
+        self.adapter_changed = self.adapter_changed
+            || self.adapter.image_profile(&self.model) != self.profile
+            || !self.adapter.supports_durable_blocks()
+            || (self.requires_tool_blocks && !self.adapter.supports_durable_tool_blocks());
+        if self.is_cancelled() {
+            return Err(durable_store::Error::CommitCancelled);
+        }
+        if self.adapter_changed {
+            return Err(self.conflict());
+        }
+        Ok(())
+    }
+
+    fn conflict(&self) -> durable_store::Error {
+        durable_store::Error::Conflict {
+            key: self.conversation_key.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum TaskInputPreparationError {
+    Cancelled,
+    Document(crate::document::Error),
+    Rejected(String),
+}
+
+impl From<crate::document::Error> for TaskInputPreparationError {
+    fn from(error: crate::document::Error) -> Self {
+        Self::Document(error)
+    }
+}
+
+impl From<durable_store::Error> for TaskInputPreparationError {
+    fn from(error: durable_store::Error) -> Self {
+        Self::Document(error.into())
+    }
 }
 
 impl std::ops::Deref for StagedTaskInput {
@@ -6057,9 +6146,49 @@ impl crate::session_transaction::SessionTransaction<'_> {
         if adapter.image_profile(&self.state.config.model) != profile
             || !adapter.supports_durable_blocks()
         {
-            return Err(DError::InvalidSessionAdmission(
-                "model image profile changed during admission".into(),
-            ));
+            return Err(
+                self.image_profile_change_error("model image profile changed during admission")
+            );
+        }
+        self.admit_prepared_user_blocks(
+            request_id,
+            options,
+            notify,
+            input_entry,
+            output,
+            notes,
+            profile,
+        )
+    }
+
+    /// Admit already fitted blocks after the caller verifies the model and adapter.
+    /// The stored profile is checked again when this transaction is prepared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_prepared_user_blocks(
+        &mut self,
+        request_id: Option<String>,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        input_entry: Option<crate::input_entry::InputEntry>,
+        output: Vec<serde_json::Value>,
+        notes: Vec<String>,
+        profile: Option<crate::images::ModelImageProfile>,
+    ) -> Result<crate::images::ImageAdmissionResult, crate::document::Error> {
+        use crate::document::Error as DError;
+        if let Some(id) =
+            self.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
+        {
+            let notes = self
+                .state
+                .submissions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.image_notes.clone())
+                .unwrap_or_default();
+            return Ok(crate::images::ImageAdmissionResult {
+                submission_id: id,
+                notes,
+            });
         }
         if output.is_empty()
             || crate::content::UserContent::from_yield(
@@ -6071,6 +6200,14 @@ impl crate::session_transaction::SessionTransaction<'_> {
             return Err(DError::InvalidSessionAdmission(
                 "image admission produced invalid or empty content".into(),
             ));
+        }
+        if self
+            .image_profile_guard
+            .is_some_and(|previous| previous != profile)
+        {
+            return Err(
+                self.image_profile_change_error("model image profile changed between admissions")
+            );
         }
         let prompt_index = self.state.messages.len();
         let id =
@@ -6255,6 +6392,33 @@ fn admit_task_draft(
                 notify.clone(),
             ),
         },
+        crate::document::TaskSubmissionDraft::PreparedInput {
+            blocks,
+            notes,
+            profile,
+            options,
+            entry,
+            ..
+        } => Ok(tx
+            .admit_prepared_user_blocks(
+                request_id.map(str::to_owned),
+                *options,
+                notify.clone(),
+                entry.clone(),
+                blocks.clone(),
+                notes.clone(),
+                *profile,
+            )?
+            .submission_id),
+        crate::document::TaskSubmissionDraft::ExistingInput => {
+            match tx.admission_duplicate(request_id, Some(SubmissionKind::Input))? {
+                Some(existing) => Ok(existing),
+                _ => Err(durable_store::Error::Conflict {
+                    key: Harness::key(tx.state.id),
+                }
+                .into()),
+            }
+        }
         crate::document::TaskSubmissionDraft::Write { kind, data } => tx.submit_write(
             request_id.map(str::to_owned),
             kind.clone(),
@@ -6434,6 +6598,159 @@ fn task_input_admission_error(error: Error) -> crate::document::Error {
 }
 
 impl Harness {
+    fn validate_task_fitted_candidate(
+        &self,
+        state: &Conversation,
+        version: u64,
+        guard: &mut TaskImageAdmissionGuard,
+    ) -> Result<(), TaskInputPreparationError> {
+        if guard.is_cancelled() {
+            return Err(TaskInputPreparationError::Cancelled);
+        }
+        let validation = self.validate_fitted_provider_input(
+            state,
+            guard.adapter.as_ref(),
+            guard.profile,
+            Self::queued_provider_inputs(state),
+        );
+        // Cancellation and adapter changes take precedence over rejection.
+        guard.revalidate()?;
+        match validation {
+            Ok(()) => Ok(()),
+            Err(error @ Error::Model(_)) => {
+                // A rejected candidate never reaches the checked commit. Verify
+                // the conversation version before treating its rejection as final.
+                let current = self.owner.store().get(&guard.conversation_key)?;
+                if guard.is_cancelled() {
+                    return Err(TaskInputPreparationError::Cancelled);
+                }
+                if current.is_none_or(|entry| entry.version != version) {
+                    return Err(guard.conflict().into());
+                }
+                Err(TaskInputPreparationError::Rejected(error.to_string()))
+            }
+            Err(error) => Err(task_input_admission_error(error).into()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_task_fitted_draft(
+        &self,
+        conversation: Uuid,
+        version: u64,
+        snapshot: &[u8],
+        prior: &[crate::document::TaskAdmission],
+        cross_conversation: bool,
+        request_id: Option<String>,
+        blocks: Vec<serde_json::Value>,
+        admission: &crate::images::UserImageAdmission,
+        options: AdmissionOptions,
+        notify: Option<SubmissionNotify>,
+        entry: Option<crate::input_entry::InputEntry>,
+        cancel: &CancellationToken,
+    ) -> Result<crate::document::TaskSubmissionDraft, crate::document::Error> {
+        use crate::document::{Error as DError, TaskSubmissionDraft};
+        let mut state: Conversation = serde_json::from_slice(snapshot)?;
+        if state.id != conversation {
+            return Err(DError::InvalidSessionAdmission(
+                "conversation identity mismatch".into(),
+            ));
+        }
+        validate_task_submissions(
+            self.owner.store(),
+            snapshot,
+            &mut prior.to_vec(),
+            cross_conversation,
+        )
+        .map_err(|error| match error {
+            DError::InvalidSessionAdmission(_) if !prior.is_empty() => {
+                DError::Store(durable_store::Error::Conflict {
+                    key: b"runtime/conversation/".to_vec(),
+                })
+            }
+            other => other,
+        })?;
+        self.hydrate(&mut state)
+            .map_err(task_input_admission_error)?;
+        let supports = self.supports_context_blocks(&state);
+        let mut tx = crate::session_transaction::SessionTransaction::new(
+            self.owner.store(),
+            state,
+            None,
+            true,
+            supports,
+            self.provider_adapter.clone(),
+            self.clock.clone(),
+        )?;
+        tx.task_image_admission = true;
+        for item in prior {
+            tx.table_written = false;
+            admit_task_draft(
+                &mut tx,
+                item.request_id.as_deref(),
+                &item.draft,
+                &item.notify,
+            )?;
+        }
+        tx.table_written = false;
+        if let Some(_id) =
+            tx.admission_duplicate(request_id.as_deref(), Some(SubmissionKind::Input))?
+        {
+            return Ok(TaskSubmissionDraft::ExistingInput);
+        }
+        let result = tx
+            .submit_fitted_user_blocks_inner(
+                request_id,
+                blocks,
+                admission,
+                options,
+                notify,
+                entry.clone(),
+                cancel,
+            )
+            .await?;
+        let fitted = tx
+            .state
+            .submissions
+            .iter()
+            .find(|item| item.id == result.submission_id)
+            .and_then(|item| item.input_blocks.as_ref())
+            .ok_or_else(|| DError::InvalidSessionAdmission("prepared input is missing".into()))?;
+        let output = fitted.blocks.clone();
+        let profile = tx.image_profile_guard.ok_or_else(|| {
+            DError::InvalidSessionAdmission("prepared image profile is missing".into())
+        })?;
+        let (state, _, _, _, _) = tx.into_parts()?;
+        let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
+            DError::InvalidSessionAdmission("prepared image adapter is missing".into())
+        })?;
+        // The candidate already contains the new blocks and preceding admissions.
+        let mut guard = TaskImageAdmissionGuard::new(
+            adapter.clone(),
+            &state,
+            profile,
+            crate::document::TaskImageCancellation::new(cancel),
+        );
+        self.validate_task_fitted_candidate(&state, version, &mut guard)
+            .map_err(|error| match error {
+                TaskInputPreparationError::Cancelled => DError::InvalidSessionAdmission(
+                    crate::document::IMAGE_ADMISSION_INTERRUPTED.into(),
+                ),
+                TaskInputPreparationError::Rejected(reason) => {
+                    DError::InvalidSessionAdmission(reason)
+                }
+                TaskInputPreparationError::Document(error) => error,
+            })?;
+        Ok(TaskSubmissionDraft::PreparedInput {
+            blocks: output,
+            notes: result.notes,
+            profile,
+            options,
+            entry,
+            cancel: cancel.clone(),
+        })
+    }
+
     pub(crate) fn task_submission_clock(&self) -> i64 {
         (self.clock)()
     }
@@ -6461,7 +6778,7 @@ impl Harness {
     pub(crate) fn prepare_task_input(
         &self,
         intent: &crate::document::TaskInputIntent,
-    ) -> Result<StagedTaskInput, crate::document::Error> {
+    ) -> Result<StagedTaskInput, TaskInputPreparationError> {
         use crate::document::Error as DError;
         // Keep all nested reset proofs obtained while hydrating and preparing
         // this candidate until their checks are attached to its task commit.
@@ -6498,9 +6815,18 @@ impl Harness {
                 }
                 .into());
             }
-            return Err(error);
+            return Err(error.into());
         }
         let supports = self.supports_context_blocks(&state);
+        let has_fitted_input = intent.admissions.iter().any(|item| {
+            matches!(
+                item.draft,
+                crate::document::TaskSubmissionDraft::PreparedInput { .. }
+            )
+        });
+        if has_fitted_input && !supports {
+            return Err(durable_store::Error::Conflict { key }.into());
+        }
         let mut tx = crate::session_transaction::SessionTransaction::new(
             self.owner.store(),
             state,
@@ -6510,6 +6836,7 @@ impl Harness {
             self.provider_adapter.clone(),
             self.clock.clone(),
         )?;
+        tx.task_image_admission = has_fitted_input;
         let mut changed = false;
         let mut reservations = Vec::new();
         for item in &intent.admissions {
@@ -6528,13 +6855,14 @@ impl Harness {
             changed |= tx.table_written;
         }
         tx.table_written = changed;
+        let fitted_profile = tx.image_profile_guard;
         let (state, batch, changed, tasks, children) = tx.into_parts()?;
         if !tasks.is_empty()
             || !children.is_empty()
             || !batch.checks.is_empty()
             || !batch.mutations.is_empty()
         {
-            return Err(DError::InvalidBatch);
+            return Err(DError::InvalidBatch.into());
         }
         if !changed {
             let mut checks = vec![Check {
@@ -6548,13 +6876,31 @@ impl Harness {
                     mutations: vec![],
                 },
                 start_leases: vec![],
+                image_admission: None,
             });
         }
+        // Only a newly admitted fitted input sets the guard. Check the full
+        // candidate now that later drafts have been applied and deduplicated.
+        let image_admission = if let Some(profile) = fitted_profile {
+            let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
+                DError::InvalidSessionAdmission("prepared image adapter is missing".into())
+            })?;
+            let mut guard = TaskImageAdmissionGuard::new(
+                adapter.clone(),
+                &state,
+                profile,
+                intent.image_cancellation(),
+            );
+            self.validate_task_fitted_candidate(&state, version, &mut guard)?;
+            Some(guard)
+        } else {
+            None
+        };
         let prepared = match self.prepare_save(&state, Expected::Version(version)) {
             Ok(prepared) => prepared,
             Err(error) => {
                 check_task_notification_binding(self.owner.store(), intent)?;
-                return Err(task_input_admission_error(error));
+                return Err(task_input_admission_error(error).into());
             }
         };
         let wake_key = task_input_wake_key(intent.conversation);
@@ -6583,7 +6929,7 @@ impl Harness {
                 // prepare_save has already fenced this exact missing binding.
                 mutations.push(Mutation::Put {
                     key: crate::owned_subagent::notification_binding_key(&notify),
-                    value: serde_json::to_vec(&(intent.conversation, id))?,
+                    value: serde_json::to_vec(&(intent.conversation, id)).map_err(DError::from)?,
                 });
             }
         }
@@ -6598,6 +6944,7 @@ impl Harness {
         Ok(StagedTaskInput {
             batch: crate::task_store::OwnedBatch { checks, mutations },
             start_leases: prepared.start_leases,
+            image_admission,
         })
     }
 }
@@ -19506,14 +19853,7 @@ impl Harness {
                 &state,
                 adapter.as_ref(),
                 profile,
-                state
-                    .submissions
-                    .iter()
-                    .filter(|queued| {
-                        queued.status == Status::Queued && queued.kind == SubmissionKind::Input
-                    })
-                    .map(|queued| (queued.content.as_str(), queued.input_blocks.as_ref()))
-                    .chain(std::iter::once(("", Some(&input)))),
+                Self::queued_provider_inputs(&state).chain(std::iter::once(("", Some(&input)))),
             )?;
             let sid = Uuid::new_v4();
             let entry_binding =
@@ -19598,6 +19938,18 @@ impl Harness {
                 }
             }
         }
+    }
+
+    fn queued_provider_inputs(
+        state: &Conversation,
+    ) -> impl Iterator<Item = (&str, Option<&crate::transcript::MessageContentBlocks>)> {
+        state
+            .submissions
+            .iter()
+            .filter(|queued| {
+                queued.status == Status::Queued && queued.kind == SubmissionKind::Input
+            })
+            .map(|queued| (queued.content.as_str(), queued.input_blocks.as_ref()))
     }
 
     fn validate_fitted_provider_input<'a>(
