@@ -597,3 +597,130 @@ async fn non_atomic_fallback_requires_opt_in_and_exposes_external_race() {
         }
     }
 }
+
+#[tokio::test]
+async fn nested_edit_in_plan_mode_is_denied_before_preview_can_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Outer(Arc<Mutex<Option<Outcome>>>);
+    #[async_trait::async_trait]
+    impl Tool for Outer {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "orchestrator".into(),
+                description: "Calls a nested tool".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            unreachable!()
+        }
+        async fn invoke_with_host(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+            _: Option<&ExtensionState>,
+            host: Arc<dyn ToolHost>,
+        ) -> Outcome {
+            let outcome = host
+                .call(
+                    "edit",
+                    json!({
+                        "path":"protected.txt", "oldText":"secret", "newText":"changed"
+                    }),
+                )
+                .await;
+            *self.0.lock().unwrap() = Some(outcome);
+            Outcome::Succeeded("done".into())
+        }
+    }
+    struct OuterExtension(Arc<Outer>);
+    #[async_trait::async_trait]
+    impl Extension for OuterExtension {
+        fn id(&self) -> &str {
+            "outer-test"
+        }
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![self.0.clone()]
+        }
+    }
+    struct PreviewProbe(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl AuthorizedToolPreview for PreviewProbe {
+        async fn preview(&self, _: &str, name: &str, _: &serde_json::Value, _: &ToolContext) {
+            if name == "edit" {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    struct ModelFixture(AtomicUsize);
+    #[async_trait::async_trait]
+    impl Model for ModelFixture {
+        async fn stream(&self, _: ModelRequest) -> Result<ModelStream> {
+            let calls = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![ToolCall {
+                    id: "outer".into(),
+                    name: "orchestrator".into(),
+                    arguments: "{}".into(),
+                }]
+            } else {
+                vec![]
+            };
+            Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Complete {
+                calls,
+                usage: None,
+            })])))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("protected.txt");
+    std::fs::write(&path, "secret").unwrap();
+    let nested = Arc::new(Mutex::new(None));
+    let previews = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(CodingTools::local(root.path()).unwrap()))
+        .unwrap();
+    registry
+        .register(Arc::new(OuterExtension(Arc::new(Outer(nested.clone())))))
+        .unwrap();
+    registry
+        .register(Arc::new(pi_rs_plan_mode::PlanMode::new([
+            "orchestrator".into()
+        ])))
+        .unwrap();
+    registry.set_authorized_tool_preview(Arc::new(PreviewProbe(previews.clone())));
+    let model = ModelFixture(AtomicUsize::new(0));
+    let agent = Agent {
+        model: &model,
+        model_name: "fixture",
+        registry: &registry,
+        system_prompt: "fixture",
+        limits: Limits::default(),
+    };
+    let mut session = Session::with_store(MemoryStore::default()).unwrap();
+    agent
+        .extension_command(
+            &mut session,
+            "plan-mode",
+            "start",
+            "inspect",
+            &mut |_: Notification<'_>| {},
+        )
+        .unwrap();
+    let (_, mut inputs) = tokio::sync::mpsc::channel(1);
+    agent
+        .run(
+            &mut session,
+            Some("inspect".into()),
+            &mut inputs,
+            &CancellationToken::new(),
+            &mut |_: Notification<'_>| {},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(*nested.lock().unwrap(), Some(Outcome::Skipped(_))));
+    assert_eq!(previews.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "secret");
+}

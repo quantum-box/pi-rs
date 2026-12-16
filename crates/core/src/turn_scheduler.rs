@@ -691,6 +691,103 @@ mod strict_argument_tests {
             Ok(Decision::Allow)
         }
     }
+    struct DelayedAuthorization {
+        deny: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Extension for DelayedAuthorization {
+        fn id(&self) -> &str {
+            "delay-policy"
+        }
+
+        async fn tool_call(
+            &self,
+            _: &str,
+            _: &mut serde_json::Value,
+            _: &ToolContext,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<Decision> {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(if self.deny {
+                Decision::Deny("read-only plan".into())
+            } else {
+                Decision::Allow
+            })
+        }
+    }
+
+    struct DelayedPreview(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl crate::AuthorizedToolPreview for DelayedPreview {
+        async fn preview(&self, _: &str, _: &str, args: &serde_json::Value, _: &ToolContext) {
+            assert_eq!(args["path"], "authorized");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn authorized_preview_has_a_separate_deadline_and_respects_policy() {
+        for deny in [false, true] {
+            let tool = Arc::new(FixtureTool {
+                pollable: false,
+                pending: false,
+                identity: None,
+                seen: Arc::default(),
+                callbacks: Arc::default(),
+            });
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut registry = Registry::default();
+            registry.register(Arc::new(FixtureExtension(tool))).unwrap();
+            registry
+                .register(Arc::new(DelayedAuthorization { deny }))
+                .unwrap();
+            registry.set_authorized_tool_preview(Arc::new(DelayedPreview(calls.clone())));
+            let invocation = Invocation {
+                operation_id: Uuid::new_v4(),
+                call: crate::ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"file"}"#.into(),
+                },
+            };
+            let result = Agent::turn_prepare(
+                &registry,
+                Duration::from_secs(1),
+                &invocation,
+                &HashSet::from(["read".into()]),
+                &ExtensionStates::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match result {
+                TurnPreparation::Ready {
+                    tool,
+                    args,
+                    context,
+                    guard: _guard,
+                    ..
+                } => {
+                    assert!(!deny);
+                    assert!(!context.cancellation.is_cancelled());
+                    assert!(matches!(
+                        tool.tool.invoke(args, context).await,
+                        Outcome::Succeeded(_)
+                    ));
+                }
+                TurnPreparation::Skipped(_) => assert!(deny),
+                TurnPreparation::ArgumentRejected(reason) => panic!("arguments rejected: {reason}"),
+            }
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(!deny)
+            );
+        }
+    }
+
     struct FixtureModel;
     #[async_trait::async_trait]
     impl Model for FixtureModel {
@@ -2160,6 +2257,7 @@ impl Agent<'_> {
         Ok(TurnNormalized::Ready { tool, args })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn turn_finish_preparation(
         registry: &Registry,
         tool_timeout: Duration,
@@ -2168,6 +2266,7 @@ impl Agent<'_> {
         states: &ExtensionStates,
         cancel: &CancellationToken,
         host: Option<Arc<dyn ToolHost>>,
+        nested: bool,
     ) -> Result<TurnPreparation> {
         let (tool, mut args) = match normalized {
             TurnNormalized::Ready { tool, args } => (tool, args),
@@ -2189,6 +2288,20 @@ impl Agent<'_> {
             decision = platform_time::timeout(tool_timeout, Self::turn_authorize(registry, &call.name, &mut args, &context, states, host)) =>
                 decision.map_err(|_| Error::Config("pre-tool hooks timed out".into()))??,
         };
+        if decision == Decision::Allow
+            && let Some(preview) = &registry.authorized_tool_preview
+        {
+            let presentation = if nested {
+                preview.preview_nested(&tool.owner, &call.name, &args, &context)
+            } else {
+                preview.preview(&tool.owner, &call.name, &args, &context)
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                _ = presentation => {}
+            }
+        }
         Ok(match decision {
             Decision::Allow => TurnPreparation::Ready {
                 state: states.get(&tool.owner).cloned(),
@@ -2221,6 +2334,7 @@ impl Agent<'_> {
             states,
             cancel,
             None,
+            false,
         )
         .await
     }
@@ -3115,8 +3229,9 @@ impl Agent<'_> {
                                 let registry = self.registry.clone(); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
+                                let nested = calls[index].lane.is_some();
                                 let future = async move {
-                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host)).await;
+                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host), nested).await;
                                     TurnEvent::Prepared(index, result, Vec::new())
                                 }.boxed();
                                 let started = start_turn_future(future).await;

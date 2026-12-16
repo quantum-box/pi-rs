@@ -96,6 +96,8 @@ impl UserShellExecution {
     }
 }
 
+type EditDiffObserver = fn(uuid::Uuid, &str, &str, Option<&str>);
+
 pub struct CodingTools {
     root: PathBuf,
     unrestricted: bool,
@@ -108,6 +110,7 @@ pub struct CodingTools {
     bash_operations: Option<Arc<dyn BashOperations>>,
     edit_operations: Option<Arc<dyn EditOperations>>,
     edit_options: EditToolOptions,
+    edit_diff_observer: Option<EditDiffObserver>,
     shell_outputs: ShellOutputStore,
     remote_home: Option<PathBuf>,
 }
@@ -130,6 +133,7 @@ impl CodingTools {
             bash_operations: None,
             edit_operations: None,
             edit_options: EditToolOptions::default(),
+            edit_diff_observer: None,
             shell_outputs: ShellOutputStore::default(),
             remote_home: None,
         })
@@ -140,6 +144,12 @@ impl CodingTools {
         tools.unrestricted = true;
         Ok(tools)
     }
+
+    /// The canonical workspace used for local path resolution.
+    pub fn workspace_root(&self) -> &Path {
+        &self.root
+    }
+
     /// Replace model-facing read operations in the unrestricted local Pi profile.
     /// A remote backend controls its own access policy; scoped profiles cannot use it
     /// because local canonicalization cannot establish remote symlink boundaries.
@@ -225,6 +235,13 @@ impl CodingTools {
         validate_remote_home(home.as_deref())?;
         self.remote_home = home;
         Ok(self)
+    }
+
+    /// Observe the numbered diff and any equivalent patch digests before result hooks.
+    #[doc(hidden)]
+    pub fn with_edit_diff_observer(mut self, observer: EditDiffObserver) -> Self {
+        self.edit_diff_observer = Some(observer);
+        self
     }
 
     /// Configure injected edits, including the opt-in non-atomic compatibility fallback.
@@ -680,9 +697,11 @@ fn append_user_shell_chunk(
     }
 }
 
+pub const LOCAL_CODING_TOOLS_ID: &str = "local-coding-tools";
+
 impl Extension for CodingTools {
     fn id(&self) -> &str {
-        "local-coding-tools"
+        LOCAL_CODING_TOOLS_ID
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -693,7 +712,7 @@ impl Extension for CodingTools {
                 unsupported_image_model: self.unsupported_image_model.clone(),
             },
             Kind::Write,
-            Kind::Edit,
+            Kind::Edit(self.edit_diff_observer),
             Kind::Grep,
             Kind::Find,
             Kind::List,
@@ -730,7 +749,7 @@ impl Extension for CodingTools {
                         operations: operations.clone(),
                         remote_home: self.remote_home.clone(),
                     }) as Arc<dyn Tool>
-                } else if matches!(tool.kind, Kind::Edit)
+                } else if matches!(tool.kind, Kind::Edit(_))
                     && let Some(operations) = &self.edit_operations
                 {
                     Arc::new(RemoteEditTool {
@@ -1747,7 +1766,7 @@ pub fn create_edit_tool_with_path_options(
             root: crate::coding_paths::resolve(root, Path::new(".")),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         },
         operations,
         options,
@@ -1871,7 +1890,7 @@ impl Tool for RemoteEditTool {
                     }
                 }
                 tokio::task::spawn_blocking(move || {
-                    edit_success(&display, &original, &output, count)
+                    edit_success(&display, &original, &output, count, |_, _, _| {})
                 })
                 .await
                 .map_err(|error| Error::Config(error.to_string()))
@@ -1889,16 +1908,111 @@ impl Tool for RemoteEditTool {
     }
 }
 
-fn edit_success(display_path: &str, original: &str, output: &str, count: usize) -> Outcome {
+fn edit_diff_sha256(diff: &str) -> String {
+    format!("{:x}", Sha256::digest(diff))
+}
+
+fn edit_success(
+    display_path: &str,
+    original: &str,
+    output: &str,
+    count: usize,
+    observe_diff: impl FnOnce(&str, &str, &str),
+) -> Outcome {
     let (original, edited) = crate::text_edit::normalized_diff_inputs(original, output);
     let diff = crate::text_edit::EditDiff::new(&original, &edited);
     let first_changed_line = diff.first_changed_line();
-    let display = diff.numbered_diff();
+    let full_diff = diff.numbered_diff();
+    let display = bounded_numbered_edit_diff(&full_diff);
     let patch = diff.unified_patch(display_path);
+    observe_diff(&full_diff, &display, &patch);
     Outcome::SucceededWithDetails {
         output: format!("Successfully replaced {count} block(s) in {display_path}."),
-        details: json!({"diff":bounded(display),"patch":bounded(patch),"firstChangedLine":first_changed_line}),
+        details: json!({"diff":display,"patch":bounded(patch),"firstChangedLine":first_changed_line}),
     }
+}
+
+fn validate_text_file(metadata: std::fs::Metadata, unrestricted: bool) -> Result<()> {
+    if !metadata.is_file() || (!unrestricted && metadata.len() > MAX_FILE_BYTES) {
+        return Err(Error::Config(
+            "expected a regular text file up to 4 MiB".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Compute the local edit's display diff using a read-only file handle.
+/// Use the canonical workspace captured by the local coding tools at startup.
+/// Incomplete arguments have no preview.
+pub fn preview_local_edit(
+    root: &Path,
+    args: &Value,
+) -> Option<std::result::Result<String, String>> {
+    local_edit_preview_diff(root, args)
+        .map(|result| result.map(|diff| bounded_numbered_edit_diff(&diff)))
+}
+
+#[doc(hidden)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LocalEditPreview {
+    pub text: String,
+    pub diff_sha256: String,
+}
+
+#[doc(hidden)]
+pub fn preview_local_edit_with_digest(
+    root: &Path,
+    args: &Value,
+) -> Option<std::result::Result<LocalEditPreview, String>> {
+    local_edit_preview_diff(root, args).map(|result| {
+        result.map(|diff| LocalEditPreview {
+            diff_sha256: edit_diff_sha256(&diff),
+            text: bounded_numbered_edit_diff(&diff),
+        })
+    })
+}
+
+fn local_edit_preview_diff(
+    root: &Path,
+    args: &Value,
+) -> Option<std::result::Result<String, String>> {
+    let display = args["path"].as_str().filter(|path| !path.is_empty())?;
+    let args = crate::text_edit::prepare_arguments(args.clone()).ok()?;
+    let preview = || {
+        let tool = CodingTool {
+            root: root.to_owned(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit(None),
+        };
+        let path = tool.edit_path(display)?;
+        let access_error = |error: std::io::Error| {
+            #[cfg(unix)]
+            let mapped = unix_edit_access_error(error, display);
+            #[cfg(windows)]
+            let mapped = windows_edit_access_error(error, display);
+            #[cfg(not(any(unix, windows)))]
+            let mapped = Error::Io(error);
+            mapped
+        };
+        validate_text_file(path.metadata().map_err(access_error)?, true)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = options.open(path).map_err(access_error)?;
+        validate_text_file(file.metadata()?, true)?;
+        let mut original = String::new();
+        file.read_to_string(&mut original)?;
+        let (edited, _) = crate::text_edit::apply(&original, &args)?;
+        let (original, edited) = crate::text_edit::normalized_diff_inputs(&original, &edited);
+        let diff = crate::text_edit::EditDiff::new(&original, &edited);
+        Ok(diff.numbered_diff())
+    };
+    Some(preview().map_err(|error| bounded(edit_error_text(error))))
 }
 
 /// Asynchronous streaming model-shell execution. The backend owns remote
@@ -2457,7 +2571,7 @@ enum Kind {
         unsupported_image_model: Option<UnsupportedImageModel>,
     },
     Write,
-    Edit,
+    Edit(Option<EditDiffObserver>),
     Bash,
     PowerShell,
     Grep,
@@ -2490,7 +2604,7 @@ impl Tool for CodingTool {
         &self,
         arguments: &Value,
     ) -> pi_rs::ExtensionResult<Option<serde_json::Map<String, Value>>> {
-        if !matches!(self.kind, Kind::Write | Kind::Edit) {
+        if !matches!(self.kind, Kind::Write | Kind::Edit(_)) {
             return Ok(None);
         }
         let path = arguments["path"].as_str().ok_or("missing file path")?;
@@ -2515,7 +2629,7 @@ impl Tool for CodingTool {
                 json!({"path":path,"content":{"type":"string"}}),
                 vec!["path", "content"],
             ),
-            Kind::Edit => {
+            Kind::Edit(_) => {
                 let replacement = json!({
                     "type": "object",
                     "properties": {
@@ -2590,7 +2704,7 @@ impl Tool for CodingTool {
     fn constrained_sampling(&self) -> Option<ToolConstraint> {
         matches!(
             self.kind,
-            Kind::Read { .. } | Kind::Write | Kind::Edit | Kind::Bash
+            Kind::Read { .. } | Kind::Write | Kind::Edit(_) | Kind::Bash
         )
         .then_some(ToolConstraint::JsonSchema {
             strict: StrictToolPolicy::Prefer,
@@ -2629,7 +2743,7 @@ impl Tool for CodingTool {
 
     async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs::ExtensionResult<Value> {
         if self.unrestricted {
-            if matches!(self.kind, Kind::Edit)
+            if matches!(self.kind, Kind::Edit(_))
                 && let Some(edits) = arguments.get_mut("edits")
                 && let Some(encoded) = edits.as_str()
                 && let Ok(decoded @ (Value::Array(_) | Value::Object(_))) =
@@ -2639,7 +2753,7 @@ impl Tool for CodingTool {
             }
             coerce_local_tool_argument(&mut arguments, &self.spec().parameters);
         }
-        if matches!(self.kind, Kind::Edit) {
+        if matches!(self.kind, Kind::Edit(_)) {
             let legacy_pair = arguments["oldText"].is_string() && arguments["newText"].is_string();
             if self.unrestricted && arguments.get("edits").is_none() && !legacy_pair {
                 return Ok(arguments);
@@ -2682,21 +2796,18 @@ impl Tool for CodingTool {
                     result = worker => result.unwrap_or_else(|error| Err(Error::Config(error.to_string()))),
                 }
             }
-            Kind::Write | Kind::Edit => {
+            Kind::Write => {
                 let tool = self.clone();
                 let cancellation = context.cancellation.child_token();
                 let _guard = cancellation.clone().drop_guard();
                 tokio::task::spawn_blocking(move || {
-                    if matches!(tool.kind, Kind::Write) {
-                        tool.write_cancellable(&args, &cancellation)
-                            .map(Outcome::Succeeded)
-                    } else {
-                        tool.edit_cancellable(&args, &cancellation)
-                    }
+                    tool.write_cancellable(&args, &cancellation)
+                        .map(Outcome::Succeeded)
                 })
                 .await
                 .unwrap_or_else(|error| Err(Error::Config(error.to_string())))
             }
+            Kind::Edit(_) => return self.invoke_edit(args, context, None).await,
             Kind::Bash | Kind::PowerShell => {
                 return self
                     .bash_with_host(&args, &context.cancellation, None)
@@ -2728,9 +2839,6 @@ impl Tool for CodingTool {
             {
                 Outcome::Failed(message)
             }
-            Err(error) if matches!(self.kind, Kind::Edit) => {
-                Outcome::Failed(edit_error_text(error))
-            }
             Err(error) => Outcome::Failed(error.to_string()),
         }
     }
@@ -2744,6 +2852,8 @@ impl Tool for CodingTool {
         let outcome = if matches!(self.kind, Kind::Bash | Kind::PowerShell) {
             self.bash_with_host(&args, &context.cancellation, Some(host))
                 .await
+        } else if let Kind::Edit(observer) = self.kind {
+            self.invoke_edit(args, context, observer).await
         } else {
             self.invoke(args, context).await
         };
@@ -3108,6 +3218,23 @@ impl CodingTool {
         self.canonical_path(&self.input_path(&self.root, value)?)
     }
 
+    fn edit_path(&self, display_path: &str) -> Result<PathBuf> {
+        self.path(display_path).map_err(|error| match error {
+            #[cfg(unix)]
+            Error::Io(cause) if self.unrestricted => unix_edit_access_error(cause, display_path),
+            #[cfg(windows)]
+            Error::Io(cause) if self.unrestricted => windows_edit_access_error(cause, display_path),
+            Error::Io(ref cause)
+                if self.unrestricted && cause.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Error::Config(format!(
+                    "Could not edit file: {display_path}. Error code: ENOENT."
+                ))
+            }
+            error => error,
+        })
+    }
+
     fn input_path(&self, root: &Path, value: &str) -> Result<PathBuf> {
         let input = crate::coding_paths::normalize(value)?;
         if !self.unrestricted
@@ -3167,12 +3294,7 @@ impl CodingTool {
     }
 
     fn text(&self, path: &Path) -> Result<String> {
-        let metadata = path.metadata()?;
-        if !metadata.is_file() || (!self.unrestricted && metadata.len() > MAX_FILE_BYTES) {
-            return Err(Error::Config(
-                "expected a regular text file up to 4 MiB".into(),
-            ));
-        }
+        validate_text_file(path.metadata()?, self.unrestricted)?;
         Ok(std::fs::read_to_string(path)?)
     }
 
@@ -3568,32 +3690,64 @@ impl CodingTool {
         Ok(format!("Successfully wrote to {display_path}"))
     }
 
+    async fn invoke_edit(
+        &self,
+        args: Value,
+        context: ToolContext,
+        observer: Option<EditDiffObserver>,
+    ) -> Outcome {
+        let tool = self.clone();
+        let operation = context.operation_id;
+        let cancellation = context.cancellation.child_token();
+        let _guard = cancellation.clone().drop_guard();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut digests = None;
+            let outcome =
+                tool.edit_cancellable(&args, &cancellation, |full_diff, display, patch| {
+                    if observer.is_some() && !full_diff.is_empty() {
+                        let equivalent_patch = redundant_edit_patch_digest(
+                            args["path"].as_str().unwrap_or_default(),
+                            full_diff,
+                            display,
+                            patch,
+                        );
+                        digests = Some((
+                            edit_diff_sha256(full_diff),
+                            edit_diff_sha256(display),
+                            equivalent_patch,
+                        ));
+                    }
+                })?;
+            Ok((outcome, digests))
+        })
+        .await
+        .unwrap_or_else(|error| Err(Error::Config(error.to_string())));
+        match result {
+            Ok((outcome, digests)) => {
+                if let (Some(observe), Some((full_diff, display, patch))) = (observer, digests) {
+                    observe(operation, &full_diff, &display, patch.as_deref());
+                }
+                outcome
+            }
+            Err(Error::Cancelled) => Outcome::Failed("Operation aborted".into()),
+            Err(error) => Outcome::Failed(edit_error_text(error)),
+        }
+    }
+
     #[cfg(test)]
     fn edit(&self, args: &Value) -> Result<Outcome> {
-        self.edit_cancellable(args, &pi_rs::CancellationToken::new())
+        self.edit_cancellable(args, &pi_rs::CancellationToken::new(), |_, _, _| {})
     }
 
     fn edit_cancellable(
         &self,
         args: &Value,
         cancellation: &pi_rs::CancellationToken,
+        observe_diff: impl FnOnce(&str, &str, &str),
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
         let display_path = string(args, "path")?;
-        let path = self.path(display_path).map_err(|error| match error {
-            #[cfg(unix)]
-            Error::Io(cause) if self.unrestricted => unix_edit_access_error(cause, display_path),
-            #[cfg(windows)]
-            Error::Io(cause) if self.unrestricted => windows_edit_access_error(cause, display_path),
-            Error::Io(ref cause)
-                if self.unrestricted && cause.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Error::Config(format!(
-                    "Could not edit file: {display_path}. Error code: ENOENT."
-                ))
-            }
-            error => error,
-        })?;
+        let path = self.edit_path(display_path)?;
         let _lock = mutation_lock(&path, cancellation)?;
         check_mutation_cancelled(cancellation)?;
         #[cfg(unix)]
@@ -3629,6 +3783,7 @@ impl CodingTool {
             &original,
             &output,
             count,
+            observe_diff,
         ))
     }
 
@@ -4640,19 +4795,235 @@ fn edit_error_text(error: Error) -> String {
     }
 }
 
+const OUTPUT_TRUNCATED: &str = "\n[Output truncated at 50 KiB]";
+
+fn output_prefix(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..text[..end].rfind('\n').unwrap_or(end)]
+}
+
 fn bounded(mut output: String) -> String {
     if output.len() > MAX_OUTPUT_BYTES {
-        let mut end = MAX_OUTPUT_BYTES;
-        while !output.is_char_boundary(end) {
-            end -= 1;
-        }
-        if let Some(newline) = output[..end].rfind('\n') {
-            end = newline;
-        }
-        output.truncate(end);
-        output.push_str("\n[Output truncated at 50 KiB]");
+        output.truncate(output_prefix(&output, MAX_OUTPUT_BYTES).len());
+        output.push_str(OUTPUT_TRUNCATED);
     }
     output
+}
+
+fn redundant_edit_patch_digest(
+    path: &str,
+    full_diff: &str,
+    display: &str,
+    patch: &str,
+) -> Option<String> {
+    // The numbered view cannot represent a missing final newline.
+    if patch.contains("\n\\ No newline at end of file\n") {
+        return None;
+    }
+    if patch.len() <= MAX_OUTPUT_BYTES {
+        return (full_diff == display).then(|| edit_diff_sha256(patch));
+    }
+
+    // The bounded patch contains only a prefix of the original changed rows.
+    // Require that prefix in the numbered excerpt, including line numbers,
+    // and hash the exact patch (with notice) that result hooks receive.
+    let prefix = output_prefix(patch, MAX_OUTPUT_BYTES);
+    let headers = format!("--- {path}\n+++ {path}");
+    let body = prefix.strip_prefix(headers.as_str())?;
+    let is_change = |line: &&str| line.starts_with(['-', '+']);
+    let count = body.lines().filter(is_change).count();
+    let mut visible = display.lines().filter(is_change);
+    full_diff
+        .lines()
+        .filter(is_change)
+        .take(count)
+        .all(|row| visible.next() == Some(row))
+        .then(|| edit_diff_sha256(&format!("{prefix}{OUTPUT_TRUNCATED}")))
+}
+
+/// Compare the saved result's two views when the live execution digest is unavailable.
+#[doc(hidden)]
+pub fn recorded_edit_patch_is_redundant(path: &str, diff: &str, patch: &str) -> bool {
+    match_recorded_edit_patch(path, diff, patch).is_some()
+}
+
+fn match_recorded_edit_patch(path: &str, diff: &str, patch: &str) -> Option<()> {
+    let prefix = patch.strip_suffix(OUTPUT_TRUNCATED);
+    if prefix.is_none() && !patch.ends_with('\n') {
+        return None;
+    }
+    let body = prefix
+        .unwrap_or(patch)
+        .strip_prefix(format!("--- {path}\n+++ {path}").as_str())?;
+    if body.is_empty() {
+        // The bounded patch can end at the file headers without showing any rows.
+        return prefix.map(|_| ());
+    }
+
+    let mut numbered = diff
+        .strip_suffix(OUTPUT_TRUNCATED)
+        .unwrap_or(diff)
+        .lines()
+        .filter(|line| {
+            line.strip_prefix(' ')
+                .is_none_or(|rest| rest.trim_start_matches(' ') != "...")
+        });
+    let mut patch = body.strip_prefix('\n')?.lines().peekable();
+    while let Some(header) = patch.next() {
+        let (old_range, new_range) = header
+            .strip_prefix("@@ -")?
+            .strip_suffix(" @@")?
+            .split_once(" +")?;
+        let mut old = edit_patch_range(old_range)?;
+        let mut new = edit_patch_range(new_range)?;
+        let mut matched_row = false;
+        while patch.peek().is_some_and(|line| !line.starts_with("@@ ")) {
+            let (kind, text) = patch.next()?.split_at_checked(1)?;
+            let number = match kind {
+                "-" => old.next()?,
+                "+" => new.next()?,
+                " " => {
+                    new.next()?;
+                    old.next()?
+                }
+                // This includes EOF newline markers, which the numbered view cannot express.
+                _ => return None,
+            };
+            if numbered_edit_row(numbered.next()?)? != (kind, number, text) {
+                return None;
+            }
+            matched_row = true;
+        }
+
+        if !old.is_empty() || !new.is_empty() {
+            if prefix.is_none() || patch.peek().is_some() {
+                return None;
+            }
+            if !matched_row {
+                // A byte-limited patch can end just after the last hunk header.
+                let (kind, number, _) = numbered_edit_row(numbered.next()?)?;
+                let start = if kind == "+" { new.start } else { old.start };
+                if number != start {
+                    return None;
+                }
+            }
+            return Some(());
+        }
+    }
+
+    // A full patch must account for every numbered row. A bounded patch can
+    // omit a suffix that is still shown in the numbered diff.
+    (prefix.is_some() || numbered.next().is_none()).then_some(())
+}
+
+fn edit_patch_range(range: &str) -> Option<std::ops::Range<usize>> {
+    let (start, count) = range.split_once(',')?;
+    let count = count.parse::<usize>().ok()?;
+    let start = start.parse::<usize>().ok()?;
+    let start = start.checked_add(usize::from(count == 0))?;
+    Some(start..start.checked_add(count)?)
+}
+
+fn numbered_edit_row(row: &str) -> Option<(&str, usize, &str)> {
+    let (kind, rest) = row.split_at_checked(1)?;
+    if !matches!(kind, "+" | "-" | " ") {
+        return None;
+    }
+    let (number, text) = rest.trim_start_matches(' ').split_once(' ')?;
+    Some((kind, number.parse().ok()?, text))
+}
+
+fn bounded_numbered_edit_diff(diff: &str) -> String {
+    if diff.len() <= MAX_OUTPUT_BYTES {
+        return diff.to_owned();
+    }
+    let change_start = |marker, prefixed| {
+        if diff.starts_with(marker) {
+            Some(0)
+        } else {
+            diff.find(prefixed).map(|offset| offset + 1)
+        }
+    };
+    let mut starts = [change_start('-', "\n-"), change_start('+', "\n+")];
+    starts.sort_unstable();
+    let cutoff = output_prefix(diff, MAX_OUTPUT_BYTES).len();
+    match starts {
+        [Some(first), Some(second)] if second >= cutoff => {
+            // Keep the first row of each kind even if one side alone fills the output budget.
+            let gap = "\n ...\n";
+            let budget = MAX_OUTPUT_BYTES - gap.len();
+            let head_text = diff[first..second].trim_end_matches('\n');
+            let tail_text = &diff[second..];
+            // Give each side half first, then transfer bytes it could not use.
+            let tail = output_prefix(tail_text, budget.div_ceil(2));
+            let head = output_prefix(head_text, budget - tail.len());
+            let tail = output_prefix(tail_text, budget - head.len());
+            let focused = focus_long_edit_rows(head_text, tail_text, head.len(), tail.len());
+            let (head, tail) = match &focused {
+                Some((head, tail)) => (head.as_str(), tail.as_str()),
+                None => (head, tail),
+            };
+            format!("{head}{gap}{tail}{OUTPUT_TRUNCATED}")
+        }
+        [None, Some(first)] if first >= cutoff => {
+            let gap = " ...\n";
+            let tail = output_prefix(&diff[first..], MAX_OUTPUT_BYTES - gap.len());
+            format!("{gap}{tail}{OUTPUT_TRUNCATED}")
+        }
+        _ => format!("{}{OUTPUT_TRUNCATED}", &diff[..cutoff]),
+    }
+}
+
+// Both slices start at a numbered change row. Show the first differing
+// bytes when both rows are clipped inside a long common prefix.
+fn focus_long_edit_rows(
+    head: &str,
+    tail: &str,
+    head_limit: usize,
+    tail_limit: usize,
+) -> Option<(String, String)> {
+    fn row_parts(text: &str) -> Option<(&str, &str)> {
+        let row = text.split('\n').next()?;
+        let (_, content) = row.get(1..)?.trim_start_matches(' ').split_once(' ')?;
+        Some(row.split_at(row.len() - content.len()))
+    }
+
+    let (head_gutter, head_content) = row_parts(head)?;
+    let (tail_gutter, tail_content) = row_parts(tail)?;
+    if head_gutter.len() + head_content.len() <= head_limit
+        || tail_gutter.len() + tail_content.len() <= tail_limit
+    {
+        return None;
+    }
+    let shared = head_content
+        .bytes()
+        .zip(tail_content.bytes())
+        .take_while(|(head, tail)| head == tail)
+        .count();
+    if shared < (head_limit - head_gutter.len()).min(tail_limit - tail_gutter.len())
+        || (shared == head_content.len() && shared == tail_content.len())
+    {
+        return None;
+    }
+    let mut start = shared.saturating_sub(24);
+    while !head_content.is_char_boundary(start) {
+        start -= 1;
+    }
+    let excerpt = |gutter: &str, content: &str, limit: usize| {
+        let marker = "… ";
+        let content = output_prefix(&content[start..], limit - gutter.len() - marker.len());
+        format!("{gutter}{marker}{content}")
+    };
+    Some((
+        excerpt(head_gutter, head_content, head_limit),
+        excerpt(tail_gutter, tail_content, tail_limit),
+    ))
 }
 
 fn operation_timeout(
@@ -5924,7 +6295,7 @@ mod tests {
         assert_eq!(tool.prepare_arguments(args.clone()).await.unwrap(), args);
 
         tool.unrestricted = true;
-        tool.kind = Kind::Edit;
+        tool.kind = Kind::Edit(None);
         let prepared = tool
             .prepare_arguments(json!({"path":true,"edits":"[{\"oldText\":42,\"newText\":null}]"}))
             .await
@@ -6362,7 +6733,7 @@ mod tests {
             root,
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6400,7 +6771,7 @@ mod tests {
             root,
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6446,7 +6817,7 @@ mod tests {
             root: directory.path().canonicalize().unwrap(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6477,7 +6848,7 @@ mod tests {
             root,
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let result = tool
             .invoke(
@@ -6708,7 +7079,7 @@ mod tests {
                         root,
                         unrestricted: false,
                         shell: ShellConfig::default(),
-                        kind: Kind::Edit,
+                        kind: Kind::Edit(None),
                     };
                     barrier.wait();
                     tool.edit(&json!({"path":"file.txt","oldText":old,"newText":new}))
@@ -7238,7 +7609,7 @@ mod tests {
             unrestricted: true,
             shell: ShellConfig::default(),
             root: directory.path().canonicalize().unwrap(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let path = tool.root.join("file.txt");
         for original_bom in ["", "\u{feff}"] {
@@ -7274,7 +7645,7 @@ mod tests {
             unrestricted: false,
             shell: ShellConfig::default(),
             root: root.path().canonicalize().unwrap(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         tool.edit(&json!({"path":"a.txt","edits":[{"oldText":"alpha","newText":"beta"},{"oldText":"beta","newText":"delta"}]})).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "beta delta gamma");
@@ -7546,7 +7917,7 @@ mod tests {
             "curly"
         );
         let editor = CodingTool {
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
             ..reader
         };
         assert!(
@@ -7563,7 +7934,7 @@ mod tests {
             root: root.path().canonicalize().unwrap(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         for path in ["missing.txt", "missing/child.txt", "@absent.txt"] {
             let context = ToolContext {
@@ -7633,7 +8004,7 @@ mod tests {
         for (kind, args) in [
             (Kind::Write, json!({"path":"file","content":"after"})),
             (
-                Kind::Edit,
+                Kind::Edit(None),
                 json!({"path":"file","oldText":"before","newText":"after"}),
             ),
         ] {
@@ -7671,7 +8042,7 @@ mod tests {
         );
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751)).unwrap();
         let editor = CodingTool {
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
             ..tool
         };
         editor
@@ -7696,7 +8067,7 @@ mod tests {
         tool.write(&json!({"path":"large.txt","content":content}))
             .unwrap();
         let editor = CodingTool {
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
             ..tool
         };
         editor
@@ -7708,13 +8079,264 @@ mod tests {
     }
 
     #[test]
+    fn preview_local_edit_matches_execution_and_does_not_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        let original = "\u{feff}a “quoted” line\r\nsecond\nthird\r";
+        std::fs::write(&path, original).unwrap();
+        let args = json!({"path":"sample.txt","edits":[
+            {"oldText":"a \"quoted\" line","newText":"first"},
+            {"oldText":"third","newText":"last"}
+        ]});
+        let mut permissions = path.metadata().unwrap().permissions();
+        let writable = permissions.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let preview = preview_local_edit(root.path(), &args).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(path.metadata().unwrap().permissions().readonly());
+        std::fs::set_permissions(&path, writable).unwrap();
+
+        let tool = CodingTool {
+            root: root.path().to_owned(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit(None),
+        };
+        let Outcome::SucceededWithDetails { details, .. } = tool.edit(&args).unwrap() else {
+            panic!("expected a successful edit");
+        };
+        assert_eq!(details["diff"], preview);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}first\r\nsecond\nlast\n"
+        );
+
+        let missing = json!({"path":"missing","oldText":"old","newText":"new"});
+        assert!(
+            preview_local_edit(root.path(), &missing)
+                .unwrap()
+                .unwrap_err()
+                .contains("ENOENT")
+        );
+        assert!(!root.path().join("missing").exists());
+        let invalid = json!({"path":"sample.txt","edits":[{"oldText":"first"}]});
+        assert!(preview_local_edit(root.path(), &invalid).is_none());
+        let unmatched = json!({"path":"sample.txt","oldText":"absent","newText":"new"});
+        assert_eq!(
+            preview_local_edit(root.path(), &unmatched)
+                .unwrap()
+                .unwrap_err(),
+            edit_error_text(tool.edit(&unmatched).unwrap_err())
+        );
+    }
+
+    #[test]
+    fn edit_preview_accepts_all_edit_argument_shapes_and_reports_inserted_bom() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.txt");
+        let tool = CodingTool {
+            root: root.path().to_owned(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit(None),
+        };
+        for original in ["one\n", "\u{feff}one\n"] {
+            for edits in [
+                json!([{"oldText":"one","newText":"\u{feff}two"}]),
+                json!({"oldText":"one","newText":"\u{feff}two"}),
+                json!(r#"[{"oldText":"one","newText":"\uFEFFtwo"}]"#),
+                json!(r#"{"oldText":"one","newText":"\uFEFFtwo"}"#),
+            ] {
+                std::fs::write(&path, original).unwrap();
+                let args = json!({"path":"sample.txt","edits":edits});
+                let preview = preview_local_edit(root.path(), &args).unwrap().unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+                let Outcome::SucceededWithDetails { details, .. } = tool.edit(&args).unwrap()
+                else {
+                    panic!("expected successful edit");
+                };
+                assert_eq!(preview, details["diff"]);
+                assert_eq!(preview, "-1 one\n+1 \u{feff}two");
+            }
+        }
+        std::fs::write(&path, "one\n").unwrap();
+        let args = json!({"path":"sample.txt","oldText":"one","newText":"two"});
+        assert!(preview_local_edit(root.path(), &args).unwrap().is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn recorded_edit_patch_matches_multiple_hunks_and_byte_limited_prefixes() {
+        let path = "sample.txt";
+        let context: String = (1..=12).map(|line| format!("context-{line}\n")).collect();
+        let covers = |diff: &str, patch: &str| recorded_edit_patch_is_redundant(path, diff, patch);
+
+        let original = format!("first-before\n{context}last-before\n");
+        let edited = format!("first-after\ninserted\n{context}last-after\n");
+        let result = crate::text_edit::EditDiff::new(&original, &edited);
+        let numbered = result.numbered_diff();
+        let patch = result.unified_patch(path);
+        assert_eq!(
+            patch.lines().filter(|row| row.starts_with("@@ ")).count(),
+            2
+        );
+        assert!(covers(&numbered, &patch));
+        assert!(!covers(
+            &numbered,
+            &patch.replace("last-after", "hook-after")
+        ));
+        assert!(!covers(
+            &numbered,
+            &patch.replace(" context-12", " hook-context")
+        ));
+        assert!(!covers(
+            &numbered,
+            &patch.replace("+++ sample.txt", "+++ redirected.txt")
+        ));
+
+        for (before, after) in [("", "inserted\n"), ("removed\n", "")] {
+            let result = crate::text_edit::EditDiff::new(before, after);
+            assert!(covers(&result.numbered_diff(), &result.unified_patch(path)));
+        }
+        for (before, after) in [("same", "same\n"), ("same\n", "same")] {
+            let result = crate::text_edit::EditDiff::new(before, after);
+            let patch = result.unified_patch(path);
+            assert!(patch.contains("\\ No newline at end of file"));
+            assert!(!covers(&result.numbered_diff(), &patch));
+        }
+
+        let long = "x".repeat(60 * 1024);
+        let original = format!("first-before\n{context}old{long}\n");
+        let edited = format!("first-after\ninserted\n{context}new{long}\n");
+        let result = crate::text_edit::EditDiff::new(&original, &edited);
+        let numbered = bounded_numbered_edit_diff(&result.numbered_diff());
+        let patch = bounded(result.unified_patch(path));
+        assert!(numbered.ends_with(OUTPUT_TRUNCATED));
+        assert!(patch.ends_with(OUTPUT_TRUNCATED));
+        assert!(covers(&numbered, &patch));
+        assert!(!covers(
+            &numbered,
+            &patch.replace("+first-after", "+hook-after")
+        ));
+
+        // When the first changed row is too long, only the hunk header fits in the patch.
+        let original = format!("old{long}\n");
+        let result = crate::text_edit::EditDiff::new(&original, "new\n");
+        let numbered = bounded_numbered_edit_diff(&result.numbered_diff());
+        let patch = bounded(result.unified_patch(path));
+        assert!(covers(&numbered, &patch));
+        assert!(!covers(&numbered, &patch.replace("@@ -1,1", "@@ -2,1")));
+    }
+
+    #[test]
+    fn large_numbered_edit_diff_keeps_first_removed_and_added_rows() {
+        let long = format!(
+            "{}LONG-SIDE-MARKER{}",
+            "猫".repeat(10_240),
+            "猫".repeat(10_240)
+        );
+        // Return unused bytes to either side, regardless of marker order.
+        for (first, second) in [('-', '+'), ('+', '-')] {
+            for (first_text, second_text) in [(long.as_str(), "short"), ("short", long.as_str())] {
+                let diff = format!("{first}1 {first_text}\n{second}1 {second_text}");
+                let preview = bounded_numbered_edit_diff(&diff);
+                let body = preview.strip_suffix(OUTPUT_TRUNCATED).unwrap();
+                assert!(body.starts_with(&format!("{first}1 ")));
+                assert!(body.contains(&format!("\n{second}1 ")));
+                assert!(body.contains("LONG-SIDE-MARKER"));
+                let short_row = if first_text == "short" {
+                    format!("{first}1 short")
+                } else {
+                    format!("{second}1 short")
+                };
+                assert!(body.lines().any(|line| line == short_row));
+                assert!((MAX_OUTPUT_BYTES - 2..=MAX_OUTPUT_BYTES).contains(&body.len()));
+            }
+        }
+
+        let diff = format!(" 1 {}\n+2 added", "context".repeat(MAX_OUTPUT_BYTES));
+        let preview = bounded_numbered_edit_diff(&diff);
+        assert!(preview.contains("\n+2 added"));
+        assert!(preview.ends_with(OUTPUT_TRUNCATED));
+        assert!(preview.len() <= MAX_OUTPUT_BYTES + OUTPUT_TRUNCATED.len());
+    }
+
+    #[test]
+    fn redundant_truncated_edit_patch_requires_its_changed_rows_in_the_excerpt() {
+        let path = "sample.txt";
+        let long = format!("new{}\n", "x".repeat(60 * 1024));
+        for (old, new) in [("old\n", long.as_str()), (long.as_str(), "old\n")] {
+            let diff = crate::text_edit::EditDiff::new(old, new);
+            let full_diff = diff.numbered_diff();
+            let display = bounded_numbered_edit_diff(&full_diff);
+            let patch = diff.unified_patch(path);
+            let shown_patch = bounded(patch.clone());
+            assert!(shown_patch.ends_with(OUTPUT_TRUNCATED));
+            assert_eq!(
+                redundant_edit_patch_digest(path, &full_diff, &display, &patch),
+                Some(edit_diff_sha256(&shown_patch)),
+            );
+        }
+
+        let common = "a".repeat(30 * 1024);
+        let old = format!("{common}old\n");
+        let new = format!("{common}new{}\n", "b".repeat(30 * 1024));
+        let diff = crate::text_edit::EditDiff::new(&old, &new);
+        let full_diff = diff.numbered_diff();
+        let display = bounded_numbered_edit_diff(&full_diff);
+        let patch = diff.unified_patch(path);
+        assert!(output_prefix(&patch, MAX_OUTPUT_BYTES).contains(format!("-{old}").trim_end()));
+        assert_eq!(
+            redundant_edit_patch_digest(path, &full_diff, &display, &patch),
+            None
+        );
+
+        let diff = crate::text_edit::EditDiff::new("old", &long);
+        let full_diff = diff.numbered_diff();
+        let display = bounded_numbered_edit_diff(&full_diff);
+        let patch = diff.unified_patch(path);
+        assert_eq!(
+            redundant_edit_patch_digest(path, &full_diff, &display, &patch),
+            None
+        );
+    }
+
+    #[test]
+    fn long_edit_rows_show_the_change_after_a_shared_prefix() {
+        let common = "猫".repeat(10_240);
+        let suffix = "犬".repeat(10_240);
+        let diff = format!("- 1 {common}前{suffix}\n+ 1 {common}後{suffix}");
+        let preview = bounded_numbered_edit_diff(&diff);
+        let body = preview.strip_suffix(OUTPUT_TRUNCATED).unwrap();
+        let rows: Vec<_> = body.lines().collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with("- 1 … ") && rows[0].contains("猫前犬"));
+        assert!(rows[2].starts_with("+ 1 … ") && rows[2].contains("猫後犬"));
+        assert!(body.len() <= MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn preview_supports_readable_files_larger_than_four_mib() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.txt");
+        let original = format!("{}old\n", format!("{}\n", "x".repeat(1024)).repeat(5120));
+        std::fs::write(&path, &original).unwrap();
+        let args = json!({"path":"large.txt","edits":[{"oldText":"old","newText":"new"}]});
+        let preview = preview_local_edit(root.path(), &args).unwrap().unwrap();
+        assert!(preview.contains("-5121 old"));
+        assert!(preview.contains("+5121 new"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
     fn local_edit_preserves_mixed_line_endings() {
         let root = tempfile::tempdir().unwrap();
         let tool = CodingTool {
             root: root.path().canonicalize().unwrap(),
             unrestricted: true,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let path = root.path().join("mixed.txt");
         for (original, edits, expected) in [
@@ -7787,7 +8409,7 @@ mod tests {
             root: root.path().canonicalize().unwrap(),
             unrestricted: false,
             shell: ShellConfig::default(),
-            kind: Kind::Edit,
+            kind: Kind::Edit(None),
         };
         let error = tool
             .edit(&json!({"path":"example.txt","oldText":"alpha\nbeta","newText":"changed"}))
