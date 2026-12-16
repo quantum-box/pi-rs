@@ -1,8 +1,10 @@
 use futures_util::stream;
 use pi_rs::*;
+#[cfg(unix)]
+use pi_rs_workbench::coding::LocalEditOperations;
 use pi_rs_workbench::coding::{
-    CodingTools, EditOperations, EditToolOptions, LocalEditOperations, WriteOperations,
-    create_edit_tool, create_edit_tool_with_options, create_write_tool,
+    CodingTools, EditOperations, EditToolOptions, WriteOperations, create_edit_tool,
+    create_edit_tool_with_options, create_write_tool,
 };
 use serde_json::json;
 use std::{

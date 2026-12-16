@@ -824,6 +824,7 @@ fn split_glob_path<'a>(
     }
 }
 
+#[cfg(unix)]
 fn glob_root(path: &Path) -> PathBuf {
     path.components()
         .take_while(|component| {
