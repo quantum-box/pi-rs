@@ -3264,13 +3264,7 @@ async fn prepare_worker_mcp(
     first_prompt: bool,
     shutdown_prompt: Option<&CancellationToken>,
 ) -> Result<()> {
-    let prepare = async {
-        if first_prompt {
-            runtime.wait_for_mcp_first_prompt(args).await?;
-        }
-        runtime.authorize_pending_mcp(args, ui, cancel).await?;
-        runtime.refresh_mcp(true).await
-    };
+    let prepare = runtime.prepare_mcp(args, ui, cancel, first_prompt);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Error::Cancelled),
