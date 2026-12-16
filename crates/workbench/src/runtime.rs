@@ -865,18 +865,28 @@ impl Runtime {
         apply
     }
 
-    pub(super) async fn wait_for_mcp_first_prompt(&mut self, args: &Cli) -> Result<()> {
-        let deadline = self
-            .catalog
-            .first_model_wait_deadline(effective_limits(args).model_timeout);
-        if tokio::time::Instant::now() < deadline {
-            self.refresh_mcp(false).await?;
+    pub(super) async fn prepare_mcp(
+        &mut self,
+        args: &Cli,
+        ui: &dyn ExtensionUi,
+        cancel: &CancellationToken,
+        first_prompt: bool,
+    ) -> Result<()> {
+        let mut started = BTreeMap::new();
+        if first_prompt {
+            let deadline = self
+                .catalog
+                .first_model_wait_deadline(effective_limits(args).model_timeout);
+            if tokio::time::Instant::now() < deadline {
+                self.refresh_mcp(McpRefresh::FirstPrompt(&mut started)).await?;
+            }
         }
-        Ok(())
+        self.authorize_pending_mcp(args, ui, cancel).await?;
+        self.refresh_mcp(McpRefresh::RetryMissing(&started)).await
     }
 
-    pub(super) async fn refresh_mcp(&mut self, retry_missing: bool) -> Result<()> {
-        if let Some(update) = self.catalog.reconcile(&self.registry, retry_missing).await? {
+    async fn refresh_mcp(&mut self, mode: McpRefresh<'_>) -> Result<()> {
+        if let Some(update) = self.catalog.reconcile(&self.registry, mode).await? {
             self.registry = update.registry;
             if let Some(prompt) = update.system_prompt {
                 self.system_prompt = prompt;
@@ -2183,10 +2193,16 @@ impl LiveMcpCatalog {
     }
 }
 
+enum McpRefresh<'a> {
+    Catalog,
+    FirstPrompt(&'a mut BTreeMap<String, serde_json::Value>),
+    RetryMissing(&'a BTreeMap<String, serde_json::Value>),
+}
+
 #[async_trait::async_trait]
 impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     async fn refresh(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
-        self.reconcile(current, false).await
+        self.reconcile(current, McpRefresh::Catalog).await
     }
 
     async fn refresh_for_dispatch(
@@ -2517,7 +2533,7 @@ impl LiveMcpCatalog {
     async fn reconcile(
         &self,
         current: &Registry,
-        retry_missing: bool,
+        mut mode: McpRefresh<'_>,
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
@@ -2532,7 +2548,7 @@ impl LiveMcpCatalog {
                 && !current.dynamic_tools_changed_since_prompt()
                 && declarations == previous.declarations
                 && self.startup_rows().is_empty()
-                && (!retry_missing || declarations.is_empty())
+                && (!matches!(mode, McpRefresh::RetryMissing(_)) || declarations.is_empty())
             {
                 return Ok(None);
             }
@@ -2564,7 +2580,8 @@ impl LiveMcpCatalog {
                                 || previous.servers.iter().any(|server| {
                                     server.server_name == *name && server.is_retired()
                                 })
-                                || (retry_missing
+                                || (matches!(&mode, McpRefresh::RetryMissing(started)
+                                    if started.get(name) != Some(config))
                                     && !servers.iter().any(|server| server.server_name == *name))
                         })
                 })
@@ -2599,6 +2616,13 @@ impl LiveMcpCatalog {
             {
                 let mut startups = self.startups.lock().expect("MCP startups");
                 for (name, attempt) in std::mem::take(&mut pending.startups) {
+                    // Retry earlier attempts as before. This preparation already
+                    // gave any connection it just started a chance to complete.
+                    if let McpRefresh::FirstPrompt(started) = &mut mode
+                        && let Some(declaration) = &attempt.declaration
+                    {
+                        started.insert(name.clone(), declaration.clone());
+                    }
                     startups.failed.remove(&name);
                     startups.pending.insert(name, attempt);
                 }

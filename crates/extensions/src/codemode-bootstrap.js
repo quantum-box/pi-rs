@@ -78,12 +78,16 @@
         return result.value;
     };
     const pendingOwner = key => pendingByLength.find(name => key.startsWith(name + "__") && key.length > name.length + 2);
+    const implicitProbe = key => key === "then" || key === "toJSON";
+    const functionToString = Function.prototype.toString;
     const memberPath = (call, getMember, shadowsInherited) => {
         delete call.name;
         delete call.length;
         return new Proxy(Object.freeze(call), {
             get(object, key, receiver) {
-                if (typeof key !== "string" || key === "then" || key === "toJSON" ||
+                if (key === Symbol.toPrimitive) return functionToString;
+                if (implicitProbe(key)) return undefined;
+                if (typeof key !== "string" ||
                     Object.hasOwn(object, key) || (key in object && !shadowsInherited?.(key))) {
                     return Reflect.get(object, key, receiver);
                 }
@@ -287,12 +291,10 @@
             .map(name => ({ name, key: comparable(name) }));
         return new Proxy(Object.freeze(target), {
             get(object, key, receiver) {
+                if (prefix && key === Symbol.toPrimitive) return functionToString;
                 if (typeof key !== "string") return Reflect.get(object, key, receiver);
                 const own = Object.hasOwn(object, key);
-                // Promise and JSON probes must not look up a missing member.
-                if (!own && (key === "then" || key === "toJSON")) {
-                    return Reflect.get(object, key, receiver);
-                }
+                if (!own && implicitProbe(key)) return undefined;
                 if (prefix && inferNamespace) checkMemberPath(prefix, key, label + "." + key);
                 // A frozen own member must keep its exported value. Namespace
                 // lookups can still prefer a newly published tool to an inherited method.
@@ -579,8 +581,10 @@
             .map(path => path.slice(parts.length).join("__"));
         return namespaceView(prefix, selectedOwner, keys);
     };
-    const namespaceView = (prefix, selectedOwner, keys, cache = groups) => {
+    const namespaceView = (prefix, selectedOwner, declaredKeys, cache = groups) => {
         if (cache.has(prefix)) return cache.get(prefix);
+        // The exact flat tool keys still expose tools named then and toJSON.
+        const keys = declaredKeys.filter(key => !implicitProbe(key));
         const label = "tools." + prefix;
         const group = () => {
             if (!keys.length) {
@@ -595,7 +599,9 @@
         const embedded = embeddedNamespaces.has(selectedOwner);
         for (const key of keys) {
             const name = prefix + "__" + key;
-            if (embedded && embeddedMember(selectedOwner, name).hasChildren) {
+            // Even without a known child, keep subsequent reads in this owner.
+            // The flat tool can carry a proxy that continues in the global catalog.
+            if (embedded) {
                 const value = publishedTool(name, false, selectedOwner) ?? toolPath(name, selectedOwner);
                 Object.defineProperty(group, key, { value, enumerable: true });
                 continue;

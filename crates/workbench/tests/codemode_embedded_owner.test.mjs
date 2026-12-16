@@ -35,13 +35,13 @@ const own = [
     ...renamedChildren,
 ];
 
-function fixture(state, { ancestorConnecting = false } = {}) {
-    const startup = ancestorConnecting ? foreign : [...foreign, ancestor];
+function fixture(state, { ancestorConnecting = false, local = own, other = foreign } = {}) {
+    const startup = ancestorConnecting ? other : [...other, ancestor];
     const pending = state === "registered" ? [] : [owner];
     if (ancestorConnecting) pending.push(parent);
     const catalog = state === "connecting" ? startup : [
         ...startup,
-        ...own.map(tool => state === "arrived" ? { ...tool, arrived: true } : tool),
+        ...local.map(tool => state === "arrived" ? { ...tool, arrived: true } : tool),
     ];
     const ready = Promise.withResolvers();
     if (state !== "connecting") ready.resolve();
@@ -61,8 +61,8 @@ function fixture(state, { ancestorConnecting = false } = {}) {
                 tool = catalog.find(item => item.name === name && !item.arrived);
             } else if (selected === owner && !flat) {
                 await ready.promise;
-                tool = own.find(item => item.name === name);
-                if (!tool && !exact) tool = own.find(item => item.preRegistrationName === name);
+                tool = local.find(item => item.name === name);
+                if (!tool && !exact) tool = local.find(item => item.preRegistrationName === name);
             }
             assert.ok(tool, JSON.stringify(calls.at(-1)));
             return JSON.stringify({ ok: true, value: { owner: tool.namespace, name: tool.name, args: JSON.parse(args) } });
@@ -72,10 +72,10 @@ function fixture(state, { ancestorConnecting = false } = {}) {
             assert.equal(operation, "namespace");
             assert.deepEqual(JSON.parse(args), [owner]);
             await ready.promise;
-            const arrivals = state === "registered" ? [] : own;
+            const arrivals = state === "registered" ? [] : local;
             return JSON.stringify({
                 ok: true,
-                value: { name: owner, tools: own.map(({ name }) => ({ name })) },
+                value: { name: owner, tools: local.map(({ name }) => ({ name })) },
                 publishedOwners: Object.fromEntries(arrivals.map(tool => [tool.name, tool.namespace])),
                 publishedOriginalNames: Object.fromEntries(arrivals
                     .filter(tool => tool.preRegistrationName)
@@ -157,5 +157,60 @@ for (const state of ["arrived", "registered"]) {
         result(await run("scope.ping({})"), owner, owner + "__ping");
         await checkMembers(run);
         assert.deepEqual(discoveries, []);
+    });
+}
+
+test("a missing child stays in the selected owner even when a flat prefix can reach another server", async () => {
+    const { run, calls, discoveries } = fixture("registered", {
+        ancestorConnecting: true,
+        local: [declaration(owner, "lookup")],
+        other: [declaration(lookupOwner, "status")],
+    });
+    run("const scope = tools[" + JSON.stringify(owner) + "]; const lookup = scope.lookup;");
+    for (const member of ["lookup.status", "scope.LOOKUP.status", "scope.lookup__status"]) {
+        await assert.rejects(async () => run(member + "({})"), /No callable tool named|does not exist/);
+        assert.deepEqual(calls, []);
+        assert.deepEqual(discoveries, []);
+    }
+    result(await run("lookup.call(undefined, {})"), owner, lookupOwner);
+    result(await run("tools[" + JSON.stringify(lookupOwner + "__status") + "]({})"), lookupOwner, lookupOwner + "__status");
+    result(await run("tools[" + JSON.stringify(lookupOwner) + "].status({})"), lookupOwner, lookupOwner + "__status");
+});
+
+for (const state of ["arrived", "registered"]) {
+    for (const probe of ["then", "toJSON"]) {
+        test(state + " " + probe + " is callable by its full name without an implicit call", async () => {
+            const { run, calls, discoveries } = fixture(state, { local: [declaration(owner, probe)] });
+            const name = owner + "__" + probe;
+            run("const scope = tools[" + JSON.stringify(owner) + "];");
+            assert.equal(run("ALL_TOOLS.some(tool => tool.name === " + JSON.stringify(name) + ")"), true);
+            // Check the property before awaiting the namespace so a thenable fails without hanging.
+            if (probe === "then") {
+                assert.equal(run("scope.then"), undefined);
+                assert.equal(await run("(async () => (await scope) === scope)()"), true);
+            } else {
+                assert.equal(run("JSON.stringify({ scope })"), "{}");
+                assert.equal(run("scope.toJSON"), undefined);
+            }
+            assert.equal(run("Object.hasOwn(scope, " + JSON.stringify(probe) + ")"), false);
+            assert.deepEqual(calls, []);
+            assert.deepEqual(discoveries, []);
+            result(await run("tools[" + JSON.stringify(name) + "]({})"), owner, name);
+        });
+    }
+
+    test(state + " coercion leaves explicit toString and valueOf calls available", async () => {
+        const { run, calls, discoveries } = fixture(state, {
+            local: ["toString", "valueOf", "group__toString"].map(member => declaration(owner, member)),
+        });
+        run("const scope = tools[" + JSON.stringify(owner) + "];");
+        assert.match(run("String(scope)"), /function/);
+        assert.equal(run("Number.isNaN(Number(scope))"), true);
+        assert.match(run("String(scope.group)"), /function/);
+        assert.deepEqual(calls, []);
+        assert.deepEqual(discoveries, []);
+        result(await run("scope.toString({})"), owner, owner + "__toString");
+        result(await run("scope.valueOf({})"), owner, owner + "__valueOf");
+        result(await run("scope.group.toString({})"), owner, owner + "__group__toString");
     });
 }
