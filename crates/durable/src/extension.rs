@@ -282,9 +282,9 @@ fn output_replaced<T: PartialEq>(before: &T, after: &T, provenance: OutputProven
 
 fn appends_output_note(before: &str, after: &str) -> bool {
     !before.is_empty()
-        && after
-            .strip_prefix(before)
-            .is_some_and(|suffix| suffix.starts_with('\n'))
+        && after.strip_prefix(before).is_some_and(|suffix| {
+            !suffix.is_empty() && (before.ends_with('\n') || suffix.starts_with('\n'))
+        })
 }
 
 fn leading_block_replaced(
