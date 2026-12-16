@@ -12134,6 +12134,7 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         Configured,
         ConfiguredAndShort,
         Base,
+        BundledBase,
     }
 
     let international = "qwen-token-plan-individual";
@@ -12202,6 +12203,20 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             Catalog::Base,
             ":xhigh",
         ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::BundledBase,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Settings,
+            Catalog::BundledBase,
+            "",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12209,11 +12224,12 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let base = if suffix.is_empty() {
-            "relay-custom"
-        } else {
-            "qwen4-max-preview"
+        let base = match catalog {
+            Catalog::BundledBase => "qwen4-max",
+            _ if suffix.is_empty() => "relay-custom",
+            _ => "qwen4-max-preview",
         };
+        let advertised_base = base.to_ascii_uppercase();
         let tag = format!("{base}{suffix}");
         let full_id = format!(
             "{}/{}",
@@ -12235,6 +12251,11 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         });
         let mut profile =
             json!({"modelOverrides":{(full_id.as_str()):reasoning, (tag.as_str()):reasoning}});
+        if matches!(catalog, Catalog::BundledBase) {
+            let mut advertised_reasoning = reasoning.clone();
+            advertised_reasoning["thinkingLevelMap"]["xhigh"] = json!("xhigh");
+            profile["modelOverrides"][advertised_base.as_str()] = advertised_reasoning;
+        }
         if !matches!(route, Route::Endpoint) {
             profile["baseUrl"] = json!(endpoint);
         }
@@ -12247,12 +12268,11 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         }});
         std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
 
-        let advertised_base = base.to_ascii_uppercase();
         let advertised = match catalog {
             Catalog::Full | Catalog::Configured => json!([{"id":full_id}]),
             Catalog::Both => json!([{"id":full_id}, {"id":tag}, {"id":advertised_base}]),
             Catalog::ConfiguredAndShort => json!([{"id":tag}]),
-            Catalog::Base => json!([{"id":advertised_base}]),
+            Catalog::Base | Catalog::BundledBase => json!([{"id":advertised_base}]),
         };
         let server = std::thread::spawn(move || {
             let mut listed = false;
@@ -12333,7 +12353,8 @@ fn qwen_relay_prefixed_model_id_reaches_chat_request() {
         let (expected_id, expected_effort) = match catalog {
             Catalog::Full | Catalog::Configured => (full_id.as_str(), "low"),
             Catalog::Both | Catalog::ConfiguredAndShort => (tag.as_str(), "low"),
-            Catalog::Base => (advertised_base.as_str(), "xhigh"),
+            Catalog::BundledBase if suffix.is_empty() => (advertised_base.as_str(), "low"),
+            Catalog::Base | Catalog::BundledBase => (advertised_base.as_str(), "xhigh"),
         };
         assert_eq!(request["model"], expected_id, "{command:?}: {request}");
         assert_eq!(request["enable_thinking"], true, "{command:?}: {request}");

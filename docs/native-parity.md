@@ -587,11 +587,12 @@ settings. Model listings show the relay compatibility metadata for advertised
 retired IDs without adding entries.
 An explicit retired model ID on a custom relay keeps the command-line
 spelling when no configured or discovered ID matches. For scoped discovery
-on a custom Qwen relay, `--model provider/id` first tries an exact match for
-`id` on that provider, then tries the entire `provider/id` as a literal ID.
-The match uses the catalog's spelling. This also applies to IDs with colon
-tags, which take precedence over a thinking suffix, and to invocations
-with an explicit `--provider`.
+on a custom Qwen relay, `--model provider/id` looks for `id` and then the
+literal `provider/id` in the relay's advertised IDs. If neither matches, it
+checks the combined catalog for the same reference. If the complete reference
+has no exact match and ends in a valid thinking suffix, the same lookup is
+repeated without that suffix. Matches use the selected catalog entry's
+spelling. These rules also apply with an explicit `--provider`.
 User catalog entries keep their configured IDs. The international providers
 default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host

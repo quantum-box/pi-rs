@@ -3419,12 +3419,19 @@ async fn execute(
             );
         }
     }
-    let available = catalogs
+    let catalog = catalogs
         .iter()
-        .find(|catalog| catalog.provider == args.provider)
-        .map_or(&[][..], |catalog| catalog.models.as_slice());
+        .find(|catalog| catalog.provider == args.provider);
+    let available = catalog.map_or(&[][..], |catalog| catalog.models.as_slice());
     if let Some((reference, level)) = relay_model_reference {
-        let exact = |value: &str| model_selection::exact(value, available, args.provider.id());
+        let provider = args.provider.id();
+        let advertised = catalog
+            .and_then(|catalog| catalog.advertised_models.as_deref())
+            .unwrap_or_default();
+        let exact = |value: &str| {
+            model_selection::exact(value, advertised, provider)
+                .or_else(|| model_selection::exact(value, available, provider))
+        };
         let matched = exact(&reference).map(|id| (id, None)).or_else(|| {
             let (base, thinking) = model_selection::thinking_suffix(&reference)?;
             exact(base).map(|id| (id, Some(thinking)))
