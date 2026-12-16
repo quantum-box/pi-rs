@@ -1761,10 +1761,10 @@ def check_configuration_failure_cleanup(cli):
         }}))
         (root / "settings.json").write_text(json.dumps({
             "radiusIntroShown": True,
-            "codemode": {"mode": "invalid"},
         }))
         # Hold configuration at foreground tools/list until the other server
-        # has assigned a session and received initialized.
+        # has assigned a session and received initialized. A missing second
+        # dependency then fails registry composition, after settings validation.
         extension = root / "depends-on-foreground.sh"
         extension.write_text(r'''#!/bin/sh
 IFS= read -r request
@@ -1772,7 +1772,7 @@ case "$request" in
   *'"type":"describe"'*) ;;
   *) exit 1 ;;
 esac
-printf '%s\n' '{"version":1,"response":{"Ok":{"id":"depends-on-foreground","dependencies":["mcp-foreground"],"tools":[],"commands":[]}}}'
+printf '%s\n' '{"version":1,"response":{"Ok":{"id":"depends-on-foreground","dependencies":["mcp-foreground","absent-extension"],"tools":[],"commands":[]}}}'
 ''')
         extension.chmod(0o755)
         args = command(cli, root, base + "/v1/chat/completions") + [
@@ -1808,7 +1808,7 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"depends-on-foreground","depe
                     release_delete.set()
                     assert process.wait(timeout=5) != 0
                     stderr_text = stderr_path.read_text()
-                    assert "codemode.mode must be on or only" in stderr_text, stderr_text
+                    assert "extension dependencies are missing, disabled, or cyclic" in stderr_text, stderr_text
                     assert sorted(deleted_sessions) == ["fixture-config", "fixture-foreground"], deleted_sessions
                 finally:
                     release_foreground.set()
