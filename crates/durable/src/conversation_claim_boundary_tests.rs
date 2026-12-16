@@ -13243,6 +13243,16 @@ async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_live_s
     .await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_nested_woken_subject_is_not_repeated_after_live_subject_crash() {
+    exercise_nested_woken_live_receipt(
+        true,
+        NestedWokenSettlement::LiveSubjectCrashWithEvidenceChange,
+    )
+    .await;
+}
+
 fn nested_woken_root_conversation(store: &durable_store::Store) -> uuid::Uuid {
     crate::task_store::TaskStore::new(store)
         .list()
@@ -13303,6 +13313,9 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     };
     let count_subjects = small_budget || graph_write.is_some() || changed_after_crash;
     let keep_subject = !interrupt_subject && graph_write != Some(true);
+    // The selected path evaluates its subject before writing the after receipt.
+    let selected_pre_receipt_crash =
+        selected && matches!(settlement, LiveSubjectCrashWithEvidenceChange);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
     if count_subjects {
@@ -13420,11 +13433,10 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
                     .iter()
                     .find(|r| r.task.owner() == &crate::task::TaskOwner::Task(root.task.id()))
             }) {
-                let receipt = format!(
-                    "durable/replay-safe-async/{}/conversation-woken-cancel-receipt-v1",
-                    child.task.id()
-                );
-                if let Some(receipt) = store.get(receipt.as_bytes()).unwrap()
+                let receipt = store
+                    .get(&crate::task_scheduler::woken_conversation_receipt_key(child.task.id()))
+                    .unwrap();
+                if (selected_pre_receipt_crash || receipt.is_some())
                     && matches!(child.task.state(), crate::task::TaskState::Failed(_))
                     && root.is_some_and(|root| root.task.is_terminal())
                 {
@@ -13432,7 +13444,23 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
                         root.unwrap().task.state(),
                         crate::task::TaskState::Succeeded(_)
                     ));
-                    let receipt: Value = serde_json::from_slice(&receipt.value).unwrap();
+                    if selected_pre_receipt_crash {
+                        assert!(receipt.is_none());
+                        assert!(
+                            store
+                                .get(&crate::task_scheduler::woken_conversation_terminal_key(child.task.id()))
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(matches!(
+                            child.task.state(),
+                            crate::task::TaskState::Failed(reason) if reason.contains("reconciliation required")
+                        ));
+                        assert!(child.task.nested_cancel_subject().is_none());
+                        assert!(child.task.nested_cutoff_subject().is_none());
+                        break (child.task.id(), child.task.woken_interrupted_attempt().unwrap());
+                    }
+                    let receipt: Value = serde_json::from_slice(&receipt.unwrap().value).unwrap();
                     assert_eq!(receipt["version"], if selected { 2 } else { 1 });
                     assert_eq!(!receipt["after_result"].is_null(), selected);
                     let expected = Ok(serde_json::Map::from_iter([(
@@ -13575,6 +13603,12 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     if count_subjects {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("woken-subject-calls")).unwrap(),
+            "called\n"
+        );
+    }
+    if selected_pre_receipt_crash {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("child-after")).unwrap(),
             "called\n"
         );
     }

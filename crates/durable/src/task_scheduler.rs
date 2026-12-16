@@ -1697,6 +1697,26 @@ struct CutoffSubjectReservation {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum SubjectReservation {
+    Cutoff(CutoffSubjectReservation),
+    SelectedWoken {
+        selected_woken_claim: Uuid,
+        snapshot_version: u64,
+    },
+}
+
+fn subject_reservation_key(task: Uuid, attempt: Uuid) -> Vec<u8> {
+    format!("durable/checkpointable-cancel-subject/{task}/{attempt}/recovery-attempts").into_bytes()
+}
+
+enum WokenCancelWrite<'a> {
+    Receipt,
+    Memo(&'a str, Option<Value>),
+    ReserveSubject,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 enum CutoffSubjectFence {
     MissingUnchangedSince(u64),
     PrefixUnchangedSince(u64),
@@ -7041,8 +7061,31 @@ impl AdmissionHandle<'_> {
             expected_identity,
             marker,
             snapshot,
-            None,
+            WokenCancelWrite::Receipt,
             final_abort,
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_woken_conversation_cancel_subject(
+        &self,
+        handler: &dyn Handler,
+        receipt: &WokenConversationCancelReceipt,
+        identity_lease: &crate::nested_identity::IdentityLease,
+        expected_identity: &str,
+        marker: &[u8],
+        snapshot: &durable_store::Check,
+    ) -> Result<(), HookFenceError> {
+        self.store_woken_conversation_cancel_receipt_inner(
+            handler,
+            receipt,
+            identity_lease,
+            expected_identity,
+            marker,
+            Some(snapshot),
+            WokenCancelWrite::ReserveSubject,
+            false,
         )
         .map(|_| ())
     }
@@ -7078,7 +7121,7 @@ impl AdmissionHandle<'_> {
             expected_identity,
             marker,
             Some(snapshot),
-            Some((key, value)),
+            WokenCancelWrite::Memo(key, value),
             false,
         )
         .map_err(|e| e.to_string())
@@ -7093,9 +7136,11 @@ impl AdmissionHandle<'_> {
         expected_identity: &str,
         marker: &[u8],
         snapshot: Option<&durable_store::Check>,
-        memo: Option<(&str, Option<Value>)>,
+        write: WokenCancelWrite<'_>,
         final_abort: bool,
     ) -> Result<Option<Value>, HookFenceError> {
+        let receipt_commit = matches!(&write, WokenCancelWrite::Receipt);
+        let reserve_subject = matches!(&write, WokenCancelWrite::ReserveSubject);
         if !valid_cancel_subject(
             receipt.nested_subject.as_ref(),
             matches!(self.running.task.owner(), TaskOwner::Task(_)),
@@ -7251,14 +7296,10 @@ impl AdmissionHandle<'_> {
             boundary,
             nested,
         )?);
-        let key = format!(
-            "durable/replay-safe-async/{}/conversation-woken-cancel-receipt-v1",
-            current.task.id()
-        )
-        .into_bytes();
+        let key = woken_conversation_receipt_key(current.task.id());
         let existing = owner.store().get(&key).map_err(|e| e.to_string())?;
-        if memo.is_some() && (existing.is_some() || snapshot.is_none()) {
-            return Err("invalid woken memo state".into());
+        if !receipt_commit && (existing.is_some() || snapshot.is_none()) {
+            return Err("invalid woken callback write state".into());
         }
         let expected = if let Some(ref entry) = existing {
             let saved: WokenConversationCancelReceipt =
@@ -7274,7 +7315,7 @@ impl AdmissionHandle<'_> {
             key: key.clone(),
             expected,
         });
-        let mut mutations = if existing.is_none() && memo.is_none() {
+        let mut mutations = if existing.is_none() && receipt_commit {
             vec![durable_store::Mutation::Put {
                 key,
                 value: serde_json::to_vec(receipt).map_err(|e| e.to_string())?,
@@ -7330,17 +7371,16 @@ impl AdmissionHandle<'_> {
             {
                 let owned = prepare_woken_owned_callback_finish(owner.store(), claim, marker)?;
                 checks.extend(owned.checks);
-                if memo.is_none() {
+                if receipt_commit {
                     mutations.extend(owned.mutations);
                 }
             }
-            if memo.is_none() {
+            if receipt_commit {
                 mutations.extend(conversation_finish.mutations);
                 mutations.extend(task_finish.mutations);
             }
         }
-        let receipt_commit = memo.is_none();
-        let memo_result = if let Some((memo_key, value)) = memo {
+        let memo_result = if let WokenCancelWrite::Memo(memo_key, value) = write {
             let key =
                 format!("runtime/extension-memo/{}/{}", current.task.id(), memo_key).into_bytes();
             let entry = owner.store().get(&key).map_err(|e| e.to_string())?;
@@ -7370,6 +7410,31 @@ impl AdmissionHandle<'_> {
                 (None, None) => None,
             }
         } else {
+            if reserve_subject {
+                let snapshot_version = receipt.snapshot_version.ok_or("missing after snapshot")?;
+                if !nested
+                    || current.task.is_final_abort_attempt()
+                    || receipt.nested_subject.is_some()
+                {
+                    return Err("invalid woken subject reservation".into());
+                }
+                // Share the attempt key with recovery. The selected after result
+                // still needs its own receipt, so a crash here only spends the
+                // opportunity to evaluate its subject.
+                let key = subject_reservation_key(current.task.id(), attempt);
+                checks.push(durable_store::Check {
+                    key: key.clone(),
+                    expected: durable_store::Expected::Missing,
+                });
+                let reservation = SubjectReservation::SelectedWoken {
+                    selected_woken_claim: claim.claim_id,
+                    snapshot_version,
+                };
+                mutations.push(durable_store::Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&reservation).map_err(|e| e.to_string())?,
+                });
+            }
             None
         };
         #[cfg(test)]
@@ -7379,7 +7444,7 @@ impl AdmissionHandle<'_> {
                 current.task.id(),
             );
         }
-        if receipt_commit {
+        if receipt_commit || reserve_subject {
             checks.extend(self.graph_start_checks());
         }
         self.commit_cancel_receipt(checks, &mutations, boundary, final_abort)
@@ -15205,11 +15270,7 @@ impl Scheduler {
         let Some(attempt) = task.attempt_id() else {
             return Ok(None);
         };
-        let budget_key = format!(
-            "durable/checkpointable-cancel-subject/{}/{attempt}/recovery-attempts",
-            task.id(),
-        )
-        .into_bytes();
+        let budget_key = subject_reservation_key(task.id(), attempt);
         let tasks = self.ts();
         let store = tasks.store();
         let saved = store.get(&budget_key).map_err(task_store::Error::from)?;
@@ -15230,8 +15291,9 @@ impl Scheduler {
         }
 
         let mut reservation = if let Some(entry) = saved {
-            // Older counters do not prove the evidence used by that evaluation.
-            let Ok(reservation) = serde_json::from_slice::<CutoffSubjectReservation>(&entry.value)
+            // A selected after result owns its subject evaluation for this
+            // attempt. Older counters lack the evidence required for a retry.
+            let Ok(SubjectReservation::Cutoff(reservation)) = serde_json::from_slice(&entry.value)
             else {
                 return Ok(None);
             };

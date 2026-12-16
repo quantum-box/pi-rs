@@ -3681,7 +3681,7 @@ impl Handler for Executor {
                         Ok((result, check)) => (Some(result), Some(check)),
                         Err(_) => (None, None),
                     };
-                    let receipt = crate::task_scheduler::WokenConversationCancelReceipt {
+                    let mut receipt = crate::task_scheduler::WokenConversationCancelReceipt {
                         version: if after_result.is_some() { 2 } else { 1 },
                         claim: claim.clone(),
                         result: "callback returned".into(),
@@ -3689,13 +3689,24 @@ impl Handler for Executor {
                             durable_store::Expected::Version(v) => Some(v),
                             _ => None,
                         }),
-                        nested_subject: if after_result.is_some() {
-                            self.nested_subject(task, &after_arguments)
-                        } else {
-                            None
-                        },
+                        nested_subject: None,
                         after_result,
                     };
+                    if nested
+                        && let Some(check) = snapshot.as_ref()
+                        && admission
+                            .reserve_woken_conversation_cancel_subject(
+                                self,
+                                &receipt,
+                                &_identity_lease,
+                                expected,
+                                &marker,
+                                check,
+                            )
+                            .is_ok()
+                    {
+                        receipt.nested_subject = self.nested_subject(task, &after_arguments);
+                    }
                     let graph_start_boundary =
                         admission.cancel_receipt_boundary(graph_start_boundary, final_abort)?;
                     let receipt_admission =

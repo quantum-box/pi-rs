@@ -746,6 +746,11 @@ evaluation when the claim, tool registration, and evidence still match. A
 change to the saved evidence prevents both reuse and reevaluation. Live woken
 settlement also reserves its subject evaluation with the original checks before
 calling the tool's subject callback, so reopening can verify the same evidence.
+With selected hooks, a checked reservation records that the cleanup attempt
+reached subject evaluation after `afterTool` returned. A process stop before
+the after receipt commits spends that attempt's subject evaluation and leaves
+the interrupted Tool outcome pending reconciliation. Publishing the selected
+after result still requires its committed receipt.
 With legacy graph tracking, changes under the fenced graph prefixes after
 receipt preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
