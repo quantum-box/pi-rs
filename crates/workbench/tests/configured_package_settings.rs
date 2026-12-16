@@ -763,7 +763,10 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         )
         .unwrap();
         let mut rpc = Rpc::start(&linked_workspace, &linked_agent, &[]);
-        assert_rpc_commands(rpc.request("get_commands", id).await, [&other_info, expected]);
+        assert_rpc_commands(
+            rpc.request("get_commands", id).await,
+            [&other_info, expected],
+        );
         rpc.finish().await;
     }
 
