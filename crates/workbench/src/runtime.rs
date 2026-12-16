@@ -1556,6 +1556,12 @@ struct McpStartupRow {
     exposure: mcp_config::StartupExposure,
 }
 
+struct ReadyMcpStartup {
+    name: String,
+    attempt: mcp_config::BackgroundDiscovery,
+    server: Arc<McpExtension>,
+}
+
 impl McpStartups {
     fn status(&self, name: &str) -> Option<&'static str> {
         if self.pending.contains_key(name) {
@@ -1616,7 +1622,7 @@ impl McpStartups {
             &mcp_config::BackgroundDiscovery,
             mcp_config::BackgroundResult,
         ) -> mcp_config::BackgroundResult,
-    ) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
+    ) -> Vec<ReadyMcpStartup> {
         let ready = self
             .pending
             .iter()
@@ -1629,7 +1635,11 @@ impl McpStartups {
         for (name, result) in ready {
             let attempt = self.pending.remove(&name).expect("MCP startup attempt");
             match finish(&name, &attempt, result) {
-                Ok(server) => connected.push(server),
+                Ok(server) => connected.push(ReadyMcpStartup {
+                    name,
+                    attempt,
+                    server,
+                }),
                 Err(error) => {
                     let failure = FailedMcpStartup::new(
                         &name,
@@ -1882,7 +1892,7 @@ impl LiveMcpCatalog {
         &self,
         current: &Registry,
         namespace: Option<&PendingToolNamespace>,
-    ) -> Vec<Arc<pi_rs_workbench::mcp::McpExtension>> {
+    ) -> Vec<ReadyMcpStartup> {
         self.startups.lock().expect("MCP startups").take_ready(
             namespace,
             |name, attempt, result| {
@@ -1927,7 +1937,11 @@ impl LiveMcpCatalog {
     ) -> Result<Option<pi_rs::RegistryUpdate>> {
         let mut ready = PendingMcpConnections {
             catalog: self,
-            servers: self.take_ready_startups(current, namespace),
+            servers: self
+                .take_ready_startups(current, namespace)
+                .into_iter()
+                .map(|ready| ready.server)
+                .collect(),
             startups: Default::default(),
         };
         // Codemode can adopt an attempt without updating the turn's dispatch registry.
@@ -2645,12 +2659,22 @@ impl LiveMcpCatalog {
                     startups.pending.insert(name, attempt);
                 }
             }
+            let ready = self.take_ready_startups(current, None);
+            let foreground_count = pending.servers.len();
             pending
                 .servers
-                .extend(self.take_ready_startups(current, None));
+                .extend(ready.iter().map(|ready| ready.server.clone()));
             let prepared = self.prepare_refresh(current, &previous, servers, &pending.servers)?;
             let latest = self.declared_configs(current);
             if latest != declarations {
+                // Restore completed background attempts so the next pass
+                // can publish those whose declarations are still current.
+                pending.servers.truncate(foreground_count);
+                self.startups
+                    .lock()
+                    .expect("MCP startups")
+                    .pending
+                    .extend(ready.into_iter().map(|ready| (ready.name, ready.attempt)));
                 self.retire_changed_startups(&latest);
                 drop(pending);
                 tokio::task::yield_now().await;
@@ -3494,7 +3518,12 @@ async fn configure_after(
 
         let configured_count = mcp_connections.len();
         let mut added = extra.connected;
-        added.extend(startups.take_ready(None, |_, _, result| result));
+        added.extend(
+            startups
+                .take_ready(None, |_, _, result| result)
+                .into_iter()
+                .map(|ready| ready.server),
+        );
         if added.is_empty() {
             mcp_connections = configured;
         } else {

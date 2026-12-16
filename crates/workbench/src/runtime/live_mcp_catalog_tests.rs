@@ -2246,6 +2246,193 @@ async fn first_model_request_uses_current_direct_mcp_registrations() {
 }
 
 #[tokio::test]
+async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_during_the_wait() {
+    use pi_rs::{LifecycleEvent, McpServerDeclaration, ModelEvent, ModelRequest, SessionBuilder};
+
+    const PLAIN: &str = "mcp__docs__v2__search";
+    const ALIAS: &str = "mcp__docs__v2__search_2c9336d2";
+    const OLD: &str = "mcp__docs__v2__old";
+
+    struct ReplaceOnThinking(McpServerDeclaration);
+    #[async_trait::async_trait]
+    impl Extension for ReplaceOnThinking {
+        fn id(&self) -> &str {
+            "replace-on-thinking"
+        }
+
+        fn handles_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn handles_model_selection(&self) -> bool {
+            true
+        }
+
+        fn handles_mcp_registry(&self) -> bool {
+            true
+        }
+
+        async fn lifecycle_with_mcp_registry(
+            &self,
+            event: &LifecycleEvent,
+            _: Option<&pi_rs::ExtensionState>,
+            _: Arc<dyn pi_rs::ToolHost>,
+            mcp: Arc<dyn pi_rs::McpRegistryHost>,
+        ) -> pi_rs::ExtensionResult<()> {
+            if matches!(event, LifecycleEvent::ThinkingLevelSelect { .. }) {
+                mcp.register_mcp_server(self.0.clone()).await?;
+            }
+            Ok(())
+        }
+    }
+
+    struct FixtureModel;
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<pi_rs::ModelStream> {
+            let has_tool = |name| request.tools.iter().any(|tool| tool.name == name);
+            assert!(has_tool(PLAIN));
+            assert!(has_tool(ALIAS));
+            assert!(!has_tool(OLD));
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text("done".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ])))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let peer = serve_mcp_fixture(listener, events.clone(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    let config = |path: &str| json!({"url":format!("http://{address}/{path}"),"oauth":false,"exposure":"direct"});
+    let old = McpServerDeclaration {
+        name: "docs__v2".into(),
+        config: config("old"),
+    };
+    let replacement = McpServerDeclaration {
+        config: config("docs-v2"),
+        ..old.clone()
+    };
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(ReplaceOnThinking(replacement.clone())))
+        .unwrap();
+    registry
+        .register_mcp_server("replace-on-thinking", old.clone())
+        .unwrap();
+
+    let release = CancellationToken::new();
+    let attempt = |name: &str, config: serde_json::Value| {
+        let name = name.to_owned();
+        let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(config).unwrap();
+        let workspace = args.workspace.clone();
+        let release = release.clone();
+        mcp_config::BackgroundDiscovery::spawn(name.clone(), config.clone(), false, move |startup| async move {
+            release.cancelled().await;
+            McpExtension::connect_with_startup_tracking(
+                &name,
+                &config,
+                &workspace,
+                None,
+                None,
+                None,
+                Some(startup),
+            )
+            .await
+        })
+    };
+    let mut old_attempt = attempt(&old.name, old.config.clone());
+    old_attempt.declaration = Some(old.config.clone());
+    let pending = [
+        ("docs".into(), attempt("docs", config("docs"))),
+        (old.name.clone(), old_attempt),
+    ]
+    .into_iter()
+    .collect();
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: ["docs".into()].into_iter().collect(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: [(old.name, old.config)].into_iter().collect(),
+            installed_ids: Default::default(),
+        }),
+        startups: Mutex::new(McpStartups {
+            pending,
+            ..Default::default()
+        }),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+    registry.set_refresher(catalog.clone());
+
+    let budget = Duration::from_secs(5);
+    let scenario = async {
+        catalog.first_model_wait_deadline(budget);
+        let mut started = BTreeMap::new();
+        let mut refresh =
+            Box::pin(catalog.reconcile(&registry, McpRefresh::FirstPrompt(&mut started)));
+        // Both direct attempts are gated, so this poll reaches the discovery wait.
+        assert!(futures_util::poll!(&mut refresh).is_pending());
+        pi_rs::notify_extension_lifecycle_with_outcome(
+            &registry,
+            LifecycleEvent::ThinkingLevelSelect {
+                level: "high".into(),
+                previous_level: "low".into(),
+            },
+            &Default::default(),
+            budget,
+            &mut |event| {
+                if let pi_rs::Notification::ExtensionLifecycleError { message, .. } = event {
+                    panic!("{message}");
+                }
+            },
+        )
+        .await;
+        assert_eq!(registry.registered_mcp_servers()[0].server, replacement);
+        release.cancel();
+        let update = refresh.await.unwrap().unwrap();
+        assert_eq!(
+            update.registry.registered_tool(PLAIN).unwrap().extension_id,
+            "mcp-docs"
+        );
+        assert_eq!(
+            update.registry.registered_tool(ALIAS).unwrap().extension_id,
+            "mcp-docs__v2"
+        );
+        assert!(!update.registry.has_tool(OLD));
+
+        let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+            .registry(update.registry)
+            .in_memory()
+            .unwrap();
+        assert_eq!(session.prompt("First prompt").await.unwrap(), "done");
+        assert_eq!(session.prompt("Next prompt").await.unwrap(), "done");
+        let events = events.lock().unwrap();
+        for path in ["/docs", "/old", "/docs-v2"] {
+            assert_eq!(
+                events.iter().filter(|event| event.as_str() == path).count(),
+                1
+            );
+        }
+    };
+    let result = tokio::time::timeout(budget, scenario).await;
+    catalog.close().await;
+    peer.abort();
+    result.expect("both MCP catalogs should publish within the first prompt budget");
+}
+
+#[tokio::test]
 async fn first_prompt_retries_earlier_attempt_but_not_failed_replacement() {
     use pi_rs::RegistryRefresher as _;
 
