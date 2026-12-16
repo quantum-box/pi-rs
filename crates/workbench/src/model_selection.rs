@@ -2616,8 +2616,16 @@ mod tests {
                 generation: generation as u64,
             });
             assert_eq!(
-                args.relay_fallback_models(&provider, false).unwrap(),
+                args.relay_fallback_models(&provider, false, "qwen4-max-preview")
+                    .unwrap(),
                 expected
+            );
+            // When the unavailable ID itself is ambiguous, a change of case
+            // must not put it back into the list of fallbacks.
+            assert_eq!(
+                args.relay_fallback_models(&provider, false, "Qwen4-Max")
+                    .unwrap(),
+                [replacement]
             );
         }
     }
@@ -2660,7 +2668,9 @@ mod tests {
                 models: Some(advertised.clone()),
                 generation: 0,
             });
-            let models = args.relay_fallback_models(&args.provider, true).unwrap();
+            let models = args
+                .relay_fallback_models(&args.provider, true, "retired")
+                .unwrap();
             assert!(
                 !models
                     .iter()
@@ -2684,7 +2694,9 @@ mod tests {
                     .iter()
                     .any(|id| id == "separate" || id == "Qwen/Qwen4-Max")
             );
-            let preferred = args.relay_fallback_models(&args.provider, false).unwrap();
+            let preferred = args
+                .relay_fallback_models(&args.provider, false, "retired")
+                .unwrap();
             assert!(
                 !preferred
                     .iter()
@@ -2692,7 +2704,10 @@ mod tests {
             );
         }
         args.complete_catalogs.clear();
-        assert!(args.relay_fallback_models(&args.provider, true).is_none());
+        assert!(
+            args.relay_fallback_models(&args.provider, true, "retired")
+                .is_none()
+        );
     }
 
     #[test]
