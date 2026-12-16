@@ -3571,7 +3571,7 @@ impl<'agent> Agent<'agent> {
                         session,
                         request,
                         true,
-                        transformed,
+                        transformed || projected_system,
                         cancel,
                         observer,
                         Some(followups),
@@ -3634,7 +3634,7 @@ impl<'agent> Agent<'agent> {
                     }
                     Err(error) => return Err(error),
                 };
-                attempt.transformed |= projected_system;
+                attempt.known_loadout = !transformed;
                 attempt.model_prompt_update = model_prompt_update;
                 let budget_request = attempt.reservation_request();
                 let capacity = session
@@ -5285,32 +5285,11 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<PreparedAttempt<'a>> {
-        if self.model.fit_output_to_context(&request.model)
-            && let Some(window) = self.context_capacity(&request, cancel).await?
-        {
-            let estimated = self.model.estimate_request_tokens(&request);
-            let input = if retain_reply {
-                let configuration = request_configuration_hash(self.model, &request);
-                estimated.max(
-                    self.measured_request_budget_tokens(
-                        session,
-                        &request,
-                        None,
-                        session.context_budget_estimate(),
-                        transformed,
-                        configuration.as_deref(),
-                    )
-                    .unwrap_or(0),
-                )
-            } else {
-                estimated
-            };
-            let remaining = u64::from(window).saturating_sub(input) as u32;
-            // A request with no generation room takes the usual compaction path.
-            if remaining >= self.model.minimum_output_tokens().max(1) {
-                request.max_output_tokens = request.max_output_tokens.min(remaining);
-            }
-        }
+        let mut fit_window = if self.model.fit_output_to_context(&request.model) {
+            self.context_capacity(&request, cancel).await?
+        } else {
+            None
+        };
         let declarations = self.registry.declarations_for_request(&request);
         let request_id = Uuid::new_v4();
         let dispatch_context = crate::ToolDispatchContext {
@@ -5325,40 +5304,78 @@ impl<'agent> Agent<'agent> {
                 .as_ref()
                 .is_some_and(|constraint| !matches!(constraint, crate::ToolConstraint::Disabled))
         });
-        let prepared = if constrained {
-            let preparing = platform_time::timeout(
-                self.limits.model_timeout,
-                self.model
-                    .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
-            );
-            tokio::pin!(preparing);
-            let live_model = session.live_model.clone();
-            let prepared = loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
-                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
-                        control.commit_pending(session, observer);
+        let (prepared, configuration) = loop {
+            let prepared = if constrained {
+                let preparing = platform_time::timeout(
+                    self.limits.model_timeout,
+                    self.model
+                        .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
+                );
+                tokio::pin!(preparing);
+                let live_model = session.live_model.clone();
+                let prepared = loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
+                        Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
                     }
-                    Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
+                };
+                if let Some(prepared) = &prepared {
+                    crate::validate_prepared_tool_dispatch(
+                        prepared.as_ref(),
+                        &dispatch_context,
+                        &request,
+                        &declarations,
+                    )?;
+                } else {
+                    crate::validate_legacy_tool_declarations(&request, &declarations)?;
                 }
-            };
-            if let Some(prepared) = &prepared {
-                crate::validate_prepared_tool_dispatch(
-                    prepared.as_ref(),
-                    &dispatch_context,
-                    &request,
-                    &declarations,
-                )?;
+                prepared
             } else {
-                crate::validate_legacy_tool_declarations(&request, &declarations)?;
+                None
+            };
+            let configuration =
+                prepared_configuration_hash(self.model, &request, prepared.as_deref());
+            if let Some(window) = fit_window.take() {
+                let measured = if retain_reply {
+                    self.measured_request_budget_tokens(
+                        session,
+                        &request,
+                        prepared.as_deref(),
+                        session.context_budget_estimate(),
+                        transformed,
+                        configuration.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                let input = match prepared.as_deref() {
+                    Some(dispatch) => measured
+                        .unwrap_or_else(|| dispatch.estimate_reservation_tokens(self.model, None)),
+                    None => self
+                        .model
+                        .estimate_request_tokens(&request)
+                        .max(measured.unwrap_or(0)),
+                };
+                let remaining = u64::from(window).saturating_sub(input) as u32;
+                // Leave requests without generation room to the usual compaction path.
+                if remaining < request.max_output_tokens
+                    && remaining >= self.model.minimum_output_tokens().max(1)
+                {
+                    request.max_output_tokens = remaining;
+                    if prepared.is_some() {
+                        // The dispatch snapshot binds the output allowance. Rebuild it once;
+                        // the regular budget check will use the new reservation and configuration.
+                        continue;
+                    }
+                }
             }
-            prepared
-        } else {
-            None
+            break (prepared, configuration);
         };
-        let configuration = prepared_configuration_hash(self.model, &request, prepared.as_deref());
         Ok(PreparedAttempt {
             request,
             declarations,
