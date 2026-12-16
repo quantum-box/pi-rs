@@ -505,12 +505,28 @@ impl Extension for Codemode {
         })
     }
 
+    fn tool_declaration_inputs(&self) -> &[&str] {
+        if self.only { &[ID] } else { &[] }
+    }
+
     fn update_tool_declarations(
         &self,
         tools: &mut Vec<ToolSpec>,
-        _: Option<&ExtensionState>,
+        state: Option<&ExtensionState>,
     ) -> ExtensionResult<()> {
-        if self.only && tools.iter().any(|tool| tool.name == ID) {
+        self.update_tool_declarations_with_request_inputs(tools, state, None)
+    }
+
+    fn update_tool_declarations_with_request_inputs(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        _: Option<&ExtensionState>,
+        request_inputs: Option<&BTreeSet<String>>,
+    ) -> ExtensionResult<()> {
+        if self.only
+            && (tools.iter().any(|tool| tool.name == ID)
+                || request_inputs.is_some_and(|inputs| inputs.contains(ID)))
+        {
             tools.retain(|tool| matches!(tool.name.as_str(), ID | "tool_search"));
         }
         Ok(())

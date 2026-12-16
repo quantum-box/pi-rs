@@ -914,6 +914,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: vec![invocation.clone()],
                     advertised_tools: vec![spec.name],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -978,6 +979,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &cancellation,
             advertised: &advertised,
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -1063,6 +1065,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &CancellationToken::new(),
             advertised: &HashSet::from(["usage_tool".into()]),
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -1426,6 +1429,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: calls.clone(),
                     advertised_tools: vec!["read".into(), "fallback".into()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -1450,6 +1454,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &cancel,
             advertised: &advertised,
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -1586,6 +1591,7 @@ mod strict_argument_tests {
                         content: String::new(),
                         invocations: calls.clone(),
                         advertised_tools: specs.iter().map(|spec| spec.name.clone()).collect(),
+                        request_tool_inputs: Default::default(),
                         max_output_tokens: 10,
                     }),
                 })
@@ -1609,6 +1615,7 @@ mod strict_argument_tests {
             let scope = DispatchScope {
                 cancellation: &cancel,
                 advertised: &advertised,
+                request_tool_inputs: &RequestToolInputs::new(),
                 depth: 0,
                 call_count: Arc::new(AtomicUsize::new(0)),
             };
@@ -1951,6 +1958,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: calls.clone(),
                     advertised_tools: vec!["read".into(), "fallback".into()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -3323,6 +3331,8 @@ impl Agent<'_> {
                                         scope.advertised,
                                         specs.as_slice(),
                                         states,
+                                        scope.request_tool_inputs,
+                                        observer,
                                     )
                                 } else {
                                     None

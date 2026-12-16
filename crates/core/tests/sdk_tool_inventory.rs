@@ -1,6 +1,7 @@
 use pi_rs_core::{
-    Extension, ExtensionState, Message, Model, ModelEvent, ModelRequest, ModelStream, Outcome,
-    Registry, Result, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost, ToolLoadout, ToolSpec,
+    Extension, ExtensionState, Message, Model, ModelEvent, ModelRequest, ModelStream, Notification,
+    Outcome, Registry, Result, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost, ToolLoadout,
+    ToolSpec,
 };
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +42,9 @@ impl Tool for FixtureTool {
         self.0 != "script_only"
     }
     fn direct_call_error(&self, name: &str, loadout: &ToolLoadout<'_>) -> Option<String> {
+        if self.0 == "a_panicking_advisor" && matches!(name, "boom" | "mistyped") {
+            panic!("advisor failed");
+        }
         if self.0 != "advisor" || name != "mistyped" {
             return None;
         }
@@ -256,6 +260,7 @@ impl Model for AdviceModel {
                 UNAVAILABLE
             };
             assert_eq!(direct, expected);
+            assert_eq!(result("boom"), Some(UNAVAILABLE));
             assert_eq!(result("probe"), Some(UNAVAILABLE));
             assert_eq!(result("plain"), Some("ok"));
             vec![
@@ -270,7 +275,7 @@ impl Model for AdviceModel {
                 request.tools.iter().any(|tool| tool.name == "advisor"),
                 self.0
             );
-            let calls = ["mistyped", "probe", "plain"]
+            let calls = ["mistyped", "boom", "probe", "plain"]
                 .into_iter()
                 .map(|name| ToolCall {
                     id: name.into(),
@@ -306,4 +311,45 @@ async fn advertised_tool_can_explain_missing_direct_calls_without_intercepting_n
             .unwrap();
         assert_eq!(session.prompt("Try the tools").await.unwrap(), "done");
     }
+}
+
+#[tokio::test]
+async fn a_panicking_advisor_reports_an_error_and_keeps_dispatching() {
+    let mut session = SessionBuilder::new(Arc::new(AdviceModel(true)), "fixture")
+        .extension(extension("broken", vec!["a_panicking_advisor"], None))
+        .unwrap()
+        .extension(extension(
+            "fixtures",
+            vec!["advisor", "plain", "probe", "script_only"],
+            None,
+        ))
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let mut diagnostics = Vec::new();
+    let reply = session
+        .prompt_with_observer("Try the tools", &mut |event| {
+            if let Notification::ExtensionLifecycleError {
+                extension,
+                event,
+                message,
+            } = event
+            {
+                diagnostics.push((extension.to_owned(), event, message.to_owned()));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply, "done");
+    assert_eq!(
+        diagnostics,
+        vec![
+            (
+                "broken".to_owned(),
+                "direct_call_error",
+                "advisor failed".to_owned()
+            );
+            2
+        ]
+    );
 }
