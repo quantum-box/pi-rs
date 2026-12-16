@@ -3638,13 +3638,16 @@ impl<'agent> Agent<'agent> {
                 let input_tokens = capacity.map_or(0, |_| {
                     let estimate = session.context_budget_estimate();
                     reader_origins.sync_scope(|| {
-                        active.request_budget_tokens(
-                            session,
-                            budget_request,
-                            estimate,
-                            attempt.transformed,
-                            attempt.configuration.as_deref(),
-                        )
+                        active
+                            .measured_request_budget_tokens(
+                                session,
+                                &attempt.request,
+                                attempt.prepared.as_deref(),
+                                estimate,
+                                attempt.transformed,
+                                attempt.configuration.as_deref(),
+                            )
+                            .unwrap_or_else(|| attempt.estimate_input_tokens(active.model))
                     })
                 });
                 let exceeds = capacity.is_some_and(|window| {
@@ -5164,20 +5167,19 @@ impl<'agent> Agent<'agent> {
         ))
     }
 
-    fn request_budget_tokens(
+    fn measured_request_budget_tokens(
         &self,
         session: &Session,
         request: &ModelRequest,
+        prepared: Option<&dyn crate::PreparedToolDispatch>,
         estimate: crate::ContextUsageEstimate,
         transformed: bool,
         configuration: Option<&str>,
-    ) -> u64 {
-        let Some(anchor) = estimate
+    ) -> Option<u64> {
+        let reservation = prepared.map_or(request, |dispatch| dispatch.reservation_request());
+        let anchor = estimate
             .last_usage_record
-            .filter(|_| !transformed && self.model.can_reuse_measured_context(request))
-        else {
-            return self.model.estimate_request_tokens(request);
-        };
+            .filter(|_| !transformed && self.model.can_reuse_measured_context(reservation))?;
         let branch = session.branch();
         let (request_id, output_tokens) = branch
             .iter()
@@ -5196,9 +5198,31 @@ impl<'agent> Agent<'agent> {
                     if *request_id == id && previous == configuration)))
         });
         if !safe {
-            return self.model.estimate_request_tokens(request);
+            return None;
         }
         let entries = model_conversation_entries(session, &branch);
+        // The request may include a summary before the conversation and system
+        // messages between its entries. Pair the remaining messages in order so
+        // identical tool results still refer to their original occurrences.
+        let history_request = match prepared {
+            Some(dispatch) if dispatch.reservation_preserves_message_positions() => request,
+            _ => reservation,
+        };
+        let conversation = history_request
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !matches!(message, Message::System { .. }));
+        let prefix = conversation.clone().count().checked_sub(entries.len())?;
+        let mut trailing_indices = Vec::new();
+        for ((source, saved), (index, message)) in entries.iter().zip(conversation.skip(prefix)) {
+            if saved != message {
+                return None;
+            }
+            if *source > anchor {
+                trailing_indices.push(index);
+            }
+        }
         // The measured output already includes generated reasoning on providers
         // such as Google. Only replay beyond that measurement is additional.
         let anchor_extra =
@@ -5207,36 +5231,23 @@ impl<'agent> Agent<'agent> {
                 .find(|(source, _)| *source == anchor)
                 .map_or(0, |(_, message)| {
                     self.model
-                        .estimate_message_tokens(request, message)
+                        .estimate_message_tokens(reservation, message)
                         .saturating_sub(crate::estimate_message_tokens(message).max(output_tokens))
                 });
-        // The request may include a summary before the conversation and system
-        // messages between its entries. Pair the remaining messages in order so
-        // identical tool results still refer to their original occurrences.
-        let conversation = request
-            .messages
-            .iter()
-            .enumerate()
-            .filter(|(_, message)| !matches!(message, Message::System { .. }));
-        let Some(prefix) = conversation.clone().count().checked_sub(entries.len()) else {
-            return self.model.estimate_request_tokens(request);
+        let trailing = match prepared {
+            Some(dispatch) => {
+                dispatch.estimate_reservation_tokens(self.model, Some(&trailing_indices))
+            }
+            None => self
+                .model
+                .estimate_selected_message_tokens(request, &trailing_indices),
         };
-        let mut trailing_indices = Vec::new();
-        for ((source, saved), (index, message)) in entries.iter().zip(conversation.skip(prefix)) {
-            if saved != message {
-                return self.model.estimate_request_tokens(request);
-            }
-            if *source > anchor {
-                trailing_indices.push(index);
-            }
-        }
-        let trailing = self
-            .model
-            .estimate_selected_message_tokens(request, &trailing_indices);
-        estimate
-            .usage_tokens
-            .saturating_add(anchor_extra)
-            .saturating_add(trailing)
+        Some(
+            estimate
+                .usage_tokens
+                .saturating_add(anchor_extra)
+                .saturating_add(trailing),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5256,13 +5267,17 @@ impl<'agent> Agent<'agent> {
             let estimated = self.model.estimate_request_tokens(&request);
             let input = if retain_reply {
                 let configuration = request_configuration_hash(self.model, &request);
-                estimated.max(self.request_budget_tokens(
-                    session,
-                    &request,
-                    session.context_budget_estimate(),
-                    transformed,
-                    configuration.as_deref(),
-                ))
+                estimated.max(
+                    self.measured_request_budget_tokens(
+                        session,
+                        &request,
+                        None,
+                        session.context_budget_estimate(),
+                        transformed,
+                        configuration.as_deref(),
+                    )
+                    .unwrap_or(0),
+                )
             } else {
                 estimated
             };
@@ -8297,14 +8312,19 @@ impl<'agent> Agent<'agent> {
                 if let Some(plan) = &route {
                     attempt.set_route(plan);
                 }
-                if session
+                let reservation = attempt.reservation_request();
+                let capacity = session
                     .wait_with_live_model(
                         observer,
-                        reader_origins
-                            .scope(active.exceeds_context(attempt.reservation_request(), cancel)),
+                        reader_origins.scope(active.context_capacity(reservation, cancel)),
                     )
-                    .await?
-                {
+                    .await?;
+                if capacity.is_some_and(|window| {
+                    reader_origins
+                        .sync_scope(|| attempt.estimate_input_tokens(active.model))
+                        .saturating_add(u64::from(reservation.max_output_tokens))
+                        > u64::from(window)
+                }) {
                     return Err(Error::Model(
                         "older context does not fit the summary request".into(),
                     ));
@@ -8517,21 +8537,6 @@ impl<'agent> Agent<'agent> {
             },
         };
         Ok(window)
-    }
-
-    async fn exceeds_context(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancellationToken,
-    ) -> Result<bool> {
-        let Some(window) = self.context_capacity(request, cancel).await? else {
-            return Ok(false);
-        };
-        Ok(self
-            .model
-            .estimate_request_tokens(request)
-            .saturating_add(u64::from(request.max_output_tokens))
-            > u64::from(window))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11129,6 +11134,13 @@ impl PreparedAttempt<'_> {
             .as_ref()
             .map_or(&self.request, |prepared| prepared.reservation_request())
     }
+
+    fn estimate_input_tokens(&self, model: &dyn Model) -> u64 {
+        match &self.prepared {
+            Some(dispatch) => dispatch.estimate_reservation_tokens(model, None),
+            None => model.estimate_request_tokens(&self.request),
+        }
+    }
 }
 
 struct ReplyAttempt {
@@ -12693,16 +12705,16 @@ mod retention_estimate_tests {
                 system_prompt: "",
                 limits: Limits::default(),
             };
-            let actual = agent.request_budget_tokens(
+            let actual = agent.measured_request_budget_tokens(
                 &session,
                 &request,
+                None,
                 session.context_budget_estimate(),
                 false,
                 Some("same configuration"),
             );
-            let projected = model.estimate_request_tokens(&request);
-            assert!(projected < 9000);
-            assert_eq!(actual, if reuse { 9000 } else { projected });
+            assert!(model.estimate_request_tokens(&request) < 9000);
+            assert_eq!(actual, reuse.then_some(9000));
         }
     }
 

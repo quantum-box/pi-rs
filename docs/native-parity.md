@@ -3222,7 +3222,11 @@ including reordering JSON object keys, without losing the origin of an unchanged
 result. Call IDs, tool names, arguments, and results identify the matching
 occurrence. Identical pairs with conflicting origins retain their original
 payload. When the runtime reuses measured context usage, it projects trailing
-tool results in conversation order before estimating their tokens.
+tool results in conversation order before estimating their tokens. Prepared tool
+dispatch matches the original conversation by position and counts the projected
+messages in the reservation request when preparation preserves their order.
+Context edits that invalidate measured usage trigger a fresh estimate of the
+effective request.
 
 Earlier journals with reader metadata still project their saved reads. A result
 that predates the structured flag can use its legacy reader name and matching
