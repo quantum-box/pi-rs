@@ -127,6 +127,12 @@ Use `session.registered_commands_with_source_info()` for the command picker
 and refresh the UI from the installed snapshot even if lifecycle completion
 returns an error after acceptance.
 
+For a JSON bridge such as a Tauri command, return the rows directly. Each
+row keeps the existing command fields at the top level. A configured package
+adds `sourceInfo` with `origin`, `source`, `scope` and `path`. The field is
+omitted for a command without package metadata. Use `invocation_name` to run
+the selected command, since two packages can register the same name.
+
 ## Classifier calls
 
 Install a host-owned `Arc<dyn Classifier>` with `SessionBuilder::classifier`
