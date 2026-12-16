@@ -9478,7 +9478,9 @@ mod tests {
         };
         let mut invalid = args.clone();
         invalid["oldText"] = json!("missing");
-        let preview_error = preview_local_edit(root.path(), &invalid).unwrap().unwrap_err();
+        let preview_error = preview_local_edit(root.path(), &invalid)
+            .unwrap()
+            .unwrap_err();
         let result = editor
             .invoke(
                 invalid,
