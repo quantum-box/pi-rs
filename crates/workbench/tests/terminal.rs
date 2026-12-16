@@ -2823,7 +2823,9 @@ for line in sys.stdin:
         master
             .write_all(b"\x01\x06\x06\x06\x06\x1b\r-other\r")
             .unwrap();
-        output_until(&mut master, |text| text.contains("EDITED-ATTACHMENT-RECEIVED"));
+        output_until(&mut master, |text| {
+            text.contains("EDITED-ATTACHMENT-RECEIVED")
+        });
     }
 }
 
