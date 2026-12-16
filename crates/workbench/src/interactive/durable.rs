@@ -7728,7 +7728,13 @@ for line in sys.stdin:
         assert_eq!(view.editor.cursor, 2);
         assert_eq!(view.draft_images, [image]);
         assert!(conversation.submissions.is_empty());
-        assert!(matches!(&view.lines[..], [Entry::Notice(text)] if text.contains("4 MiB")));
+        assert!(matches!(
+            &view.lines[..],
+            [Entry::Notice(limit), Entry::Notice(text), Entry::Notice(image)]
+                if limit.contains("4 MiB")
+                    && text.contains("Shorten the draft text")
+                    && image.contains("removes the last image")
+        ));
 
         view.editor.replace("shortened".into());
         conversation
