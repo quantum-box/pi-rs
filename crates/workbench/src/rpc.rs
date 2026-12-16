@@ -110,7 +110,7 @@ pub(super) fn run(
     let mut live_prompt = false;
     let mut pending_shutdown = None;
     let mut shutdown_deadline = None;
-    let mut deferred_wait_mode_order = None;
+    let mut input_grace_mode_order = None;
     let mut eof_clear_timed_out = false;
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
@@ -146,7 +146,7 @@ pub(super) fn run(
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
                     shutdown_deadline = None;
-                    deferred_wait_mode_order = None;
+                    input_grace_mode_order = None;
                     if request["type"] == "shutdown" {
                         shutdown_waiting = true;
                         pending_shutdown = Some(request);
@@ -459,18 +459,17 @@ pub(super) fn run(
             && input_eof.load(Ordering::Acquire)
             && received == accepted.load(Ordering::Acquire);
         let shutting_down = pending_shutdown.is_some();
-        if shutdown_waiting && !shutting_down && !eof_waiting_for_clear {
-            if let Some(order) = blocked_mode_order {
-                deferred_wait_mode_order = deferred_wait_mode_order.max(Some(order));
-            } else if deferred_wait_mode_order.is_some_and(|order| {
-                pending_inputs
-                    .first()
-                    .is_none_or(|input| input.dispatch_order >= order)
-            }) {
-                // Persistence can outlast the input wait while shutdown is deferred.
-                shutdown_deadline = None;
-                deferred_wait_mode_order = None;
-            }
+        if let Some(order) = blocked_mode_order {
+            input_grace_mode_order = input_grace_mode_order.max(Some(order));
+        } else if !shutting_down
+            && !eof_waiting_for_clear
+            && pending_inputs.first().is_none_or(|input| {
+                input_grace_mode_order.is_some_and(|order| input.dispatch_order >= order)
+            })
+        {
+            // Settings writes can outlast the input wait on either exit path.
+            shutdown_deadline = None;
+            input_grace_mode_order = None;
         }
         if draining.is_none() && pending_aborts.is_empty() {
             if let Some(active) = &mut worker {
@@ -690,9 +689,8 @@ pub(super) fn run(
             };
             if defer_request(request, &mut deferred, limit_error, response)? && shutdown {
                 shutdown_waiting = true;
-                if blocked_mode_order.is_some() {
+                if input_pending_before_mode {
                     // An input hook can hold the mode and the deferred shutdown.
-                    deferred_wait_mode_order = blocked_mode_order;
                     shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
                 }
                 if let Some(active) = &mut worker {
@@ -711,7 +709,7 @@ pub(super) fn run(
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
             shutdown_deadline = None;
-            deferred_wait_mode_order = None;
+            input_grace_mode_order = None;
             if request["type"] == "shutdown" {
                 shutdown_waiting = true;
                 pending_shutdown = Some(request);

@@ -529,7 +529,7 @@ r=json.load(sys.stdin)
 if r['type']=='describe':
     startup=os.path.exists(os.path.join(os.environ['PI_RS_HOME'],'hold-startup'))
     result={'id':'gate','dependencies':[],'commands':[],'tools':[],'input_hook':True,
-            'lifecycle_hook':startup,'session_lifecycle_hook':startup}
+            'lifecycle_hook':startup,'session_lifecycle_hook':startup,'session_info_hook':startup}
 elif r['type']=='lifecycle' and r['event']['type'] in ('session_start','session_info_changed'):
     root=os.environ['PI_RS_HOME']
     gate='start' if r['event']['type']=='session_start' else 'rename'
@@ -636,6 +636,17 @@ fn startup_shutdown_waits_for_mode_with_clear_queued_after_it() {
 #[cfg(unix)]
 #[test]
 fn deferred_shutdown_restarts_input_grace_after_mode_settings_wait() {
+    restart_input_grace_after_mode_settings_wait(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn eof_restarts_input_grace_after_clear_and_mode_settings_wait() {
+    restart_input_grace_after_mode_settings_wait(true);
+}
+
+#[cfg(unix)]
+fn restart_input_grace_after_mode_settings_wait(close_stdin: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let settings_lock = std::fs::OpenOptions::new()
@@ -653,10 +664,13 @@ fn deferred_shutdown_restarts_input_grace_after_mode_settings_wait() {
     rpc.send(json!({"type":"steer","id":"first-input","message":"first"}));
     rpc.send(json!({"type":"set_steering_mode","id":"first-mode","mode":"all"}));
     rpc.send(json!({"type":"get_state","id":"applied"}));
+    rpc.send(json!({"type":"clear_queue","id":"first-clear"}));
     rpc.send(json!({"type":"set_auto_retry","id":"settings","enabled":false}));
     rpc.send(json!({"type":"steer","id":"second-input","message":"second"}));
     rpc.send(json!({"type":"set_follow_up_mode","id":"second-mode","mode":"all"}));
-    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    if !close_stdin {
+        rpc.send(json!({"type":"shutdown","id":"stop"}));
+    }
     rpc.send(json!({"type":"abort_bash","id":"startup-barrier"}));
     assert_eq!(rpc.response("startup-barrier")["success"], true);
 
@@ -668,16 +682,22 @@ fn deferred_shutdown_restarts_input_grace_after_mode_settings_wait() {
         "hook-entered",
         Duration::from_secs(20),
     );
-    // The first mode has been dispatched behind the held input before abort
-    // can be read. Keep the input pending until grace has been armed.
+    // The first mode and clear have been dispatched behind the held input
+    // before abort can be read.
     rpc.send(json!({"type":"abort","id":"first-barrier"}));
     assert_eq!(rpc.response("first-barrier")["success"], true);
+    if close_stdin {
+        drop(rpc.input.take());
+        // Let the parent observe EOF while the first hook and clear are held.
+        std::thread::sleep(Duration::from_millis(250));
+    }
     std::fs::write(root.join("hook-release"), "").unwrap();
     assert_eq!(rpc.response("first-input")["success"], true);
     assert_eq!(rpc.response("applied")["data"]["steeringMode"], "all");
+    assert_eq!(rpc.response("first-clear")["success"], true);
 
-    // The mode is applied, but the settings command keeps the second pair
-    // deferred until the first mode's write finishes.
+    // Only the settings write is holding up the second pair. Keep the lock
+    // through the first wait's original deadline.
     std::fs::remove_file(root.join("hook-entered")).unwrap();
     std::fs::remove_file(root.join("hook-release")).unwrap();
     std::thread::sleep(Duration::from_secs(6));
@@ -691,12 +711,19 @@ fn deferred_shutdown_restarts_input_grace_after_mode_settings_wait() {
         "hook-entered",
         Duration::from_secs(20),
     );
-    rpc.send(json!({"type":"abort","id":"second-barrier"}));
-    assert_eq!(rpc.response("second-barrier")["success"], true);
+    if close_stdin {
+        // Give the parent time to dispatch the deferred mode while the hook is held.
+        std::thread::sleep(Duration::from_millis(250));
+    } else {
+        rpc.send(json!({"type":"abort","id":"second-barrier"}));
+        assert_eq!(rpc.response("second-barrier")["success"], true);
+    }
     std::fs::write(root.join("hook-release"), "").unwrap();
     assert_eq!(rpc.response("second-input")["success"], true);
     assert_eq!(rpc.response("second-mode")["success"], true);
-    assert_eq!(rpc.response("stop")["success"], true);
+    if !close_stdin {
+        assert_eq!(rpc.response("stop")["success"], true);
+    }
     assert!(rpc.child.wait().unwrap().success());
 }
 
