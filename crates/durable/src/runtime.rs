@@ -23761,7 +23761,7 @@ impl Harness {
         }
         if matches!(expected.task.owner(), crate::task::TaskOwner::Task(_)) {
             let (conversation, ancestry_checks) =
-                self.checkpointable_nested_woken_candidate_checks(&expected.task, registry)?;
+                self.checkpointable_nested_running_conversation_checks(&expected.task, registry)?;
             // The nested binding traverses the ancestor task chain and reads
             // its conversation. Callers must fence that conversation alongside
             // the owned descendants before this graph mark may commit.
@@ -25223,12 +25223,13 @@ impl Harness {
                     serde_json::from_slice(&entry.value)?;
                 crate::task_scheduler::validate_conversation_cancel_receipt(&receipt, &claim)
                     .map_err(Error::Invalid)?;
-                if receipt.version != 2 {
+                if !receipt.matches_hook_selection(&child.task, true) {
                     return Err(Error::Invalid("cancel after result missing".into()));
                 }
                 let value = receipt
                     .after_result
-                    .ok_or_else(|| Error::Invalid("cancel after result missing".into()))?;
+                    .or(receipt.abort_result)
+                    .ok_or_else(|| Error::Invalid("cancel result missing".into()))?;
                 let crate::async_task_tool::DurableTaskResult::Rich {
                     task_content_v1: result,
                 } = serde_json::from_value(value)
@@ -47432,12 +47433,12 @@ mod scheduler_tests {
                     )
                     .unwrap();
                 let (candidate_conversation, candidate_checks) = h
-                    .checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    .checkpointable_nested_running_conversation_checks(&candidate, &registry)
                     .unwrap();
                 assert_eq!(candidate_conversation, id);
                 h.owner.store().commit(&candidate_checks, &[]).unwrap();
                 assert!(
-                    h.checkpointable_nested_woken_candidate_checks(
+                    h.checkpointable_nested_running_conversation_checks(
                         &candidate,
                         &Registry::default()
                     )
@@ -47463,7 +47464,7 @@ mod scheduler_tests {
                     Err(durable_store::Error::Conflict { .. })
                 ));
                 let (_, candidate_checks) = h
-                    .checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    .checkpointable_nested_running_conversation_checks(&candidate, &registry)
                     .unwrap();
                 running.task.request_abort().unwrap();
                 tasks
@@ -47475,7 +47476,7 @@ mod scheduler_tests {
                     Err(durable_store::Error::Conflict { .. })
                 ));
                 assert!(
-                    h.checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    h.checkpointable_nested_running_conversation_checks(&candidate, &registry)
                         .is_err()
                 );
                 assert!(

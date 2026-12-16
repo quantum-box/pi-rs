@@ -42,6 +42,7 @@ impl Task {
             nested_tool_subject: None,
             nested_cancel_subject: None,
             retired_attempt_id: None,
+            aborted_park_attempt: None,
             restarts: 0,
             restart_limit,
             recovered_restart_subject_intent: None,
@@ -187,6 +188,7 @@ impl Task {
     pub(crate) fn migrate(&mut self, version: u32, input: Value, checkpoint: Checkpoint) {
         self.definition_version = version;
         self.input = input;
+        self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         // Migration does not consume a child wake or unfreeze a replayed one.
@@ -217,6 +219,7 @@ impl Task {
             && self.nested_tool_subject.is_none()
             && self.nested_cancel_subject.is_none()
             && self.retired_attempt_id.is_none()
+            && self.aborted_park_attempt.is_none()
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()
             && self.registry_wake.is_none()
@@ -233,6 +236,14 @@ impl Task {
         self.restart_internal_abort = false;
         self.recovered_restart_subject_intent = None;
         if !self.abort_requested {
+            if self.replay_safe
+                && self.task_tool
+                && matches!(self.owner, TaskOwner::Task(_))
+                && matches!(self.state, TaskState::Waiting(_))
+                && self.checkpoint.phase == "replay-safe-async-wait"
+            {
+                self.aborted_park_attempt = self.retired_attempt_id;
+            }
             self.abort_requested = true;
             self.retired_attempt_id = None;
             self.restarts = 0;
@@ -247,6 +258,10 @@ impl Task {
             self.state = TaskState::Ready;
         }
         Ok(())
+    }
+
+    pub(crate) fn aborted_park_attempt(&self) -> Option<Uuid> {
+        self.aborted_park_attempt
     }
 
     pub(crate) fn woken_interrupted_attempt(&self) -> Option<Uuid> {
@@ -461,6 +476,7 @@ impl Task {
             return Err(TransitionError::UnchangedCheckpoint);
         }
         self.checkpoint = checkpoint;
+        self.aborted_park_attempt = None;
         self.restarts = 0;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
@@ -552,6 +568,7 @@ impl Task {
         }
         self.state = TaskState::Waiting(condition);
         self.attempt_id = None;
+        self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         Ok(())
     }
@@ -575,6 +592,7 @@ impl Task {
         self.require_running()?;
         self.state = TaskState::Succeeded(result);
         self.attempt_id = None;
+        self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         self.registry_wake = None;
@@ -695,6 +713,9 @@ impl Task {
     pub(crate) fn restart_externally_aborted(&self) -> bool {
         self.abort_requested && !self.restart_internal_abort
     }
+    pub(crate) fn is_final_abort_attempt(&self) -> bool {
+        self.restart_externally_aborted() && self.restarts.saturating_add(1) >= self.restart_limit
+    }
     pub(crate) fn request_restart_internal_abort(&mut self) -> Result<(), TransitionError> {
         if self.abort_requested {
             return Ok(());
@@ -784,6 +805,7 @@ impl Task {
         self.nested_tool_subject = None;
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
+        self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         self.registry_wake = None;
@@ -799,6 +821,7 @@ impl Task {
             return Err(TransitionError::InvalidState);
         }
         self.state = TaskState::Failed("abort restart limit".into());
+        self.aborted_park_attempt = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -835,6 +858,7 @@ impl Task {
         self.state = TaskState::Cancelled;
         self.attempt_id = None;
         self.retired_attempt_id = None;
+        self.aborted_park_attempt = None;
         self.recovered_restart_subject_intent = None;
         self.typed_wake = None;
         self.registry_wake = None;
@@ -991,6 +1015,42 @@ mod tests {
         assert_eq!(t.wake(), Err(TransitionError::InvalidState));
         assert_eq!(t.cancel(), Err(TransitionError::InvalidState));
         assert_eq!(t, before);
+    }
+
+    #[test]
+    fn abort_remembers_the_park_attempt_only_while_still_waiting() {
+        let dispatch = Uuid::new_v4();
+        for (phase, woke, expected) in [
+            ("replay-safe-async-wait", false, Some(dispatch)),
+            ("replay-safe-async-wait", true, None),
+            ("replay-safe-async-hook-gate", false, None),
+        ] {
+            let mut running = Task::new(
+                Uuid::new_v4(),
+                TaskOwner::Task(Uuid::new_v4()),
+                checkpoint("initial", 0),
+                3,
+            )
+            .unwrap()
+            .registered_versioned("nested".into(), true, 1, json!({}))
+            .unwrap()
+            .into_task_tool();
+            running.start_attempt(dispatch).unwrap();
+            let mut parked = running.clone();
+            parked.advance(checkpoint(phase, 1)).unwrap();
+            parked.wait(WaitFor::Signal("wake".into())).unwrap();
+            parked.record_completed_attempt(&running).unwrap();
+            if woke {
+                parked.wake().unwrap();
+            }
+
+            parked.request_abort().unwrap();
+            assert_eq!(parked.aborted_park_attempt(), expected);
+            parked.start_attempt(Uuid::new_v4()).unwrap();
+            parked.recover().unwrap();
+            parked.request_abort().unwrap();
+            assert_eq!(parked.aborted_park_attempt(), expected);
+        }
     }
 
     #[test]

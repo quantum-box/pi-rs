@@ -528,6 +528,28 @@ struct ParkCheckpoint {
     park_attempt: Option<uuid::Uuid>,
 }
 
+pub(crate) fn park_subject_result_matches(
+    task: &Task,
+    attempt: uuid::Uuid,
+    arguments: &serde_json::Value,
+    result: &[u8],
+) -> bool {
+    let Ok(park) = serde_json::from_value::<ParkCheckpoint>(task.checkpoint().data.clone()) else {
+        return false;
+    };
+    let matching_version = match (park.version, park.park_attempt) {
+        (1, None) => true,
+        (2, Some(saved)) => saved == attempt,
+        _ => false,
+    };
+    matching_version
+        && park.arguments == *arguments
+        && matches!(
+            serde_json::from_slice::<DurableToolStep>(result),
+            Ok(DurableToolStep::Park { checkpoint, .. }) if park.checkpoint == checkpoint
+        )
+}
+
 fn parked_task_woke(task: &Task) -> bool {
     task.ended_children().is_some()
         || (task.replay_safe()
@@ -1078,6 +1100,14 @@ impl ReportedProgress {
                 .saturating_add(window.dropped_lines as u64);
         }
         result
+    }
+}
+
+fn cancelled_tool_diagnostic() -> crate::runtime::ToolDiagnostic {
+    crate::runtime::ToolDiagnostic {
+        severity: crate::runtime::DiagnosticSeverity::Error,
+        code: Some("aborted".into()),
+        message: "Tool was aborted".into(),
     }
 }
 
@@ -2225,11 +2255,7 @@ impl Executor {
         memo: &ConversationAbortMemo<'_, '_>,
     ) -> Result<serde_json::Value, String> {
         self.bounded_hook_arguments(&arguments)?;
-        let stored_gate = crate::runtime::ToolDiagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            code: Some("aborted".into()),
-            message: "Tool was aborted".into(),
-        };
+        let stored_gate = cancelled_tool_diagnostic();
         let gate = match memo.claim {
             ConversationAbortClaim::Parked(_) => crate::runtime::ToolDiagnostic {
                 message: bounded_diagnostic(&format!(
@@ -2555,9 +2581,7 @@ impl Executor {
         // The final abort attempt must be able to settle without re-entering
         // a callback that could have interrupted a previous abort. Restart
         // cleanup has its own limit and still uses the verified dispatch.
-        if task.restart_externally_aborted()
-            && task.restarts().saturating_add(1) >= task.restart_limit()
-        {
+        if task.is_final_abort_attempt() {
             return None;
         }
         Some(
@@ -3718,6 +3742,7 @@ impl Handler for Executor {
                         result: result.into(),
                         after_result,
                         nested_subject: None,
+                        abort_result: None,
                     };
                     if let Some(check) = snapshot_check.as_ref() {
                         if admission
@@ -3798,6 +3823,7 @@ impl Handler for Executor {
                             result: "test evidence only".into(),
                             after_result: None,
                             nested_subject: None,
+                            abort_result: None,
                         };
                         // A substituted marker must not write a receipt or remove either marker.
                         if admission
@@ -3859,6 +3885,7 @@ impl Handler for Executor {
                         result: "test evidence only".into(),
                         after_result: None,
                         nested_subject: None,
+                        abort_result: None,
                     };
                     if admission
                         .read_live_conversation_cancel_receipt(
@@ -4024,7 +4051,10 @@ impl Handler for Executor {
                         "conversation cancel outcome unknown; reconciliation required".into(),
                     );
                 }
-                let (after_result, snapshot_check) = if self.block_results {
+                // Keep the at-most-once callback and its fences on the final
+                // abort attempt, but leave out the selected hook and subject.
+                let skip_after = self.block_results && task.is_final_abort_attempt();
+                let (after_result, snapshot_check) = if self.block_results && !skip_after {
                     let after = (if nested {
                         admission.nested_conversation_cancel_hook_snapshot()
                     } else {
@@ -4059,6 +4089,7 @@ impl Handler for Executor {
                                 result: "callback returned".into(),
                                 after_result: None,
                                 nested_subject: None,
+                                abort_result: None,
                             };
                             let saved = if nested {
                                 admission.store_nested_conversation_cancel_receipt_and_retire(
@@ -4102,12 +4133,39 @@ impl Handler for Executor {
                 } else {
                     (None, None)
                 };
+                let abort_result = if skip_after {
+                    let mut gate = cancelled_tool_diagnostic();
+                    gate.message = bounded_diagnostic(&format!(
+                        "Tool {} was aborted",
+                        self.identity.spec.name
+                    ));
+                    let (mut result, truncation) = cancelled_tool_content(task, admission, &gate)?;
+                    // Match the canonical diagnostic used by receipt readers.
+                    *result.diagnostics.last_mut().expect("abort diagnostic") =
+                        cancelled_tool_diagnostic();
+                    result.diagnostics.extend(truncation);
+                    Some(
+                        serde_json::to_value(DurableTaskResult::Rich {
+                            task_content_v1: result,
+                        })
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
                 let receipt = crate::task_scheduler::ConversationCancelReceipt {
-                    version: if after_result.is_some() { 2 } else { 1 },
+                    version: if skip_after {
+                        3
+                    } else if after_result.is_some() {
+                        2
+                    } else {
+                        1
+                    },
                     claim: _claim,
                     result: "callback returned".into(),
                     nested_subject: self.nested_subject(task, &after_arguments),
                     after_result,
+                    abort_result,
                 };
                 let saved = match (nested, snapshot_check.as_ref()) {
                     (true, Some(check)) => admission

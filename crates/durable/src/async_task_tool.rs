@@ -17,7 +17,8 @@ pub use replay_safe::{
     UnsafeDurableAuthorization,
 };
 pub(crate) use replay_safe::{
-    RestartParkSubjectIntent, park_cancel_provenance_checks, restart_park_subject_evidence,
+    RestartParkSubjectIntent, park_cancel_provenance_checks, park_subject_result_matches,
+    restart_park_subject_evidence,
 };
 pub use unsafe_park_proof::{UnsafeDurableParkEvidence, UnsafeDurableReceipt};
 

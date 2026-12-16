@@ -675,13 +675,21 @@ transaction checks the versions along the ownership chain. If the writer is
 busy when recording the final arguments, the child retries without holding
 the task gate between attempts. Cancellation can stop the retry before the
 tool runs.
+An owned replay-safe child cancelled while parked retains its subject if the
+committed wait, execution arguments and park result belong to the same
+attempt. Waiting at an admission gate does not establish execution intent.
 After a wake, an interrupted call can retain a subject from the confirmed
 wake intent even if no after result was saved. An interrupted first execution
 of a non-replay-safe child can also retain its subject when the original
-arguments, execution attempt, and ownership are all verified. Both outcomes
-still require reconciliation. Restoring a subject never retries the tool.
+arguments, execution attempt, and ownership are all verified. If the tool
+already returned, the original receipt must also be linked to those arguments.
+A receipt written before this link was added still provides evidence for
+reconciliation. Neither interruption is a successful tool result. Restoring
+a subject never retries the tool.
 On the [last abort attempt](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/durable/src/harness/tool.ts#L322-L338)
 the subject callback is skipped, including when the restart limit is one.
+For opted-in at-most-once park cancellation, the final attempt skips the selected
+after hook and records the confirmed callback and host-generated abort result.
 Older executions without evidence of the final arguments have no subject
 on cancellation.
 A standalone nested tool also retains its subject at the restart limit

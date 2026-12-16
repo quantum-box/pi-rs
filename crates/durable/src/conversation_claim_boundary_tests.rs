@@ -25,6 +25,32 @@ struct ModelStub {
 }
 struct ClaimPassHook(Option<Arc<std::sync::atomic::AtomicUsize>>, bool);
 
+struct FailCancelAfter(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait]
+impl crate::extension::Hook for FailCancelAfter {
+    async fn before_tool(
+        &self,
+        call: &crate::extension::ToolCall,
+        ctx: &crate::extension::Context<'_>,
+    ) -> Result<crate::extension::BeforeTool, String> {
+        ClaimPassHook(None, false).before_tool(call, ctx).await
+    }
+
+    async fn after_tool(
+        &self,
+        call: &crate::extension::ToolCall,
+        _: &Value,
+        _: &crate::extension::Context<'_>,
+    ) -> Result<Option<Value>, String> {
+        if matches!(call.name.as_str(), "root" | "leaf") {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err("abort hook failed".into());
+        }
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl crate::extension::Hook for ClaimPassHook {
     async fn before_tool(
@@ -659,6 +685,7 @@ struct ClaimFixtureTool {
     inner: AsyncTool,
     changed: Arc<std::sync::atomic::AtomicBool>,
     drop_subject: bool,
+    subject_calls: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 #[async_trait]
 impl Tool for ClaimFixtureTool {
@@ -677,6 +704,9 @@ impl Tool for ClaimFixtureTool {
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if let Some(calls) = &self.subject_calls {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if self.drop_subject {
             assert_eq!(arguments["path"], "parked/normalized");
             return Err("parked subject unavailable".into());
@@ -716,6 +746,12 @@ async fn exercise_conversation_park_claim_with_late_publication(
         DurableParkCancel, register_conversation_unsafe_durable_tool_with_park_cancel,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let final_abort = case == "nested_claim_actual_selected_final_abort";
+    let case = if final_abort {
+        "nested_claim_actual_selected"
+    } else {
+        case
+    };
     #[derive(Clone)]
     struct Cancel(
         Arc<AtomicUsize>,
@@ -986,7 +1022,10 @@ async fn exercise_conversation_park_claim_with_late_publication(
             .install_identified(
                 crate::extension::Extension {
                     name: "policy".into(),
-                    hooks: vec![if matches!(
+                    hooks: vec![if final_abort {
+                        Arc::new(FailCancelAfter(after_calls.clone()))
+                            as Arc<dyn crate::extension::Hook>
+                    } else if matches!(
                         case,
                         "selection_hook_woken_schema" | "selection_hook_output_schema"
                     ) {
@@ -1115,12 +1154,14 @@ async fn exercise_conversation_park_claim_with_late_publication(
     let drop_parked_subject = (case == "nested_claim_actual_selected" && late_publication)
         || (case == "nested_claim_actual_selected_kill_parent"
             && std::env::var_os("PI_TEST_NESTED_CANCEL_SUBJECT_WARNING").is_some());
+    let subject_calls = Arc::new(AtomicUsize::new(0));
     let leaf_tool: Arc<dyn DurableAsyncTool> =
-        if case == "nested_claim_actual_busy_spec" || drop_parked_subject {
+        if case == "nested_claim_actual_busy_spec" || drop_parked_subject || final_abort {
             Arc::new(ClaimFixtureTool {
                 inner: leaf_base,
                 changed: leaf_spec_changed.clone(),
                 drop_subject: drop_parked_subject,
+                subject_calls: final_abort.then(|| subject_calls.clone()),
             })
         } else {
             Arc::new(leaf_base)
@@ -1231,7 +1272,7 @@ async fn exercise_conversation_park_claim_with_late_publication(
             arguments: "{}".into(),
         }),
         tools: registered_tools,
-        restart_limit: 4,
+        restart_limit: if final_abort { 1 } else { 4 },
         max_turns: 4,
         uncertain_policy: UncertainPolicy::RequireReconciliation,
     };
@@ -1620,6 +1661,7 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     .unwrap();
             });
         }
+        let subjects_before_abort = subject_calls.load(Ordering::SeqCst);
         if case == "nested_claim_parent"
             || case == "nested_claim_actual"
             || case == "nested_claim_actual_selected"
@@ -1814,7 +1856,38 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     }
                 );
             }
-            if case == "nested_claim_actual_selected" {
+            if final_abort {
+                for id in [child_id, root_id] {
+                    let task = tasks.load(id).unwrap().unwrap();
+                    let (receipt, checks) =
+                        crate::task_scheduler::parked_terminal_receipt_checks(&store, &task)
+                            .unwrap();
+                    assert_eq!(receipt.version, 3);
+                    assert!(receipt.after_result.is_none());
+                    assert!(receipt.abort_result.is_some());
+                    assert!(receipt.nested_subject.is_none());
+                    assert!(task.task.nested_cancel_subject().is_none());
+                    store.commit(&checks, &[]).unwrap();
+                }
+                scheduler.schedule(conversation);
+                tokio::time::timeout(Duration::from_secs(10), scheduler.wait(conversation))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let state = scheduler.conversation(conversation).unwrap();
+                assert!(state.messages.iter().any(|message| {
+                    matches!(message, Message::Tool { content, .. } if content.contains("Tool root was aborted"))
+                }));
+                assert!(state.tool_results.iter().any(|result| {
+                    result.is_error
+                        && result
+                            .diagnostics
+                            .iter()
+                            .any(|diagnostic| diagnostic.code.as_deref() == Some("aborted"))
+                }));
+                assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(subject_calls.load(Ordering::SeqCst), subjects_before_abort);
+            } else if case == "nested_claim_actual_selected" {
                 let child = tasks.load(child_id).unwrap().unwrap();
                 let (receipt, checks) =
                     crate::task_scheduler::parked_terminal_receipt_checks(&store, &child).unwrap();
@@ -7826,6 +7899,11 @@ async fn nested_production_cancel_allows_parent_cancel() {
 }
 
 #[tokio::test]
+async fn final_selected_park_cancel_skips_after_and_subject() {
+    exercise_conversation_park_claim("nested_claim_actual_selected_final_abort").await;
+}
+
+#[tokio::test]
 async fn nested_selected_production_cancel_allows_parent_cancel() {
     exercise_conversation_park_claim("nested_claim_actual_selected").await;
 }
@@ -8119,6 +8197,7 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
             inner: leaf_tool,
             changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             drop_subject: true,
+            subject_calls: None,
         })
     } else {
         Arc::new(leaf_tool)
