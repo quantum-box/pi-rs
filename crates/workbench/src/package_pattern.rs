@@ -345,7 +345,13 @@ pub fn expand_diagnostic_braces(pattern: &str) -> Option<Vec<String>> {
 }
 
 fn expand_braces(pattern: &str, allow_empty: bool) -> Option<Vec<String>> {
-    fn expand(pattern: &str, depth: usize, out: &mut Vec<String>, bytes: &mut usize, allow_empty: bool) -> Option<()> {
+    fn expand(
+        pattern: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+        bytes: &mut usize,
+        allow_empty: bool,
+    ) -> Option<()> {
         if depth > MAX_BRACE_DEPTH || pattern.len() > MAX_BRACE_INPUT {
             return None;
         }
