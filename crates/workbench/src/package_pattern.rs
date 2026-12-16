@@ -281,13 +281,17 @@ fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {
         return true;
     }
     if pattern.contains('{') {
-        // Keep the existing glob match for brace combinations outside the
-        // bounded expansion. A leading dot can come from any alternative.
-        return expand_diagnostic_braces(pattern).is_none_or(|variants| {
-            variants
+        if let Some(variants) = expand_diagnostic_braces(pattern) {
+            return variants
                 .iter()
-                .any(|variant| matches_hidden_filter_segments(candidate, variant))
-        });
+                .any(|variant| matches_hidden_filter_segments(candidate, variant));
+        }
+        // Keep the existing fallback for unresolved hidden-file alternatives.
+        // For external paths still check each parent segment, even when a
+        // later brace contains an empty alternative or exceeds our limits.
+        if !candidate.starts_with("../") {
+            return true;
+        }
     }
     let components: Vec<_> = candidate.split('/').collect();
     let mut matched = vec![false; components.len() + 1];
