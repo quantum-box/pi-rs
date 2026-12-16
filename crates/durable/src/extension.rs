@@ -290,6 +290,10 @@ impl LeadingToolOutput {
         let leading_replaced = output_is_replaced
             && (provenance == OutputProvenance::Replaced
                 || !appends_output_note(&before.output, &after.output));
+        self.apply_replacement(leading_replaced, metadata_changed);
+    }
+
+    fn apply_replacement(&mut self, leading_replaced: bool, metadata_changed: bool) {
         if leading_replaced {
             *self = if metadata_changed {
                 Self::ReplacedWithMetadata
@@ -397,6 +401,14 @@ pub struct ToolBlockResult {
 }
 
 impl ToolBlockResult {
+    fn attachment_values(&self) -> &[Value] {
+        self.extra
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     fn valid(&self) -> bool {
         !self.extra.contains_key("output")
             && !self.extra.contains_key("diagnostics")
@@ -1811,7 +1823,8 @@ impl Resolved {
             extra,
         })
     }
-    /// Run a durable hook chain, rejecting each invalid replacement before invoking the next hook.
+    /// Run each selected hook's text-result callback before its block callback.
+    /// Validate each replacement before passing it to the next callback.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn after_tool_blocks_checked<F, G>(
         &self,
@@ -1859,26 +1872,27 @@ impl Resolved {
                         Err(error) => return Err(error),
                     }
                 }
-                match protect(async { hook.after_tool_blocks(call, &result, nested, ctx).await })
-                    .await
+                match protect(async {
+                    hook.after_tool_blocks_with_provenance(call, &result, nested, ctx)
+                        .await
+                })
+                .await
                 {
-                    Ok(Some(mut value)) => {
+                    Ok(Some((mut value, provenance))) => {
                         if strip_structured {
                             value.extra.remove("structuredOutput");
                         }
                         validate(&value)?;
-                        if leading_output == LeadingToolOutput::ReplacedWithMetadata
-                            && (leading_block_replaced(
+                        leading_output.apply_replacement(
+                            leading_block_replaced(
                                 result.output.first(),
                                 value.output.first(),
-                                OutputProvenance::Infer,
-                            ) || result.extra.get("structuredOutput")
+                                provenance,
+                            ),
+                            result.extra.get("structuredOutput")
                                 != value.extra.get("structuredOutput")
-                                || result.extra.get("attachments")
-                                    != value.extra.get("attachments"))
-                        {
-                            leading_output = LeadingToolOutput::Replaced;
-                        }
+                                || result.attachment_values() != value.attachment_values(),
+                        );
                         result = value;
                     }
                     Ok(None) => (),

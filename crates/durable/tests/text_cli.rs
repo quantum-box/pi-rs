@@ -2463,11 +2463,17 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
 
     // Opening the child directly selects the adapter which stores tool output
     // in a separate transcript block binding.
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image_data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let image = json!({"type":"image", "mimeType":"image/png", "data":image_data});
     let mut direct_child = start_rpc(&["--conversation", child.as_str().unwrap()]);
     writeln!(
         direct_child.stdin.take().unwrap(),
         "{}",
-        json!({"type":"prompt","message":"read block.txt"})
+        json!({"type":"prompt","message":"read block.txt","images":[image]})
     )
     .unwrap();
     let direct_frames = frames(direct_child.wait_with_output().unwrap());
@@ -2493,6 +2499,13 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 })
             })
     }));
+    let expected_input_blocks = json!([{"type":"text","text":"read block.txt"}, image]);
+    assert!(
+        messages.iter().any(|message| {
+            message["role"] == "user" && message["contentBlocks"] == expected_input_blocks
+        }),
+        "{messages:?}"
+    );
     let saved_blocks: Vec<_> = messages
         .iter()
         .filter(|message| {

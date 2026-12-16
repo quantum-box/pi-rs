@@ -7271,15 +7271,9 @@ impl Harness {
                     }
                     _ => (),
                 }
-                if leading_output == Some(LeadingToolOutput::ReplacedWithMetadata)
-                    && matches!(
-                        outcome,
-                        Outcome::Succeeded(_)
-                            | Outcome::SucceededWithDetails { .. }
-                            | Outcome::Structured { .. }
-                            | Outcome::StructuredWithDetails { .. }
-                    )
-                {
+                // For executed tools, the final hook result supplies the type
+                // and status, even when the raw outcome was a tool error.
+                if leading_output == Some(LeadingToolOutput::ReplacedWithMetadata) {
                     replacement_is_structured = Some(
                         metadata.structured_output.as_ref().is_some_and(|data| {
                             let projection =
@@ -14054,7 +14048,9 @@ impl Harness {
 
     /// Capture current state and at most `limit` newest messages. The live
     /// checkpoint and conversation record are read consistently by retrying if
-    /// the latter changes while the checkpoint is read.
+    /// the latter changes while the checkpoint is read. Ordered content blocks
+    /// are included. Use [`Self::view_positioned_page_with_blocks`] to continue
+    /// reading them from the returned `older` cursor.
     pub fn view(&self, id: Uuid, limit: std::num::NonZeroUsize) -> Result<ConversationView, Error> {
         let ConversationStatusView {
             state,
@@ -14067,7 +14063,7 @@ impl Harness {
                 "legacy conversation has no immutable transcript; save it before viewing".into(),
             )
         })?;
-        let page = self.view_positioned_page(
+        let page = self.view_positioned_page_with_blocks(
             id,
             ViewCursor {
                 cursor,
@@ -14249,7 +14245,7 @@ impl Harness {
         position: ViewCursor,
         limit: std::num::NonZeroUsize,
     ) -> Result<ViewPage, Error> {
-        let page = self.read_positioned_page(id, position, limit, false)?;
+        let page = self.view_positioned_page(id, position, limit)?;
         Ok(ViewPage {
             entries: page
                 .entries
@@ -14262,6 +14258,8 @@ impl Harness {
 
     /// Capture the active transcript and return its newest positioned messages.
     /// Positions can be serialized and revisited after later appends or reopening.
+    /// Returns [`crate::transcript::Error::UnsupportedContentBlocks`] if a
+    /// visited transcript record contains ordered content blocks.
     pub fn view_positioned(
         &self,
         id: Uuid,
@@ -15790,8 +15788,20 @@ impl Harness {
     }
 
     /// Read a position inclusively, with stable positions for every returned message.
+    /// Rejects transcript records with ordered content blocks.
     /// A position is scoped to its conversation and is not a fork authorization.
     pub fn view_positioned_page(
+        &self,
+        id: Uuid,
+        position: ViewCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<PositionedViewPage, Error> {
+        self.read_positioned_page(id, position, limit, false)
+    }
+
+    /// Read a position inclusively, retaining ordered content blocks.
+    /// Uses the same limits and position scope as [`Self::view_positioned_page`].
+    pub fn view_positioned_page_with_blocks(
         &self,
         id: Uuid,
         position: ViewCursor,
@@ -29938,6 +29948,16 @@ impl Scheduler {
     ) -> Result<PositionedViewPage, Error> {
         self.harness.view_positioned_page(id, position, limit)
     }
+    /// Continue a view while retaining ordered content blocks.
+    pub fn view_positioned_page_with_blocks(
+        &self,
+        id: Uuid,
+        position: ViewCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<PositionedViewPage, Error> {
+        self.harness
+            .view_positioned_page_with_blocks(id, position, limit)
+    }
     pub fn send_signal(&self, signal: &crate::conversation_signal::Signal) -> Result<(), Error> {
         self.harness.send_signal(signal)
     }
@@ -39803,12 +39823,44 @@ mod scheduler_tests {
             ids[0]
         );
         assert!(h.fork_by_entry_id(child, ids[1]).is_err());
+
+        let limit = std::num::NonZeroUsize::MIN;
+        for fork in [child, descendant] {
+            assert!(matches!(
+                h.view_positioned(fork, limit),
+                Err(Error::Transcript(
+                    crate::transcript::Error::UnsupportedContentBlocks
+                ))
+            ));
+            let view = h.view(fork, limit).unwrap();
+            assert_eq!(view.entries, forked.messages);
+            assert_eq!(view.entry_blocks[&0], forked.content_blocks[&0]);
+        }
+
         let new_id = h
             .append_user_blocks(child, vec![json!({"type":"text", "text":"new"})])
             .unwrap();
         let appended = h.conversation(child).unwrap();
         assert_eq!(appended.content_blocks[&0].message_id, ids[0]);
         assert_eq!(appended.content_blocks[&1].message_id, new_id);
+        let newest = h.view(child, limit).unwrap();
+        assert_eq!(newest.entry_blocks[&0].message_id, new_id);
+        let older = newest.older.unwrap();
+        assert!(matches!(
+            h.view_positioned_page(child, older.clone(), limit),
+            Err(Error::Transcript(
+                crate::transcript::Error::UnsupportedContentBlocks
+            ))
+        ));
+        let previous = h
+            .view_positioned_page_with_blocks(child, older, limit)
+            .unwrap();
+        let [image] = previous.entries.as_slice() else {
+            panic!("expected the retained image message");
+        };
+        assert_eq!(&image.message, &forked.messages[0]);
+        assert_eq!(image.history.as_ref().unwrap().id, ids[0]);
+        assert_eq!(image.content_blocks.as_ref(), forked.content_blocks.get(&0));
         assert_eq!(
             h.resolved_occurrences(child, appended.transcript.unwrap())
                 .unwrap()[0],
@@ -44705,13 +44757,16 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
-    async fn checkpointable_text_result_hooks_keep_replacement_provenance_on_reopen() {
+    async fn checkpointable_result_hooks_preserve_type_and_schema_across_settlement() {
         use crate::async_task_tool::{
             DurableAsyncTool, DurableTaskHost, DurableToolResume, DurableToolStep,
             ReplaySafeAuthorization, ReplaySafeConversationHooksAuthorization,
             register_conversation_replay_safe_durable_tool_with_selected_hooks,
         };
-        use crate::extension::{Context, Extension, ExtensionIdentity, Hook, OutputProvenance};
+        use crate::extension::{
+            Context, Extension, ExtensionIdentity, Hook, OutputProvenance, ToolBlockResult,
+            ToolResult,
+        };
         use serde_json::{Value, json};
 
         struct ToolThenAnswer;
@@ -44739,7 +44794,10 @@ mod scheduler_tests {
             }
         }
 
-        struct Reply(Arc<Semaphore>);
+        struct Reply {
+            release: Arc<Semaphore>,
+            outcome: Outcome,
+        }
         #[async_trait::async_trait]
         impl Tool for Reply {
             fn spec(&self) -> ToolSpec {
@@ -44751,7 +44809,7 @@ mod scheduler_tests {
             }
 
             async fn invoke(&self, _: Value, _: pi_rs_core::ToolContext) -> Outcome {
-                Outcome::Succeeded("plain".into())
+                self.outcome.clone()
             }
         }
 
@@ -44764,7 +44822,7 @@ mod scheduler_tests {
                 _: DurableToolResume,
                 _: &dyn DurableTaskHost,
             ) -> Result<DurableToolStep, String> {
-                tokio::time::timeout(Duration::from_secs(10), self.0.acquire())
+                tokio::time::timeout(Duration::from_secs(10), self.release.acquire())
                     .await
                     .map_err(|_| "tool was not released".to_owned())?
                     .map_err(|e| e.to_string())?
@@ -44776,18 +44834,29 @@ mod scheduler_tests {
         #[derive(Clone, Copy)]
         enum Edit {
             Project(u64),
+            ProjectText(u64),
+            PublishMetadata(u64),
+            PublishBlockMetadata(u64),
             ReplaceWithSameText,
+            ReplaceWithSameBlocks,
+            MarkFailed,
             AppendNote,
+            Keep,
         }
 
-        fn structured(value: u64) -> Outcome {
+        fn data(value: u64) -> Value {
+            json!({
+                "value": value,
+                "content":[{"type":"image","mimeType":"image/png","data":"AA=="}],
+            })
+        }
+
+        fn projection(value: u64) -> String {
             Outcome::Structured {
-                data: json!({
-                    "value": value,
-                    "content":[{"type":"image","mimeType":"image/png","data":"AA=="}],
-                }),
+                data: data(value),
                 attachments: vec![],
             }
+            .tool_content()
         }
 
         #[async_trait::async_trait]
@@ -44795,52 +44864,189 @@ mod scheduler_tests {
             async fn after_tool_result_with_provenance(
                 &self,
                 _: &crate::extension::ToolCall,
-                result: &crate::extension::ToolResult,
+                result: &ToolResult,
                 _: &Context<'_>,
-            ) -> Result<Option<(crate::extension::ToolResult, OutputProvenance)>, String>
-            {
+            ) -> Result<Option<(ToolResult, OutputProvenance)>, String> {
                 let mut result = result.clone();
                 let provenance = match *self {
                     Self::Project(value) => {
-                        let projection = structured(value);
-                        result.output = projection.tool_content();
-                        if let Outcome::Structured { data, .. } = projection {
-                            result.structured_output = Some(data);
-                        }
+                        result.output = projection(value);
+                        result.structured_output = Some(data(value));
+                        OutputProvenance::Replaced
+                    }
+                    Self::ProjectText(value) => {
+                        result.output = projection(value);
+                        result.is_error = false;
+                        OutputProvenance::Replaced
+                    }
+                    Self::PublishMetadata(value) => {
+                        assert_eq!(result.output, projection(value));
+                        assert!(!result.is_error);
+                        result.structured_output = Some(data(value));
                         OutputProvenance::Replaced
                     }
                     Self::ReplaceWithSameText => OutputProvenance::Replaced,
+                    Self::MarkFailed => {
+                        result.is_error = true;
+                        OutputProvenance::Retained
+                    }
                     Self::AppendNote => {
                         result.output.push_str("\r\nnote");
                         OutputProvenance::Infer
                     }
+                    Self::PublishBlockMetadata(_) | Self::ReplaceWithSameBlocks | Self::Keep => {
+                        return Ok(None);
+                    }
                 };
                 Ok(Some((result, provenance)))
             }
+
+            fn supports_runtime_tool_blocks(&self) -> bool {
+                matches!(self, Self::ReplaceWithSameBlocks)
+            }
+
+            async fn after_tool_blocks_with_provenance(
+                &self,
+                _: &crate::extension::ToolCall,
+                result: &ToolBlockResult,
+                _: bool,
+                _: &Context<'_>,
+            ) -> Result<Option<(ToolBlockResult, OutputProvenance)>, String> {
+                let mut result = result.clone();
+                match *self {
+                    Self::ReplaceWithSameBlocks => (),
+                    Self::PublishBlockMetadata(value) => {
+                        assert_eq!(
+                            result.output,
+                            vec![json!({"type": "text", "text": projection(value)})]
+                        );
+                        assert_eq!(result.extra.get("isError"), Some(&Value::Bool(false)));
+                        result.extra.insert("structuredOutput".into(), data(value));
+                    }
+                    _ => return Ok(None),
+                }
+                Ok(Some((result, OutputProvenance::Replaced)))
+            }
         }
 
-        for (name, replacement, value, expected) in [
-            ("provenance_note", None, 1, true),
-            (
-                "provenance_equal",
-                Some(Edit::ReplaceWithSameText),
-                1,
-                false,
-            ),
-            ("provenance_new", Some(Edit::Project(2)), 2, true),
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            edits: &'static [Edit],
+            initial_error: bool,
+            final_error: bool,
+            schema_rejects: bool,
+            checkpointable_only: bool,
+            projected_value: Option<u64>,
+            is_structured: bool,
+        }
+
+        let projected = Case {
+            name: "provenance_note",
+            edits: &[Edit::Project(1), Edit::AppendNote],
+            initial_error: false,
+            final_error: false,
+            schema_rejects: false,
+            checkpointable_only: false,
+            projected_value: Some(1),
+            is_structured: true,
+        };
+        let repaired = Case {
+            name: "provenance_repair",
+            edits: &[
+                Edit::ProjectText(1),
+                Edit::PublishMetadata(1),
+                Edit::AppendNote,
+            ],
+            initial_error: true,
+            ..projected
+        };
+        for case in [
+            projected,
+            Case {
+                name: "provenance_equal_text",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ReplaceWithSameText,
+                    Edit::AppendNote,
+                ],
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_equal_blocks",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ReplaceWithSameBlocks,
+                    Edit::ReplaceWithSameBlocks,
+                    Edit::AppendNote,
+                ],
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_new",
+                edits: &[Edit::Project(1), Edit::Project(2), Edit::AppendNote],
+                projected_value: Some(2),
+                ..projected
+            },
+            repaired,
+            Case {
+                name: "provenance_block_repair",
+                edits: &[
+                    Edit::ProjectText(1),
+                    Edit::PublishBlockMetadata(1),
+                    Edit::AppendNote,
+                ],
+                // Ordinary runtime block hooks must retain the metadata they receive.
+                checkpointable_only: true,
+                ..repaired
+            },
+            Case {
+                name: "provenance_repair_invalid",
+                schema_rejects: true,
+                is_structured: false,
+                ..repaired
+            },
+            Case {
+                name: "provenance_original_failure",
+                edits: &[Edit::Keep],
+                initial_error: true,
+                final_error: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_mark_failed",
+                edits: &[Edit::Project(1), Edit::MarkFailed, Edit::AppendNote],
+                final_error: true,
+                ..projected
+            },
         ] {
-            for checkpointable in [false, true] {
+            let name = case.name;
+            for (checkpointable, reopen) in [(false, false), (true, false), (true, true)] {
+                if case.checkpointable_only && !checkpointable {
+                    continue;
+                }
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("db");
                 let release = Arc::new(Semaphore::new(0));
-                let reply = Arc::new(Reply(release.clone()));
-                let mut edits = vec![Edit::Project(1)];
-                edits.extend(replacement);
-                edits.push(Edit::AppendNote);
+                let outcome = if case.initial_error {
+                    Outcome::Failed("original failure".into())
+                } else {
+                    Outcome::Succeeded("plain".into())
+                };
+                let reply = Arc::new(Reply {
+                    release: release.clone(),
+                    outcome: outcome.clone(),
+                });
                 let identity = ExtensionIdentity::new(
                     1,
                     name.into(),
-                    (0..edits.len()).map(|i| format!("{name}-{i}")).collect(),
+                    (0..case.edits.len())
+                        .map(|i| format!("{name}-{i}"))
+                        .collect(),
                 )
                 .unwrap();
                 let mut extensions = crate::extension::Registry::default();
@@ -44848,9 +45054,10 @@ mod scheduler_tests {
                     .install_identified(
                         Extension {
                             name: name.into(),
-                            hooks: edits
-                                .into_iter()
-                                .map(|edit| Arc::new(edit) as Arc<dyn Hook>)
+                            hooks: case
+                                .edits
+                                .iter()
+                                .map(|&edit| Arc::new(edit) as Arc<dyn Hook>)
                                 .collect(),
                             ..Default::default()
                         },
@@ -44881,7 +45088,7 @@ mod scheduler_tests {
                     }
                 };
                 let open = || {
-                    let h = Harness::open_paused(
+                    Harness::open_paused_with_extensions(
                         &path,
                         Options {
                             model: Arc::new(ToolThenAnswer),
@@ -44890,18 +45097,26 @@ mod scheduler_tests {
                             max_turns: 4,
                             uncertain_policy: UncertainPolicy::InterruptedResult,
                         },
+                        extensions.clone(),
                     )
-                    .unwrap();
-                    h.set_extension_registry_for_test(extensions.clone());
-                    h
+                    .unwrap()
                 };
                 let mut h = open();
                 let id = h.create_conversation(config()).unwrap();
                 h.select_extensions(id, selection.to_vec()).unwrap();
+                let value_schema = if case.schema_rejects {
+                    json!({"const": 0})
+                } else {
+                    json!({"type": "integer"})
+                };
                 h.set_tool_output_schema(
                     id,
                     "provenance_job".into(),
-                    Some(json!({"type":"object","required":["value","content"]})),
+                    Some(json!({
+                        "type": "object",
+                        "required": ["value", "content"],
+                        "properties": {"value": value_schema},
+                    })),
                 )
                 .unwrap();
                 let driver = checkpointable.then(|| h.start_tasks(registry.clone()).unwrap());
@@ -44927,11 +45142,14 @@ mod scheduler_tests {
                     assert!(matches!(task.state(), crate::task::TaskState::Succeeded(_)));
                     assert_eq!(task.checkpoint().phase, "replay-safe-async-after");
                     assert!(h.conversation(id).unwrap().tool_results.is_empty());
-                    driver.shutdown().unwrap();
-                    drop(h);
-
-                    h = open();
-                    let driver = h.start_tasks(registry).unwrap();
+                    let driver = if reopen {
+                        driver.shutdown().unwrap();
+                        drop(h);
+                        h = open();
+                        h.start_tasks(registry).unwrap()
+                    } else {
+                        driver
+                    };
                     h.resume_conversation(id, &cancel).await.unwrap();
                     driver.shutdown().unwrap();
                 }
@@ -44951,17 +45169,38 @@ mod scheduler_tests {
                         _ => None,
                     })
                     .collect();
-                let expected_text = format!("{}\r\nnote", structured(value).tool_content());
-                assert_eq!(
-                    results,
-                    vec![(&expected_text, Some(expected))],
-                    "{name}, checkpointable={checkpointable}"
-                );
-                assert_eq!(conversation.tool_results.len(), 1);
-                let Some(data) = &conversation.tool_results[0].structured_output else {
-                    panic!("the schema-valid hook metadata must survive settlement");
+                let context = format!("{name}, checkpointable={checkpointable}, reopen={reopen}");
+                assert_eq!(results.len(), 1, "{context}");
+                let (text, is_structured) = results[0];
+                assert_eq!(is_structured, Some(case.is_structured), "{context}");
+                let expected_text = match case.projected_value {
+                    Some(value) => format!("{}\r\nnote", projection(value)),
+                    None => outcome.tool_content(),
                 };
-                assert_eq!(data["value"], value);
+                if case.final_error || case.schema_rejects {
+                    assert!(text.starts_with(&expected_text), "{context}: {text}");
+                } else {
+                    assert_eq!(text, &expected_text, "{context}");
+                }
+                assert_eq!(conversation.tool_results.len(), 1, "{context}");
+                let result = &conversation.tool_results[0];
+                assert_eq!(result.is_error, case.final_error, "{context}");
+                let expected_data = case
+                    .projected_value
+                    .filter(|_| !case.schema_rejects)
+                    .map(data);
+                assert_eq!(result.structured_output, expected_data, "{context}");
+                assert_eq!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .filter(|diagnostic| {
+                            diagnostic.code.as_deref() == Some("invalid_structured_output")
+                        })
+                        .count(),
+                    usize::from(case.schema_rejects),
+                    "{context}",
+                );
             }
         }
     }
