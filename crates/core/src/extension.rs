@@ -686,6 +686,102 @@ pub enum ToolExecution {
     ExternalJob,
 }
 
+/// Internal model tool invoked by the Code Mode model API.
+#[doc(hidden)]
+pub const CODE_MODE_MODEL_OPERATION: &str = "pi_model_operation";
+
+/// Concurrent inference calls available to one Code Mode script.
+#[doc(hidden)]
+pub const CODE_MODE_INFERENCE_LIMIT: usize = 4;
+
+/// Initial inputs to a Code Mode VM. A replay host returns the snapshot it
+/// committed for the first invocation of this operation.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CodeModeStart {
+    pub fingerprint: String,
+    pub started_at_millis: i64,
+    pub random_seed: u32,
+    pub timeout_millis: Option<u64>,
+    pub max_output_tokens: usize,
+    pub tools: Vec<ToolSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub namespaces: Vec<CodeModeNamespace>,
+    pub output_schemas: BTreeMap<String, Value>,
+    pub store: Value,
+}
+
+/// The authorized registry entries visible under one script namespace.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CodeModeNamespace {
+    pub name: String,
+    pub pending: bool,
+    pub tools: Vec<ToolSpec>,
+}
+
+impl CodeModeStart {
+    pub fn deadline_millis(&self) -> ExtensionResult<Option<i64>> {
+        self.timeout_millis
+            .map(|timeout| {
+                i64::try_from(timeout)
+                    .ok()
+                    .and_then(|timeout| self.started_at_millis.checked_add(timeout))
+                    .ok_or_else(|| "Invalid script deadline".into())
+            })
+            .transpose()
+    }
+}
+
+/// A nested call issued by the Code Mode VM in the current drain.
+#[doc(hidden)]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CodeModeCall {
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Advance a VM that has drained all jobs after the given number of deliveries.
+/// New calls are in issuance order. A poll after `Running` submits no calls.
+#[doc(hidden)]
+pub struct CodeModeRound {
+    pub delivered: usize,
+    pub calls: Vec<CodeModeCall>,
+    pub finished: bool,
+}
+
+/// The object a nested call acted on, or a bounded diagnostic when the tool
+/// supplied a subject that could not be retained.
+pub type NestedToolSubject = std::result::Result<serde_json::Map<String, Value>, String>;
+
+#[doc(hidden)]
+pub struct NestedToolReply {
+    pub outcome: Outcome,
+    pub subject: Option<NestedToolSubject>,
+}
+
+impl From<Outcome> for NestedToolReply {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            subject: None,
+        }
+    }
+}
+
+/// The host has either committed one delivery or supplied the invocation's
+/// next state. No other result may be handed to the VM between rounds.
+#[doc(hidden)]
+pub enum CodeModeNext {
+    Deliver {
+        id: u32,
+        at_millis: i64,
+        reply: Box<NestedToolReply>,
+    },
+    Running,
+    Parked,
+    Finished,
+}
+
 /// Mediates nested tool calls through the same journal and policies as model calls.
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync {
@@ -703,6 +799,49 @@ pub trait ToolHost: Send + Sync {
         crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
+
+    /// Whether the host can restore the initial inputs of a replayable Code Mode invocation.
+    fn supports_code_mode_start(&self) -> bool {
+        false
+    }
+
+    async fn code_mode_start(&self, _candidate: CodeModeStart) -> ExtensionResult<CodeModeStart> {
+        Err("durable Code Mode startup is unavailable".into())
+    }
+
+    /// Restore a saved execution with either supported fingerprint. New
+    /// executions still persist the candidate and its primary fingerprint.
+    #[doc(hidden)]
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: CodeModeStart,
+        _legacy_fingerprint: Option<String>,
+    ) -> ExtensionResult<CodeModeStart> {
+        self.code_mode_start(candidate).await
+    }
+
+    /// Whether this host accepts the journalled Code Mode VM protocol.
+    #[doc(hidden)]
+    fn supports_code_mode_rounds(&self) -> bool {
+        false
+    }
+
+    /// Whether the configured model operation is an authorized durable child.
+    #[doc(hidden)]
+    fn supports_code_mode_model_operations(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn code_mode_namespaces(&self) -> &[CodeModeNamespace] {
+        &[]
+    }
+
+    #[doc(hidden)]
+    async fn advance_code_mode(&self, _round: CodeModeRound) -> ExtensionResult<CodeModeNext> {
+        Err("durable Code Mode child dispatch is unavailable".into())
+    }
+
     /// Whether this callback can publish tools for its owning extension.
     fn supports_tool_registration(&self) -> bool {
         false
@@ -868,6 +1007,18 @@ pub trait ToolHost: Send + Sync {
             outcome = self.call(name, arguments) => outcome,
         }
     }
+    #[doc(hidden)]
+    async fn call_with_subject(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> NestedToolReply {
+        self.call_with_cancellation(name, arguments, cancellation)
+            .await
+            .into()
+    }
+
     /// Submit an ordered group together so compatible reads can overlap.
     async fn call_batch(&self, calls: Vec<(String, Value)>) -> Vec<Outcome> {
         futures_util::future::join_all(
@@ -911,6 +1062,15 @@ pub trait ToolHost: Send + Sync {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// An optional small JSON object describing what an admitted nested tool
+    /// call acts on. This pure callback sees the final, validated arguments.
+    fn nested_call_subject(
+        &self,
+        _arguments: &Value,
+    ) -> ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        Ok(None)
+    }
     /// JSON Schema for the value the tool returns to a Codemode script.
     fn script_output_schema(&self) -> Option<Arc<Value>> {
         None

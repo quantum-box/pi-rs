@@ -6,23 +6,32 @@ use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use pi_rs_core::{
-    Extension, ExtensionResult, ExtensionState, Outcome, RequestPurpose, Tool, ToolConstraint,
-    ToolContext, ToolGrammarVariants, ToolHost, ToolReply, ToolSpec, json_syntax_diagnostic,
+    CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart, Extension, ExtensionResult,
+    ExtensionState, Outcome, RequestPurpose, Tool, ToolConstraint, ToolContext,
+    ToolGrammarVariants, ToolHost, ToolReply, ToolSpec, json_syntax_diagnostic,
 };
 use rquickjs::{
-    AsyncContext, AsyncRuntime, Promise,
+    Array, AsyncContext, AsyncRuntime, Ctx, Exception, Function, Object, Promise,
     function::{Async, Func},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::tool_search::{SearchDocument, rank};
 
 const ID: &str = "codemode";
+// Bump when the native Rust VM protocol or global host calling convention changes.
+const REPLAY_VM_PROTOCOL: &[u8] = b"pi-rs native Code Mode replay v1";
+const BOOTSTRAP: &str = include_str!("codemode-bootstrap.js");
+const REPLAY_CLOCK: &str = include_str!("codemode-replay-clock.js");
+const REPLAY_CALLS: &str = include_str!("codemode-replay-calls.js");
+const REPLAY_NAMESPACE_CALLS: &str = include_str!("codemode-replay-namespace-calls.js");
+const REPLAY_NAMESPACES: &str = include_str!("codemode-replay-namespaces.js");
 const SOURCE_GRAMMAR: &str = r#"
 start: options_source | plain_source
 options_source: OPTIONS_LINE NEWLINE SOURCE
@@ -32,7 +41,8 @@ OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
 NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 "#;
-const MODEL_OPERATION: &str = "pi_model_operation";
+const MODEL_OPERATION: &str = pi_rs_core::CODE_MODE_MODEL_OPERATION;
+const MODEL_QUEUE_NAMESPACE: &str = "\0pi-model-operation";
 const GENERATE_IMAGES: &str = "models.generateImages";
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
@@ -67,31 +77,64 @@ struct CallProgress {
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<serde_json::Map<String, Value>>,
+    #[serde(skip)]
+    dropped_subject: Option<String>,
 }
 
 struct NestedProgress {
     operation: String,
     calls: Vec<CallProgress>,
     omitted: u64,
+    byte_omissions: u64,
 }
 
 impl NestedProgress {
-    fn snapshot(&self, settle: bool) -> Value {
-        let calls: Vec<_> = self
-            .calls
+    // Keep complete rows while leaving room for the Durable progress envelope.
+    const CALLS_BUDGET_BYTES: usize = 30 * 1024;
+
+    fn has_subject_metadata(&self) -> bool {
+        self.calls
             .iter()
-            .map(|call| {
-                let mut value = json!(call);
-                if settle && call.status == CallStatus::Running {
-                    value["status"] = json!(CallStatus::Cancelled);
-                }
-                value
-            })
-            .collect();
-        json!({"content":[],"details":{"calls":calls,"omittedCalls":self.omitted}})
+            .any(|call| call.subject.is_some() || call.dropped_subject.is_some())
     }
 
-    async fn publish(&self, host: &dyn ToolHost, settle: bool) {
+    fn snapshot(&self, settle: bool) -> Value {
+        let budget = if self.has_subject_metadata() {
+            Self::CALLS_BUDGET_BYTES
+        } else {
+            usize::MAX
+        };
+        json!({"content": [], "details": self.details(settle, budget)})
+    }
+
+    fn details(&self, settle: bool, mut remaining: usize) -> Value {
+        let mut calls = Vec::with_capacity(self.calls.len());
+        for call in &self.calls {
+            let mut value = json!(call);
+            if let Some(reason) = &call.dropped_subject {
+                value["diagnostics"] = json!([{
+                    "severity":"warn", "code":"subject_dropped", "message":reason
+                }]);
+            }
+            if settle && call.status == CallStatus::Running {
+                value["status"] = json!(CallStatus::Cancelled);
+            }
+            let size = value.to_string().len() + 1;
+            let Some(budget) = remaining.checked_sub(size) else {
+                break;
+            };
+            remaining = budget;
+            calls.push(value);
+        }
+        let omitted = self
+            .omitted
+            .saturating_add((self.calls.len() - calls.len()) as u64);
+        json!({"calls":calls,"omittedCalls":omitted})
+    }
+
+    async fn publish(&mut self, host: &dyn ToolHost, settle: bool) {
         let fallback = (!settle
             && (self.calls.len() == MAX_PROGRESS_CALLS
                 || self
@@ -101,9 +144,14 @@ impl NestedProgress {
         .then(|| self.snapshot(true));
         // Reporting is best effort. A slow embedder must not hold the script
         // or its shutdown window open.
+        let snapshot = self.snapshot(settle);
+        self.byte_omissions = fallback.as_ref().unwrap_or(&snapshot)["details"]["omittedCalls"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_sub(self.omitted);
         let _ = tokio::time::timeout(
             PROGRESS_WAIT,
-            host.report_progress_with_settlement(self.snapshot(settle), fallback),
+            host.report_progress_with_settlement(snapshot, fallback),
         )
         .await;
     }
@@ -111,7 +159,7 @@ impl NestedProgress {
     async fn start(&mut self, host: &dyn ToolHost, name: &str, arguments: &str) -> Option<usize> {
         if self.calls.len() == MAX_PROGRESS_CALLS {
             self.omitted = self.omitted.saturating_add(1);
-            host.update_progress_omitted_calls(self.omitted);
+            host.update_progress_omitted_calls(self.omitted.saturating_add(self.byte_omissions));
             if self.omitted == 1 {
                 self.publish(host, false).await;
             }
@@ -125,6 +173,8 @@ impl NestedProgress {
             status: CallStatus::Running,
             duration_ms: None,
             error: None,
+            subject: None,
+            dropped_subject: None,
         });
         self.publish(host, false).await;
         Some(index)
@@ -136,12 +186,20 @@ impl NestedProgress {
         index: usize,
         started: Instant,
         outcome: &Outcome,
+        subject: Option<pi_rs_core::NestedToolSubject>,
         cancelled: bool,
     ) {
         if matches!(outcome, Outcome::Pending { .. }) {
             return;
         }
         let call = &mut self.calls[index];
+        match subject {
+            Some(Ok(subject)) => call.subject = Some(subject),
+            Some(Err(reason)) => {
+                call.dropped_subject = Some(progress_preview(&reason, ERROR_PREVIEW_UNITS));
+            }
+            None => {}
+        }
         call.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         if call.name == GENERATE_IMAGES
             && let Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } =
@@ -484,6 +542,17 @@ impl Tool for ScriptTool {
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         Outcome::Failed("codemode requires the native tool host".into())
     }
+    async fn invoke_with_host(
+        &self,
+        arguments: Value,
+        context: ToolContext,
+        previous: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> Outcome {
+        self.invoke_transaction(arguments, context, previous, host)
+            .await
+            .outcome
+    }
     async fn invoke_transaction(
         &self,
         arguments: Value,
@@ -503,6 +572,14 @@ impl Tool for ScriptTool {
         host_timeout: Option<Duration>,
     ) -> ToolReply {
         let started = Instant::now();
+        let replay_started = match host
+            .supports_code_mode_start()
+            .then(wall_time_millis)
+            .transpose()
+        {
+            Ok(started) => started,
+            Err(error) => return Outcome::Failed(error).into(),
+        };
         let Some(code) = arguments["code"].as_str() else {
             return Outcome::Failed("code must be a string".into()).into();
         };
@@ -510,20 +587,56 @@ impl Tool for ScriptTool {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let (options, source) = match options(code, maximum) {
+        let (mut options, source) = match options(code, maximum) {
             Ok(value) => value,
             Err(error) => return Outcome::Failed(error).into(),
         };
         if previous.is_some_and(|state| state.version != 1 || !state.data.is_object()) {
             return Outcome::Failed("invalid codemode store state".into()).into();
         }
-        let deadline = match options
-            .timeout
-            .map(|timeout| ScriptDeadline::new(started, timeout))
-            .transpose()
-        {
-            Ok(deadline) => deadline,
-            Err(error) => return Outcome::Failed(error).into(),
+        let store = previous
+            .map(|state| state.data.clone())
+            .unwrap_or_else(|| json!({}));
+        let (input, deadline) = if let Some(replay_started) = replay_started {
+            let model_tool = host
+                .tools()
+                .into_iter()
+                .find(|tool| tool.name == MODEL_OPERATION);
+            let rounds = host.supports_code_mode_rounds()
+                && (model_tool.is_none() || host.supports_code_mode_model_operations());
+            let restored = restore_script_start(
+                code,
+                &options,
+                &context,
+                host.as_ref(),
+                store,
+                replay_started,
+                (rounds, model_tool),
+            )
+            .await;
+            let (restored, deadline, rounds) = match restored {
+                Ok(restored) => restored,
+                Err(error) => return Outcome::Failed(error).into(),
+            };
+            options.max_output_tokens = restored.max_output_tokens;
+            options.timeout = restored.timeout_millis.map(Duration::from_millis);
+            (
+                ScriptInput::Durable {
+                    start: Box::new(restored),
+                    rounds,
+                },
+                deadline,
+            )
+        } else {
+            let deadline = match options
+                .timeout
+                .map(|timeout| ScriptDeadline::new(started, timeout))
+                .transpose()
+            {
+                Ok(deadline) => deadline,
+                Err(error) => return Outcome::Failed(error).into(),
+            };
+            (ScriptInput::Live(store), deadline)
         };
         static WORKERS: OnceLock<Arc<WorkerPool>> = OnceLock::new();
         let workers = WORKERS.get_or_init(|| WorkerPool::new(worker_limit));
@@ -557,9 +670,6 @@ impl Tool for ScriptTool {
                 return error.reply(started.elapsed(), options.timeout, (workers.limit)());
             }
         };
-        let store = previous
-            .map(|state| state.data.clone())
-            .unwrap_or_else(|| json!({}));
         let sink = Arc::new(Mutex::new(Output::default()));
         let worker_sink = sink.clone();
         let worker_cancel = context.cancellation.child_token();
@@ -591,12 +701,13 @@ impl Tool for ScriptTool {
                         operation: worker_context.operation_id.to_string(),
                         calls: Vec::new(),
                         omitted: 0,
+                        byte_omissions: 0,
                     }))
                 });
                 let cancellation = worker_context.cancellation.clone();
                 let result = evaluate(
                     &source,
-                    store,
+                    input,
                     host.clone(),
                     worker_context,
                     deadline,
@@ -605,13 +716,13 @@ impl Tool for ScriptTool {
                 )
                 .await;
                 cancellation.cancel();
-                if let Some(progress) = progress {
-                    let progress = progress.lock().await;
-                    if !progress.calls.is_empty() {
+                if let Some(progress) = &progress {
+                    let mut progress = progress.lock().await;
+                    if !matches!(result, Ok(None)) && !progress.calls.is_empty() {
                         progress.publish(host.as_ref(), true).await;
                     }
                 }
-                result
+                (result, progress)
             });
             Ok::<_, &str>((result, permit))
         });
@@ -639,7 +750,7 @@ impl Tool for ScriptTool {
         if start.send(permit).is_err() {
             return Outcome::Failed("Codemode worker stopped before startup".into()).into();
         }
-        let (result, permit) = match worker.await {
+        let ((result, progress), permit) = match worker.await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return Outcome::Failed(error.into()).into(),
             Err(error) => {
@@ -654,7 +765,8 @@ impl Tool for ScriptTool {
                 json!({}),
                 Some("Script output limit exceeded".into()),
             ),
-            Ok(result) => (result.ok, result.changed, result.store, result.error),
+            Ok(None) => return Outcome::Skipped("Code Mode VM parked".into()).into(),
+            Ok(Some(result)) => (result.ok, result.changed, result.store, result.error),
             Err(error) => (false, false, json!({}), Some(error)),
         };
         let elapsed = started.elapsed();
@@ -689,9 +801,42 @@ impl Tool for ScriptTool {
         let content = output["content"].as_array().into_iter().flatten();
         let has_image = content.clone().any(|block| block["type"] == "image");
         let outcome = if success || has_image {
-            Outcome::Structured {
-                data: output,
-                attachments: vec![],
+            let mut details = None;
+            if let Some(progress) = progress {
+                let progress = progress.lock().await;
+                if progress.has_subject_metadata() {
+                    // The after-hook checkpoint retains the input and the outcome.
+                    // The settled after-hook result can retain the outcome twice, once as
+                    // structured output and once as its serialized text projection.
+                    let encoded = output.to_string();
+                    let escaped = encoded
+                        .bytes()
+                        .filter(|byte| matches!(byte, b'"' | b'\\'))
+                        .count();
+                    let after_result_bytes =
+                        encoded.len().saturating_mul(2).saturating_add(escaped);
+                    let checkpoint_bytes =
+                        arguments.to_string().len().saturating_add(encoded.len());
+                    let remaining =
+                        (54usize * 1024).saturating_sub(checkpoint_bytes.max(after_result_bytes));
+                    if remaining > 0 {
+                        details = Some(
+                            progress
+                                .details(true, remaining.min(NestedProgress::CALLS_BUDGET_BYTES)),
+                        );
+                    }
+                }
+            }
+            match details {
+                Some(details) => Outcome::StructuredWithDetails {
+                    data: output,
+                    attachments: vec![],
+                    details,
+                },
+                None => Outcome::Structured {
+                    data: output,
+                    attachments: vec![],
+                },
             }
         } else {
             Outcome::Failed(
@@ -841,6 +986,18 @@ impl ScriptDeadline {
         Ok(Self { at, timeout })
     }
 
+    fn from_start(start: &CodeModeStart, now_millis: i64) -> Result<Option<Self>, String> {
+        let Some(deadline) = start.deadline_millis()? else {
+            return Ok(None);
+        };
+        let timeout = Duration::from_millis(start.timeout_millis.ok_or("Invalid script deadline")?);
+        let remaining = deadline.saturating_sub(now_millis).max(0) as u64;
+        let at = Instant::now()
+            .checked_add(Duration::from_millis(remaining))
+            .ok_or("Invalid script deadline")?;
+        Ok(Some(Self { at, timeout }))
+    }
+
     fn elapsed(self) -> bool {
         Instant::now() >= self.at
     }
@@ -853,15 +1010,170 @@ impl ScriptDeadline {
     }
 }
 
+fn wall_time_millis() -> Result<i64, String> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Invalid Code Mode wall clock")?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| "Invalid Code Mode wall clock".into())
+}
+
+fn visible_script_tools(host: &dyn ToolHost) -> Vec<ToolSpec> {
+    host.tools()
+        .into_iter()
+        .filter(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "codemode" | "tool_search" | MODEL_OPERATION
+            )
+        })
+        .collect()
+}
+
+fn script_fingerprint(code: &str, rounds: bool) -> String {
+    // Namespace lookup projects the saved catalog. The base queue retains the
+    // fingerprint and behavior of scripts saved before namespaces were supported.
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(REPLAY_VM_PROTOCOL);
+    let source_files = [
+        BOOTSTRAP,
+        REPLAY_CLOCK,
+        if rounds { REPLAY_CALLS } else { "" },
+    ];
+    for source in source_files {
+        let normalized = source.replace("\r\n", "\n");
+        fingerprint.update((normalized.len() as u64).to_le_bytes());
+        fingerprint.update(normalized);
+    }
+    fingerprint.update(code);
+    format!("{:x}", fingerprint.finalize())
+}
+
+async fn restore_script_start(
+    code: &str,
+    options: &Options,
+    context: &ToolContext,
+    host: &dyn ToolHost,
+    store: Value,
+    started_at_millis: i64,
+    (rounds, model_tool): (bool, Option<ToolSpec>),
+) -> Result<(CodeModeStart, Option<ScriptDeadline>, bool), String> {
+    let has_models = model_tool.is_some();
+    let fingerprint = script_fingerprint(code, rounds);
+    let random_seed = u32::from_be_bytes(context.operation_id.as_bytes()[..4].try_into().unwrap());
+    let timeout_millis = options
+        .timeout
+        .map(|timeout| {
+            u64::try_from(timeout.as_millis().max(1)).map_err(|_| "Invalid script deadline")
+        })
+        .transpose()?;
+    let candidate = CodeModeStart {
+        fingerprint: fingerprint.clone(),
+        started_at_millis,
+        random_seed,
+        timeout_millis,
+        max_output_tokens: options.max_output_tokens,
+        tools: visible_script_tools(host)
+            .into_iter()
+            .chain(model_tool.filter(|_| rounds))
+            .collect(),
+        namespaces: if rounds {
+            host.code_mode_namespaces().to_vec()
+        } else {
+            Vec::new()
+        },
+        output_schemas: host
+            .script_output_schemas()
+            .into_iter()
+            .map(|(name, schema)| (name, (*schema).clone()))
+            .collect(),
+        store,
+    };
+    let legacy_fingerprint = rounds.then(|| script_fingerprint(code, false));
+    let saved = tokio::select! {
+        biased;
+        _ = context.cancellation.cancelled() => return Err("Script cancelled during Code Mode startup".into()),
+        start = host.code_mode_start_compatible(candidate, legacy_fingerprint.clone()) => start?,
+    };
+    let rounds = if saved.fingerprint == fingerprint {
+        rounds
+    } else if rounds
+        && (has_models
+            || saved
+                .tools
+                .iter()
+                .any(|tool| tool.name == "foreground_subagent"))
+        && legacy_fingerprint.as_deref() == Some(saved.fingerprint.as_str())
+    {
+        // Older releases used live calls when a model operation or foreground
+        // subagent was configured. Reuse that protocol and its original calls.
+        false
+    } else {
+        return Err("Code Mode cannot resume a different script or VM".into());
+    };
+    let deadline = ScriptDeadline::from_start(&saved, wall_time_millis()?)?;
+    if let Some(deadline) = deadline.filter(|deadline| deadline.elapsed()) {
+        return Err(deadline.error());
+    }
+    Ok((saved, deadline, rounds))
+}
+
+enum ScriptInput {
+    Live(Value),
+    Durable {
+        start: Box<CodeModeStart>,
+        rounds: bool,
+    },
+}
+
+#[derive(Clone)]
+struct ModelQueue {
+    namespace: String,
+    call: String,
+}
+
+impl ModelQueue {
+    fn from_start(start: &CodeModeStart) -> Self {
+        let mut namespace = MODEL_QUEUE_NAMESPACE.to_owned();
+        loop {
+            let call = format!("{namespace}__call");
+            let namespace_used = start.namespaces.iter().any(|entry| entry.name == namespace);
+            let call_used = start
+                .tools
+                .iter()
+                .chain(start.namespaces.iter().flat_map(|entry| entry.tools.iter()))
+                .any(|tool| tool.name == call);
+            if !namespace_used && !call_used {
+                return Self { namespace, call };
+            }
+            namespace.push('-');
+        }
+    }
+}
+
+struct ScriptEnvironment {
+    store: Value,
+    live_namespaces: BTreeMap<String, String>,
+    output_schemas: BTreeMap<String, Arc<Value>>,
+    rounds: bool,
+    model_queue: Option<ModelQueue>,
+}
+
+struct RoundScriptContext<'a> {
+    cancellation: &'a pi_rs_core::CancellationToken,
+    deadline: Option<ScriptDeadline>,
+    output: &'a Mutex<Output>,
+    model_call: Option<&'a str>,
+}
+
 async fn evaluate(
     source: &str,
-    store: Value,
+    input: ScriptInput,
     host: Arc<dyn ToolHost>,
     context: ToolContext,
     deadline: Option<ScriptDeadline>,
     sink: Arc<Mutex<Output>>,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
-) -> Result<Completion, String> {
+) -> Result<Option<Completion>, String> {
     if context.cancellation.is_cancelled() {
         return Err("Script cancelled".into());
     }
@@ -880,26 +1192,123 @@ async fn evaluate(
     let javascript = AsyncContext::full(&runtime)
         .await
         .map_err(|error| error.to_string())?;
-    let tools = host.tools();
+    let (tools, environment, clock, namespaces) = match input {
+        ScriptInput::Live(store) => (
+            visible_script_tools(host.as_ref()),
+            ScriptEnvironment {
+                store,
+                live_namespaces: host.script_tool_namespaces(),
+                output_schemas: host.script_output_schemas(),
+                rounds: false,
+                model_queue: None,
+            },
+            None,
+            Vec::new(),
+        ),
+        ScriptInput::Durable { start, rounds } => {
+            let model_queue = (rounds
+                && start.tools.iter().any(|tool| tool.name == MODEL_OPERATION))
+            .then(|| ModelQueue::from_start(&start));
+            let tools = start
+                .tools
+                .into_iter()
+                .filter(|tool| tool.name != MODEL_OPERATION)
+                .collect();
+            (
+                tools,
+                ScriptEnvironment {
+                    store: start.store,
+                    // Replay must only observe the catalog captured at admission.
+                    live_namespaces: BTreeMap::new(),
+                    output_schemas: start
+                        .output_schemas
+                        .into_iter()
+                        .map(|(name, schema)| (name, Arc::new(schema)))
+                        .collect(),
+                    rounds,
+                    model_queue,
+                },
+                Some((start.started_at_millis, start.random_seed)),
+                start.namespaces,
+            )
+        }
+    };
+    let mut names: BTreeSet<_> = tools.iter().map(|tool| tool.name.clone()).collect();
+    let namespaced = namespaces
+        .iter()
+        .flat_map(|namespace| namespace.tools.iter())
+        .filter(|tool| names.insert(tool.name.clone()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let tools = tools.into_iter().chain(namespaced).collect();
     let code = format!("__run(async () => {{\n{source}\n}})");
     let output_cancellation = context.cancellation.clone();
     let startup_progress = progress
         .as_ref()
         .map(|progress| (progress.clone(), host.clone()));
+    let rounds = environment.rounds;
+    let model_queue = environment.model_queue.clone();
     let operation = javascript.async_with(async move |ctx| {
-        let result: rquickjs::Result<String> = async {
+        let result: rquickjs::Result<Option<String>> = async {
+            let clock = if let Some((started_at, seed)) = clock {
+                ctx.globals()
+                    .set("__piReplayStartedAt", started_at as f64)?;
+                ctx.globals().set("__piReplaySeed", seed)?;
+                Some(ctx.eval::<Function, _>(REPLAY_CLOCK)?)
+            } else {
+                None
+            };
             install_globals(
                 &ctx,
                 tools,
-                host,
-                store,
-                sink,
-                output_cancellation,
-                progress,
+                host.clone(),
+                environment,
+                sink.clone(),
+                output_cancellation.clone(),
+                progress.clone(),
             )?;
-            match ctx.eval::<Promise, _>(code) {
-                Ok(promise) => promise.into_future::<String>().await,
-                Err(error) => Err(error),
+            if rounds {
+                let pending: Vec<_> = namespaces
+                    .iter()
+                    .filter(|ns| ns.pending)
+                    .map(|ns| ns.name.as_str())
+                    .collect();
+                let mut dispatch_prefixes = pending.clone();
+                if let Some(queue) = &model_queue {
+                    dispatch_prefixes.push(queue.namespace.as_str());
+                }
+                let queue: Object = if dispatch_prefixes.is_empty() {
+                    ctx.eval(REPLAY_CALLS)?
+                } else {
+                    let install_queue = ctx.eval::<Function, _>(REPLAY_NAMESPACE_CALLS)?;
+                    install_queue.call((serde_json::to_string(&dispatch_prefixes).unwrap(),))?
+                };
+                if !namespaces.is_empty() {
+                    let install_namespaces = ctx.eval::<Function, _>(REPLAY_NAMESPACES)?;
+                    install_namespaces
+                        .call::<_, ()>((serde_json::to_string(&pending).unwrap(),))?;
+                }
+                queue.set("clock", clock.expect("initialized replay clock"))?;
+                let promise = ctx.eval::<Promise, _>(code)?;
+                advance_script(
+                    &ctx,
+                    queue,
+                    promise,
+                    host.as_ref(),
+                    progress,
+                    RoundScriptContext {
+                        cancellation: &output_cancellation,
+                        deadline,
+                        output: sink.as_ref(),
+                        model_call: model_queue.as_ref().map(|queue| queue.call.as_str()),
+                    },
+                )
+                .await
+            } else {
+                ctx.eval::<Promise, _>(code)?
+                    .into_future::<String>()
+                    .await
+                    .map(Some)
             }
         }
         .await;
@@ -921,6 +1330,7 @@ async fn evaluate(
     let mut operation = std::pin::pin!(operation);
     let operation = poll_fn(|cx| match operation.as_mut().poll(cx) {
         Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending if rounds => Poll::Pending,
         Poll::Pending => {
             // async_with polls host futures and drains QuickJS jobs before it
             // yields. This runtime belongs to this script, and a pending host
@@ -968,30 +1378,154 @@ async fn evaluate(
     if let Some(deadline) = deadline.filter(|deadline| deadline.elapsed()) {
         return Err(deadline.error());
     }
-    let result = result?;
-    serde_json::from_str(&result).map_err(|error| error.to_string())
+    result?
+        .map(|result| serde_json::from_str(&result).map_err(|error| error.to_string()))
+        .transpose()
 }
+
+async fn advance_script<'js>(
+    ctx: &Ctx<'js>,
+    queue: Object<'js>,
+    promise: Promise<'js>,
+    host: &dyn ToolHost,
+    progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
+    context: RoundScriptContext<'_>,
+) -> rquickjs::Result<Option<String>> {
+    let RoundScriptContext {
+        cancellation,
+        deadline,
+        output,
+        model_call,
+    } = context;
+    let clock: Function = queue.get("clock")?;
+    let take: Function = queue.get("take")?;
+    let deliver: Function = queue.get("deliver")?;
+    let mut calls = Vec::new();
+    let mut delivered = 0;
+    loop {
+        while promise.state() == rquickjs::promise::PromiseState::Pending
+            && ctx.execute_pending_job()
+        {
+            if cancellation.is_cancelled() || deadline.is_some_and(ScriptDeadline::elapsed) {
+                return Err(rquickjs::Error::Exception);
+            }
+        }
+        let completed = promise.result::<String>().transpose()?;
+        let queued: Array = take.call(())?;
+        let mut new_calls = Vec::with_capacity(queued.len());
+        for pair in queued.iter::<Array>() {
+            let pair = pair?;
+            let name: String = pair.get(0)?;
+            let arguments: String = pair.get(1)?;
+            let input: Value = serde_json::from_str(&arguments)
+                .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
+            let model_operation = model_call == Some(name.as_str());
+            let generates_images = model_operation && input["action"] == "generateImages";
+            let progress_id = match &progress {
+                Some(progress) if generates_images => {
+                    let subject = model_image_subject(&input);
+                    progress
+                        .lock()
+                        .await
+                        .start(host, GENERATE_IMAGES, &subject)
+                        .await
+                }
+                Some(progress) if !model_operation => {
+                    progress.lock().await.start(host, &name, &arguments).await
+                }
+                _ => None,
+            };
+            let name = if model_operation {
+                MODEL_OPERATION.to_owned()
+            } else {
+                name
+            };
+            calls.push((name.clone(), progress_id, Instant::now(), generates_images));
+            new_calls.push(CodeModeCall {
+                name,
+                arguments: input,
+            });
+        }
+        let result = host
+            .advance_code_mode(CodeModeRound {
+                delivered,
+                calls: new_calls,
+                finished: completed.is_some(),
+            })
+            .await
+            .map_err(|error| Exception::throw_message(ctx, &error))?;
+        match result {
+            CodeModeNext::Running => tokio::time::sleep(Duration::from_millis(10)).await,
+            CodeModeNext::Parked => return Ok(None),
+            CodeModeNext::Finished => {
+                return completed.map(Some).ok_or_else(|| {
+                    Exception::throw_message(ctx, "Code Mode completed before the script")
+                });
+            }
+            CodeModeNext::Deliver {
+                id,
+                at_millis,
+                reply,
+            } => {
+                let pi_rs_core::NestedToolReply { outcome, subject } = *reply;
+                let call = id
+                    .checked_sub(1)
+                    .and_then(|index| calls.get(index as usize));
+                let Some((name, progress_id, started, generates_images)) = call else {
+                    return Err(Exception::throw_message(
+                        ctx,
+                        "Code Mode delivered an unknown call",
+                    ));
+                };
+                if let Some((progress, index)) = progress.as_ref().zip(*progress_id) {
+                    progress
+                        .lock()
+                        .await
+                        .complete(
+                            host,
+                            index,
+                            *started,
+                            &outcome,
+                            subject,
+                            cancellation.is_cancelled(),
+                        )
+                        .await;
+                }
+                let value = if name == MODEL_OPERATION {
+                    record_model_output(output, &outcome, *generates_images);
+                    tool_value(outcome)
+                } else {
+                    nested_tool_value(name, outcome)
+                };
+                clock.call::<_, ()>((at_millis as f64,))?;
+                deliver.call::<_, ()>((id, value.to_string()))?;
+                delivered += 1;
+            }
+        }
+    }
+}
+
 fn install_globals(
     ctx: &rquickjs::Ctx<'_>,
     tools: Vec<ToolSpec>,
     host: Arc<dyn ToolHost>,
-    store: Value,
+    environment: ScriptEnvironment,
     sink: Arc<Mutex<Output>>,
     cancellation: pi_rs_core::CancellationToken,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
 ) -> rquickjs::Result<()> {
-    let output_schemas = Arc::new(host.script_output_schemas());
+    let ScriptEnvironment {
+        store,
+        live_namespaces: namespaces,
+        output_schemas,
+        rounds,
+        model_queue,
+    } = environment;
+    let output_schemas = Arc::new(output_schemas);
     let globals = ctx.globals();
-    let namespaces = host.script_tool_namespaces();
     let documents: Arc<Vec<_>> = Arc::new(
         tools
             .into_iter()
-            .filter(|tool| {
-                !matches!(
-                    tool.name.as_str(),
-                    "codemode" | "tool_search" | MODEL_OPERATION
-                )
-            })
             .map(|tool| SearchDocument {
                 namespace: namespaces
                     .get(&tool.name)
@@ -1037,7 +1571,9 @@ fn install_globals(
         .tools()
         .iter()
         .any(|tool| tool.name == MODEL_OPERATION);
-    let model_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let model_slots = Arc::new(tokio::sync::Semaphore::new(
+        pi_rs_core::CODE_MODE_INFERENCE_LIMIT,
+    ));
     globals.set(
         "__call_model_operation",
         Func::from(Async(move |arguments: String| {
@@ -1054,16 +1590,11 @@ fn install_globals(
                         // while slow classifier or image requests are in flight.
                         let generates_images = args["action"] == "generateImages";
                         let index = if generates_images && let Some(progress) = &progress {
-                            let provider = args["provider"].as_str().unwrap_or_default();
-                            let model = args["id"].as_str().unwrap_or_default();
+                            let subject = model_image_subject(&args);
                             progress
                                 .lock()
                                 .await
-                                .start(
-                                    model_host.as_ref(),
-                                    GENERATE_IMAGES,
-                                    &format!("{provider}/{model}"),
-                                )
+                                .start(model_host.as_ref(), GENERATE_IMAGES, &subject)
                                 .await
                         } else {
                             None
@@ -1086,29 +1617,7 @@ fn install_globals(
                         let outcome = model_host
                             .call_with_cancellation(MODEL_OPERATION, args, cancellation.clone())
                             .await;
-                        let usage = ModelUsage::from_outcome(&outcome);
-                        let generated_images = match &outcome {
-                            Outcome::Structured { data, .. }
-                            | Outcome::StructuredWithDetails { data, .. }
-                                if generates_images && !outcome.is_error() =>
-                            {
-                                data["output"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|block| block["type"] == "image")
-                                    .count()
-                            }
-                            _ => 0,
-                        };
-                        if usage.is_some() || generated_images != 0 {
-                            let mut output = model_output.lock().expect("codemode output");
-                            output.generated_images =
-                                output.generated_images.saturating_add(generated_images);
-                            if let Some(usage) = usage {
-                                ModelUsage::accumulate(&mut output.model_usage, usage);
-                            }
-                        }
+                        record_model_output(&model_output, &outcome, generates_images);
                         if let Some((progress, index)) = progress.as_ref().zip(index) {
                             progress
                                 .lock()
@@ -1118,6 +1627,7 @@ fn install_globals(
                                     index,
                                     started,
                                     &outcome,
+                                    None,
                                     cancellation.is_cancelled(),
                                 )
                                 .await;
@@ -1165,8 +1675,8 @@ fn install_globals(
                             None
                         };
                         let started = Instant::now();
-                        let outcome = host
-                            .call_with_cancellation(&name, parsed, cancellation.clone())
+                        let pi_rs_core::NestedToolReply { outcome, subject } = host
+                            .call_with_subject(&name, parsed, cancellation.clone())
                             .await;
                         if let Some((progress, index)) = progress.as_ref().zip(index) {
                             progress
@@ -1177,6 +1687,7 @@ fn install_globals(
                                     index,
                                     started,
                                     &outcome,
+                                    subject,
                                     cancellation.is_cancelled(),
                                 )
                                 .await;
@@ -1255,9 +1766,60 @@ fn install_globals(
             }
         }),
     )?;
-    ctx.eval::<(), _>(include_str!("codemode-bootstrap.js"))?;
+    if let Some(queue) = model_queue {
+        let install_model_call =
+            ctx.eval::<Function, _>("(name => args => __call_tool(name, args))")?;
+        let call: Function = install_model_call.call((queue.call,))?;
+        globals.set("__call_model_operation", call)?;
+    } else if rounds {
+        // The startup snapshot has no journalled model capability.
+        // Its deterministic fallback must not introduce a Rust-backed Promise
+        // into the VM's drain, which only handles QuickJS jobs.
+        globals.set(
+            "__call_model_operation",
+            Func::from(|arguments: String| {
+                match serde_json::from_str::<Value>(&arguments) {
+                    Ok(args) if args["action"] == "list" => json!({"ok":true,"value":[]}),
+                    Ok(_) => json!({"ok":false,"error":"native model operations are unavailable"}),
+                    Err(error) => json!({"ok":false,"error":error.to_string()}),
+                }
+                .to_string()
+            }),
+        )?;
+    }
+    ctx.eval::<(), _>(BOOTSTRAP)?;
     Ok(())
 }
+fn model_image_subject(arguments: &Value) -> String {
+    let provider = arguments["provider"].as_str().unwrap_or_default();
+    let model = arguments["id"].as_str().unwrap_or_default();
+    format!("{provider}/{model}")
+}
+
+fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_images: bool) {
+    let usage = ModelUsage::from_outcome(outcome);
+    let generated_images = match outcome {
+        Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
+            if generates_images && !outcome.is_error() =>
+        {
+            data["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "image")
+                .count()
+        }
+        _ => 0,
+    };
+    if usage.is_some() || generated_images != 0 {
+        let mut output = output.lock().expect("codemode output");
+        output.generated_images = output.generated_images.saturating_add(generated_images);
+        if let Some(usage) = usage {
+            ModelUsage::accumulate(&mut output.model_usage, usage);
+        }
+    }
+}
+
 fn nested_tool_value(name: &str, outcome: Outcome) -> Value {
     // MCP call errors can carry recovery data. Transport errors and native
     // tool errors still reject their promises through the standard path.
@@ -3620,6 +4182,704 @@ mod tests {
             )
     }
     #[test]
+    fn codemode_namespace_lookup_retains_the_original_round_fingerprint() {
+        assert_eq!(
+            script_fingerprint("return 42;", true),
+            "d7783d0235ea7baaec81e97e03efb6c72f58b1b6755a29a588134c62c880f853"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_quickjs_routes_pending_namespace_members_by_their_saved_declarations() {
+        const CALLS: [&str; 17] = [
+            "mcp__files__Search-Files",
+            "mcp__files__share__Find",
+            "mcp__files__list_docs",
+            "mcp__files__Name",
+            "mcp__files__share__name",
+            "mcp__files__Length",
+            "mcp__files__share__length",
+            "mcp__files__Call",
+            "mcp__files__share__call",
+            "mcp__files__Apply",
+            "mcp__files__share__apply",
+            "mcp__files__Bind",
+            "mcp__files__share__bind",
+            "mcp",
+            "mcp__files__share",
+            "mcp__files__share__find_known",
+            "mcp__files__share__find_known",
+        ];
+        struct RegistryHost;
+
+        #[async_trait::async_trait]
+        impl ToolHost for RegistryHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Vec::new()
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("namespace calls must use the Durable rounds")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                if round.finished {
+                    assert_eq!(round.delivered, CALLS.len());
+                    assert!(round.calls.is_empty());
+                    return Ok(CodeModeNext::Finished);
+                }
+                let [call] = round.calls.as_slice() else {
+                    panic!("one awaited call");
+                };
+                assert_eq!(call.name, CALLS[round.delivered]);
+                assert_eq!(call.arguments, json!({"n":round.delivered + 1}));
+                Ok(CodeModeNext::Deliver {
+                    id: round.delivered as u32 + 1,
+                    at_millis: 100 + round.delivered as i64,
+                    reply: Box::new(Outcome::Succeeded(call.name.clone()).into()),
+                })
+            }
+        }
+
+        let start = CodeModeStart {
+            fingerprint: "namespace-vm-fixture".into(),
+            started_at_millis: 100,
+            random_seed: 1,
+            timeout_millis: None,
+            max_output_tokens: 256,
+            tools: vec![ToolSpec {
+                name: "mcp".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }],
+            output_schemas: Default::default(),
+            store: json!({}),
+            namespaces: vec![
+                pi_rs_core::CodeModeNamespace {
+                    name: "mcp__files".into(),
+                    pending: true,
+                    tools: [
+                        "list_docs",
+                        "Name",
+                        "Length",
+                        "Call",
+                        "Apply",
+                        "Bind",
+                        "share",
+                    ]
+                    .into_iter()
+                    .map(|member| ToolSpec {
+                        name: format!("mcp__files__{member}"),
+                        description: String::new(),
+                        parameters: json!({"type":"object"}),
+                    })
+                    .collect(),
+                },
+                pi_rs_core::CodeModeNamespace {
+                    name: "mcp__files__share".into(),
+                    pending: true,
+                    tools: vec![ToolSpec {
+                        name: "mcp__files__share__find_known".into(),
+                        description: String::new(),
+                        parameters: json!({"type":"object"}),
+                    }],
+                },
+            ],
+        };
+        let sink = Arc::new(Mutex::new(Output::default()));
+        let code = r#"
+            if (tools.other) throw new Error("undeclared namespace was exposed");
+            const a = await tools.MCP.Files['Search-Files']({n:1});
+            const b = await tools.mcp__Files.share.Find({n:2});
+            const c = await tools.mcp.Files.listDocs({n:3});
+            const values = [a, b, c];
+            for (const property of ["name", "length", "call", "apply", "bind"]) {
+                values.push(await tools.mcp.Files[property]({n:values.length + 1}));
+                values.push(await tools.mcp.Files.share[property]({n:values.length + 1}));
+            }
+            const share = tools.mcp.files.share;
+            if (share !== tools["mcp__files__share"] || share !== tools.MCP.Files.Share)
+                throw new Error("aliases do not expose the same callable namespace");
+            values.push(await tools.mcp({n:14}));
+            values.push(await share({n:15}));
+            values.push(await share.findKnown({n:16}));
+            values.push(await tools["mcp__files__share"].find_known({n:17}));
+            return values;
+        "#;
+        let result = evaluate(
+            code,
+            ScriptInput::Durable {
+                start: Box::new(start),
+                rounds: true,
+            },
+            Arc::new(RegistryHost),
+            ToolContext {
+                operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: Default::default(),
+            },
+            None,
+            sink.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.ok, "{:?}", result.error);
+        assert!(
+            matches!(&sink.lock().unwrap().items[..], [Item::Text(names)]
+            if names == &serde_json::to_string(&CALLS).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_quickjs_parks_and_resumes_with_journalled_calls() {
+        #[derive(Default)]
+        struct RoundHost {
+            start: Mutex<Option<CodeModeStart>>,
+            attempts: Mutex<usize>,
+            first_call: Mutex<Option<Value>>,
+            polled: Mutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for RoundHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "fixture".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+
+            fn supports_progress(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                *self.attempts.lock().unwrap() += 1;
+                Ok(self.start.lock().unwrap().get_or_insert(candidate).clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("journalled calls cannot bypass the rounds")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                let start = self
+                    .start
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .started_at_millis;
+                match (
+                    *self.attempts.lock().unwrap(),
+                    round.delivered,
+                    round.finished,
+                    round.calls.as_slice(),
+                ) {
+                    (attempt, 0, false, [first, second]) => {
+                        assert_eq!(first.name, "fixture");
+                        assert_eq!(first.arguments, second.arguments);
+                        assert_eq!(first.arguments["time"], start);
+                        assert_eq!(first.arguments["value"], "original");
+                        if attempt == 1 {
+                            *self.first_call.lock().unwrap() = Some(first.arguments.clone());
+                            return Ok(CodeModeNext::Parked);
+                        }
+                        assert_eq!(
+                            self.first_call.lock().unwrap().as_ref(),
+                            Some(&first.arguments)
+                        );
+                        Ok(CodeModeNext::Deliver {
+                            id: 2,
+                            at_millis: start + 10,
+                            reply: Box::new(pi_rs_core::NestedToolReply {
+                                outcome: Outcome::Succeeded("second".into()),
+                                subject: Some(Ok(serde_json::Map::from_iter([(
+                                    "path".into(),
+                                    json!("prepared.rs"),
+                                )]))),
+                            }),
+                        })
+                    }
+                    (2, 1, false, [next]) => {
+                        assert_eq!(
+                            next.arguments,
+                            json!({"time": start + 10, "result": "second"})
+                        );
+                        *self.polled.lock().unwrap() = true;
+                        Ok(CodeModeNext::Running)
+                    }
+                    (2, 1, false, []) => {
+                        assert!(*self.polled.lock().unwrap());
+                        Ok(CodeModeNext::Deliver {
+                            id: 3,
+                            at_millis: start + 20,
+                            reply: Box::new(Outcome::Succeeded("third".into()).into()),
+                        })
+                    }
+                    (2, 2, true, []) => Ok(CodeModeNext::Finished),
+                    _ => panic!("unexpected Code Mode round"),
+                }
+            }
+        }
+
+        let host = Arc::new(RoundHost::default());
+        let tool = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let arguments = json!({"code": r#"
+            const input = { time: Date.now(), random: Math.random(), value: load('initial') };
+            const result = await Promise.race([tools.fixture(input), tools.fixture(input)]);
+            const final = await tools.fixture({ time: Date.now(), result });
+            store('finished', { final, time: new Date().getTime() });
+            return [result, final];
+        "#});
+        let context = || ToolContext {
+            operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            cancellation: Default::default(),
+        };
+        let parked = tool
+            .invoke_with_host(
+                arguments.clone(),
+                context(),
+                Some(&ExtensionState {
+                    version: 1,
+                    data: json!({"initial":"original"}),
+                }),
+                host.clone(),
+            )
+            .await;
+        assert_eq!(parked, Outcome::Skipped("Code Mode VM parked".into()));
+        let finished = tool
+            .invoke_transaction(
+                arguments,
+                context(),
+                Some(&ExtensionState {
+                    version: 1,
+                    data: json!({"initial":"different"}),
+                }),
+                host.clone(),
+            )
+            .await;
+        let Outcome::StructuredWithDetails { data, details, .. } = finished.outcome else {
+            panic!("Code Mode failed to resume: {:?}", finished.outcome);
+        };
+        assert!(
+            data["content"][0]["text"]
+                .as_str()
+                .is_some_and(|value| value.contains(r#"["second","third"]"#)),
+            "{data:?}",
+        );
+        assert_eq!(
+            details["calls"][1]["subject"],
+            json!({"path":"prepared.rs"})
+        );
+        assert!(!data.to_string().contains("prepared.rs"));
+        let start = host
+            .start
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .started_at_millis;
+        assert_eq!(
+            finished.state.unwrap().data,
+            json!({
+                "initial": "original",
+                "finished": {"final": "third", "time": start + 20}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_journals_hidden_model_calls_and_restores_image_accounting() {
+        #[derive(Default)]
+        struct ModelRounds {
+            state: Mutex<(Option<CodeModeStart>, usize)>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for ModelRounds {
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    MODEL_OPERATION.to_owned(),
+                    format!("{MODEL_QUEUE_NAMESPACE}__call"),
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name,
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_model_operations(&self) -> bool {
+                true
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                let mut state = self.state.lock().unwrap();
+                state.1 += 1;
+                Ok(state.0.get_or_insert(candidate).clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("durable model calls must use the journalled host");
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                let state = self.state.lock().unwrap();
+                let start = state.0.as_ref().unwrap();
+                assert!(start.tools.iter().any(|tool| tool.name == MODEL_OPERATION));
+                if round.finished {
+                    assert_eq!(round.delivered, 2);
+                    assert!(round.calls.is_empty());
+                    return Ok(CodeModeNext::Finished);
+                }
+                let [call] = round.calls.as_slice() else {
+                    panic!("one model call per round")
+                };
+                assert_eq!(call.name, MODEL_OPERATION);
+                let data = match round.delivered {
+                    0 => {
+                        assert_eq!(
+                            call.arguments,
+                            json!({"action":"resolve","type":"image","provider":"fixture","id":"fixture"})
+                        );
+                        json!(true)
+                    }
+                    1 => {
+                        assert_eq!(call.arguments["action"], "generateImages");
+                        assert_eq!(call.arguments["context"]["input"][0]["text"], "draw one");
+                        if state.1 == 1 {
+                            return Ok(CodeModeNext::Parked);
+                        }
+                        json!({"stopReason":"stop", "output":[
+                            {"type":"text","text":"journalled image"},
+                            {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
+                        ]})
+                    }
+                    _ => panic!("unexpected model round"),
+                };
+                Ok(CodeModeNext::Deliver {
+                    id: round.delivered as u32 + 1,
+                    at_millis: start.started_at_millis + (round.delivered as i64 + 1),
+                    reply: Box::new(
+                        Outcome::Structured {
+                            data,
+                            attachments: vec![],
+                        }
+                        .into(),
+                    ),
+                })
+            }
+        }
+
+        let host = Arc::new(ModelRounds::default());
+        let tool = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let arguments = json!({"code": r#"
+            if (tools.pi_model_operation !== undefined || ALL_TOOLS.some(tool => tool.name === "pi_model_operation"))
+                throw new Error("internal operation is visible");
+            if ((await searchTools("pi_model_operation")).some(tool => tool.name === "pi_model_operation") || await describeTool("pi_model_operation"))
+                throw new Error("internal operation is discoverable");
+            const result = await models.generateImages({provider:"fixture", id:"fixture"},
+                {input:[{type:"text",text:"draw one"}]});
+            text(result.output[0].text);
+        "#});
+        let context = || ToolContext {
+            operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            cancellation: Default::default(),
+        };
+        let parked = tool
+            .invoke_with_host(arguments.clone(), context(), None, host.clone())
+            .await;
+        assert_eq!(parked, Outcome::Skipped("Code Mode VM parked".into()));
+        let outcome = tool
+            .invoke_with_host(arguments, context(), None, host)
+            .await;
+        let Outcome::Structured { data, .. } = outcome else {
+            panic!("expected completed script, got {outcome:?}");
+        };
+        let text = data["content"].to_string();
+        assert!(text.contains("journalled image"), "{data}");
+        assert!(
+            text.contains("returned 1 image that the script did not show"),
+            "{data}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_foreground_start_keeps_live_calls_after_rounds_become_available() {
+        #[derive(Default)]
+        struct ForegroundHost {
+            start: Mutex<Option<CodeModeStart>>,
+            rounds: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for ForegroundHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "foreground_subagent".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                self.rounds.load(std::sync::atomic::Ordering::Relaxed)
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                self.code_mode_start_compatible(candidate, None).await
+            }
+
+            async fn code_mode_start_compatible(
+                &self,
+                candidate: CodeModeStart,
+                legacy_fingerprint: Option<String>,
+            ) -> ExtensionResult<CodeModeStart> {
+                let mut start = self.start.lock().unwrap();
+                if start.as_ref().is_some_and(|saved| {
+                    saved.fingerprint != candidate.fingerprint
+                        && legacy_fingerprint.as_deref() != Some(saved.fingerprint.as_str())
+                }) {
+                    return Err("Code Mode cannot resume a different script or VM".into());
+                }
+                Ok(start.get_or_insert(candidate).clone())
+            }
+
+            async fn call_with_cancellation(
+                &self,
+                name: &str,
+                input: Value,
+                _: pi_rs_core::CancellationToken,
+            ) -> Outcome {
+                self.call(name, input).await
+            }
+
+            async fn call(&self, name: &str, input: Value) -> Outcome {
+                assert_eq!(name, "foreground_subagent");
+                assert_eq!(input, json!({"key":"same","prompt":"one answer"}));
+                Outcome::Succeeded("original result".into())
+            }
+
+            async fn advance_code_mode(&self, _: CodeModeRound) -> ExtensionResult<CodeModeNext> {
+                panic!("a persisted foreground live call must keep its execution protocol")
+            }
+        }
+
+        let host = Arc::new(ForegroundHost::default());
+        let script = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let source = json!({"code": "return await tools.foreground_subagent({key:'same', prompt:'one answer'});"});
+        for rounds in [false, true] {
+            host.rounds
+                .store(rounds, std::sync::atomic::Ordering::Relaxed);
+            let outcome = script
+                .invoke_with_host(
+                    source.clone(),
+                    ToolContext {
+                        operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                        cancellation: Default::default(),
+                    },
+                    None,
+                    host.clone(),
+                )
+                .await;
+            let Outcome::Structured { data, .. } = outcome else {
+                panic!("Code Mode foreground startup could not be replayed: {outcome:?}");
+            };
+            assert!(
+                data["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("original result")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_quickjs_restores_startup_inputs_and_original_deadline() {
+        #[derive(Default)]
+        struct ReplayHost {
+            saved: Mutex<Option<CodeModeStart>>,
+            stalled: std::sync::atomic::AtomicBool,
+            waiting: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl ToolHost for ReplayHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                let name = if self.saved.lock().unwrap().is_some() {
+                    "replacement"
+                } else {
+                    "first"
+                };
+                vec![ToolSpec {
+                    name: name.into(),
+                    description: name.into(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+            async fn code_mode_start(
+                &self,
+                mut candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.waiting.notify_one();
+                    return std::future::pending().await;
+                }
+                let mut saved = self.saved.lock().unwrap();
+                if let Some(saved) = saved.as_ref() {
+                    return Ok(saved.clone());
+                }
+                candidate.started_at_millis = 1234;
+                *saved = Some(candidate.clone());
+                Ok(candidate)
+            }
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!("the fixture only reads declarations")
+            }
+        }
+
+        let script = ScriptTool { timeout: None };
+        let host = Arc::new(ReplayHost::default());
+        let code = r#"store("observation", {
+            clock: Date.now(), constructed: new Date().getTime(),
+            dateFunctionMatches: Date() === new Date(1234).toString(),
+            iso: new Date(0).toISOString(),
+            random: [Math.random(), Math.random()],
+            catalog: ALL_TOOLS.map(tool => tool.name), original: load("input")
+        });"#;
+        async fn execute(
+            script: &ScriptTool,
+            host: Arc<dyn ToolHost>,
+            code: &str,
+            id: u8,
+            previous: &ExtensionState,
+        ) -> ToolReply {
+            let context = ToolContext {
+                operation_id: format!("0000000{id}-0000-0000-0000-000000000001")
+                    .parse()
+                    .unwrap(),
+                cancellation: Default::default(),
+            };
+            script
+                .invoke_transaction(json!({"code":code}), context, Some(previous), host)
+                .await
+        }
+        let original = ExtensionState {
+            version: 1,
+            data: json!({"input":"initial"}),
+        };
+        let changed = ExtensionState {
+            version: 1,
+            data: json!({"input":"replacement"}),
+        };
+        let first = execute(&script, host.clone(), code, 1, &original)
+            .await
+            .state
+            .unwrap()
+            .data;
+        let replay = execute(&script, host.clone(), code, 2, &changed)
+            .await
+            .state
+            .unwrap()
+            .data;
+        assert_eq!(first, replay);
+        let observation = &replay["observation"];
+        assert_eq!(observation["clock"], 1234);
+        assert_eq!(observation["constructed"], 1234);
+        assert_eq!(observation["dateFunctionMatches"], true);
+        assert_eq!(observation["iso"], "1970-01-01T00:00:00.000Z");
+        assert_eq!(observation["catalog"], json!(["first"]));
+        assert_eq!(observation["original"], "initial");
+        assert_ne!(observation["random"][0], observation["random"][1]);
+
+        let changed_script = execute(&script, host.clone(), "text('different')", 3, &changed).await;
+        assert!(
+            matches!(changed_script.outcome, Outcome::Failed(message) if message.contains("different script or VM"))
+        );
+        host.saved.lock().unwrap().as_mut().unwrap().timeout_millis = Some(50);
+        let expired = execute(&script, host.clone(), code, 4, &changed).await;
+        assert!(
+            matches!(expired.outcome, Outcome::Failed(message) if message.contains("after 50 ms"))
+        );
+        assert!(expired.state.is_none());
+
+        host.stalled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let token = pi_rs_core::CancellationToken::new();
+        let blocked = script.invoke_transaction(
+            json!({"code":code}),
+            ToolContext {
+                operation_id: "00000005-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: token.clone(),
+            },
+            Some(&changed),
+            host.clone(),
+        );
+        tokio::pin!(blocked);
+        tokio::select! {
+            _ = host.waiting.notified() => {},
+            reply = &mut blocked => panic!("startup returned early: {:?}", reply.outcome),
+        }
+        token.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .unwrap();
+        assert!(
+            matches!(cancelled.outcome, Outcome::Failed(message) if message.contains("cancelled during Code Mode startup"))
+        );
+    }
+
+    #[test]
     fn codemode_declares_the_raw_source_grammar_for_compatible_providers() {
         let mut registry = pi_rs_core::Registry::default();
         registry.register(Arc::new(Codemode::default())).unwrap();
@@ -4310,7 +5570,7 @@ mod tests {
                 Duration::from_secs(15),
                 evaluate(
                     &code,
-                    json!({}),
+                    ScriptInput::Live(json!({})),
                     Arc::new(CountingHost(calls.clone())),
                     ToolContext {
                         operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -4446,7 +5706,7 @@ mod tests {
             let sink = Arc::new(Mutex::new(Output::default()));
             let mut script = std::pin::pin!(evaluate(
                 "text('hello')",
-                json!({}),
+                ScriptInput::Live(json!({})),
                 host.clone(),
                 ToolContext {
                     operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -4458,6 +5718,7 @@ mod tests {
                     operation: "fixture".into(),
                     calls: Vec::new(),
                     omitted: 0,
+                    byte_omissions: 0,
                 }))),
             ));
 
@@ -4477,7 +5738,7 @@ mod tests {
                 assert!(sink.lock().unwrap().items.is_empty());
             } else {
                 acknowledge.send(()).unwrap();
-                assert!(script.await.unwrap().ok);
+                assert!(script.await.unwrap().unwrap().ok);
                 assert!(
                     matches!(&sink.lock().unwrap().items[..], [Item::Text(text)] if text == "hello")
                 );
@@ -5953,7 +7214,7 @@ mod tests {
             }));
             let result = evaluate(
                 code,
-                json!({}),
+                ScriptInput::Live(json!({})),
                 Arc::new(Host),
                 ToolContext {
                     operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5980,7 +7241,7 @@ mod tests {
             format!("image({{type:'image', mimeType:'image/png', data:'{data}', extra:'界😀'}})");
         let result = evaluate(
             &code,
-            json!({}),
+            ScriptInput::Live(json!({})),
             Arc::new(Host),
             ToolContext {
                 operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5991,6 +7252,7 @@ mod tests {
             None,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(result.ok);
         let output = sink.lock().unwrap();
@@ -6005,7 +7267,7 @@ mod tests {
         let sink = Arc::new(Mutex::new(Output::default()));
         let result = evaluate(
             "text('界'.repeat(16 * 1024 * 1024))",
-            json!({}),
+            ScriptInput::Live(json!({})),
             Arc::new(Host),
             ToolContext {
                 operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -6016,6 +7278,7 @@ mod tests {
             None,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(result.ok);
         let output = sink.lock().unwrap();
@@ -6644,6 +7907,123 @@ mod tests {
             }
             session.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn codemode_progress_keeps_subject_objects_whole_within_the_durable_limit() {
+        let host = Host;
+        let mut progress = NestedProgress {
+            operation: "subject-test".into(),
+            calls: Vec::new(),
+            omitted: 0,
+            byte_omissions: 0,
+        };
+        let subject = serde_json::Map::from_iter([("path".into(), json!("界".repeat(950)))]);
+        for i in 0..MAX_PROGRESS_CALLS {
+            let index = progress
+                .start(&host, "write", "clipped args")
+                .await
+                .unwrap();
+            let subject = if i == 0 {
+                Err("subject callback failed".into())
+            } else {
+                Ok(subject.clone())
+            };
+            progress
+                .complete(
+                    &host,
+                    index,
+                    Instant::now(),
+                    &Outcome::Succeeded(String::new()),
+                    Some(subject),
+                    false,
+                )
+                .await;
+        }
+        let snapshot = progress.snapshot(true);
+        let calls = snapshot["details"]["calls"].as_array().unwrap();
+        assert!(calls.len() > 1 && calls.len() < MAX_PROGRESS_CALLS);
+        assert!(snapshot.to_string().len() < 32 * 1024);
+        assert_eq!(
+            snapshot["details"]["omittedCalls"],
+            MAX_PROGRESS_CALLS - calls.len()
+        );
+        assert_eq!(calls[0]["diagnostics"][0]["code"], "subject_dropped");
+        assert!(calls[0].get("subject").is_none());
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|call| call["subject"] == json!(subject))
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_subject_details_leave_room_for_script_arguments_in_after_checkpoint() {
+        struct SubjectHost;
+
+        #[async_trait::async_trait]
+        impl ToolHost for SubjectHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Host.tools()
+            }
+
+            fn supports_progress(&self) -> bool {
+                true
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!("Code Mode should request subject metadata")
+            }
+
+            async fn call_with_subject(
+                &self,
+                _: &str,
+                _: Value,
+                _: pi_rs_core::CancellationToken,
+            ) -> pi_rs_core::NestedToolReply {
+                pi_rs_core::NestedToolReply {
+                    outcome: Outcome::Succeeded("done".into()),
+                    subject: Some(Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("界".repeat(950)),
+                    )]))),
+                }
+            }
+        }
+
+        let arguments = json!({"code": format!(
+            "/*{}*/\nfor (let i = 0; i < 32; i++) await tools.echo({{}}); text('finished');",
+            "x".repeat(40 * 1024)
+        )});
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(5)),
+        }
+        .invoke_transaction(
+            arguments.clone(),
+            ToolContext {
+                operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(SubjectHost),
+        )
+        .await;
+        let Outcome::StructuredWithDetails { data, details, .. } = &reply.outcome else {
+            panic!("expected bounded subject details: {:?}", reply.outcome);
+        };
+        assert!(data.to_string().contains("finished"));
+        let calls = details["calls"].as_array().unwrap();
+        assert!(!calls.is_empty());
+        assert_eq!(calls[0]["subject"], json!({"path":"界".repeat(950)}));
+        assert_eq!(details["omittedCalls"], 32 - calls.len());
+        let checkpoint = json!({
+            "version": 1,
+            "arguments": arguments,
+            "outcome": &reply.outcome,
+            "host_error": null,
+            "diagnostics": [],
+        });
+        assert!(checkpoint.to_string().len() <= 65_536);
     }
 
     #[tokio::test]

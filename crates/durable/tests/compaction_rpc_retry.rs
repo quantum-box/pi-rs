@@ -1040,6 +1040,51 @@ fn opted_in_rpc_recovers_only_selected_detached_input_after_abort_and_reopen() {
         read["data"]["payload"],
         json!({"type":"text", "content":"private detached payload"})
     );
+    // Keep the same RPC connection. After a fork, list/read must refer to
+    // the child, even for a receipt the client just read from its parent.
+    reopened.send(json!({"type":"set_session_name", "name":"historical", "id":"name-historical"}));
+    assert_eq!(
+        reopened.until(|f| f["id"] == "name-historical")["success"],
+        true
+    );
+    reopened.send(json!({"type":"get_entries", "id":"historical"}));
+    let earlier = reopened.until(|f| f["id"] == "historical");
+    let checkout = earlier["data"]["leafId"].as_str().unwrap();
+    reopened.send(json!({"type":"set_session_name", "name":"latest", "id":"name-latest"}));
+    assert_eq!(
+        reopened.until(|f| f["id"] == "name-latest")["success"],
+        true
+    );
+    reopened.send(json!({"type":"checkout_entry", "entryId":checkout, "id":"checkout"}));
+    let checked_out = reopened.until(|f| f["id"] == "checkout");
+    assert_eq!(checked_out["success"], true, "{checked_out}");
+    assert_eq!(checked_out["data"]["sessionId"], id);
+    assert_eq!(checked_out["data"]["sessionName"], "historical");
+    reopened.send(
+        json!({"type":"durable_list_detached_compaction_batches", "id":"same-list", "limit":1}),
+    );
+    let same = reopened.until(|f| f["id"] == "same-list");
+    assert_eq!(same["success"], true, "{same}");
+    assert_eq!(same["data"]["operationIds"], json!([operation]));
+    reopened.send(json!({"type":"get_entries", "id":"source"}));
+    let entries = reopened.until(|f| f["id"] == "source");
+    let leaf = entries["data"]["leafId"].as_str().unwrap();
+    reopened.send(json!({"type":"fork_at_entry", "entryId":leaf, "id":"switch"}));
+    let switched = reopened.until(|f| f["id"] == "switch");
+    assert_eq!(switched["success"], true, "{switched}");
+    assert_ne!(switched["data"]["sessionId"].as_str().unwrap(), id);
+    reopened.send(
+        json!({"type":"durable_list_detached_compaction_batches","id":"child-list","limit":1}),
+    );
+    let child = reopened.until(|f| f["id"] == "child-list");
+    assert_eq!(child["success"], true, "{child}");
+    assert_eq!(child["data"]["operationIds"], json!([]));
+    reopened.send(json!({"type":"durable_get_detached_compaction_input", "id":"child-read", "operationId":operation, "submissionId":submission}));
+    let read = reopened.until(|f| f["id"] == "child-read");
+    assert_eq!(read["success"], true, "{read}");
+    assert_eq!(read["data"]["operationId"], operation);
+    assert_eq!(read["data"]["submissionId"], json!(submission));
+    assert_eq!(read["data"].get("payload"), Some(&Value::Null));
     reopened.stop();
     server.join().unwrap();
 }
