@@ -99,6 +99,10 @@ cargo run -p pi-rs-durable --features text-cli --bin pi-rs-durable -- \
 
 テキスト RPC は `--json` とコマンド末尾のメッセージを `--rpc` に置き換えて起動する。標準入力から1行ごとに `prompt`、`abort`、`get_state`、`get_messages`、`get_last_assistant_text` を受け取る。最後のテキスト取得は保存済みモデルコンテキストを参照する。中断・失敗時の途中テキストは、現在のコンテキストとの一致を保存済みの指紋で確認できる場合に返す。`set_session_name` は表示名を履歴に追記し、`get_state` の `sessionName` で確認できる。HTTPS または数値ループバックの HTTP で OpenAI Responses に接続する場合は、`prompt`、`steer`、`follow_up` の `images` に `type: "image"`、`mimeType`、base64 の `data` を持つ画像を追加できる。画像は送信するモデル向けに調整した状態で保存する。実行中は `steer`、`follow_up`、または `streamingBehavior` 付きの `prompt` で追加入力を積む。待機中の `steer` と `follow_up` は再起動後も永続キューに残り、次の `prompt` まで生成を開始しない。待機中のステアは、前回からの入力を処理する場合も、次の生成の最初のモデルリクエストに配信モードに従って加える。待機中のフォローアップは、その応答の後に配信する。生成途中で再起動した場合も、ライブ更新と結果はその実行を開始した入力に紐付ける。`clear_queue` は未処理の入力をまとめて取り消し、種別ごとのテキストを返す。確定した途中出力は `message_update` イベントで返す。生成を再試行した場合は別のアシスタントメッセージを開始し、失敗時はその試行で保存した途中出力を返す。`abort` は実行中のターンが終了してから応答する。実行中止後に残ったキューは次の実行まで保存する。 Responses の要求サイズには、履歴と保留キューも含まれる。上限を超える画像入力は保存前に拒否される。
 
+### 分岐の要約
+
+`/tree` で移動する際に離れる経路の要約を生成し、移動と一緒に保存できる。RPC では `navigate_entry` で `summarize` を指定する。生成に失敗した場合や取り消した場合、処理中に会話が更新された場合は移動しない。
+
 ## 実験用 Durable TUI
 
 `pi` と `pi-rs-durable` を同じディレクトリにインストールしてから起動する。

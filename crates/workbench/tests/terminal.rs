@@ -3721,6 +3721,11 @@ fn durable_real_companion_tree_fork(with_image: bool) {
     master.write_all(b"\x1b[A\r").unwrap();
     output_until(&mut master, |text| {
         assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
+        text.contains("No summary")
+    });
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| {
+        assert!(!text.contains("\x1b[3J"), "scrollback purged: {text:?}");
         if !text.contains("Moved to selected entry") || (with_image && !text.contains(KITTY_IMAGE))
         {
             return false;

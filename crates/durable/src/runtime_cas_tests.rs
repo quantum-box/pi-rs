@@ -1286,6 +1286,7 @@ fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound()
         blocks: with_blocks.then(Vec::new),
         context_replacement: false,
         compaction: None,
+        branch_summary: None,
     };
     let earlier = serde_json::json!({"call_id":"shared","operation_id":"old","is_error":true});
     let messages = [
@@ -1400,6 +1401,169 @@ fn session_navigation_reedits_user_input_and_keeps_the_original_path() {
     assert!(
         matches!(&h.conversation(id).unwrap().messages[0], Message::User { content } if content == "first prompt")
     );
+}
+
+#[test]
+fn session_branch_summary_reopens_at_proven_interior_cut_and_fences_stale_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.extend(
+        ["shared", "edit me", "abandoned"].map(|content| Message::User {
+            content: content.into(),
+        }),
+    );
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    let [shared, target, original] = tree
+        .entries
+        .iter()
+        .map(|node| node.entry.id())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    assert_eq!(
+        plan.messages()
+            .iter()
+            .map(|message| message.history.id)
+            .collect::<Vec<_>>(),
+        [target, original]
+    );
+    h.set_session_name(id, "new name").unwrap();
+    assert!(
+        h.finish_session_branch_summary(plan, Some("stale".into()))
+            .is_err()
+    );
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 3);
+
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    let draft = h
+        .finish_session_branch_summary(plan, Some("Useful details".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.history.id, target);
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    let summary_node = tree
+        .entries
+        .iter()
+        .find(|node| Some(node.entry.id()) == tree.leaf_id)
+        .unwrap();
+    let SessionEntry::Message(entry) = &summary_node.entry else {
+        panic!("expected a summary message");
+    };
+    let summary = entry.branch_summary.as_ref().unwrap();
+    let summary_id = summary.id;
+    assert_eq!(summary_node.parent_id, Some(shared));
+    assert_eq!(summary.summary, "Useful details");
+    assert_eq!(
+        h.conversation(id).unwrap().messages,
+        [
+            Message::User {
+                content: "shared".into()
+            },
+            summary.message(),
+        ]
+    );
+    h.checkout_session_entry(id, original).unwrap();
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 3);
+    let fork = h.fork_by_entry_id(id, summary_id).unwrap();
+    assert_eq!(
+        h.conversation(fork).unwrap().messages.last(),
+        Some(&summary.message())
+    );
+    assert!(h.navigate_session_entry(id, summary_id).unwrap().is_none());
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 2);
+}
+
+#[test]
+fn session_branch_summary_from_a_user_leaf_keeps_the_parent_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let tree = |h: &Harness| {
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap()
+    };
+    let retained = [
+        Message::User {
+            content: "earlier prompt".into(),
+        },
+        Message::Assistant {
+            content: "retained reply".into(),
+            calls: Vec::new(),
+            replay: None,
+        },
+    ];
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.extend(retained.clone());
+    h.save(&state, Expected::Version(version)).unwrap();
+    let assistant = tree(&h).leaf_id.unwrap();
+
+    let plan = h.plan_session_branch_summary(id, assistant).unwrap();
+    assert!(plan.messages().is_empty());
+    assert!(
+        h.finish_session_branch_summary(plan, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tree(&h).leaf_id, Some(assistant));
+
+    let user = Message::User {
+        content: "pending prompt".into(),
+    };
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.push(user.clone());
+    h.save(&state, Expected::Version(version)).unwrap();
+    let user_id = tree(&h).leaf_id.unwrap();
+
+    for target in [user_id, assistant] {
+        h.checkout_session_entry(id, user_id).unwrap();
+        assert_eq!(tree(&h).leaf_id, Some(user_id));
+
+        let plan = h.plan_session_branch_summary(id, target).unwrap();
+        let [abandoned] = plan.messages() else {
+            panic!("expected the user leaf to be the only abandoned message");
+        };
+        assert_eq!(abandoned.history.id, user_id);
+        let draft = h
+            .finish_session_branch_summary(plan, Some("Pending work".into()))
+            .unwrap();
+        assert_eq!(
+            draft.map(|draft| draft.message),
+            (target == user_id).then(|| user.clone())
+        );
+
+        let tree = tree(&h);
+        let summary = tree.entries.last().unwrap();
+        assert_eq!(tree.leaf_id, Some(summary.entry.id()));
+        assert_eq!(summary.parent_id, Some(assistant));
+        let state = h.conversation(id).unwrap();
+        assert_eq!(state.messages.len(), 3);
+        assert_eq!(&state.messages[..2], &retained);
+    }
 }
 
 #[test]

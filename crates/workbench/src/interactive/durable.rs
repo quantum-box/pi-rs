@@ -120,7 +120,7 @@ struct Conversation {
     submissions: BTreeMap<Uuid, pi_rs::QueuedMessage>,
     tree: Option<TerminalTree>,
     tree_request: Option<Uuid>,
-    tree_leaf_check: Option<(Uuid, Uuid)>,
+    tree_leaf_check: Option<(Uuid, Uuid, u64)>,
     keybindings_warning: Option<String>,
     awaiting_history: bool,
     pending_events: Vec<Value>,
@@ -131,6 +131,8 @@ struct Conversation {
     history_tool_invocations: HashSet<Uuid>,
     copy_request: Option<CopyRequest>,
     navigation_pending: bool,
+    summary_pending: bool,
+    tree_before_summary: Option<Picker>,
     tree_action: TreeAction,
 }
 
@@ -336,6 +338,7 @@ impl Conversation {
                 }
                 if matches!(command, Some("fork_at_entry" | "navigate_entry")) {
                     self.navigation_pending = false;
+                    self.summary_pending = false;
                     if event["success"] == true {
                         self.tree = None;
                         self.copy_request = None;
@@ -794,6 +797,7 @@ impl Conversation {
     fn pick_tree(
         &mut self,
         view: &mut View,
+        args: &Cli,
         key: Option<KeyEvent>,
         keys: &Keys,
         mut send: impl FnMut(Value) -> Result<()>,
@@ -805,6 +809,12 @@ impl Conversation {
             return Ok(false);
         };
         if self.navigation_pending {
+            if self.summary_pending
+                && key.is_some_and(|key| keys.action(key, true) == Some("app.interrupt"))
+            {
+                send(json!({"type":"abort"}))?;
+                self.summary_pending = false;
+            }
             view.picker = Some(picker);
             return Ok(true);
         }
@@ -814,6 +824,10 @@ impl Conversation {
         };
         match input {
             Input::Cancel => {
+                if let Some(original) = self.tree_before_summary.take() {
+                    view.picker = Some(original);
+                    return Ok(true);
+                }
                 self.tree = None;
                 return Ok(true);
             }
@@ -826,21 +840,51 @@ impl Conversation {
                         // The picker can outlive the turn that produced its snapshot.
                         let request = Uuid::new_v4();
                         send(json!({"type":"get_entries","id":request,"since":row.id}))?;
-                        self.tree_leaf_check = Some((request, row.id));
+                        self.tree_leaf_check = Some((request, row.id, record));
                         self.navigation_pending = true;
                     } else if self.busy() {
                         picker.show_feedback(Err(
                             "Wait for the current turn before changing the session position".into(),
                         ));
+                    } else if matches!(self.tree_action, TreeAction::Checkout)
+                        && args.settings.value()["branchSummary"]["skipPrompt"] != true
+                    {
+                        view.picker = Some(tree_summary_picker(record));
+                        self.tree_before_summary = Some(picker);
+                        return Ok(true);
                     } else {
-                        let command = match self.tree_action {
-                            TreeAction::Checkout => "navigate_entry",
-                            TreeAction::Fork => "fork_at_entry",
-                        };
-                        send(json!({"type":command,"entryId":row.id}))?;
-                        self.navigation_pending = true;
+                        self.navigate(row.id, false, None, args, &mut send)?;
                     }
                 }
+            }
+            Input::Select(
+                Selection::CheckoutWithoutSummary(record) | Selection::CheckoutWithSummary(record),
+            ) => {
+                let summarize = matches!(input, Input::Select(Selection::CheckoutWithSummary(_)));
+                if let Some(row) = tree.row(record) {
+                    self.navigate(row.id, summarize, None, args, &mut send)?;
+                }
+                view.picker = self.tree_before_summary.take();
+                if self.summary_pending
+                    && let Some(picker) = &mut view.picker
+                {
+                    picker.show_feedback(Ok("Summarizing branch".into()));
+                }
+                return Ok(true);
+            }
+            Input::Select(Selection::EditBranchSummary(record)) => {
+                view.local_editor = Some((
+                    LocalEditor::BranchSummary(record),
+                    crate::ui::dialog::Dialog::new(
+                        Uuid::new_v4(),
+                        pi_rs::UiRequest::Editor {
+                            title: "Custom summarization instructions".into(),
+                            initial_value: None,
+                            timeout: None,
+                        },
+                    ),
+                ));
+                return Ok(true);
             }
             Input::CopyTreeRecord(record) => {
                 if let Some(row) = tree.row(record) {
@@ -866,13 +910,35 @@ impl Conversation {
         Ok(true)
     }
 
+    fn navigate(
+        &mut self,
+        entry: Uuid,
+        summarize: bool,
+        instructions: Option<String>,
+        args: &Cli,
+        send: impl FnOnce(Value) -> Result<()>,
+    ) -> Result<()> {
+        let command = match self.tree_action {
+            TreeAction::Checkout => "navigate_entry",
+            TreeAction::Fork => "fork_at_entry",
+        };
+        send(json!({
+            "type":command, "entryId":entry, "summarize":summarize,
+            "instructions":instructions, "reserve_tokens":branch_summary_reserve(args),
+        }))?;
+        self.navigation_pending = true;
+        self.summary_pending = summarize;
+        Ok(())
+    }
+
     fn confirm_tree_pick(
         &mut self,
         view: &mut View,
+        args: &Cli,
         response: &Value,
         send: impl FnOnce(Value) -> Result<()>,
     ) -> Result<bool> {
-        let Some((request, selected)) = self.tree_leaf_check else {
+        let Some((request, selected, record)) = self.tree_leaf_check else {
             return Ok(false);
         };
         if response["type"] != "response"
@@ -900,9 +966,11 @@ impl Conversation {
                     "Wait for the current turn before changing the session position".into(),
                 ));
             }
+        } else if args.settings.value()["branchSummary"]["skipPrompt"] != true {
+            self.tree_before_summary = view.picker.take();
+            view.picker = Some(tree_summary_picker(record));
         } else {
-            send(json!({"type":"navigate_entry","entryId":selected}))?;
-            self.navigation_pending = true;
+            self.navigate(selected, false, None, args, send)?;
         }
         Ok(true)
     }
@@ -974,6 +1042,12 @@ impl TerminalTree {
                 Some("compaction") => (
                     TreeEntryKind::Message,
                     "[compaction]: ".into(),
+                    "borderAccent",
+                    entry["summary"].as_str().unwrap_or_default().to_owned(),
+                ),
+                Some("branch_summary") => (
+                    TreeEntryKind::Message,
+                    "[branch summary]: ".into(),
                     "borderAccent",
                     entry["summary"].as_str().unwrap_or_default().to_owned(),
                 ),
@@ -1069,6 +1143,12 @@ fn message_text(message: &Value) -> String {
 fn append_message(view: &mut View, message: &Value) {
     let text = message_text(message);
     match message["role"].as_str() {
+        Some("branchSummary") => view.append_entry(Entry::Summary {
+            id: view.lines.len() as u64 + 1,
+            kind: SummaryKind::Branch,
+            text,
+            expanded: None,
+        }),
         Some("user") => {
             view.remember_prompt(&text);
             view.append_entry(Entry::User(text.into()));
@@ -1379,9 +1459,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                 match worker.events.try_recv() {
                     Ok(event) => {
                         let event = event?;
-                        if !conversation
-                            .confirm_tree_pick(&mut view, &event, |request| worker.send(request))?
-                        {
+                        if !conversation.confirm_tree_pick(&mut view, &args, &event, |request| {
+                            worker.send(request)
+                        })? {
                             conversation.event(&mut view, &mut args, event);
                         }
                     }
@@ -1437,12 +1517,41 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     deferred_input.push_back(event);
                 }
                 Some(InputEvent::Event(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if let Some((LocalEditor::BranchSummary(record), mut dialog)) =
+                        view.local_editor.take()
+                    {
+                        match dialog.input(key, &keys) {
+                            Some(pi_rs::UiResponse::Text(text)) => {
+                                if let Some(row) =
+                                    conversation.tree.as_ref().and_then(|tree| tree.row(record))
+                                {
+                                    conversation.navigate(
+                                        row.id,
+                                        true,
+                                        Some(text),
+                                        &args,
+                                        |request| worker.send(request),
+                                    )?;
+                                }
+                                view.picker = conversation.tree_before_summary.take();
+                                if let Some(picker) = &mut view.picker {
+                                    picker.show_feedback(Ok("Summarizing branch".into()));
+                                }
+                            }
+                            Some(_) => view.picker = Some(tree_summary_picker(record)),
+                            None => {
+                                view.local_editor =
+                                    Some((LocalEditor::BranchSummary(record), dialog))
+                            }
+                        }
+                        continue;
+                    }
                     if key.code == KeyCode::Esc && conversation.tree_request.take().is_some() {
                         continue;
                     }
-                    if conversation
-                        .pick_tree(&mut view, Some(key), &keys, |request| worker.send(request))?
-                    {
+                    if conversation.pick_tree(&mut view, &args, Some(key), &keys, |request| {
+                        worker.send(request)
+                    })? {
                         continue;
                     }
                     if let Some(action) = viewport_action(&keys, key, args.tui_mode) {
@@ -1542,7 +1651,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             usize::from(mouse.row).checked_sub(view.fullscreen_header_rows)
                     {
                         if matches!(picker.mouse(mouse.kind, row), MouseInput::Activate) {
-                            conversation.pick_tree(&mut view, None, &keys, |request| {
+                            conversation.pick_tree(&mut view, &args, None, &keys, |request| {
                                 worker.send(request)
                             })?;
                         }
@@ -1558,7 +1667,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                     });
                 }
                 Some(InputEvent::Event(Event::Paste(text))) => {
-                    if let Some(picker) = &mut view.picker {
+                    if let Some((_, dialog)) = &mut view.local_editor {
+                        dialog.paste(&text);
+                    } else if let Some(picker) = &mut view.picker {
                         picker.paste(&text);
                     } else {
                         view.paste_editor_text(&text);
@@ -3073,7 +3184,8 @@ for line in sys.stdin:
         };
         let response = json!({
             "type": "response", "command": "navigate_entry", "success": true,
-            "data": {"messages": [], "editorDraft": {
+            "data": {"sessionId": "test-session", "sessionName": "Earlier title",
+                "messages": [], "editorDraft": {
                 "role": "user", "content": [
                     {"type":"text","text":"original draft"},
                     {"type":"image","mimeType":"image/png","data":"aW1hZ2U="}
@@ -3082,6 +3194,7 @@ for line in sys.stdin:
         });
         conversation.event(&mut view, &mut args, response.clone());
         assert!(!conversation.navigation_pending);
+        assert_eq!(view.session_name.as_deref(), Some("Earlier title"));
         assert_eq!(view.editor.text, "original draft");
         assert_eq!(view.draft_images[0].data, "aW1hZ2U=");
         view.editor.replace("existing draft".into());
@@ -3113,6 +3226,62 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn durable_tree_offers_to_summarize_the_current_user_leaf() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.json");
+        std::fs::write(&settings, r#"{"branchSummary":{"skipPrompt":false}}"#).unwrap();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings).unwrap();
+
+        let parent = Uuid::from_u128(1);
+        let user = Uuid::from_u128(2);
+        let snapshot = json!({"success":true,"data":{"leafId":user,"entries":[
+            {"id":parent,"parentId":null,"type":"message","message":{
+                "role":"assistant","content":[{"type":"text","text":"Earlier reply"}]
+            }},
+            {"id":user,"parentId":parent,"type":"message","message":{
+                "role":"user","content":[{"type":"text","text":"Pending prompt"}]
+            }}
+        ]}});
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        conversation.show_tree(&mut view, &args, &snapshot, None);
+        let mut requests = Vec::new();
+        let keys = Keys::default();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(
+            conversation
+                .pick_tree(&mut view, &args, Some(enter), &keys, |request| {
+                    requests.push(request);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert!(requests.is_empty());
+        assert!(matches!(
+            view.picker.as_ref().and_then(Picker::selected),
+            Some(Selection::CheckoutWithoutSummary(2))
+        ));
+
+        for key in [down, enter] {
+            assert!(
+                conversation
+                    .pick_tree(&mut view, &args, Some(key), &keys, |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        }
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["type"], "navigate_entry");
+        assert_eq!(requests[0]["entryId"], json!(user));
+        assert_eq!(requests[0]["summarize"], true);
+    }
+
+    #[test]
     fn durable_tree_checks_the_current_leaf_when_the_picker_outlives_a_turn() {
         let selected = Uuid::from_u128(1);
         let next = Uuid::from_u128(2);
@@ -3134,7 +3303,7 @@ for line in sys.stdin:
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             assert!(
                 conversation
-                    .pick_tree(&mut view, Some(enter), &Keys::default(), |request| {
+                    .pick_tree(&mut view, &args, Some(enter), &Keys::default(), |request| {
                         requests.push(request);
                         Ok(())
                     })
@@ -3149,7 +3318,7 @@ for line in sys.stdin:
             });
             assert!(
                 conversation
-                    .confirm_tree_pick(&mut view, &response, |request| {
+                    .confirm_tree_pick(&mut view, &args, &response, |request| {
                         requests.push(request);
                         Ok(())
                     })
@@ -3163,12 +3332,13 @@ for line in sys.stdin:
                     entry, Entry::Notice(text) if text == "Already at this point"
                 )));
             } else {
-                assert_eq!(
-                    requests[1],
-                    json!({"type":"navigate_entry","entryId":selected})
-                );
-                assert!(view.picker.is_some());
-                assert!(conversation.navigation_pending);
+                assert_eq!(requests.len(), 1);
+                assert!(conversation.tree_before_summary.is_some());
+                assert!(matches!(
+                    view.picker.as_ref().and_then(Picker::selected),
+                    Some(Selection::CheckoutWithoutSummary(1) | Selection::CheckoutWithSummary(1))
+                ));
+                assert!(!conversation.navigation_pending);
             }
         }
     }
