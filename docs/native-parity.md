@@ -8834,6 +8834,8 @@ definitions and explicit overrides retain their usual precedence. When a model
 is selected during a reply, the terminal worker applies the same account
 catalog snapshot as the parent. Cycling models during a reply uses the account
 catalog and scope of the pending or most recently accepted model selection.
+Cycling skips candidates excluded by the cached catalog of the account they
+would use, while keeping explicit local model definitions eligible.
 A refresh that completes during a reply still allows steering and follow-up
 input in the active session. Before sending, the terminal checks the queued
 message against the 8 MiB serialized size limit,
