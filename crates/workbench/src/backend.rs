@@ -386,8 +386,7 @@ struct LiveModelRequest {
     thinking: Option<String>,
     reported_reasoning: Option<bool>,
     reported_thinking: bool,
-    #[serde(default)]
-    preserve_relay_model: bool,
+    relay_model_override: Option<super::model_profiles::RelayModelOverride>,
     // An omitted field keeps the worker's snapshot. Null restores the bundled catalog.
     #[serde(default, deserialize_with = "deserialize_openrouter_catalog")]
     openrouter_catalog: Option<Value>,
@@ -411,7 +410,7 @@ pub(super) fn terminal_live_model_request(id: Uuid, selected: &Cli) -> Value {
         "thinking": selected.thinking,
         "reported_thinking": super::thinking::reported(selected).is_some(),
         "reported_reasoning": super::thinking::adopted_reasoning(selected),
-        "preserve_relay_model": selected.saved_relay_model().is_some(),
+        "relay_model_override": selected.model_profiles.relay_model_override,
         "openrouter_catalog": selected.model_profiles.openrouter_snapshot(),
     })
 }
@@ -4780,10 +4779,10 @@ async fn select_live_model(
         thinking,
         reported_reasoning,
         reported_thinking,
-        preserve_relay_model,
+        relay_model_override,
         openrouter_catalog,
     } = request;
-    let (mut args, mcp_catalog) = {
+    let (mut args, mcp_catalog, rpc_selection) = {
         let state = active.lock().expect("worker control");
         let Some(live) = state.live_model.as_ref().filter(|live| live.id == run_id) else {
             return Ok(false);
@@ -4795,12 +4794,7 @@ async fn select_live_model(
             args.llama_chat_catalog
                 .clone_from(&accepted.llama_chat_catalog);
         }
-        if live.rpc_adopted.is_none()
-            && !(preserve_relay_model && args.provider.id() == provider && args.model == model)
-        {
-            args.model_profiles.relay_model_override = None;
-        }
-        (args, live.mcp_catalog.clone())
+        (args, live.mcp_catalog.clone(), live.rpc_adopted.is_some())
     };
     // Use the normalized catalog from the terminal parent, just as at bootstrap.
     if args.terminal_managed_worker
@@ -4816,6 +4810,21 @@ async fn select_live_model(
         .model_profiles
         .provider(&provider)
         .ok_or_else(|| Error::Config("Unknown model provider".into()))?;
+    if !rpc_selection {
+        args.model_profiles.relay_model_override = None;
+        if let Some(alias) = relay_model_override {
+            let validated = (alias.provider == provider.id()
+                && alias.advertised == model
+                && alias.saved.eq_ignore_ascii_case(&model)
+                && super::model_selection::is_qwen_token_plan(&provider))
+            .then(|| args.relay_model_override(&provider, &alias.saved, &model))
+            .flatten()
+            .filter(|route| route.endpoint == alias.endpoint);
+            args.model_profiles.relay_model_override = Some(
+                validated.ok_or_else(|| Error::Config("Invalid live relay model route".into()))?,
+            );
+        }
+    }
     args.activate_provider(provider, Some(&model))?;
     args.model = model;
     if args.uses_llama_chat_router() {
@@ -5263,7 +5272,7 @@ mod relay_live_model_tests {
                         thinking: Some("low".into()),
                         reported_reasoning: Some(true),
                         reported_thinking: true,
-                        preserve_relay_model: !rpc,
+                        relay_model_override: selected.model_profiles.relay_model_override.clone(),
                         openrouter_catalog: None,
                     },
                     None,
@@ -5306,6 +5315,45 @@ mod relay_live_model_tests {
             selected.restore_session_model(&session).unwrap();
             assert_model(&selected, "low");
         }
+
+        // A live terminal cycle can introduce an alias the worker did not start with.
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        args.record_automatic_model_selection(&mut session).unwrap();
+        let live = LiveModelRun::new(&args, false, session.session_id(), None);
+        let run_id = live.id;
+        let state = Mutex::new(ControlState {
+            live_model: Some(live),
+            ..Default::default()
+        });
+        let alias = args.qwen_relay_alias(&args.provider, saved).unwrap();
+        let selected = args
+            .prepare_model_change_with_relay_override(
+                args.provider.clone(),
+                advertised.into(),
+                Some("low".into()),
+                pi_rs::ModelSelectSource::Cycle,
+                super::super::ModelChangeMode::Live,
+                Some(alias),
+            )
+            .unwrap();
+        let request = terminal_live_model_request(Uuid::new_v4(), &selected);
+        let Request::SelectLiveModel(request) = serde_json::from_value(request).unwrap() else {
+            panic!("expected live model request");
+        };
+        assert!(
+            select_live_model(&state, run_id, request, None)
+                .await
+                .unwrap()
+        );
+        let live = state.into_inner().unwrap().live_model.unwrap();
+        let snapshot = Mutex::new(SessionSnapshot::from_session(&session, false));
+        let (adopted, _, _) =
+            settle_live_model(live, &args, &snapshot, Some(&mut session)).unwrap();
+        assert_model(&adopted, "low");
+        assert_eq!(
+            session.model_selection(),
+            Some((saved.into(), Some("low".into())))
+        );
     }
 }
 

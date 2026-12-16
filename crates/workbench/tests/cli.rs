@@ -14472,6 +14472,93 @@ fn qwen_relay_advertised_spelling_keeps_bundled_limits_in_print_rpc_and_resume()
 }
 
 #[test]
+fn qwen_saved_defaults_use_the_advertised_spelling_on_startup_and_new_session() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    for (saved, advertised) in [
+        ("qwen3.6-flash", "QWEN3.6-FLASH"),
+        ("qwen4-max-preview", "QWEN4-MAX-PREVIEW"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers": {
+                (PROVIDER): {
+                    "baseUrl": base,
+                    "apiKey": "fixture-relay",
+                    "modelOverrides": {(saved): {"maxTokens": 8192}}
+                },
+                "ollama": {"baseUrl": "http://127.0.0.1:1/v1"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({
+                "defaultProvider": PROVIDER,
+                "defaultModel": saved,
+                "defaultThinkingLevel": "off",
+                "modelThinkingLevels": {(format!("{PROVIDER}/{saved}")): "high"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let first = format!("{PROVIDER}/qwen4-max");
+        let scoped = format!("{first},{PROVIDER}/{saved}:low");
+        for (flags, expected_level) in [
+            (&[][..], "high"),
+            (&["--models", scoped.as_str()][..], "low"),
+        ] {
+            let listed = qwen_relay_catalog_fixture(
+                listener.try_clone().unwrap(),
+                vec![Some(vec!["qwen4-max", advertised])],
+            );
+            for state in saved_session_states(saved_model_rpc(root.path(), flags, &[])) {
+                assert_eq!(state["model"]["id"], advertised, "{state}");
+                assert_eq!(state["model"]["maxTokens"], 8192, "{state}");
+                assert_eq!(state["thinkingLevel"], expected_level, "{state}");
+            }
+            listed.join().unwrap();
+        }
+
+        // The RPC workspace initialization can retry a failed bundled default lookup.
+        let failures = if saved == "qwen3.6-flash" {
+            vec![None, None]
+        } else {
+            vec![None]
+        };
+        let listed = qwen_relay_catalog_fixture(listener.try_clone().unwrap(), failures);
+        let output = relay_fixture_rpc(
+            root.path(),
+            &[],
+            &[],
+            b"{\"id\":\"state\",\"type\":\"get_state\"}\n",
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let state = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["id"] == "state")
+            .unwrap();
+        assert_eq!(state["data"]["model"]["id"], saved, "{state}");
+        assert_eq!(state["data"]["model"]["maxTokens"], 8192, "{state}");
+        listed.join().unwrap();
+
+        let (_, authorization, body) =
+            qwen_relay_print_request(root.path(), &[], listener, &[advertised]);
+        assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
+        assert_eq!(body["model"], advertised, "{body}");
+        assert_eq!(body["max_tokens"], 8192, "{body}");
+    }
+}
+
+#[test]
 fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";

@@ -827,6 +827,7 @@ struct DiscoveredModelNames {
     models: Vec<String>,
     provider_count: Option<usize>,
     llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
+    restore_catalogs: Vec<super::CompleteCatalog>,
 }
 
 struct ModelDiscovery {
@@ -4521,6 +4522,9 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected
+            .complete_catalogs
+            .clone_from(&args.complete_catalogs);
         selected
             .model_scope_patterns
             .clone_from(&args.model_scope_patterns);
@@ -8909,8 +8913,12 @@ async fn run_terminal(
                     models,
                     provider_count,
                     llama_chat,
+                    restore_catalogs,
                 })) => {
                     view.model_list = None;
+                    for catalog in restore_catalogs {
+                        args.remember_advertised_models(catalog);
+                    }
                     if let Some(catalog) = llama_chat {
                         args.llama_chat_catalog = Some(catalog);
                     }
@@ -11960,10 +11968,9 @@ fn save_default_model(
 ) -> Result<()> {
     let qualified = format!("{}/{default_model}", provider.id());
     let add_to_scope = args.has_model_scope()
-        && !args
-            .model_scope
-            .iter()
-            .any(|choice| &choice.provider == provider && choice.model == model);
+        && !args.model_scope.iter().any(|choice| {
+            &choice.provider == provider && (choice.model == model || choice.model == default_model)
+        });
     let mut values = vec![
         ("defaultProvider".into(), json!(provider.id())),
         ("defaultModel".into(), json!(default_model)),
@@ -12044,30 +12051,32 @@ fn prepare_model_cycle(
     reverse: bool,
     mode: crate::ModelChangeMode,
 ) -> Result<Option<Cli>> {
-    next_cycle_model(current, catalog_owner, models, reverse)
-        .map(|choice| {
-            current.prepare_model_change(
-                choice.provider,
-                choice.model,
-                choice.thinking,
-                pi_rs::ModelSelectSource::Cycle,
-                mode,
-            )
-        })
-        .transpose()
+    cycle_candidates(current, catalog_owner, models).prepare(current, reverse, mode, || Ok(()))
 }
 
+#[cfg(test)]
 fn next_cycle_model(
     current: &Cli,
     catalog_owner: &Cli,
     models: &[String],
     reverse: bool,
 ) -> Option<super::model_selection::ScopedChoice> {
-    use super::model_selection::{ScopedChoice, next_model, qualified_model};
+    let mut candidates = cycle_candidates(current, catalog_owner, models);
+    openrouter_catalog::filter_cycle_candidates(current, &mut candidates.choices);
+    candidates.next(current, reverse)
+}
 
-    let mut choices = if current.has_model_scope() {
-        current.model_scope.clone()
-    } else {
+fn cycle_candidates(
+    current: &Cli,
+    catalog_owner: &Cli,
+    models: &[String],
+) -> super::model_selection::CycleCandidates {
+    use super::model_selection::{CycleCandidates, ScopedChoice, qualified_model};
+
+    if current.has_model_scope() {
+        return CycleCandidates::for_scope(current);
+    }
+    let choices = {
         // Discovery results belong to the settled selection.
         let mut rebased;
         let models = if current.model_profiles.openrouter_snapshot()
@@ -12089,8 +12098,10 @@ fn next_cycle_model(
             })
             .collect()
     };
-    openrouter_catalog::filter_cycle_candidates(current, &mut choices);
-    next_model(current, &choices, reverse)
+    CycleCandidates {
+        choices,
+        ..Default::default()
+    }
 }
 
 fn model_cycle_status(args: &Cli, reasoning: Option<bool>) -> String {
@@ -12714,6 +12725,7 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
 }
 
 fn start_model_discovery(args: &Cli, view: &mut View, intent: ModelListIntent) {
+    let generation = super::rpc::next_model_generation(args);
     let args = args.clone();
     let thinking = matches!(intent, ModelListIntent::ThinkingSettings);
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -12739,6 +12751,12 @@ fn start_model_discovery(args: &Cli, view: &mut View, intent: ModelListIntent) {
             let llama_chat = catalogs
                 .iter()
                 .find_map(|catalog| catalog.llama_chat.clone());
+            let restore_catalogs = catalogs
+                .iter()
+                .filter_map(|catalog| {
+                    super::model_selection::restorable_catalog(&args, catalog, generation)
+                })
+                .collect();
             let mut models: Vec<_> = catalogs
                 .into_iter()
                 .flat_map(|catalog| {
@@ -12757,6 +12775,7 @@ fn start_model_discovery(args: &Cli, view: &mut View, intent: ModelListIntent) {
                 models,
                 provider_count,
                 llama_chat,
+                restore_catalogs,
             })
         })();
         let _ = sender.send(result);
@@ -15653,6 +15672,88 @@ mod tests {
     }
 
     #[test]
+    fn terminal_qwen_cycle_keeps_scope_order_and_filters_the_confirmed_route() {
+        use super::*;
+        use crate::model_selection::{Catalog, restorable_catalog};
+        use clap::Parser;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const FIRST: &str = "qwen4-max";
+        const HIDDEN: &str = "qwen3.8-max";
+        const LAST: &str = "qwen3.6-flash";
+        const ADVERTISED: &str = "QWEN3.6-FLASH";
+        const ALTERNATE: &str = "qwen4-max-preview";
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {(PROVIDER): {
+                "baseUrl": "https://relay.example/v1",
+                "apiKey": "fixture",
+                "modelOverrides": {
+                    (LAST): {"maxTokens": 8192},
+                    (ALTERNATE): {"headers": {"Authorization": "Bearer alternate"}}
+                }
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = FIRST.into();
+        args.model_is_literal = true;
+        let scope_catalog = Catalog::static_models(
+            &args,
+            args.provider.clone(),
+            [FIRST, HIDDEN, LAST, ALTERNATE].map(str::to_owned).to_vec(),
+        );
+        args.resolve_model_scope(
+            vec![
+                format!("{PROVIDER}/{FIRST}"),
+                format!("{PROVIDER}/{HIDDEN}"),
+                format!("{PROVIDER}/{LAST}:low"),
+                format!("{PROVIDER}/{ALTERNATE}"),
+            ],
+            &[scope_catalog],
+        );
+        let next = |args: &Cli, reverse| {
+            next_cycle_model(args, args, &[], reverse).map(|choice| choice.model)
+        };
+        assert_eq!(next(&args, false).as_deref(), Some(HIDDEN));
+        let publish = |args: &mut Cli, ids: &[&str], generation| {
+            let mut catalog = Catalog::static_models(args, args.provider.clone(), Vec::new());
+            catalog.advertised_models = Some(ids.iter().map(|id| (*id).to_owned()).collect());
+            args.remember_advertised_models(
+                restorable_catalog(args, &catalog, generation).unwrap(),
+            );
+        };
+        publish(&mut args, &[ADVERTISED, FIRST, "QWEN4-MAX-PREVIEW"], 1);
+        assert_eq!(next(&args, false).as_deref(), Some(ADVERTISED));
+        assert_eq!(next(&args, true).as_deref(), Some(ALTERNATE));
+        let selected = prepare_model_cycle(&args, &args, &[], false, crate::ModelChangeMode::Idle)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.model, ADVERTISED);
+        assert_eq!(selected.recorded_model(), LAST);
+        assert_eq!(selected.thinking.as_deref(), Some("low"));
+        assert_eq!(
+            selected.selected_model_metadata().unwrap().max_tokens,
+            Some(8192)
+        );
+        assert_eq!(next(&selected, false).as_deref(), Some(ALTERNATE));
+        assert_eq!(next(&selected, true).as_deref(), Some(FIRST));
+
+        args.model_scope.retain(|choice| choice.model != ALTERNATE);
+        publish(&mut args, &[FIRST], 2);
+        assert_eq!(next(&args, false), None);
+        assert_eq!(next(&args, true), None);
+        publish(&mut args, &[FIRST, LAST, ADVERTISED], 3);
+        assert_eq!(next(&args, false).as_deref(), Some(LAST));
+        assert_eq!(next(&args, true).as_deref(), Some(LAST));
+        args.model = LAST.into();
+        publish(&mut args, &[ADVERTISED], 4);
+        assert_eq!(next(&args, false), None);
+        assert_eq!(next(&args, true), None);
+    }
+
+    #[test]
     fn save_default_model_preserves_qwen_relay_settings_after_reload() {
         use super::*;
         use clap::Parser;
@@ -15687,8 +15788,6 @@ mod tests {
         }
 
         const PROVIDER: &str = "qwen-token-plan-individual";
-        const SAVED: &str = "qwen4-max-preview";
-        const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
         let home = super::super::config::agent_dir();
         let settings_path = home.join("settings.json");
         let models_path = home.join("models.json");
@@ -15712,22 +15811,52 @@ mod tests {
             args.apply_model_thinking_defaults();
             args
         };
-        for (advertised_override, reloaded_id, max_tokens, thinking) in [
-            (false, "Qwen4-Max-Preview", 8192, "xhigh"),
-            (true, ADVERTISED, 4096, "low"),
+        for (saved, advertised, reloaded_id, advertised_override, max_tokens, thinking) in [
+            (
+                "qwen4-max-preview",
+                "QWEN4-MAX-PREVIEW",
+                "Qwen4-Max-Preview",
+                false,
+                8192,
+                "xhigh",
+            ),
+            (
+                "qwen4-max-preview",
+                "QWEN4-MAX-PREVIEW",
+                "QWEN4-MAX-PREVIEW",
+                true,
+                4096,
+                "low",
+            ),
+            (
+                "qwen3.6-flash",
+                "QWEN3.6-FLASH",
+                "Qwen3.6-Flash",
+                false,
+                8192,
+                "xhigh",
+            ),
+            (
+                "qwen3.6-flash",
+                "QWEN3.6-FLASH",
+                "QWEN3.6-FLASH",
+                true,
+                4096,
+                "low",
+            ),
         ] {
-            let mut levels = json!({(format!("{PROVIDER}/{SAVED}")):"xhigh"});
-            let mut overrides = json!({(SAVED):{"maxTokens":8192}});
+            let mut levels = json!({(format!("{PROVIDER}/{saved}")):"xhigh"});
+            let mut overrides = json!({(saved):{"maxTokens":8192}});
             if advertised_override {
-                levels[format!("{PROVIDER}/{ADVERTISED}")] = json!("low");
-                overrides[ADVERTISED] = json!({"maxTokens":4096});
+                levels[format!("{PROVIDER}/{advertised}")] = json!("low");
+                overrides[advertised] = json!({"maxTokens":4096});
             }
             let settings = json!({
                 "defaultProvider":PROVIDER,
-                "defaultModel":SAVED,
+                "defaultModel":saved,
                 "defaultThinkingLevel":"off",
                 "modelThinkingLevels":levels,
-                "enabledModels":[format!("{PROVIDER}/{SAVED}")],
+                "enabledModels":[format!("{PROVIDER}/{saved}")],
             });
             let models = json!({"providers":{(PROVIDER):{
                 "baseUrl":"http://127.0.0.1:1/v1",
@@ -15736,9 +15865,9 @@ mod tests {
             std::fs::write(&settings_path, settings.to_string()).unwrap();
             std::fs::write(&models_path, models.to_string()).unwrap();
 
-            let mut selected = load_selection(ADVERTISED);
-            assert_eq!(selected.model, ADVERTISED);
-            assert_eq!(selected.recorded_model(), SAVED);
+            let mut selected = load_selection(advertised);
+            assert_eq!(selected.model, advertised);
+            assert_eq!(selected.recorded_model(), saved);
             save_current_default_model(&mut selected).unwrap();
             drop(selected);
             let persisted: Value =
@@ -15751,7 +15880,7 @@ mod tests {
 
             let reloaded = load_selection(reloaded_id);
             assert_eq!(reloaded.model, reloaded_id);
-            assert_eq!(reloaded.recorded_model(), SAVED);
+            assert_eq!(reloaded.recorded_model(), saved);
             assert_eq!(reloaded.effective_max_output_tokens(), max_tokens);
             assert_eq!(reloaded.thinking.as_deref(), Some(thinking));
         }
@@ -15852,6 +15981,7 @@ mod tests {
                     models: Vec::new(),
                     provider_count: Some(0),
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .is_err()
         );
@@ -22742,6 +22872,7 @@ exit {exit}
                 models: view.available_models.clone(),
                 provider_count: Some(1),
                 llama_chat: None,
+                restore_catalogs: Vec::new(),
             }))
             .unwrap();
         assert!(matches!(
@@ -22843,6 +22974,7 @@ exit {exit}
                     models: vec![model.into()],
                     provider_count: Some(1),
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .unwrap();
             let discovery = view.model_list.take().unwrap();
@@ -22917,6 +23049,7 @@ exit {exit}
                 models: vec![relay_model.into(), format!("openrouter/{account_model}")],
                 provider_count: Some(1),
                 llama_chat: None,
+                restore_catalogs: Vec::new(),
             }))
             .unwrap();
         let discovery = view.model_list.take().unwrap();
@@ -23236,6 +23369,7 @@ exit {exit}
                     models: vec![removed.into()],
                     provider_count: None,
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .is_err()
         );
@@ -24017,6 +24151,7 @@ exit {exit}
                     models: vec!["stale".into()],
                     provider_count: Some(1),
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .is_err()
         );

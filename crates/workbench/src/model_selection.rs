@@ -3,7 +3,10 @@ use std::{cmp::Ordering, collections::BTreeMap};
 
 use pi_rs::{Error, Result};
 
-use super::{Cli, Provider, model_auth::Credential, operation_models::LlamaCachePolicy};
+use super::{
+    Cli, CompleteCatalog, ModelChangeMode, Provider, model_auth::Credential,
+    model_profiles::RelayModelOverride, openrouter_catalog, operation_models::LlamaCachePolicy,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -1710,6 +1713,156 @@ fn canonical(model: String, ids: &[String], aliases: &[(String, String)]) -> Str
     if id == model { model } else { id.to_owned() }
 }
 
+pub(super) fn keeps_relay_catalog(args: &Cli, provider: &Provider) -> bool {
+    args.model_profiles.warning().is_none()
+        && is_qwen_token_plan(provider)
+        && args.retirement_requires_relay_catalog(provider)
+}
+
+pub(super) fn restorable_catalog(
+    args: &Cli,
+    catalog: &Catalog,
+    generation: u64,
+) -> Option<CompleteCatalog> {
+    if catalog.provider == Provider::Ollama {
+        args.complete_catalog(catalog, generation)
+    } else {
+        keeps_relay_catalog(args, &catalog.provider)
+            .then(|| args.complete_catalog(catalog, generation))
+            .flatten()
+    }
+}
+
+fn scoped_cycle_model<'a>(args: &'a Cli, choice: &'a ScopedChoice) -> Option<&'a str> {
+    let provider = &choice.provider;
+    let model = &choice.model;
+    if provider != &Provider::Ollama && !keeps_relay_catalog(args, provider) {
+        return Some(model);
+    }
+    let Some(advertised) = args.advertised_models(provider) else {
+        return Some(model);
+    };
+    // A provider-wide list only governs models on its own route.
+    if advertised.contains(model)
+        || args
+            .model_profiles
+            .configured_model_ids(provider)
+            .any(|id| id == model)
+        || !args.models_share_catalog_route(provider, Some(model), None)
+    {
+        return Some(model);
+    }
+    if provider == &Provider::Ollama {
+        return None;
+    }
+    args.unique_qwen_relay_spelling(provider, model, advertised)
+}
+
+#[derive(Default)]
+pub(super) struct CycleCandidates {
+    pub(super) choices: Vec<ScopedChoice>,
+    pub(super) relay_overrides: Vec<RelayModelOverride>,
+}
+
+impl CycleCandidates {
+    pub(super) fn for_scope(args: &Cli) -> Self {
+        let mut candidates = Self::default();
+        for choice in &args.model_scope {
+            let Some(model) = scoped_cycle_model(args, choice) else {
+                continue;
+            };
+            let mut candidate = choice.clone();
+            if model != choice.model {
+                // An exact scope entry keeps its own position and thinking level.
+                if args
+                    .model_scope
+                    .iter()
+                    .chain(&candidates.choices)
+                    .any(|entry| entry.provider == choice.provider && entry.model == model)
+                {
+                    continue;
+                }
+                candidates.relay_overrides.extend(args.relay_model_override(
+                    &choice.provider,
+                    &choice.model,
+                    model,
+                ));
+                candidate.model = model.to_owned();
+            }
+            candidates.choices.push(candidate);
+        }
+        candidates
+    }
+
+    pub(super) fn next(&self, args: &Cli, reverse: bool) -> Option<ScopedChoice> {
+        let current =
+            self.relay_overrides
+                .iter()
+                .find(|alias| {
+                    alias.provider == args.provider.id() && alias.saved == args.recorded_model()
+                })
+                .filter(|_| {
+                    !self.choices.iter().any(|choice| {
+                        choice.provider == args.provider && choice.model == args.model
+                    })
+                })
+                .map_or(args.model.as_str(), |alias| alias.advertised.as_str());
+        next_model_from(args, (&args.provider, current), &self.choices, reverse)
+    }
+
+    pub(super) fn prepare(
+        mut self,
+        args: &Cli,
+        reverse: bool,
+        mode: ModelChangeMode,
+        check_cancelled: impl Fn() -> Result<()>,
+    ) -> Result<Option<Cli>> {
+        openrouter_catalog::filter_cycle_candidates(args, &mut self.choices);
+        let mut route_error = None;
+        loop {
+            check_cancelled()?;
+            let Some(next) = self.next(args, reverse) else {
+                return route_error.map_or(Ok(None), Err);
+            };
+            let relay_override = self
+                .relay_overrides
+                .iter()
+                .find(|alias| {
+                    alias.provider == next.provider.id() && alias.advertised == next.model
+                })
+                .cloned();
+            let prepared = args.prepare_model_change_with_relay_override(
+                next.provider.clone(),
+                next.model.clone(),
+                next.thinking.clone(),
+                pi_rs::ModelSelectSource::Cycle,
+                mode,
+                relay_override,
+            );
+            check_cancelled()?;
+            match prepared {
+                Ok(selected) if next.in_openrouter_catalog(&selected) => return Ok(Some(selected)),
+                // Preparing the destination can discover an account catalog.
+                Ok(selected) if args.has_model_scope() => {
+                    openrouter_catalog::filter_cycle_candidates_for_catalog(
+                        args,
+                        selected,
+                        &mut self.choices,
+                    );
+                }
+                Ok(_) => {}
+                Err(error @ Error::Config(_)) if next.provider.id() == "openrouter" => {
+                    route_error.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+            self.choices
+                .retain(|choice| choice.provider != next.provider || choice.model != next.model);
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn next_model(args: &Cli, available: &[ScopedChoice], reverse: bool) -> Option<ScopedChoice> {
     next_model_from(args, (&args.provider, &args.model), available, reverse)
 }

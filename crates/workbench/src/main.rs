@@ -1395,12 +1395,21 @@ impl Cli {
         !self.model_scope.is_empty() || !self.model_scope_patterns.is_empty()
     }
 
-    fn apply_model_thinking_defaults(&mut self) {
-        self.thinking = self
+    fn scoped_model_thinking(&self) -> Option<String> {
+        let mut scoped = self
             .model_scope
             .iter()
-            .find(|choice| choice.provider == self.provider && choice.model == self.model)
+            .filter(|choice| choice.provider == self.provider);
+        scoped
+            .clone()
+            .find(|choice| choice.model == self.model)
+            .or_else(|| scoped.find(|choice| choice.model == self.recorded_model()))
             .and_then(|choice| choice.thinking.clone())
+    }
+
+    fn apply_model_thinking_defaults(&mut self) {
+        self.thinking = self
+            .scoped_model_thinking()
             .or_else(|| self.configured_model_thinking())
             .or_else(|| self.thinking.clone())
             .or_else(|| thinking::ant_ling_default(self));
@@ -1538,10 +1547,7 @@ impl Cli {
         }
         if !self.thinking_explicit {
             self.thinking = Some(
-                self.model_scope
-                    .iter()
-                    .find(|choice| choice.provider == self.provider && choice.model == self.model)
-                    .and_then(|choice| choice.thinking.clone())
+                self.scoped_model_thinking()
                     .or(thinking)
                     .unwrap_or_else(|| self.default_branch_thinking()),
             );
@@ -1549,10 +1555,7 @@ impl Cli {
     }
 
     fn default_branch_thinking(&self) -> String {
-        self.model_scope
-            .iter()
-            .find(|choice| choice.provider == self.provider && choice.model == self.model)
-            .and_then(|choice| choice.thinking.clone())
+        self.scoped_model_thinking()
             .or_else(|| self.configured_model_thinking())
             .unwrap_or_else(|| self.implicit_branch_thinking())
     }
@@ -1612,8 +1615,19 @@ impl Cli {
             .configured_model_ids(provider)
             .any(|id| id == model)
             || self.model_profiles.has_model_override(provider, model)
-            || advertised.iter().any(|id| id == model)
         {
+            return None;
+        }
+        self.unique_qwen_relay_spelling(provider, model, advertised)
+    }
+
+    fn unique_qwen_relay_spelling<'a>(
+        &self,
+        provider: &Provider,
+        model: &str,
+        advertised: &'a [String],
+    ) -> Option<&'a str> {
+        if advertised.iter().any(|id| id == model) {
             return None;
         }
         let mut matches = advertised.iter().filter(|id| {
@@ -1761,33 +1775,36 @@ impl Cli {
         literal_choice(unqualified(reference, provider.id()), true).map(|choice| (choice, None))
     }
 
-    fn advertised_retired_qwen_model(&self, provider: &Provider, model: &str) -> Option<&str> {
-        if !self.is_retired_qwen_relay_model(provider, model) {
-            return None;
-        }
-        self.advertised_models(provider)?
-            .iter()
-            .filter(|id| self.qwen_catalog_matches(provider, model, id))
-            .min_by_key(|id| id.as_str() != model)
-            .map(String::as_str)
-    }
-
-    fn historical_qwen_relay_alias(
+    fn qwen_relay_alias(
         &self,
         provider: &Provider,
         model: &str,
     ) -> Option<model_profiles::RelayModelOverride> {
-        let id = if self.is_retired_qwen_relay_model(provider, model) {
-            self.advertised_retired_qwen_model(provider, model)?
-        } else {
-            if !model_selection::is_qwen_token_plan(provider)
-                || !self.model_profiles.has_model_definition(provider, model)
-            {
-                return None;
-            }
-            self.qwen_relay_spelling(provider, model, self.advertised_models(provider)?)?
-        };
+        if !self.is_retired_qwen_relay_model(provider, model)
+            && !self.is_bundled_qwen_relay_model(provider, model)
+        {
+            return None;
+        }
+        let advertised = self.advertised_models(provider)?;
+        let id = self.unique_qwen_relay_spelling(provider, model, advertised)?;
         self.relay_model_override(provider, model, id)
+    }
+
+    fn is_bundled_qwen_relay_model(&self, provider: &Provider, model: &str) -> bool {
+        model_selection::is_qwen_token_plan(provider)
+            && self.retirement_requires_relay_catalog(provider)
+            && self.model_profiles.has_model_definition(provider, model)
+            && !self
+                .model_profiles
+                .configured_model_ids(provider)
+                .any(|id| id == model)
+    }
+
+    fn bundled_qwen_default_needs_catalog(&self, provider: &Provider, model: &str) -> bool {
+        self.is_bundled_qwen_relay_model(provider, model)
+            && self
+                .saved_qwen_relay_provider(Some((provider.id(), model, true)), provider)
+                .is_some()
     }
 
     fn relay_model_override(
@@ -1825,7 +1842,10 @@ impl Cli {
                 .iter_mut()
                 .find(|catalog| &catalog.provider == provider)
         {
-            if self.has_separate_qwen_relay_override(provider, model) {
+            if self.has_separate_qwen_relay_override(provider, model)
+                || self.qwen_relay_alias(provider, model).is_some()
+            {
+                // Keep the literal scope's identity and suffix when its request ID changes.
                 Self::include_exact_qwen_scope_model(catalog, model);
             } else if self.models_share_catalog_route(provider, Some(model), None)
                 && self.advertised_models(provider).is_none()
@@ -2178,7 +2198,7 @@ impl Cli {
                     return true;
                 }
                 if !self.model_explicit
-                    && let Some(alias) = self.historical_qwen_relay_alias(&provider, &model)
+                    && let Some(alias) = self.qwen_relay_alias(&provider, &model)
                 {
                     model.clone_from(&alias.advertised);
                     relay_model_override = Some(alias);
@@ -2599,7 +2619,10 @@ impl Cli {
         // scope resolve locally. Reuse a complete catalog for the same route.
         let saved_relay_provider = self.saved_qwen_relay_provider(saved_model, &provider);
         let default_relay_provider = configured_model
-            .is_some_and(|id| self.saved_qwen_default_needs_catalog(&provider, id))
+            .is_some_and(|id| {
+                self.saved_qwen_default_needs_catalog(&provider, id)
+                    || self.bundled_qwen_default_needs_catalog(&provider, id)
+            })
             .then(|| provider.clone());
         let discovery = match self.selection_discovery_retry {
             _ if workspace_changed => SelectionDiscovery::Workspace,
@@ -2897,14 +2920,11 @@ impl Cli {
                     || self.explicit_endpoint_for(&provider).is_some())
                 && self.saved_model_route_available(&provider, model)
         });
-        let advertised_model =
-            verified_model.and_then(|saved| self.advertised_retired_qwen_model(&provider, saved));
         let relay_model_override =
-            verified_model
-                .zip(advertised_model)
-                .and_then(|(saved, advertised)| {
-                    self.relay_model_override(&provider, saved, advertised)
-                });
+            verified_model.and_then(|saved| self.qwen_relay_alias(&provider, saved));
+        let advertised_model = relay_model_override
+            .as_ref()
+            .map(|alias| alias.advertised.as_str());
         let unverified_default = degraded && configured_model.is_some() && verified_model.is_none();
         let model = if unverified_default {
             None
@@ -2961,12 +2981,27 @@ impl Cli {
                 .clone()
                 .find(|choice| choice.provider == provider && choice.model == model)
                 .or_else(|| {
+                    let alias = relay_model_override.as_ref()?;
+                    choices
+                        .clone()
+                        .find(|choice| choice.provider == provider && choice.model == alias.saved)
+                })
+                .or_else(|| {
                     choices.find(|choice| !self.connection_explicit || choice.provider == provider)
                 })
         };
-        let (provider, model) = chosen.map_or((provider, model), |choice| {
-            (choice.provider.clone(), choice.model.clone())
-        });
+        let (provider, model) = chosen.map_or_else(
+            || (provider.clone(), model.clone()),
+            |choice| {
+                let model = relay_model_override
+                    .as_ref()
+                    .filter(|alias| {
+                        alias.provider == choice.provider.id() && alias.saved == choice.model
+                    })
+                    .map_or(&choice.model, |alias| &alias.advertised);
+                (choice.provider.clone(), model.clone())
+            },
+        );
         if self.cli_selection.is_none() && chosen.is_none() && !eligible(&provider, &model) {
             return Err(Error::Config(
                 "no model is available for the selected provider; pass --model".into(),
@@ -3925,6 +3960,9 @@ async fn execute(
                 .model_profiles
                 .model(&args.provider, &args.model)
                 .is_none());
+    let bundled_qwen_default = starts_model_session
+        && !args.model_explicit
+        && args.bundled_qwen_default_needs_catalog(&args.provider, &saved_model);
     let mut retired_catalog_error = None;
     let patterns: Vec<String> = if let Some(patterns) = &args.models {
         patterns.split(',').map(str::to_owned).collect()
@@ -3971,10 +4009,11 @@ async fn execute(
         || (retired_default
             && (!args.is_retired_qwen_relay_model(&args.provider, &saved_model)
                 || args.models_share_catalog_route(&args.provider, Some(&saved_model), None)))
+        || bundled_qwen_default
         || (starts_model_session && saved_relay_default.is_some())
     {
         args.verify_default_provider_route()?;
-        let probe = if degraded || saved_relay_default.is_some() {
+        let probe = if degraded || bundled_qwen_default || saved_relay_default.is_some() {
             args.allow_endpoint_probes(args.endpoint_for(&args.provider))
         } else {
             args.allow_model_probes()
@@ -4022,14 +4061,8 @@ async fn execute(
     }
     if missing_retired_default {
         args.model.clear();
-    } else if retired_default {
-        if let Some(id) = args.advertised_retired_qwen_model(&args.provider, &saved_model) {
-            let id = id.to_owned();
-            args.model_profiles.relay_model_override =
-                args.relay_model_override(&args.provider, &saved_model, &id);
-            args.model = id;
-            args.model_is_literal = true;
-        } else if args.is_retired_qwen_relay_model(&args.provider, &saved_model) {
+    } else if !args.model_explicit {
+        if retired_default && args.is_retired_qwen_relay_model(&args.provider, &saved_model) {
             args.model.clone_from(&saved_model);
             args.model_is_literal = true;
             if has_patterns {
@@ -4039,6 +4072,16 @@ async fn execute(
                     &mut catalogs,
                 );
             }
+        }
+        let relay_default = if args.model_is_literal {
+            args.model.as_str()
+        } else {
+            &saved_model
+        };
+        if let Some(alias) = args.qwen_relay_alias(&args.provider, relay_default) {
+            args.model.clone_from(&alias.advertised);
+            args.model_is_literal = true;
+            args.model_profiles.relay_model_override = Some(alias);
         }
     }
     args.include_qwen_model_overrides_in_scope(&patterns, &mut catalogs);
@@ -4129,6 +4172,11 @@ async fn execute(
             choices
                 .clone()
                 .find(|choice| choice.provider == args.provider && choice.model == args.model)
+                .or_else(|| {
+                    choices.clone().find(|choice| {
+                        choice.provider == args.provider && choice.model == args.recorded_model()
+                    })
+                })
                 .or_else(|| first_in_scope().filter(|_| !confirmed_saved))
         }
         .cloned();
@@ -4151,8 +4199,14 @@ async fn execute(
         };
         if let Some(choice) = selected {
             let previous_thinking = args.thinking.clone();
-            args.activate_provider(choice.provider, Some(&choice.model))?;
-            args.model = choice.model;
+            let model = if choice.provider == args.provider && choice.model == args.recorded_model()
+            {
+                args.model.clone()
+            } else {
+                choice.model
+            };
+            args.activate_provider(choice.provider, Some(&model))?;
+            args.model = model;
             args.model_is_literal = true;
             if args.thinking_explicit {
                 args.thinking = previous_thinking;

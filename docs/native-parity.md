@@ -570,9 +570,12 @@ its own route when a differently cased definition uses a separate URL or
 model-specific authorization.
 If the advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
-Saving that selection as the default stores the original ID. On the next
-launch, pi-rs resolves the relay's current spelling and applies its settings
-first, with the original ID as the fallback.
+Saving that selection as the default stores the original ID. Startup and RPC
+`new_session` resolve the current relay spelling for a bundled or retired
+default, including without a model scope. If discovery fails before a list
+has been confirmed, the original ID and its settings remain available. When
+a spelling is resolved, its settings take precedence and the original ID
+supplies fallback settings.
 Restoring a session with conversation history in print, interactive, or RPC
 mode checks the relay catalog for a retired model saved in that history when
 the route has no complete catalog and endpoint probes are allowed. If the
@@ -603,11 +606,14 @@ invalidates the old list and its advertised spelling. Changing `httpProxy`
 also invalidates the previous catalog, including when switching to a session
 in the same directory. The next session selection fetches a fresh list when
 it needs that relay, and earlier lookups cannot publish against the changed
-configuration. Scoped RPC `cycle_model` also skips models absent from the
-latest applicable Qwen relay or Ollama listing, including bundled models.
-If a Qwen relay lists the same scoped ID with different casing, RPC cycling
-uses the advertised spelling when both IDs share the listing's route. The
-scope order and thinking suffix still apply. The advertised ID's settings
+configuration. Scoped cycling in the terminal and RPC skips models absent
+from the latest applicable Qwen relay or Ollama listing, including bundled
+models. A transient lookup failure keeps the last confirmed list. Without a confirmed
+list, cycling uses the scope resolved from configured and bundled models.
+Cycling in either direction follows scope order and stays on the current
+model when it is the sole candidate. If a Qwen relay lists one matching ID
+with different casing, cycling uses that spelling when both IDs share the
+listing's route. The scope position and thinking suffix still apply. The advertised ID's settings
 take precedence, with the original ID's settings as a fallback.
 A model definition in `models.json` or a model-specific endpoint or
 authorization keeps the scoped choice available. A literal scoped ID can

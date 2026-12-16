@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 #[cfg(test)]
 use super::SelectionDiscovery;
+use super::model_selection::{CycleCandidates, keeps_relay_catalog, restorable_catalog};
 use super::{Cli, CompleteCatalog, Provider, interactive, process::Worker, sessions};
 
 const CLEAR_STOPPED: &str = "worker stopped before processing clear_queue";
@@ -2718,7 +2719,7 @@ fn command_cancellable(
                     let catalog =
                         super::model_selection::catalog(&current, selected, probe).await?;
                     let retained = retained.filter(|_| catalog.advertised_models.is_none());
-                    let restore_catalog = rpc_restore_catalog(&current, &catalog, generation);
+                    let restore_catalog = restorable_catalog(&current, &catalog, generation);
                     if !catalog.models.contains(&candidate) {
                         return Ok((retained, restore_catalog));
                     }
@@ -3333,26 +3334,6 @@ fn complete_model_catalog(
     cache.evict();
 }
 
-fn keeps_relay_catalog(args: &Cli, provider: &Provider) -> bool {
-    args.model_profiles.warning().is_none()
-        && super::model_selection::is_qwen_token_plan(provider)
-        && args.retirement_requires_relay_catalog(provider)
-}
-
-fn rpc_restore_catalog(
-    args: &Cli,
-    catalog: &super::model_selection::Catalog,
-    generation: u64,
-) -> Option<CompleteCatalog> {
-    if catalog.provider == Provider::Ollama {
-        args.complete_catalog(catalog, generation)
-    } else {
-        keeps_relay_catalog(args, &catalog.provider)
-            .then(|| args.complete_catalog(catalog, generation))
-            .flatten()
-    }
-}
-
 #[derive(Clone, PartialEq, Eq)]
 struct ModelListingConfiguration {
     workspace: std::path::PathBuf,
@@ -3452,120 +3433,25 @@ fn cycle_model(
     };
     check_cancelled()?;
     let AvailableModels {
-        mut choices,
+        choices,
         relay_overrides,
         ..
     } = available_models(args, false)?;
-    super::openrouter_catalog::filter_cycle_candidates(args, &mut choices);
-    let mut route_error = None;
-    loop {
-        check_cancelled()?;
-        let Some(next) = super::model_selection::next_model(args, &choices, false) else {
-            return route_error.map_or(Ok(Some(Value::Null)), Err);
-        };
-        let relay_override = relay_overrides
-            .iter()
-            .find(|alias| alias.provider == next.provider.id() && alias.advertised == next.model)
-            .cloned();
-        let prepared = args.prepare_model_change_with_relay_override(
-            next.provider.clone(),
-            next.model.clone(),
-            next.thinking.clone(),
-            pi_rs::ModelSelectSource::Cycle,
-            super::ModelChangeMode::Idle,
-            relay_override,
-        );
-        check_cancelled()?;
-        match prepared {
-            Ok(selected) if next.in_openrouter_catalog(&selected) => {
-                selected.record_model_selection(&mut selected.open_session()?)?;
-                *args = selected;
-                return Ok(Some(json!({
-                    "model": model_value(args, &args.provider, &args.model),
-                    "thinkingLevel": args.thinking.as_deref().unwrap_or("off"),
-                    "isScoped": args.has_model_scope(),
-                })));
-            }
-            // The matching catalog can become available while preparing the destination.
-            Ok(selected) if args.has_model_scope() => {
-                super::openrouter_catalog::filter_cycle_candidates_for_catalog(
-                    args,
-                    selected,
-                    &mut choices,
-                );
-            }
-            Ok(_) => {}
-            Err(error @ Error::Config(_)) if next.provider.id() == "openrouter" => {
-                route_error.get_or_insert(error);
-            }
-            Err(error) => return Err(error),
-        }
-        choices.retain(|choice| choice.provider != next.provider || choice.model != next.model);
-    }
-}
-
-fn scoped_cycle_model<'a>(
-    args: &'a Cli,
-    choice: &'a super::model_selection::ScopedChoice,
-) -> Option<&'a str> {
-    let provider = &choice.provider;
-    let model = &choice.model;
-    if provider != &Provider::Ollama && !keeps_relay_catalog(args, provider) {
-        return Some(model);
-    }
-    let Some(advertised) = args.advertised_models(provider) else {
-        return Some(model);
+    let Some(selected) = (CycleCandidates {
+        choices,
+        relay_overrides,
+    })
+    .prepare(args, false, super::ModelChangeMode::Idle, check_cancelled)?
+    else {
+        return Ok(Some(Value::Null));
     };
-    // A provider-wide listing cannot exclude a configured model or one with its own route.
-    if advertised.contains(model)
-        || args
-            .model_profiles
-            .configured_model_ids(provider)
-            .any(|id| id == model.as_str())
-        || !args.models_share_catalog_route(provider, Some(model), None)
-    {
-        return Some(model);
-    }
-    if provider == &Provider::Ollama {
-        return None;
-    }
-    advertised
-        .iter()
-        .find(|id| {
-            args.qwen_catalog_matches(provider, model, id)
-                && args.model_profiles.model_adapter(provider, model)
-                    == args.model_profiles.model_adapter(provider, id)
-        })
-        .map(String::as_str)
-}
-
-fn scoped_cycle_choices(args: &Cli) -> AvailableModels {
-    let mut available = AvailableModels::default();
-    for choice in &args.model_scope {
-        let Some(model) = scoped_cycle_model(args, choice) else {
-            continue;
-        };
-        let mut candidate = choice.clone();
-        if model != choice.model {
-            // Give an exact scope entry its own position and thinking level.
-            if args
-                .model_scope
-                .iter()
-                .chain(&available.choices)
-                .any(|entry| entry.provider == choice.provider && entry.model == model)
-            {
-                continue;
-            }
-            available.relay_overrides.extend(args.relay_model_override(
-                &choice.provider,
-                &choice.model,
-                model,
-            ));
-            candidate.model = model.to_owned();
-        }
-        available.choices.push(candidate);
-    }
-    available
+    selected.record_model_selection(&mut selected.open_session()?)?;
+    *args = selected;
+    Ok(Some(json!({
+        "model": model_value(args, &args.provider, &args.model),
+        "thinkingLevel": args.thinking.as_deref().unwrap_or("off"),
+        "isScoped": args.has_model_scope(),
+    })))
 }
 
 fn available_models_at(
@@ -3574,10 +3460,18 @@ fn available_models_at(
     generation: u64,
 ) -> Result<AvailableModels> {
     use super::model_selection::ScopedChoice;
-    args.model_profiles.relay_model_override = None;
     if !include_details && args.has_model_scope() {
-        return Ok(scoped_cycle_choices(&args));
+        let CycleCandidates {
+            choices,
+            relay_overrides,
+        } = CycleCandidates::for_scope(&args);
+        return Ok(AvailableModels {
+            choices,
+            relay_overrides,
+            ..Default::default()
+        });
     }
+    args.model_profiles.relay_model_override = None;
     super::model_selection::discover_models(move || async move {
         let cache = super::operation_models::LlamaCachePolicy::ReadOnly;
         let mut catalogs = if include_details {
@@ -3609,7 +3503,7 @@ fn available_models_at(
                 complete_model_catalog(&args, &catalog.provider, &catalog.models, generation);
                 available
                     .restore_catalogs
-                    .extend(rpc_restore_catalog(&args, &catalog, generation));
+                    .extend(restorable_catalog(&args, &catalog, generation));
             }
             for model in catalog.models {
                 if include_details {
@@ -6203,7 +6097,7 @@ mod tests {
             catalog.advertised_models = Some(models.iter().map(|id| (*id).into()).collect());
             AvailableModels {
                 restore_catalogs: vec![
-                    rpc_restore_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                    restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
                 ],
                 ..Default::default()
             }
@@ -6298,7 +6192,7 @@ mod tests {
             catalog.advertised_models = Some(ids.iter().map(|&id| id.to_owned()).collect());
             let generation = next_model_generation(args);
             AvailableModels {
-                restore_catalogs: vec![rpc_restore_catalog(args, &catalog, generation).unwrap()],
+                restore_catalogs: vec![restorable_catalog(args, &catalog, generation).unwrap()],
                 ..Default::default()
             }
             .list_response(args);
@@ -6319,6 +6213,16 @@ mod tests {
             .unwrap();
         assert_eq!(cycled["model"]["id"], configured);
         assert_eq!(args.model_scope.len(), 5);
+        let cycled = command(&json!({"type": "cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["id"], current);
+        args.model_scope
+            .retain(|choice| [current, bundled, removed].contains(&choice.model.as_str()));
+        assert_eq!(
+            command(&json!({"type": "cycle_model"}), &mut args, &mut None).unwrap(),
+            Some(Value::Null)
+        );
     }
 
     #[test]
@@ -6376,7 +6280,7 @@ mod tests {
                 AvailableModels {
                     rows,
                     restore_catalogs: vec![
-                        rpc_restore_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                        restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
                     ],
                     ..Default::default()
                 }
@@ -6452,7 +6356,7 @@ mod tests {
                 AvailableModels {
                     rows: vec![model_value_without_cache(args, &provider, model)],
                     restore_catalogs: vec![
-                        rpc_restore_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                        restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
                     ],
                     ..Default::default()
                 }
@@ -8005,9 +7909,11 @@ mod tests {
         assert_eq!(cycled["thinkingLevel"], "medium");
         assert_eq!(cycled["isScoped"], true);
         assert_eq!(args.model_token().as_deref(), Some("fixture-c"));
+        let session = Session::snapshot(&args.session).unwrap();
+        assert_eq!(session.model_provider(), Some("openai"));
         assert_eq!(
-            Session::snapshot(&args.session).unwrap().model_selection(),
-            Some((DIRECT.into(), Some("openai".into())))
+            session.model_selection(),
+            Some((DIRECT.into(), Some("medium".into())))
         );
         assert_eq!(
             args.model_scope
