@@ -2220,7 +2220,7 @@ fn command_cancellable(
                 pi_rs::ModelSelectSource::Cycle,
             )?;
             Ok(Some(
-                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":!args.model_scope.is_empty()}),
+                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":args.has_model_scope()}),
             ))
         }
         "get_available_thinking_levels" => {
@@ -2930,7 +2930,12 @@ pub(super) fn model_cache_scope(
         endpoint: endpoint.to_owned(),
         discovery_endpoint: discovery_endpoint.to_owned(),
         adapter: adapter.api().to_owned(),
-        profiles_revision: args.model_profiles.revision().to_owned(),
+        profiles_revision: if provider.id() == "openrouter" {
+            args.model_profiles.revision()
+        } else {
+            args.model_profiles.base_revision()
+        }
+        .to_owned(),
         auth_revision: args.model_keys.revision().to_owned(),
         proxy_fingerprint: super::http_proxy::fingerprint(&args.settings),
         credential_hash,
@@ -3078,7 +3083,7 @@ fn available_models_at(
     generation: u64,
 ) -> Result<AvailableModels> {
     use super::model_selection::ScopedChoice;
-    if !include_details && !args.model_scope.is_empty() {
+    if !include_details && args.has_model_scope() {
         return Ok(AvailableModels {
             choices: args.model_scope,
             ..Default::default()
@@ -6671,6 +6676,40 @@ mod tests {
     }
 
     #[test]
+    fn rpc_cycle_model_keeps_an_empty_openrouter_scope() {
+        use crate::model_selection::Catalog;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"apiKey":"fixture"}}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({
+            "openai/gpt-6.2-sol": {},
+            "~openai/gpt-sol-latest": {}
+        })))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = "openai/gpt-6.2-sol".into();
+        let models = args.model_profiles.model_ids(&args.provider);
+        assert_eq!(models.len(), 2);
+        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
+        args.resolve_model_scope(vec!["openrouter/anthropic/*".into()], &catalogs);
+        assert!(args.has_model_scope());
+        assert!(args.model_scope.is_empty());
+
+        assert_eq!(
+            command(&json!({"type":"cycle_model"}), &mut args, &mut None).unwrap(),
+            Some(Value::Null),
+        );
+        assert_eq!(args.model, "openai/gpt-6.2-sol");
+        assert!(!args.session.exists());
+    }
+
+    #[test]
     fn thinking_commands_persist_and_reject_invalid_levels() {
         let root = tempfile::tempdir().unwrap();
         let mut args = Cli::try_parse_from(["pi"]).unwrap();
@@ -6713,7 +6752,8 @@ mod tests {
             source: pi_rs::ModelSelectSource::Cycle, model, previous_model: Some(previous)
         }) if model["id"] == "b" && previous["id"] == "a")
         );
-        args.model_scope.truncate(1);
+        // The only scoped model is already active.
+        let first = args.model_scope.remove(0);
         assert_eq!(
             command(&json!({"type":"cycle_model"}), &mut args, &mut worker).unwrap(),
             Some(Value::Null)
@@ -6722,6 +6762,18 @@ mod tests {
         assert_eq!(
             Session::open(&args.session).unwrap().model_selection(),
             Some(("b".into(), Some("high".into())))
+        );
+        // A scope that no longer contains the current model still has one
+        // valid destination, just as in the terminal picker.
+        args.model_scope[0] = first;
+        let result = command(&json!({"type":"cycle_model"}), &mut args, &mut worker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["model"]["id"], "a");
+        assert_eq!(result["isScoped"], true);
+        assert_eq!(
+            Session::open(&args.session).unwrap().model_selection(),
+            Some(("a".into(), Some("low".into())))
         );
         assert!(
             command(

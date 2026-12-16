@@ -2387,6 +2387,423 @@ fn isolated_cli_command(root: &std::path::Path) -> Command {
     command
 }
 
+mod openrouter_catalog_update {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const KEY: &str = "sk-or-fixture-model-catalog";
+    const ALLOWED: &str = "openai/gpt-6.2-sol";
+    const BLOCKED: &str = "openai/gpt-5.6-sol";
+    const UNKNOWN: &str = "fixture/unknown-user-model";
+    const DISCOVERED: &str = "fixture/ordinary-discovery";
+    const REMOTE_NAME: &str = "fixture-remote-display-data";
+
+    fn account_models() -> Value {
+        json!({"data":[
+            {
+                "id": ALLOWED,
+                "name": REMOTE_NAME,
+                "context_length": 900_000,
+                "top_provider": {"context_length": 262_144, "max_completion_tokens": 32_768},
+                "pricing": {
+                    "prompt": "0.000003",
+                    "completion": "0.000015",
+                    "input_cache_read": "0.000001",
+                    "input_cache_write": "0.000002"
+                }
+            },
+            {"id": UNKNOWN, "context_length": 42}
+        ]})
+    }
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        agents: PathBuf,
+        listener: tokio::net::TcpListener,
+        url: String,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let agents = root.path().join("agents");
+            std::fs::create_dir(&agents).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let fixture = Self {
+                root,
+                agents,
+                listener,
+                url,
+            };
+            fixture.configure("fixture", true);
+            fixture
+        }
+
+        fn configure(&self, route: &str, with_key: bool) {
+            self.configure_key(route, with_key.then_some(KEY));
+        }
+
+        fn configure_key(&self, route: &str, key: Option<&str>) {
+            std::fs::write(
+                self.agents.join("models.json"),
+                json!({"providers":{
+                    "openrouter":{
+                        "baseUrl":format!("{}/{route}/v1/", self.url),
+                        "apiKey":key
+                    },
+                    "anthropic":{"baseUrl":format!("{}/unrelated/v1", self.url)}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        fn snapshot(&self) -> PathBuf {
+            self.agents.join("openrouter-models.json")
+        }
+
+        async fn run(
+            &self,
+            args: &[&str],
+            mut account_response: Option<(u16, Value)>,
+        ) -> (std::process::Output, bool) {
+            let mut command = isolated_cli_command(self.root.path());
+            command
+                .env("PI_RS_HOME", &self.agents)
+                // Reject attempts to leave the fixture instead of forwarding them.
+                .env("HTTP_PROXY", &self.url)
+                .env("HTTPS_PROXY", &self.url)
+                .env("NO_PROXY", "127.0.0.1")
+                .args(["--no-trust", "--no-mcp", "--no-extensions"])
+                .args(args);
+            let mut command = tokio::process::Command::from(command);
+            command.kill_on_drop(true);
+            let output = command.output();
+            tokio::pin!(output);
+            let mut discovered = false;
+            let result = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    tokio::select! {
+                        result = &mut output => break result.unwrap(),
+                        connection = self.listener.accept() => {
+                            let (socket, _) = connection.unwrap();
+                            let mut socket = tokio::io::BufReader::new(socket);
+                            let mut request = String::new();
+                            socket.read_line(&mut request).await.unwrap();
+                            let mut authorization = None;
+                            loop {
+                                let mut line = String::new();
+                                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("authorization")
+                                {
+                                    authorization = Some(value.trim().to_owned());
+                                }
+                            }
+                            let (status, body) = match request.trim_end() {
+                                "GET /fixture/v1/models/user HTTP/1.1" => {
+                                    assert_eq!(
+                                        authorization.as_deref().and_then(|value| value.strip_prefix("Bearer ")),
+                                        Some(KEY)
+                                    );
+                                    account_response.take().expect("unexpected GET /models/user")
+                                }
+                                "GET /fixture/v1/models HTTP/1.1"
+                                | "GET /alternate/v1/models HTTP/1.1" => {
+                                    discovered = true;
+                                    (200, json!({"data":[{"id": DISCOVERED}]}))
+                                }
+                                "GET /fixture/api/ps HTTP/1.1"
+                                | "GET /alternate/api/ps HTTP/1.1" if discovered => (404, json!({})),
+                                _ => panic!("unexpected request for {args:?}: {request:?}"),
+                            };
+                            let body = body.to_string();
+                            socket.write_all(
+                                format!(
+                                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n\
+                                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                ).as_bytes()
+                            ).await.unwrap();
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out running pi {args:?}"));
+            assert!(
+                account_response.is_none(),
+                "missing GET /models/user for {args:?}: {result:?}"
+            );
+            (result, discovered)
+        }
+
+        async fn update(&self, offline: bool, response: Option<(u16, Value)>, success: bool) {
+            let args = if offline {
+                &["--offline", "update", "--models"][..]
+            } else {
+                &["update", "--models"][..]
+            };
+            let (output, discovered) = self.run(args, response).await;
+            assert_eq!(output.status.success(), success, "{args:?}: {output:?}");
+            assert!(!discovered, "update used the ordinary /models endpoint");
+        }
+
+        async fn list(&self, offline: bool, personalized: bool) -> BTreeMap<String, Value> {
+            let mut args = vec![
+                "--provider",
+                "openrouter",
+                "--mode",
+                "json",
+                "--list-models",
+            ];
+            if offline {
+                args.insert(0, "--offline");
+            }
+            let (output, discovered) = self.run(&args, None).await;
+            assert!(output.status.success(), "{output:?}");
+            if personalized {
+                assert!(
+                    !discovered,
+                    "a generic catalog must not widen the account list"
+                );
+            } else if !offline {
+                assert!(discovered, "missing ordinary /models discovery");
+            }
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(row["provider"], "openrouter");
+                    (row["model"].as_str().unwrap().to_owned(), row)
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn saves_account_limits_and_uses_the_snapshot_without_refetching() {
+        let fixture = Fixture::new().await;
+        let settings = fixture.agents.join("settings.json");
+        let settings_contents = r#"{"packages":["./missing-fixture-package"]}"#;
+        std::fs::write(&settings, settings_contents).unwrap();
+        let snapshot = fixture.snapshot();
+        fixture.update(true, None, true).await;
+        assert!(!snapshot.exists());
+
+        let bundled = fixture.list(false, false).await;
+        assert!(bundled.contains_key(ALLOWED) && bundled.contains_key(BLOCKED));
+
+        fixture
+            .update(false, Some((200, account_models())), true)
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(settings).unwrap(),
+            settings_contents
+        );
+        assert!(!fixture.agents.join("packages").exists());
+
+        let saved = std::fs::read_to_string(&snapshot).unwrap();
+        assert!(saved.contains(ALLOWED));
+        for excluded in [
+            BLOCKED,
+            UNKNOWN,
+            REMOTE_NAME,
+            KEY,
+            "/fixture/v1",
+            fixture.url.as_str(),
+        ] {
+            assert!(!saved.contains(excluded), "snapshot contained {excluded}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let old_time = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        filetime::set_file_mtime(&snapshot, old_time).unwrap();
+        fixture.update(true, None, true).await;
+        for offline in [false, true] {
+            let models = fixture.list(offline, true).await;
+            let row = &models[ALLOWED];
+            let catalog_ids: Vec<_> = models.keys().map(String::as_str).collect();
+            assert_eq!(catalog_ids, [ALLOWED]);
+            assert_eq!(row["name"], bundled[ALLOWED]["name"]);
+            assert_eq!(row["contextWindow"], 262_144);
+            assert_eq!(row["maxTokens"], 32_768);
+            assert_eq!(row["cost"]["input"].as_f64(), Some(3.0));
+            assert_eq!(row["cost"]["output"].as_f64(), Some(15.0));
+            assert_eq!(row["cost"]["cacheRead"].as_f64(), Some(1.0));
+            assert_eq!(row["cost"]["cacheWrite"].as_f64(), Some(2.0));
+            assert!(!models.contains_key(DISCOVERED));
+        }
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), saved);
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&snapshot).unwrap()),
+            old_time
+        );
+
+        // A one-off CLI endpoint must not inherit the configured account's
+        // list or disable ordinary discovery on another relay.
+        let endpoint = format!("{}/alternate/v1/chat/completions", fixture.url);
+        let (output, discovered) = fixture
+            .run(
+                &[
+                    "--provider",
+                    "openrouter",
+                    "--endpoint",
+                    &endpoint,
+                    "--api-key",
+                    KEY,
+                    "--mode",
+                    "json",
+                    "--list-models",
+                ],
+                None,
+            )
+            .await;
+        assert!(output.status.success(), "{output:?}");
+        assert!(discovered);
+        let alternate = String::from_utf8(output.stdout).unwrap();
+        assert!(alternate.contains(BLOCKED) && alternate.contains(DISCOVERED));
+
+        fixture.configure("alternate", true);
+        assert_eq!(fixture.list(false, false).await, bundled);
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn same_endpoint_does_not_reuse_a_different_accounts_offline_catalog() {
+        let fixture = Fixture::new().await;
+        // Ensure a detectable file edit even on a filesystem with coarse mtimes.
+        filetime::set_file_mtime(
+            fixture.agents.join("models.json"),
+            filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        )
+        .unwrap();
+        fixture
+            .update(false, Some((200, account_models())), true)
+            .await;
+        assert!(!fixture.list(true, true).await.contains_key(BLOCKED));
+
+        let (inline, _) = fixture
+            .run(
+                &[
+                    "--offline",
+                    "--provider",
+                    "openrouter",
+                    "--api-key",
+                    "fixture-inline",
+                    "--mode",
+                    "json",
+                    "--list-models",
+                ],
+                None,
+            )
+            .await;
+        assert!(inline.status.success(), "{inline:?}");
+        assert!(String::from_utf8(inline.stdout).unwrap().contains(BLOCKED));
+
+        fixture.configure_key("fixture", Some("fixture-rotated"));
+        assert!(fixture.list(true, false).await.contains_key(BLOCKED));
+    }
+
+    #[tokio::test]
+    async fn unrelated_logout_keeps_openrouters_offline_catalog_for_both_file_sources() {
+        for stored_login in [false, true] {
+            let fixture = Fixture::new().await;
+            fixture.configure("fixture", !stored_login);
+            let auth_path = fixture.agents.join("auth.json");
+            let mut auth = json!({
+                "anthropic": {"type": "api_key", "key": "fixture-unrelated"}
+            });
+            if stored_login {
+                auth["openrouter"] = json!({
+                    "type": "api_key",
+                    "key": KEY,
+                    "endpoint": format!("{}/fixture/v1/chat/completions", fixture.url)
+                });
+            }
+            std::fs::write(&auth_path, auth.to_string()).unwrap();
+            fixture
+                .update(false, Some((200, account_models())), true)
+                .await;
+            let before = fixture.list(true, true).await;
+            assert_eq!(
+                before.keys().map(String::as_str).collect::<Vec<_>>(),
+                [ALLOWED]
+            );
+
+            let (logout, discovered) = fixture.run(&["logout", "anthropic"], None).await;
+            assert!(logout.status.success(), "{logout:?}");
+            assert!(!discovered);
+            let auth = std::fs::read_to_string(&auth_path).unwrap();
+            assert!(
+                serde_json::from_str::<Value>(&auth)
+                    .unwrap()
+                    .get("anthropic")
+                    .is_none()
+            );
+            assert_eq!(fixture.list(true, true).await, before);
+
+            if stored_login {
+                let (logout, _) = fixture.run(&["logout", "openrouter"], None).await;
+                assert!(logout.status.success(), "{logout:?}");
+                assert!(fixture.list(true, false).await.contains_key(BLOCKED));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_the_last_catalog_on_errors_and_restores_the_bundle_on_fallback() {
+        let fixture = Fixture::new().await;
+        let bundled = fixture.list(false, false).await;
+        fixture
+            .update(false, Some((200, account_models())), true)
+            .await;
+        let snapshot = fixture.snapshot();
+        let saved = std::fs::read(&snapshot).unwrap();
+        let filtered = fixture.list(false, true).await;
+        assert!(!filtered.contains_key(BLOCKED));
+
+        for (status, body) in [(500, json!({})), (200, json!({"data": {}}))] {
+            fixture.update(false, Some((status, body)), false).await;
+            assert_eq!(std::fs::read(&snapshot).unwrap(), saved);
+            assert_eq!(fixture.list(false, true).await, filtered);
+        }
+
+        for status in [Some(401), Some(403), Some(404), None] {
+            if status.is_none() {
+                fixture.configure("fixture", false);
+            }
+            fixture
+                .update(false, status.map(|code| (code, json!({}))), true)
+                .await;
+            assert_eq!(
+                fixture.list(false, false).await,
+                bundled,
+                "status {status:?}"
+            );
+            if status.is_some() {
+                fixture
+                    .update(false, Some((200, account_models())), true)
+                    .await;
+            }
+        }
+    }
+}
+
 fn catalog_fallback_rpc(root: &std::path::Path, extra: &[&str]) -> std::process::Output {
     let mut child = isolated_cli_command(root)
         .args([

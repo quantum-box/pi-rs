@@ -35,6 +35,7 @@ pub(super) struct Profiles {
     azure_api_version: Option<String>,
     azure_deployments: BTreeMap<String, String>,
     operations: super::operation_models::Catalogue,
+    openrouter_catalog: Option<Arc<OpenRouterCatalog>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -105,6 +106,11 @@ impl RequestHeaders {
     pub fn environment(&self) -> Option<&serde_json::Map<String, Value>> {
         self.env.as_ref()
     }
+    pub(super) fn overrides_catalog_authorization(&self) -> bool {
+        (!self.auth_header && self.values.contains_key(AUTHORIZATION.as_str()))
+            || self.values.contains_key("x-api-key")
+    }
+
     /// Check the static route headers without running a header command.
     pub(super) fn has_explicit_authorization(&self) -> bool {
         !self.auth_header
@@ -908,7 +914,187 @@ pub(super) fn cloudflare_workers_chat_account(endpoint: &str) -> Option<&str> {
     super::operation_models::valid_cloudflare_account(account).then_some(account)
 }
 
+struct OpenRouterCatalog {
+    snapshot: Value,
+    models: Vec<ConfiguredModel>,
+    revision: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpenRouterCatalogUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<ChatPrice>,
+}
+
+/// Normalize /models/user into a map of bundled chat IDs to limits and prices.
+/// Only these fields are intended for persistence.
+pub(super) fn normalize_openrouter_catalog(raw: &Value) -> Result<Value> {
+    let data = raw["data"]
+        .as_array()
+        .ok_or_else(|| Error::Config("invalid OpenRouter model list response".into()))?;
+    let by_id: BTreeMap<_, _> = data
+        .iter()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .collect();
+    let positive_limit = |value: &Value| {
+        u32::try_from(value.as_u64()?)
+            .ok()
+            .filter(|limit| *limit > 0)
+    };
+    let mut catalog = BTreeMap::new();
+    for model in &BUILTIN_MODELS["openrouter"] {
+        let Some(entry) = by_id.get(model.id.as_str()) else {
+            continue;
+        };
+        let top = &entry["top_provider"];
+        catalog.insert(
+            model.id.as_str(),
+            OpenRouterCatalogUpdate {
+                context_window: positive_limit(&top["context_length"])
+                    .or_else(|| positive_limit(&entry["context_length"])),
+                max_tokens: positive_limit(&top["max_completion_tokens"]),
+                cost: (!entry["pricing"].is_null())
+                    .then(|| openrouter_chat_price(&entry["pricing"]))
+                    .transpose()?,
+            },
+        );
+    }
+    Ok(serde_json::to_value(catalog)?)
+}
+
+fn openrouter_chat_price(pricing: &Value) -> Result<ChatPrice> {
+    if !pricing.is_object() {
+        return Err(Error::Config("invalid OpenRouter chat pricing".into()));
+    }
+    let overrides = match &pricing["overrides"] {
+        Value::Null => &[][..],
+        Value::Array(overrides) => overrides.as_slice(),
+        _ => return Err(Error::Config("invalid OpenRouter price overrides".into())),
+    };
+    let rates = |pricing: &Value, base: [f64; 4]| {
+        let fields = [
+            "prompt",
+            "completion",
+            "input_cache_read",
+            "input_cache_write",
+        ];
+        std::array::from_fn(|i| openrouter_per_million(&pricing[fields[i]]).unwrap_or(base[i]))
+    };
+    let rate_value = |[input, output, cache_read, cache_write]: [f64; 4]| {
+        serde_json::json!({
+            "input": input, "output": output, "cacheRead": cache_read, "cacheWrite": cache_write,
+        })
+    };
+    let base = rates(pricing, [0.0; 4]);
+    let mut cost = rate_value(base);
+    let mut tiers = Vec::new();
+    for override_ in overrides {
+        if !override_.is_object() {
+            return Err(Error::Config("invalid OpenRouter price override".into()));
+        }
+        if ["utc_start", "utc_end", "utc_days"]
+            .iter()
+            .any(|field| override_.get(*field).is_some())
+        {
+            continue;
+        }
+        let Some(threshold) = override_["min_prompt_tokens"].as_u64() else {
+            continue;
+        };
+        let mut tier = rate_value(rates(override_, base));
+        tier["inputTokensAbove"] = threshold.into();
+        tiers.push(tier);
+    }
+    if !tiers.is_empty() {
+        cost["tiers"] = Value::Array(tiers);
+    }
+    Ok(serde_json::from_value(cost)?)
+}
+
+fn openrouter_per_million(value: &Value) -> Option<f64> {
+    // Match parseFloat's decimal prefix, including scientific notation.
+    static DECIMAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+            .expect("decimal price prefix")
+    });
+    let per_token = match value.as_str() {
+        Some(text) => DECIMAL
+            .find(text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))?
+            .as_str()
+            .parse::<f64>()
+            .ok()?,
+        None => value.as_f64()?,
+    };
+    let per_million = per_token * 1_000_000.0;
+    if !per_million.is_finite() || per_million < 0.0 {
+        return None;
+    }
+    // toFixed(6) rounds ties up for nonnegative prices. Using mul_add for
+    // the remainder compares against the midpoint before rounding the product.
+    // At 2^33 and above the float spacing already exceeds one millionth.
+    if per_million >= 8_589_934_592.0 {
+        return Some(per_million);
+    }
+    let lower = (per_million * 1_000_000.0).floor();
+    let rounded = if per_million.mul_add(1_000_000.0, -lower) >= 0.5 {
+        lower + 1.0
+    } else {
+        lower
+    };
+    Some(rounded / 1_000_000.0)
+}
+
 impl Profiles {
+    /// Apply a saved /models/user catalog to this profile snapshot.
+    /// None restores the bundled list. A saved empty map filters out all bundled chat models.
+    pub(super) fn with_openrouter_catalog(&self, catalog: Option<&Value>) -> Result<Self> {
+        let mut profiles = self.clone();
+        let Some(catalog) = catalog else {
+            profiles.openrouter_catalog = None;
+            return Ok(profiles);
+        };
+        let updates: BTreeMap<String, OpenRouterCatalogUpdate> =
+            serde_json::from_value(catalog.clone())
+                .map_err(|_| Error::Config("invalid saved OpenRouter catalog".into()))?;
+        let mut models = Vec::new();
+        for model in &BUILTIN_MODELS["openrouter"] {
+            let Some(update) = updates.get(&model.id) else {
+                continue;
+            };
+            if update.context_window == Some(0)
+                || update.max_tokens == Some(0)
+                || update.cost.as_ref().is_some_and(|cost| !cost.valid())
+            {
+                return Err(Error::Config(
+                    "invalid saved OpenRouter model metadata".into(),
+                ));
+            }
+            let mut model = model.clone();
+            model.metadata.context_window = update.context_window.or(model.metadata.context_window);
+            model.metadata.max_tokens = update.max_tokens.or(model.metadata.max_tokens);
+            if let Some(cost) = &update.cost {
+                // Live pricing replaces the whole bundled price, including its tiers.
+                model.metadata.cost = Some(cost.clone());
+            }
+            models.push(model);
+        }
+        let mut revision = Sha256::new();
+        revision.update(self.revision.as_bytes());
+        revision.update(b":openrouter:");
+        revision.update(serde_json::to_vec(&updates)?);
+        profiles.openrouter_catalog = Some(Arc::new(OpenRouterCatalog {
+            snapshot: serde_json::to_value(updates)?,
+            models,
+            revision: format!("{:x}", revision.finalize()),
+        }));
+        Ok(profiles)
+    }
+
     pub fn load(keys: &super::model_auth::Keys) -> Result<Self> {
         let path = config::agent_dir().join("models.json");
         Self::load_data(keys, &config::read_object(&path)?)
@@ -943,7 +1129,7 @@ impl Profiles {
         Ok(profiles)
     }
 
-    fn load_data(keys: &super::model_auth::Keys, data: &Value) -> Result<Self> {
+    pub(super) fn load_data(keys: &super::model_auth::Keys, data: &Value) -> Result<Self> {
         let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").ok();
         let mut profiles = Self::parse_with_provider_environment(
             data,
@@ -1439,6 +1625,7 @@ impl Profiles {
             azure_api_version: None,
             azure_deployments: BTreeMap::new(),
             operations,
+            openrouter_catalog: None,
         })
     }
 
@@ -1458,8 +1645,14 @@ impl Profiles {
         &mut self.operations
     }
 
-    pub fn revision(&self) -> &str {
+    pub(super) fn base_revision(&self) -> &str {
         &self.revision
+    }
+
+    pub fn revision(&self) -> &str {
+        self.openrouter_catalog
+            .as_ref()
+            .map_or(&self.revision, |catalog| &catalog.revision)
     }
 
     pub fn warning(&self) -> Option<&str> {
@@ -1597,12 +1790,15 @@ impl Profiles {
     }
 
     pub fn credential(&self, provider: &Provider, endpoint: &str) -> Option<Credential> {
+        Credential::configured(self.configured_api_key(provider, endpoint)?)
+    }
+
+    pub(super) fn configured_api_key(&self, provider: &Provider, endpoint: &str) -> Option<&str> {
         let profile = self.entries.get(provider.id())?;
-        let key = profile
+        profile
             .api_key
             .as_deref()
-            .filter(|_| profile.configured_credential_matches(endpoint))?;
-        Credential::configured(key)
+            .filter(|_| profile.configured_credential_matches(endpoint))
     }
 
     pub fn has_provider_endpoint(&self, provider: &Provider, endpoint: &str) -> bool {
@@ -2326,6 +2522,26 @@ impl Profiles {
             .is_some_and(|profile| profile.overrides.contains_key(id))
     }
 
+    pub(super) fn openrouter_snapshot(&self) -> Option<&Value> {
+        self.openrouter_catalog.as_ref().map(|catalog| &catalog.snapshot)
+    }
+
+    pub(super) fn has_openrouter_catalog(&self) -> bool {
+        self.openrouter_catalog.is_some()
+    }
+
+    fn bundled_models(&self, provider: &Provider) -> &[ConfiguredModel] {
+        if provider.id() == "openrouter"
+            && let Some(catalog) = &self.openrouter_catalog
+        {
+            return &catalog.models;
+        }
+        if provider.id() == "openai" && provider.adapter() != Adapter::OpenAiResponses {
+            return &[];
+        }
+        BUILTIN_MODELS.get(provider.id()).map_or(&[], Vec::as_slice)
+    }
+
     pub fn model_ids(&self, provider: &Provider) -> Vec<String> {
         if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
             return Vec::new();
@@ -2334,17 +2550,13 @@ impl Profiles {
             .configured_model_ids(provider)
             .map(str::to_owned)
             .collect();
-        if let Some(models) = BUILTIN_MODELS.get(provider.id())
-            && !(provider.id() == "openai" && provider.adapter() != Adapter::OpenAiResponses)
-        {
-            let configured: std::collections::BTreeSet<_> = ids.iter().cloned().collect();
-            ids.extend(
-                models
-                    .iter()
-                    .filter(|model| !configured.contains(&model.id))
-                    .map(|model| model.id.clone()),
-            );
-        }
+        let configured: BTreeSet<_> = ids.iter().cloned().collect();
+        ids.extend(
+            self.bundled_models(provider)
+                .iter()
+                .filter(|model| !configured.contains(&model.id))
+                .map(|model| model.id.clone()),
+        );
         ids
     }
 
@@ -2356,11 +2568,7 @@ impl Profiles {
             .get(provider.id())
             .and_then(|profile| profile.models.iter().find(|model| model.id == id))
             .or_else(|| {
-                if provider.id() == "openai" && provider.adapter() != Adapter::OpenAiResponses {
-                    return None;
-                }
-                BUILTIN_MODELS
-                    .get(provider.id())?
+                self.bundled_models(provider)
                     .iter()
                     .find(|model| model.id == id)
             })
@@ -2372,6 +2580,16 @@ impl Profiles {
 
     pub fn model_adapter(&self, provider: &Provider, model: &str) -> Adapter {
         self.definition(provider, model)
+            .or_else(|| {
+                // Explicit or saved references can still be routed outside
+                // discovery. Keep their adapter paired with the existing endpoint.
+                if provider.id() != "openrouter" || self.openrouter_catalog.is_none() {
+                    return None;
+                }
+                BUILTIN_MODELS["openrouter"]
+                    .iter()
+                    .find(|item| item.id == model)
+            })
             .and_then(|model| model.api.as_deref())
             .and_then(Adapter::named)
             .unwrap_or_else(|| provider.adapter())
@@ -3460,6 +3678,212 @@ mod tests {
                 .session_affinity(&provider, chat, overridden.endpoint(&provider))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn openrouter_user_catalog_switches_bundled_chat_ids_and_preserves_limits() {
+        let profiles = Profiles::default();
+        let provider = Provider::named("openrouter").unwrap();
+        let messages = "anthropic/claude-fable-5.2";
+        let alias = "~openai/gpt-sol-latest";
+        let original = profiles.model(&provider, alias).unwrap();
+        let catalog_a = normalize_openrouter_catalog(&json!({"data":[
+            {"id":messages, "context_length":250_000,
+             "top_provider":{"context_length":200_000,"max_completion_tokens":16_000}},
+            {"id":alias, "context_length":0,
+             "top_provider":{"context_length":null,"max_completion_tokens":0}},
+            {"id":"fixture/unknown","canonical_slug":"openai/gpt-5.5"},
+            {"id":"google/gemini-decision-1"},
+            {"id":"google/gemini-2.5-flash-image"},
+            {"id":123},
+            null
+        ]}))
+        .unwrap();
+        assert_eq!(
+            catalog_a,
+            json!({
+                (messages): {"contextWindow":200_000,"maxTokens":16_000},
+                (alias): {}
+            })
+        );
+        let key_a = profiles.with_openrouter_catalog(Some(&catalog_a)).unwrap();
+        assert_eq!(key_a.model_ids(&provider), [alias, messages]);
+        let model = key_a.model(&provider, messages).unwrap();
+        assert_eq!(model.context_window, Some(200_000));
+        assert_eq!(model.max_tokens, Some(16_000));
+        assert_eq!(key_a.model_adapter(&provider, messages), Adapter::Anthropic);
+        assert_eq!(
+            key_a.model_endpoint(&provider, messages),
+            Some("https://openrouter.ai/api/v1/messages")
+        );
+        let model = key_a.model(&provider, alias).unwrap();
+        assert_eq!(model.context_window, original.context_window);
+        assert_eq!(model.max_tokens, original.max_tokens);
+        assert_eq!(model.cost.unwrap().value(), original.cost.unwrap().value());
+        assert!(key_a.model(&provider, "openai/gpt-6.2-sol").is_none());
+
+        let catalog_b = normalize_openrouter_catalog(&json!({"data":[
+            {"id":"openai/gpt-6.2-sol", "context_length":64000, "top_provider":{"context_length":0}}
+        ]}))
+        .unwrap();
+        let key_b = key_a.with_openrouter_catalog(Some(&catalog_b)).unwrap();
+        assert_eq!(key_b.model_ids(&provider), ["openai/gpt-6.2-sol"]);
+        assert_eq!(
+            key_b
+                .model(&provider, "openai/gpt-6.2-sol")
+                .unwrap()
+                .context_window,
+            Some(64_000)
+        );
+        assert!(!key_b.has_model_definition(&provider, messages));
+        assert_eq!(key_b.model_adapter(&provider, messages), Adapter::Anthropic);
+        assert_ne!(key_a.revision(), key_b.revision());
+        assert_eq!(
+            key_b.revision(),
+            profiles
+                .with_openrouter_catalog(Some(&catalog_b))
+                .unwrap()
+                .revision()
+        );
+        assert_eq!(
+            key_b.model_ids(&Provider::Anthropic),
+            profiles.model_ids(&Provider::Anthropic)
+        );
+
+        let empty = normalize_openrouter_catalog(&json!({"data":[]})).unwrap();
+        assert!(
+            key_b
+                .with_openrouter_catalog(Some(&empty))
+                .unwrap()
+                .model_ids(&provider)
+                .is_empty()
+        );
+        let restored = key_b.with_openrouter_catalog(None).unwrap();
+        assert_eq!(restored.model_ids(&provider), profiles.model_ids(&provider));
+        assert_eq!(restored.revision(), profiles.revision());
+    }
+
+    #[test]
+    fn openrouter_user_catalog_replaces_rates_and_saves_only_used_fields() {
+        let provider = Provider::named("openrouter").unwrap();
+        let regular = "openai/gpt-5.5";
+        let free = "openai/gpt-6.2-sol";
+        let catalog = normalize_openrouter_catalog(&json!({"data":[
+            {"id":regular, "name":"fixture-private", "apiKey":"fixture-secret",
+             "top_provider":{"foo":"fixture-private"}, "pricing":{
+                "prompt":"0.00000123456789", "completion":" 2e-6",
+                "input_cache_read":"0", "input_cache_write":"invalid",
+                "image_output":"0.0003", "request":"0.05",
+                "overrides":[
+                    {"min_prompt_tokens":0, "prompt":"0", "input_cache_read":"0.0000001"},
+                    {"min_prompt_tokens":100, "completion":"-1", "input_cache_write":"0.000001"},
+                    {"min_prompt_tokens":200, "utc_start":0, "prompt":"1"},
+                    {"min_prompt_tokens":300, "utc_end":4, "prompt":"1"},
+                    {"min_prompt_tokens":400, "utc_days":["mon"], "prompt":"1"},
+                    {"prompt":"1"}
+                ]
+            }},
+            {"id":free, "pricing":{"prompt":"-1","completion":"0"}}
+        ], "extra":"fixture-private"}))
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+        let profiles = Profiles::default()
+            .with_openrouter_catalog(Some(&saved))
+            .unwrap();
+        let expected = json!({
+            "input":1.234568,"output":2.0,"cacheRead":0.0,"cacheWrite":0.0,
+            "tiers":[
+                {"inputTokensAbove":0,"input":0.0,"output":2.0,"cacheRead":0.1,"cacheWrite":0.0},
+                {"inputTokensAbove":100,"input":1.234568,"output":2.0,"cacheRead":0.0,"cacheWrite":1.0}
+            ]
+        });
+        assert_eq!(catalog[regular], json!({"cost":expected}));
+        let price = profiles.model(&provider, regular).unwrap().cost.unwrap();
+        assert_eq!(price.value(), expected);
+        let metadata = pi_rs::ModelMetadata {
+            cached_input_tokens: Some(10),
+            cache_creation_input_tokens: Some(1),
+            ..Default::default()
+        };
+        let estimate = |input_tokens| {
+            price
+                .estimate(
+                    pi_rs::Usage {
+                        input_tokens,
+                        output_tokens: 0,
+                    },
+                    &metadata,
+                )
+                .unwrap()
+        };
+        assert_eq!(estimate(100).cache_write.as_f64(), Some(0.0));
+        assert_eq!(estimate(101).cache_write.as_f64(), Some(0.000001));
+        assert_eq!(
+            profiles
+                .model(&provider, free)
+                .unwrap()
+                .cost
+                .unwrap()
+                .value(),
+            json!({"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0})
+        );
+        assert_eq!(openrouter_per_million(&json!("7.8125e-9")), Some(0.007813));
+    }
+
+    #[test]
+    fn openrouter_user_catalog_leaves_explicit_models_and_overrides_in_charge() {
+        let provider = Provider::named("openrouter").unwrap();
+        let declared = "openai/gpt-5.5";
+        let overridden = "anthropic/claude-fable-5.2";
+        let profiles = Profiles::parse(&json!({"providers":{"openrouter":{
+            "models":[
+                {"id":"fixture/custom"},
+                {"id":declared,"contextWindow":32_000,"cost":{"input":9,"output":8}}
+            ],
+            "modelOverrides":{(overridden):{"maxTokens":1234,"cost":{"input":0}}}
+        }}}))
+        .unwrap();
+        let catalog = normalize_openrouter_catalog(&json!({"data":[
+            {"id":declared,"context_length":200_000,"pricing":{"prompt":"0.000001"}},
+            {"id":overridden,"context_length":180_000,"pricing":{"prompt":"0.000001","completion":"0.000003"}}
+        ]})).unwrap();
+        let profiles = profiles.with_openrouter_catalog(Some(&catalog)).unwrap();
+        assert_eq!(
+            profiles.model_ids(&provider),
+            ["fixture/custom", declared, overridden]
+        );
+        let explicit = profiles.model(&provider, declared).unwrap();
+        assert_eq!(explicit.context_window, Some(32_000));
+        assert_eq!(explicit.cost.unwrap().value()["input"], 9.0);
+        let model = profiles.model(&provider, overridden).unwrap();
+        assert_eq!(model.context_window, Some(180_000));
+        assert_eq!(model.max_tokens, Some(1234));
+        assert_eq!(
+            model.cost.unwrap().value(),
+            json!({
+                "input":0.0,"output":3.0,"cacheRead":0.0,"cacheWrite":0.0
+            })
+        );
+    }
+
+    #[test]
+    fn openrouter_user_catalog_rejects_malformed_responses_and_saved_values() {
+        for raw in [
+            json!(null),
+            json!({"data":{}}),
+            json!({"data":[{"id":"openai/gpt-5.5","pricing":{"overrides":{}}}]}),
+        ] {
+            assert!(normalize_openrouter_catalog(&raw).is_err());
+        }
+        let profiles = Profiles::default();
+        for saved in [
+            json!([]),
+            json!({"openai/gpt-5.5":{"maxTokens":0}}),
+            json!({"openai/gpt-5.5":{"cost":{"input":-1}}}),
+            json!({"openai/gpt-5.5":{"baseUrl":"https://example.invalid"}}),
+        ] {
+            assert!(profiles.with_openrouter_catalog(Some(&saved)).is_err());
+        }
     }
 
     #[test]

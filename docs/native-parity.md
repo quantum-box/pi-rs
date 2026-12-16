@@ -3890,10 +3890,56 @@ open the all-model list when its provider has a match there and none in
 scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
 clamps the selected row to the restored list. Ctrl+C on an empty query closes
 the picker. If model discovery fails, the picker uses the running scope and
-any cached catalog. In a short terminal the search field, caret and selected
-row take precedence over error feedback and key hints. Confirming or saving a
+any cached catalog. An OpenRouter search with cached matches opens while
+discovery runs. An unqualified search ranks visible matches across providers.
+A provider-qualified OpenRouter search without cached matches
+waits for a pending account catalog refresh before falling back to a custom
+ID. Refresh preserves the current query, caret, visible scope and selected
+model when it is still visible. If the refreshed scope has no matches, Enter
+leaves the picker open and Tab switches to the all-model list. In
+`/scoped-models`, catalog updates preserve the search, caret, highlighted model
+when it remains visible, and session-only toggles. Account refreshes resolve
+the current scope patterns again, so newly available matches join the scope.
+A scope with zero available matches stays active. The scope picker displays
+unavailable entries with strikethrough and an `[unavailable]` label. Enter removes
+the highlighted unavailable entry from the session scope. Ctrl+S saves the
+remaining patterns and IDs, including thinking suffixes, even if they cover
+every model in the current snapshot. When patterns overlap, the first
+matching pattern supplies the thinking level. Editing an unrelated row
+keeps those overlapping patterns available for future catalog matches.
+Enabling every model clears the scope when the selection consists of exactly
+the available catalog and no retained pattern sets a thinking level. A
+thinking level shadowed by an earlier pattern stays available to future
+matches. Saving an unrestricted selection removes the user-level
+`enabledModels` setting. A bulk action with no search
+matches leaves the scope intact. Ctrl+P cycles through scoped models
+that are still available in the refreshed OpenRouter catalog, even if the
+scope picker was never opened.
+In a short terminal the search field,
+caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
-thinking levels.
+thinking levels. Tab after `/model ` completes provider-qualified IDs from
+the current scope or, when unrestricted, the available catalog, including IDs
+discovered at startup. Typing filters search text prepared from the current
+snapshot without triggering discovery. Argument ranking includes the bare
+model ID, provider, name and label, with Pi's rank penalty. Enter in the
+argument menu inserts the selected ID. A subsequent Enter submits the
+command. Background catalog and credential updates refresh open model
+suggestions without changing the draft, and keep the selected model when
+its ID is still available. A credential-only reload preserves the session
+scope resolved from an explicit --models flag, which Pi uses for argument
+completion and exact matching. Confirmations during an extension's
+catalog refresh leave the request and the selected ID in place. Escape and
+Ctrl+C cancel a pending refresh of an open model argument menu, including
+after editing the argument, and keep the draft and any running response.
+During the first lookup, before a menu has opened, the keys use their
+normal editor bindings. If the catalog refresh returns no candidates, the
+next confirmation leaves the draft in place. Pasting a full command
+leaves it ready to submit as written.
+Native model suggestions are also available when an extension delegates to
+the combined autocomplete provider.
+[Pi model argument completion](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L885-L905)
+· [Pi autocomplete confirmation](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/tui/src/components/editor.ts#L2525-L2550)
 [Pi cached model picker](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L157-L162)
 · [Pi row confirmation](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L410-L428)
 · [Pi model scope toggle](https://github.com/earendil-works/pi/blob/48187a1594389a8be936aa0f9229c82962ae3258/packages/coding-agent/src/modes/interactive/components/model-selector.ts#L96-L112)
@@ -6737,6 +6783,10 @@ has no explicit provider, model, or endpoint override.
 `--models` and `enabledModels` accept ordered model patterns across providers,
 including provider-qualified globs and per-model thinking suffixes.
 `/scoped-models` edits this order, and Ctrl+P and RPC `cycle_model` follow it.
+If the current model is outside the available choices, forward cycling selects
+the first choice and reverse cycling selects the last, even for a single choice.
+RPC returns `null` if the list is empty or its sole entry is already active.
+A configured scope with zero available matches remains active for both controls.
 RPC `get_available_models` returns the available catalogs independently of
 the cycling scope. Account-backed routes use configured and cached catalog
 data and retain models discovered at startup. GitHub Copilot listings reread
@@ -8520,6 +8570,65 @@ Codemode resolve the same native operation catalog. The CLI's
 
 [Pi Nix catalog revision](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/nix/model-catalog.json)
 · [Pi System One transport](https://github.com/earendil-works/pi/blob/b31a891949ca4a3dbac8cf6bf39c8cc647d64800/packages/ai/src/api/typesafe-system-one.ts)
+
+### OpenRouter account catalog
+
+Interactive startup, the model and scope pickers, a successful OpenRouter login
+and `pi update --models` refresh the configured OpenRouter account's
+`GET /models/user` list. Only chat models are filtered. The provider's input
+window, output limit and prices override the bundled values. Local model
+definitions and explicit overrides retain their usual precedence. When a model
+is selected during a reply, the terminal worker applies the same account
+catalog snapshot as the parent. A refresh that completes during a reply still
+allows steering and follow-up input in the active session. Before sending,
+the terminal checks the queued message against the 8 MiB serialized size limit,
+including any resized attachments. The draft and its original attachments stay
+in the editor if validation or sending fails. Image and decision models use
+their existing operation catalogs.
+
+The built-in OpenRouter provider accepts its standard and documented
+[US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
+for chat completions and messages. A key explicitly bound to a single endpoint
+remains bound there. Interactive catalog refreshes use the command-line key
+when its chat endpoint resolves to the same `/models/user` URL, including the
+region and base path. When the connection comes from `models.json`, the next
+chat request on that route and the next eligible catalog refresh after
+`/reload` use the reloaded base URL and its applicable credential. The session
+applies a completed refresh only when the OpenRouter route still uses the
+same catalog URL and credential source as the request. Command-line keys,
+environment keys and credential commands
+use session-only catalogs. `pi update --models` can publish OpenRouter results
+obtained with a literal key or login from the agent directory's configuration.
+
+The native workbench starts from its pinned model snapshot. It does not download
+a newer pi.dev catalog during refresh. The shared `openrouter-models.json`
+records the catalog URL digest, format version, credential source,
+configuration file metadata, and recognized model IDs with normalized limits
+and prices. It contains no keys or key fingerprints. RPC, print mode,
+`--list-models` and offline startup reuse the snapshot when its route and
+configuration match. Readers ignore older snapshots without source metadata.
+Shared publication holds the auth lock and checks that the OpenRouter login
+and models file still match the request. A snapshot backed by a literal
+models.json key stays valid while that key remains the selected source.
+When pi-rs rewrites auth.json for another provider, it carries a login-backed
+snapshot forward if the OpenRouter entry is identical. Edits outside the
+shared write path invalidate login-backed snapshots when the file metadata
+changes.
+
+When interactive startup needs to select an OpenRouter default and there is
+no matching nonempty snapshot, it refreshes the current account before
+choosing the model. A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
+can still supply models through ordinary `/models` discovery. An HTTP 404 from
+`/models/user` leaves an unfiltered discovery request in flight, including
+during a retry. Removing a previously applied account filter restarts
+ordinary discovery in the interactive session, including at startup with the
+pickers closed. The result restores matching relay-only IDs to the active
+model scope. Other
+failures leave the previous list available. A cancelled picker cannot publish
+its own pending refresh.
+
+[Pi account catalog](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/ai/src/providers/openrouter-user-models.ts)
+· [Pi refresh behavior](https://github.com/earendil-works/pi/blob/39772829d0497edf3254d6a806b950dc61442084/packages/coding-agent/docs/providers.md#openrouter)
 
 ### Together catalog
 

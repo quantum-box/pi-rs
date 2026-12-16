@@ -19,6 +19,17 @@ pub(super) fn parse_ordered(
 ) -> Result<(ArgMatches, ExtensionFlags, Vec<String>), clap::Error> {
     let command = command();
     let normalized = normalize(&command, args, false, defer_missing_pi_options);
+    let command = if normalized.package_update {
+        // Inside update, --models is a switch. Keep the root pattern argument
+        // available before update without inheriting it into the subcommand.
+        command_builder()
+            .mut_arg("models", |arg| arg.global(false))
+            .mut_subcommand("update", |command| {
+                command.mut_arg("update_models", |arg| arg.long("models").hide(false))
+            })
+    } else {
+        command
+    };
     Ok((
         command.try_get_matches_from(normalized.args)?,
         normalized.flags,
@@ -27,6 +38,12 @@ pub(super) fn parse_ordered(
 }
 
 fn command() -> Command {
+    let mut command = command_builder();
+    command.build();
+    command
+}
+
+fn command_builder() -> Command {
     let mut command = super::Cli::command();
     // Pi assigns these options as it scans argv, so later values replace
     // earlier ones. Keep repeatable resource arguments and native-only flags
@@ -57,9 +74,7 @@ fn command() -> Command {
             command = command.mut_arg(id.clone(), |arg| arg.overrides_with(id));
         }
     }
-    command = command.mut_arg("tools", |arg| arg.value_parser(validate_tool_list));
-    command.build();
-    command
+    command.mut_arg("tools", |arg| arg.value_parser(validate_tool_list))
 }
 
 fn validate_tool_list(value: &str) -> Result<String, String> {
@@ -88,6 +103,7 @@ struct NormalizedArguments {
     flags: ExtensionFlags,
     flag_order: Vec<String>,
     native_subcommand: bool,
+    package_update: bool,
     trailing_subcommand_args: usize,
     literal_export_output: Option<usize>,
 }
@@ -367,7 +383,11 @@ fn normalize(
             output.push("--list-models=".into());
             continue;
         }
-        (remaining, hyphen_values) = option_values(command, canonical);
+        (remaining, hyphen_values) = if command.get_name() == "update" && canonical == "--models" {
+            (0, false)
+        } else {
+            option_values(command, canonical)
+        };
         if metadata_ownership && (canonical == "--export" || canonical.starts_with("--export=")) {
             export_values = remaining > 0;
             export_waiting_output = canonical.starts_with("--export=");
@@ -441,6 +461,7 @@ fn normalize(
         flags,
         flag_order,
         native_subcommand: selected_subcommand,
+        package_update: command.get_name() == "update",
         trailing_subcommand_args,
         literal_export_output,
     }
@@ -1445,8 +1466,99 @@ mod tests {
             Some(Command::Package(PackageCommand::Update {
                 source: None,
                 update_extensions: true,
+                ..
             }))
         ));
+    }
+
+    #[test]
+    fn update_models_keeps_the_global_model_patterns_separate() {
+        use super::super::{Command, packages::PackageCommand};
+
+        let args = cli(&["pi", "update", "--models"]);
+        assert!(args.models.is_none());
+        assert!(matches!(
+            args.command,
+            Some(Command::Package(PackageCommand::Update {
+                source: None,
+                update_extensions: false,
+                update_models: true,
+                ..
+            }))
+        ));
+
+        let args = cli(&[
+            "pi",
+            "--models",
+            "openrouter/*",
+            "update",
+            "--offline",
+            "--models",
+            "--force",
+        ]);
+        assert_eq!(args.models.as_deref(), Some("openrouter/*"));
+        assert!(args.offline);
+        assert!(matches!(
+            args.command,
+            Some(Command::Package(PackageCommand::Update {
+                update_models: true,
+                force: true,
+                ..
+            }))
+        ));
+
+        for argv in [
+            ["pi", "--models", "openrouter/*", "run", "prompt"],
+            ["pi", "run", "--models", "openrouter/*", "prompt"],
+        ] {
+            let args = cli(&argv);
+            assert_eq!(args.models.as_deref(), Some("openrouter/*"));
+            assert!(matches!(args.command, Some(Command::Run { .. })));
+        }
+    }
+
+    #[test]
+    fn update_models_rejects_other_update_targets_and_values() {
+        use clap::error::ErrorKind;
+
+        for target in [
+            &["--extensions"][..],
+            &["--extension", "npm:example"][..],
+            &["npm:example"][..],
+            &["self"][..],
+            &["pi"][..],
+        ] {
+            for switch_first in [true, false] {
+                let mut argv = vec!["pi", "update"];
+                if switch_first {
+                    argv.push("--models");
+                }
+                argv.extend_from_slice(target);
+                if !switch_first {
+                    argv.push("--models");
+                }
+                let error = parse(argv.into_iter().map(OsString::from)).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+            }
+        }
+
+        for unsupported in ["--self", "--all"] {
+            let error =
+                parse(["pi", "update", "--models", unsupported].map(OsString::from)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{error}");
+        }
+        let error =
+            parse(["pi", "update", "--models=openrouter/*"].map(OsString::from)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TooManyValues, "{error}");
+    }
+
+    #[test]
+    fn update_help_shows_the_models_switch() {
+        let error = parse(["pi", "update", "--help"].map(OsString::from)).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        assert!(help.contains("--models"), "{help}");
+        assert!(!help.contains("--update-models"), "{help}");
     }
 
     #[test]

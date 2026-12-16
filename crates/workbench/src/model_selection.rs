@@ -11,7 +11,7 @@ pub struct Choice {
     pub thinking: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScopedChoice {
     pub provider: Provider,
     pub model: String,
@@ -19,6 +19,14 @@ pub struct ScopedChoice {
 }
 
 impl ScopedChoice {
+    pub(super) fn in_openrouter_catalog(&self, args: &Cli) -> bool {
+        self.provider.id() != "openrouter"
+            || !args.model_profiles.has_openrouter_catalog()
+            || args
+                .model_profiles
+                .has_model_definition(&self.provider, &self.model)
+    }
+
     pub fn qualified(&self) -> String {
         format!("{}/{}", self.provider.id(), self.model)
     }
@@ -521,6 +529,11 @@ async fn catalog_with_client(
     client: Option<super::providers::Client>,
     lookup: CatalogLookup,
 ) -> Result<Catalog> {
+    // A generic relay's /models must not add models outside the list that
+    // /models/user returned for this OpenRouter account.
+    if provider.id() == "openrouter" && args.model_profiles.has_openrouter_catalog() {
+        return Ok(Catalog::static_models(args, provider, models));
+    }
     let (listing, llama_cache) = match lookup {
         CatalogLookup::Selection(cache) => (false, cache),
         CatalogLookup::Listing(cache) => (true, cache),
@@ -818,7 +831,9 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         models.push(model.clone());
                     }
                 }
-            } else if include_workspace_models {
+            } else if include_workspace_models
+                && !(provider.id() == "openrouter" && args.model_profiles.has_openrouter_catalog())
+            {
                 for model in args
                     .discovered_models
                     .iter()
@@ -1079,6 +1094,24 @@ fn add_bare_scope(
             return;
         }
     }
+}
+
+pub(super) fn catalogs_from_references(args: &Cli, references: &[String]) -> Vec<Catalog> {
+    let mut groups: Vec<(Provider, Vec<String>)> = Vec::new();
+    for reference in references {
+        let Some((provider, model)) = qualified_model(reference, &args.model_profiles) else {
+            continue;
+        };
+        if let Some((_, models)) = groups.iter_mut().find(|(known, _)| *known == provider) {
+            models.push(model.to_owned());
+        } else {
+            groups.push((provider, vec![model.to_owned()]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(provider, models)| Catalog::static_models(args, provider, models))
+        .collect()
 }
 
 pub fn scoped_choices<'a>(
@@ -1446,31 +1479,34 @@ fn canonical(model: String, ids: &[String], aliases: &[(String, String)]) -> Str
 }
 
 pub fn next_model(args: &Cli, available: &[ScopedChoice], reverse: bool) -> Option<ScopedChoice> {
-    let eligible;
-    let available = if args.model_profiles.warning().is_some() {
-        eligible = available
-            .iter()
-            .filter(|choice| args.saved_model_route_available(&choice.provider, &choice.model))
-            .cloned()
-            .collect::<Vec<_>>();
-        eligible.as_slice()
-    } else {
-        available
-    };
+    next_model_from(args, (&args.provider, &args.model), available, reverse)
+}
+
+pub(super) fn next_model_from(
+    args: &Cli,
+    current: (&Provider, &str),
+    available: &[ScopedChoice],
+    reverse: bool,
+) -> Option<ScopedChoice> {
+    let available: Vec<_> = available
+        .iter()
+        .filter(|choice| {
+            choice.in_openrouter_catalog(args)
+                && args.saved_model_route_available(&choice.provider, &choice.model)
+        })
+        .collect();
     let count = available.len();
-    if count <= 1 {
-        return None;
-    }
     let current = available
         .iter()
-        .position(|model| model.provider == args.provider && model.model == args.model)
-        .unwrap_or(0);
-    let next = if reverse {
-        (current + count - 1) % count
-    } else {
-        (current + 1) % count
+        .position(|model| (&model.provider, model.model.as_str()) == current);
+    let next = match current {
+        None if reverse => available.last(),
+        None => available.first(),
+        Some(_) if count == 1 => None,
+        Some(index) if reverse => available.get((index + count - 1) % count),
+        Some(index) => available.get((index + 1) % count),
     };
-    Some(available[next].clone())
+    next.map(|&choice| choice.clone())
 }
 pub(super) fn unqualified<'a>(value: &'a str, provider: &str) -> &'a str {
     let value = value.trim();
@@ -2507,8 +2543,8 @@ mod tests {
         super::scope(patterns, available, &[], "ollama", |_| 0.0)
     }
     #[test]
-    fn cycling_uses_the_first_slot_as_origin_when_current_model_is_missing() {
-        use super::{Cli, Provider, ScopedChoice, next_model};
+    fn cycling_starts_at_the_first_or_last_choice_when_current_model_is_missing() {
+        use super::{Cli, Provider, ScopedChoice, next_model_from};
         use clap::Parser;
         let args = Cli::try_parse_from(["pi"]).unwrap();
         let choices = ["first", "second", "third"].map(|model| ScopedChoice {
@@ -2516,10 +2552,20 @@ mod tests {
             model: model.into(),
             thinking: None,
         });
-        assert!(next_model(&args, &choices[..1], false).is_none());
-        assert!(next_model(&args, &choices[..1], true).is_none());
-        assert_eq!(next_model(&args, &choices, false).unwrap().model, "second");
-        assert_eq!(next_model(&args, &choices, true).unwrap().model, "third");
+        let next = |model: &str, available: &[ScopedChoice], reverse| {
+            next_model_from(&args, (&Provider::Ollama, model), available, reverse)
+                .map(|choice| choice.model)
+        };
+        assert_eq!(next("missing", &choices, false).as_deref(), Some("first"));
+        assert_eq!(next("missing", &choices, true).as_deref(), Some("third"));
+        for reverse in [false, true] {
+            assert_eq!(
+                next("missing", &choices[..1], reverse).as_deref(),
+                Some("first")
+            );
+            assert_eq!(next("first", &choices[..1], reverse), None);
+            assert_eq!(next("missing", &[], reverse), None);
+        }
     }
 
     #[test]

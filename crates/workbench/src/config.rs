@@ -711,28 +711,35 @@ impl Settings {
     pub fn set_user(&mut self, key: &str, value: Value) -> Result<()> {
         self.set_user_at(&agent_dir().join("settings.json"), key, value)
     }
-    fn set_user_at(&mut self, path: &Path, key: &str, value: Value) -> Result<()> {
+    pub(super) fn set_user_at(&mut self, path: &Path, key: &str, value: Value) -> Result<()> {
+        self.write_user_at(path, key, Some(value))
+    }
+
+    pub(super) fn remove_user_at(&mut self, path: &Path, key: &str) -> Result<()> {
+        self.write_user_at(path, key, None)
+    }
+
+    fn write_user_at(&mut self, path: &Path, key: &str, value: Option<Value>) -> Result<()> {
+        let update = |settings: &mut Map<String, Value>| {
+            if let Some(value) = &value {
+                settings.insert(key.into(), value.clone());
+            } else {
+                settings.remove(key);
+            }
+        };
         update_user_settings(path, |settings| {
-            settings.insert(key.into(), value.clone());
+            update(settings);
             Ok(())
         })?;
         if !self.value.is_object() {
             self.value = Value::Object(Map::new());
         }
-        self.value
-            .as_object_mut()
-            .expect("settings object")
-            .insert(key.into(), value.clone());
+        update(self.value.as_object_mut().expect("settings object"));
         if let Some((_, layer)) = self.resource_layers.first_mut() {
-            layer
-                .as_object_mut()
-                .expect("settings layer")
-                .insert(key.into(), value.clone());
+            update(layer.as_object_mut().expect("settings layer"));
         }
         self.refresh_effective();
-        self.update_remembered_user(path, |settings| {
-            settings.insert(key.into(), value);
-        });
+        self.update_remembered_user(path, update);
         Ok(())
     }
 }
@@ -1085,6 +1092,7 @@ fn update_object_using_lock(
     block_on_lock: bool,
     update: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
 ) -> Result<bool> {
+    let auth_path = path;
     let path = match shared {
         Some(guard) => guard.auth_path_for(path)?,
         None => path,
@@ -1108,15 +1116,29 @@ fn update_object_using_lock(
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
     }
+    let catalog = shared
+        .and_then(|_| super::openrouter_catalog::AuthCatalog::load(auth_path))
+        .filter(super::openrouter_catalog::AuthCatalog::matches_auth_file);
     let mut value = match shared {
         Some(guard) => read_auth_object_locked(guard)?,
         None => read_object_unlocked(path)?,
     };
+    let catalog = catalog.and_then(|catalog| {
+        if !catalog.matches_auth_file() {
+            return None;
+        }
+        let login = super::model_auth::Keys::parse(&value).openrouter_revision()?;
+        Some((catalog, login))
+    });
     update(value.as_object_mut().expect("object"))?;
     if let Some(guard) = shared {
         guard.check()?;
     }
     write_json_with_guard(path, &value, shared)?;
+    if let (Some((catalog, login)), Some(guard)) = (catalog, shared) {
+        // The credential write is complete. A cache I/O error only loses the snapshot.
+        let _ = catalog.preserve(guard, login);
+    }
     Ok(true)
 }
 
