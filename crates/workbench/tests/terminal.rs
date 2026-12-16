@@ -17536,11 +17536,13 @@ fn short_fullscreen_preview_shows_the_change_after_a_shared_prefix() {
     wait_for_synchronized_frame(
         &mut master,
         &mut output,
-        "shared-prefix edit finished",
+        "the draft after applying the shared-prefix edit",
         |frame| {
             let plain = completion_terminal_text(frame);
             assert!(!plain.contains("Edit preview omitted"), "{plain}");
-            plain.contains("Edit fixture finished")
+            // At seven rows the editor and footer can occupy the whole viewport.
+            // Check the assistant reply with the expanded transcript below.
+            has_draft(&plain) && std::fs::read_to_string(&path).is_ok_and(|text| text == updated)
         },
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
@@ -17553,6 +17555,8 @@ fn short_fullscreen_preview_shows_the_change_after_a_shared_prefix() {
         |frame| {
             let plain = completion_terminal_text(frame);
             plain.contains("Edit fixture finished")
+                && has_draft(&plain)
+                && !plain.contains("Edit preview omitted")
                 && plain.matches("変更前").count() == 1
                 && plain.matches("変更後").count() == 1
                 && plain.matches("-2 second-before").count() == 1
