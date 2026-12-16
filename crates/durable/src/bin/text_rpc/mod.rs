@@ -595,11 +595,21 @@ async fn run_with_input(
                                     }
                                     result = &mut navigation => break Ok(result),
                                     received = input.recv(), if request["type"] == "navigate_entry"
-                                        && input_open && queued.len() < REQUEST_QUEUE_CAPACITY => {
+                                        && input_open => {
                                         match received {
                                             Some(Ok(abort)) if abort["type"] == "abort" => break Err(abort),
-                                            // Requests other than abort observe the settled navigation.
-                                            Some(request) => queued.push_back(request),
+                                            // Accepted requests observe the settled navigation in arrival order.
+                                            Some(request) if queued.len() < REQUEST_QUEUE_CAPACITY => {
+                                                queued.push_back(request);
+                                            }
+                                            Some(request) => {
+                                                // Keep reading so abort can reach the pending hook.
+                                                let rejection = match validate_request(request) {
+                                                    Ok(request) => response(&request, Err("Navigation request queue is full".into())),
+                                                    Err(error) => response(&Value::Null, Err(error)),
+                                                };
+                                                output(&rejection)?;
+                                            }
                                             None => input_open = false,
                                         }
                                     }
@@ -909,6 +919,16 @@ fn input_reader() -> tokio::sync::mpsc::Receiver<Result<Value, String>> {
     receiver
 }
 
+fn validate_request(request: Result<Value, String>) -> Result<Value, String> {
+    request.and_then(|request| {
+        if request.is_object() {
+            Ok(request)
+        } else {
+            Err("RPC request must be an object".into())
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn respond(
     scheduler: &mut Scheduler,
@@ -922,15 +942,8 @@ async fn respond(
     request: Result<Value, String>,
     mut output: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let request = match request {
-        Ok(request) if request.is_object() => request,
-        Ok(_) => {
-            output(&response(
-                &Value::Null,
-                Err("RPC request must be an object".into()),
-            ))?;
-            return Ok(false);
-        }
+    let request = match validate_request(request) {
+        Ok(request) => request,
         Err(error) => {
             output(&response(&Value::Null, Err(error)))?;
             return Ok(false);
@@ -2929,6 +2942,20 @@ mod occurrence_tests {
 
     #[tokio::test]
     async fn rpc_abort_cancels_navigation_while_the_hook_is_pending() {
+        assert_rpc_abort_cancels_navigation(1, false).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_abort_cancels_navigation_with_a_full_request_queue() {
+        assert_rpc_abort_cancels_navigation(REQUEST_QUEUE_CAPACITY, false).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_abort_cancels_navigation_after_rejecting_queue_overflow() {
+        assert_rpc_abort_cancels_navigation(REQUEST_QUEUE_CAPACITY, true).await;
+    }
+
+    async fn assert_rpc_abort_cancels_navigation(queued_count: usize, test_overflow: bool) {
         use pi_rs_core::TreeDecision;
         use pi_rs_durable::extension::{BranchSummaryRequest, Extension, Hook};
         use tokio::sync::mpsc;
@@ -2997,8 +3024,35 @@ mod occurrence_tests {
                 }
                 requests.send(Ok(request.clone())).await.unwrap();
                 let cancellation = hook_started.recv().await.unwrap();
-                let list = json!({"type":"get_entries", "id":"list"});
-                requests.send(Ok(list.clone())).await.unwrap();
+                let queued: Vec<_> = (0..queued_count)
+                    .map(|id| json!({"type":"get_entries", "id":id}))
+                    .collect();
+                for list in &queued {
+                    requests.send(Ok(list.clone())).await.unwrap();
+                }
+                if test_overflow {
+                    let overflow = json!({
+                        "type":"set_session_name", "id":"overflow", "name":"Do not rename"
+                    });
+                    requests.send(Ok(overflow.clone())).await.unwrap();
+                    requests.send(Ok(json!([]))).await.unwrap();
+                    let invalid = serde_json::from_str::<Value>("{").unwrap_err().to_string();
+                    requests.send(Err(invalid.clone())).await.unwrap();
+
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&overflow, Err("Navigation request queue is full".into()))
+                    );
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&Value::Null, Err("RPC request must be an object".into()))
+                    );
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&Value::Null, Err(invalid))
+                    );
+                    assert!(!cancellation.is_cancelled());
+                }
                 let abort = json!({"type":"abort", "id":"stop"});
                 requests.send(Ok(abort.clone())).await.unwrap();
 
@@ -3008,10 +3062,12 @@ mod occurrence_tests {
                 );
                 assert_eq!(replies.recv().await.unwrap(), response(&abort, Ok(None)));
                 assert!(cancellation.is_cancelled());
-                assert_eq!(
-                    replies.recv().await.unwrap(),
-                    response(&list, Ok(Some(before.clone())))
-                );
+                for list in queued {
+                    assert_eq!(
+                        replies.recv().await.unwrap(),
+                        response(&list, Ok(Some(before.clone())))
+                    );
+                }
             }
 
             // A later navigation still returns the draft and writes its label.
