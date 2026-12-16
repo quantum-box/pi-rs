@@ -827,6 +827,21 @@ pub(crate) struct OrderedToolResult {
 }
 
 impl OrderedToolResult {
+    pub(crate) fn retained(
+        result: ToolBlockResult,
+        derived: &[crate::runtime::ToolDiagnostic],
+    ) -> Self {
+        Self {
+            result,
+            leading: LeadingToolOutput::Retained,
+            output_replaced: false,
+            blocks_changed: false,
+            metadata_replaced: false,
+            derived: derived.to_vec(),
+            reports: Vec::new(),
+        }
+    }
+
     fn accept(&mut self, next: ToolBlockResult, provenance: OutputProvenance) {
         let previous = &self.result;
         let replaced = output_replaced(&previous.output, &next.output, provenance);
@@ -2245,15 +2260,7 @@ impl Resolved {
             } => (nested, strip_structured, schema),
             ResultHookPolicy::Runtime { schema } => (false, false, schema),
         };
-        let mut chain = OrderedToolResult {
-            result,
-            leading: LeadingToolOutput::Retained,
-            output_replaced: false,
-            blocks_changed: false,
-            metadata_replaced: false,
-            derived: derived.to_vec(),
-            reports: Vec::new(),
-        };
+        let mut chain = OrderedToolResult::retained(result, derived);
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 if (!runtime || chain.result.extra.contains_key("isError"))

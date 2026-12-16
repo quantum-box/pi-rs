@@ -749,7 +749,11 @@ pub fn project_nonvision_request(
                 };
                 *message = pi_rs_core::Message::User { content };
             }
-            pi_rs_core::Message::Tool { content, .. } => {
+            pi_rs_core::Message::Tool {
+                content,
+                is_structured,
+                ..
+            } if *is_structured != Some(false) => {
                 // Legacy tools can embed images in data.content, which core adapters extract.
                 // Replace only images core would otherwise extract; keep the JSON envelope.
                 if let Ok(mut value) = serde_json::from_str::<Value>(content)
@@ -816,6 +820,12 @@ mod model_profile_tests {
                     call_id: "1".into(),
                     content: json!({"data":{"content":[image.clone()]}}).to_string(),
                 },
+                Message::Tool {
+                    is_error: false,
+                    is_structured: Some(false),
+                    call_id: "2".into(),
+                    content: json!({"data":{"content":[image.clone()]}}).to_string(),
+                },
             ],
             vec![],
             100,
@@ -834,6 +844,7 @@ mod model_profile_tests {
         assert!(
             matches!(&request.messages[1], Message::Tool { content, .. } if content.contains(TOOL_IMAGE_OMITTED) && !content.contains("aGk="))
         );
+        assert_eq!(request.messages[2], original.messages[2]);
         assert_eq!(blocks[&0].blocks.len(), 1);
         assert_eq!(binding.blocks.len(), 2);
         assert!(matches!(

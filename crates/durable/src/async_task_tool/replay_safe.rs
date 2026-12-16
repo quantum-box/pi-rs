@@ -2401,6 +2401,8 @@ impl Executor {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let selected_conversation = matches!(&self.hook, Some(ExecutorHook::Selected(_)))
+            && matches!(task.owner(), crate::task::TaskOwner::Conversation(_));
         let result = runtime.block_on(async {
             let call = crate::extension::ToolCall {
                 name: self.identity.spec.name.clone(),
@@ -2413,7 +2415,7 @@ impl Executor {
             let nested = matches!(task.owner(), crate::task::TaskOwner::Task(_));
             let operation = async {
                 if let Some(ExecutorHook::Selected(hooks)) = &self.hook
-                    && matches!(task.owner(), crate::task::TaskOwner::Conversation(_))
+                    && selected_conversation
                 {
                     return hooks
                         .checked_after_tool_blocks(&call, &initial, nested, &ctx, schema, false)
@@ -2421,7 +2423,7 @@ impl Executor {
                 }
                 let (value, reports) = self
                     .hook_registry()?
-                    .after_tool_blocks(&call, initial, nested, &ctx)
+                    .after_tool_blocks(&call, initial.clone(), nested, &ctx)
                     .await?;
                 if !reports.is_empty() {
                     return Err("block hook failed".into());
@@ -2450,20 +2452,48 @@ impl Executor {
         memo.stage_signal_check(docs)?;
         let (result, leading_output) = result?;
         admission.replay_safe_durable_check(cancel)?;
-        validate_content_hook_result(&result, required.as_ref(), false)?;
-        let mut value = serde_json::to_value(DurableTaskResult::Rich {
-            task_content_v1: result,
-        })
-        .map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 60 * 1024 {
-            return Err("rich result exceeds size limit".into());
+        let encode_receipt = |mut result: crate::extension::ToolBlockResult,
+                              leading_output: crate::extension::LeadingToolOutput|
+         -> Result<Option<serde_json::Value>, String> {
+            let schema_rejected_output = selected_conversation
+                && host_error.is_none()
+                && schema.is_some_and(|schema| {
+                    crate::runtime::tool_output_schema_rejects(
+                        schema,
+                        result.extra.get("structuredOutput"),
+                        result.extra["isError"] == true,
+                    )
+                });
+            if schema_rejected_output {
+                result.extra.remove("structuredOutput");
+                result.extra.remove("attachments");
+            }
+            validate_content_hook_replacement(&result, required.as_ref())?;
+            let mut value = serde_json::to_value(DurableTaskResult::Rich {
+                task_content_v1: result,
+            })
+            .map_err(|e| e.to_string())?;
+            // Keep the host's schema diagnostic reproducible on publication,
+            // including when a failed tool supplied invalid structured data.
+            if schema_rejected_output {
+                value[super::SCHEMA_REJECTED_OUTPUT_FIELD] = serde_json::Value::Bool(true);
+            }
+            if host_error.is_none()
+                && leading_output != crate::extension::LeadingToolOutput::Retained
+            {
+                value[super::LEADING_TOOL_OUTPUT_FIELD] =
+                    serde_json::to_value(leading_output).map_err(|e| e.to_string())?;
+            }
+            let size = serde_json::to_vec(&value).map_err(|e| e.to_string())?.len();
+            Ok((size <= 60 * 1024).then_some(value))
+        };
+        let value = match encode_receipt(result, leading_output)? {
+            None if selected_conversation => {
+                encode_receipt(initial, crate::extension::LeadingToolOutput::Retained)?
+            }
+            value => value,
         }
-        // Persist the hook decision with the result it describes. Existing
-        // receipts without this field still use the raw-outcome checks.
-        if host_error.is_none() && leading_output != crate::extension::LeadingToolOutput::Retained {
-            value[super::LEADING_TOOL_OUTPUT_FIELD] =
-                serde_json::to_value(leading_output).map_err(|e| e.to_string())?;
-        }
+        .ok_or("rich result exceeds size limit")?;
         if host_error.is_none() {
             self.stage_nested_subject(task, docs, &args, admission, cancel);
         }

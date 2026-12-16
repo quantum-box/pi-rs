@@ -2196,6 +2196,13 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     )
     .unwrap();
     std::fs::write(workspace.join("block.txt"), "saved block output").unwrap();
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image_data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let image_url = format!("data:image/png;base64,{image_data}");
+    let image = json!({"type":"image", "mimeType":"image/png", "data":image_data});
     let start_output = workspace.join("start-output");
     let gate = workspace.join("release");
     let db = dir.path().join("child-tools.sqlite");
@@ -2205,6 +2212,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     let provider = thread::spawn(move || {
         for index in 0..9 {
             let (mut socket, request) = read_fixture_request(&listener, Duration::from_secs(30));
+            assert_eq!(request["model"], "fixture", "{request}");
             let mut names = request["tools"]
                 .as_array()
                 .into_iter()
@@ -2249,11 +2257,50 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"parent answer"}]})
                 }
                 7 => {
+                    let input = request["input"].as_array().unwrap();
+                    let tool_output = |call_id: &str| {
+                        let result = input
+                            .iter()
+                            .find(|item| {
+                                item["type"] == "function_call_output" && item["call_id"] == call_id
+                            })
+                            .unwrap_or_else(|| panic!("missing output for {call_id}: {request}"));
+                        &result["output"]
+                    };
+                    assert_eq!(tool_output("call_plain"), plain_json, "{request}");
+                    let image_output = tool_output("call_image");
+                    let blocks = image_output
+                        .as_array()
+                        .unwrap_or_else(|| panic!("expected image blocks: {image_output}"));
+                    assert!(
+                        blocks.iter().any(|block| {
+                            block["type"] == "input_image"
+                                && block["image_url"]
+                                    .as_str()
+                                    .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                                    .is_some_and(|data| !data.is_empty() && data != "AA==")
+                        }),
+                        "{request}"
+                    );
+                    let expected = json!([
+                        {"type":"input_text","text":"read block.txt"},
+                        {"type":"input_image","image_url":image_url}
+                    ]);
+                    assert!(
+                        input
+                            .iter()
+                            .any(|item| { item["role"] == "user" && item["content"] == expected }),
+                        "{request}"
+                    );
                     json!({"type":"function_call","id":"fc_reopened_read","call_id":"call_reopened_read","name":"read","arguments":"{\"path\":\"block.txt\"}"})
                 }
                 _ => {
                     assert!(
-                        request["input"].to_string().contains("saved block output"),
+                        request["input"].as_array().unwrap().iter().any(|item| {
+                            item["type"] == "function_call_output"
+                                && item["call_id"] == "call_reopened_read"
+                                && item["output"] == "saved block output"
+                        }),
                         "{request}"
                     );
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"reopened child answer"}]})
@@ -2505,24 +2552,35 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
 
     // Opening the child directly selects the adapter which stores tool output
     // in a separate transcript block binding.
-    let mut png = Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(2, 2)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let image_data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-    let image = json!({"type":"image", "mimeType":"image/png", "data":image_data});
     let mut direct_child = start_rpc(&["--conversation", child.as_str().unwrap()]);
     writeln!(
         direct_child.stdin.take().unwrap(),
         "{}",
-        json!({"type":"prompt","message":"read block.txt","images":[image]})
+        json!({"type":"prompt","id":"reopened-prompt","message":"read block.txt","images":[image]})
     )
     .unwrap();
-    let direct_frames = frames(direct_child.wait_with_output().unwrap());
+    let output = direct_child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "direct child exited with {}\nstderr: {stderr}\nstdout: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let direct_frames = frames(output);
+    assert!(
+        direct_frames.iter().any(|frame| {
+            frame["type"] == "response"
+                && frame["id"] == "reopened-prompt"
+                && frame["success"] == true
+        }),
+        "direct child rejected prompt\nstderr: {stderr}\nframes: {direct_frames:#?}"
+    );
     assert!(
         direct_frames
             .iter()
-            .any(|frame| { frame["type"] == "agent_end" && frame["success"] == true })
+            .any(|frame| { frame["type"] == "agent_end" && frame["success"] == true }),
+        "direct child did not finish successfully\nstderr: {stderr}\nframes: {direct_frames:#?}"
     );
     provider.join().unwrap();
 
