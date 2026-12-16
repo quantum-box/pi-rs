@@ -201,6 +201,25 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// Stages at which a guarded commit can roll back before persistence.
+#[derive(Clone, Copy)]
+pub enum CommitPhase {
+    /// SQLite granted the writer lock. Store checks and mutations are pending.
+    WriterLocked,
+    /// The store completed its checks and applied the uncommitted mutations.
+    BeforeCommit,
+}
+
+/// A nonblocking check that runs inside the SQLite transaction.
+pub type CommitValidator<'a> = dyn FnMut(CommitPhase) -> Result<(), Error> + 'a;
+
+fn check_cancellation(is_cancelled: Option<&dyn Fn() -> bool>) -> Result<(), Error> {
+    if is_cancelled.is_some_and(|check| check()) {
+        return Err(Error::CommitCancelled);
+    }
+    Ok(())
+}
+
 /// Explicit acquisition of an exact document key in the same transaction as
 /// ordinary checked mutations. This is not a key in the generic store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3149,7 +3168,8 @@ impl Store {
         mutations: &[Mutation],
         is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], None, None, is_cancelled)
+        let mut validate = |_| check_cancellation(is_cancelled);
+        self.commit_inner(checks, mutations, &[], None, None, Some(&mut validate))
     }
 
     /// Replace an eligible inline running model partial with its expiration
@@ -3449,13 +3469,36 @@ impl Store {
         boundary: u64,
         is_cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(), Error> {
+        let mut validate = |_| check_cancellation(is_cancelled);
+        self.commit_task_documents_with_validation(
+            checks,
+            mutations,
+            acquisitions,
+            prefixes,
+            boundary,
+            Some(&mut validate),
+        )
+    }
+
+    /// Validate immediately after BEGIN IMMEDIATE and again before COMMIT.
+    /// An error rolls back the transaction. The validator runs under the
+    /// connection lock, so it must be nonblocking and must not call the store.
+    pub fn commit_task_documents_with_validation(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        acquisitions: &[TaskDocumentAcquisition],
+        prefixes: &[&[u8]],
+        boundary: u64,
+        validate: Option<&mut CommitValidator<'_>>,
+    ) -> Result<(), Error> {
         self.commit_inner(
             checks,
             mutations,
             acquisitions,
             Some((prefixes, boundary)),
             None,
-            is_cancelled,
+            validate,
         )
     }
 
@@ -3481,7 +3524,7 @@ impl Store {
         acquisitions: &[TaskDocumentAcquisition],
         prefix_fence: Option<(&[&[u8]], u64)>,
         inline_progress_expiry: Option<InlineProgressExpiry<'_>>,
-        is_cancelled: Option<&dyn Fn() -> bool>,
+        mut validate: Option<&mut CommitValidator<'_>>,
     ) -> Result<(), Error> {
         let mut conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
         #[cfg(feature = "experimental-graph-revision")]
@@ -3499,9 +3542,11 @@ impl Store {
                 }
                 _ => Error::Storage(error),
             })?;
-        if is_cancelled.is_some_and(|check| check()) {
-            tx.rollback()?;
-            return Err(Error::CommitCancelled);
+        if let Some(check) = validate.as_mut() {
+            if let Err(error) = check(CommitPhase::WriterLocked) {
+                tx.rollback()?;
+                return Err(error);
+            }
         }
         #[cfg(feature = "experimental-graph-revision")]
         validate_owned_reservation(&tx, mutations)?;
@@ -4093,9 +4138,11 @@ impl Store {
                 }
             }
         }
-        if is_cancelled.is_some_and(|check| check()) {
-            tx.rollback()?;
-            return Err(Error::CommitCancelled);
+        if let Some(check) = validate {
+            if let Err(error) = check(CommitPhase::BeforeCommit) {
+                tx.rollback()?;
+                return Err(error);
+            }
         }
         tx.commit()?;
         if let Some(sequence) = sequence {

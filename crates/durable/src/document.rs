@@ -1729,9 +1729,9 @@ impl Transaction {
         &self,
         store: &Store,
         version: u64,
-        is_cancelled: Option<&dyn Fn() -> bool>,
+        validate: Option<&mut durable_store::CommitValidator<'_>>,
     ) -> Result<(), Error> {
-        store.commit_task_documents_with_cancel_check(
+        store.commit_task_documents_with_validation(
             &self.checks,
             &self.mutations,
             &self.acquisitions,
@@ -1741,7 +1741,7 @@ impl Transaction {
                 b"runtime/conversation/",
             ],
             version,
-            is_cancelled,
+            validate,
         )?;
         Ok(())
     }

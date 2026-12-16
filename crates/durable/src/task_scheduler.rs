@@ -19446,7 +19446,7 @@ impl Scheduler {
         nonblocking_abort: bool,
         deferred: &mut Option<DeferredSettlement>,
     ) -> Result<bool, Error> {
-        use crate::runtime::TaskInputPreparationError;
+        use durable_store::{CommitPhase, Error as StoreError};
 
         const GRAPH_RETRIES: usize = 8;
         let mut notification_conflict_exhausted = false;
@@ -19455,9 +19455,9 @@ impl Scheduler {
             // A retry after writer contention or a checked conflict still
             // has to start a new transaction with valid image admission.
             if let Some(guard) = &mut prepared.image_admission {
-                match guard.revalidate() {
+                match guard.check_capabilities() {
                     Ok(()) => (),
-                    Err(TaskInputPreparationError::Cancelled) => {
+                    Err(StoreError::CommitCancelled) => {
                         return self.finish_running_failure(
                             &prepared.running,
                             IMAGE_ADMISSION_INTERRUPTED.into(),
@@ -19467,19 +19467,9 @@ impl Scheduler {
                             deferred,
                         );
                     }
-                    Err(TaskInputPreparationError::Document(error)) => {
-                        image_profile_conflict = true;
-                        break Err(error);
-                    }
-                    Err(TaskInputPreparationError::Rejected(reason)) => {
-                        return self.finish_running_failure(
-                            &prepared.running,
-                            reason,
-                            owner,
-                            _gate,
-                            nonblocking_abort,
-                            deferred,
-                        );
+                    Err(error) => {
+                        image_profile_conflict = matches!(error, StoreError::Conflict { .. });
+                        break Err(error.into());
                     }
                 }
             }
@@ -19489,21 +19479,27 @@ impl Scheduler {
             }
             #[cfg(feature = "test-hooks")]
             hook_fence_test_hook::run(prepared.running.task.id(), "settlement");
-            let image_cancelled = || {
-                prepared
-                    .image_admission
-                    .as_ref()
-                    .is_some_and(|guard| guard.is_cancelled())
-            };
-            let is_cancelled = || {
-                #[cfg(feature = "test-hooks")]
-                hook_fence_test_hook::run(prepared.running.task.id(), "settlement-writer-locked");
-                image_cancelled()
-            };
-            let cancel_check = prepared
-                .image_admission
-                .as_ref()
-                .map(|_| &is_cancelled as &dyn Fn() -> bool);
+            #[cfg(feature = "test-hooks")]
+            let task_id = prepared.running.task.id();
+            let profile_conflict = &mut image_profile_conflict;
+            let mut validate = prepared.image_admission.as_mut().map(move |guard| {
+                move |phase| match phase {
+                    CommitPhase::WriterLocked => {
+                        #[cfg(feature = "test-hooks")]
+                        hook_fence_test_hook::run(task_id, "settlement-writer-locked");
+                        guard.check_capabilities().inspect_err(|error| {
+                            *profile_conflict = matches!(error, StoreError::Conflict { .. });
+                        })
+                    }
+                    CommitPhase::BeforeCommit if guard.is_cancelled() => {
+                        Err(StoreError::CommitCancelled)
+                    }
+                    CommitPhase::BeforeCommit => Ok(()),
+                }
+            });
+            let validate = validate
+                .as_mut()
+                .map(|check| check as &mut durable_store::CommitValidator<'_>);
             #[cfg(test)]
             let result = if std::mem::take(&mut self.inject_commit_busy_once) {
                 Err(crate::document::Error::Store(
@@ -19516,14 +19512,14 @@ impl Scheduler {
                 prepared.transaction.commit_task_graph(
                     owner.store(),
                     prepared.graph_version,
-                    cancel_check,
+                    validate,
                 )
             };
             #[cfg(not(test))]
             let result = prepared.transaction.commit_task_graph(
                 owner.store(),
                 prepared.graph_version,
-                cancel_check,
+                validate,
             );
             if matches!(
                 result,
@@ -19550,7 +19546,10 @@ impl Scheduler {
                 Err(crate::document::Error::Store(
                     durable_store::Error::Conflict { .. }
                 ))
-            ) && image_cancelled())
+            ) && prepared
+                .image_admission
+                .as_ref()
+                .is_some_and(|guard| guard.is_cancelled()))
             {
                 prepared.commit_uncertain = false;
                 return self.finish_running_failure(
@@ -19569,6 +19568,9 @@ impl Scheduler {
                 break result;
             };
             prepared.commit_uncertain = false;
+            if image_profile_conflict {
+                break result;
+            }
             if key == b"runtime/conversation/"
                 && let Some(assembly) = &mut prepared.notifications
                 && assembly.reservation_conversations_only

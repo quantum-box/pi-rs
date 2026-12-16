@@ -3391,6 +3391,32 @@ fn task_image_cancelled_after_sqlite_acquires_writer_rolls_back_the_step() {
     );
 }
 
+#[cfg(feature = "test-hooks")]
+#[test]
+fn task_image_capability_changes_after_writer_acquisition_follow_replay_policy() {
+    for replay_safe in [true, false] {
+        for change in [
+            FinalImageAdmissionChange::ShrinkProfile { reject: false },
+            FinalImageAdmissionChange::LoseBlockSupport {
+                reject: false,
+                cancel: None,
+            },
+        ] {
+            check_task_image_settlement(change, replay_safe, ImageSettlementTiming::WriterAcquired);
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn task_image_cancellation_precedes_profile_change_after_writer_acquisition() {
+    check_task_image_settlement(
+        FinalImageAdmissionChange::CancelAndShrink(CancellationToken::new()),
+        true,
+        ImageSettlementTiming::WriterAcquired,
+    );
+}
+
 enum ImageSettlementTiming {
     InitialValidation,
     FinalValidation,
@@ -3534,23 +3560,38 @@ fn check_task_image_settlement(
                 panic!("missing image task invocation");
             };
             let completed = job.execute().unwrap();
-            let writer_path = path.clone();
+            let change_adapter = adapter.clone();
+            let change_capabilities_or_cancel = move || match change {
+                FinalImageAdmissionChange::Cancel(cancel) => cancel.cancel(),
+                FinalImageAdmissionChange::CancelAndShrink(cancel) => {
+                    change_adapter.width.store(6, SeqCst);
+                    cancel.cancel();
+                }
+                FinalImageAdmissionChange::ShrinkProfile { .. } => {
+                    change_adapter.width.store(6, SeqCst);
+                }
+                FinalImageAdmissionChange::LoseBlockSupport { cancel, .. } => {
+                    change_adapter.block_support.store(false, SeqCst);
+                    if let Some(cancel) = cancel {
+                        cancel.cancel();
+                    }
+                }
+                FinalImageAdmissionChange::RejectQueuedInput { .. } => unreachable!(),
+            };
             if matches!(timing, ImageSettlementTiming::WriterAcquired) {
-                let FinalImageAdmissionChange::Cancel(cancel) = change else {
-                    unreachable!("writer acquisition test requires cancellation");
-                };
+                let contender = rusqlite::Connection::open(&path).unwrap();
+                contender.busy_timeout(std::time::Duration::ZERO).unwrap();
                 hook_fence_test_hook::install(task.id(), "settlement-writer-locked", move || {
-                    let contender = rusqlite::Connection::open(writer_path).unwrap();
-                    contender.busy_timeout(std::time::Duration::ZERO).unwrap();
                     assert!(matches!(
                         contender.execute_batch("BEGIN IMMEDIATE"),
                         Err(rusqlite::Error::SqliteFailure(code, _))
                             if code.code == rusqlite::ErrorCode::DatabaseBusy
                     ));
-                    cancel.cancel();
+                    change_capabilities_or_cancel();
                 });
                 assert!(tasks.settle_invocation(completed).unwrap());
             } else {
+                let writer_path = path.clone();
                 let (locked, writer) = std::sync::mpsc::channel();
                 hook_fence_test_hook::install(task.id(), "settlement", move || {
                     let connection = rusqlite::Connection::open(writer_path).unwrap();
@@ -3564,19 +3605,7 @@ fn check_task_image_settlement(
                 assert!(matches!(&*pending, PendingSettlement::Prepared { .. }));
                 assert_eq!(adapter.image_admissions.load(SeqCst), 2);
                 let writer = writer.try_recv().unwrap();
-                match change {
-                    FinalImageAdmissionChange::Cancel(cancel) => cancel.cancel(),
-                    FinalImageAdmissionChange::CancelAndShrink(_) => {
-                        unreachable!("combined changes are tested during admission")
-                    }
-                    FinalImageAdmissionChange::ShrinkProfile { .. } => {
-                        adapter.width.store(6, SeqCst)
-                    }
-                    FinalImageAdmissionChange::LoseBlockSupport { .. } => {
-                        adapter.block_support.store(false, SeqCst);
-                    }
-                    FinalImageAdmissionChange::RejectQueuedInput { .. } => unreachable!(),
-                }
+                change_capabilities_or_cancel();
                 writer.execute_batch("ROLLBACK").unwrap();
                 assert!(tasks.try_resume_pending(*pending).unwrap());
             }
