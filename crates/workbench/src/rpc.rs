@@ -3648,9 +3648,9 @@ fn forward_event(
             *busy = false;
             let aborted = event["aborted"] == true;
             let mut started = event["started"] != false;
-            if !started && aborted && event["_rpc_committed_initial_input"] == true {
-                // An admitted prompt can commit during cancellation, or it can
-                // already be present when recovering an interrupted preflight.
+            if !started && event["_rpc_committed_initial_input"] == true {
+                // Publish a complete run around the messages of an admitted
+                // prompt, including when preflight ends with a migration error.
                 emit_rpc_agent_start(stream)?;
                 started = true;
             } else {

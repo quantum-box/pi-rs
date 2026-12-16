@@ -5405,6 +5405,14 @@ mod tests {
         .unwrap();
         assert!(requests.lock().unwrap().is_empty());
         let journal = sdk.journal().unwrap();
+        assert_eq!(
+            journal
+                .records()
+                .iter()
+                .filter(|record| matches!(&record.event, Event::User { content, .. } if content == "question"))
+                .count(),
+            1
+        );
         assert!(
             !journal
                 .records()

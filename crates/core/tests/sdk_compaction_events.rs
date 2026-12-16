@@ -360,6 +360,67 @@ async fn cancelling_retry_backoff_ends_compaction_without_retrying() {
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 }
 
+#[derive(Default)]
+struct RetrySettlementHook(Mutex<Vec<bool>>);
+
+#[async_trait::async_trait]
+impl pi_rs_core::Extension for RetrySettlementHook {
+    fn id(&self) -> &str {
+        "retry-settlement-hook"
+    }
+
+    fn handles_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn handles_session_lifecycle(&self) -> bool {
+        true
+    }
+
+    async fn lifecycle(
+        &self,
+        event: &pi_rs_core::LifecycleEvent,
+        _: Option<&pi_rs_core::ExtensionState>,
+    ) -> pi_rs_core::ExtensionResult<()> {
+        if let pi_rs_core::LifecycleEvent::AgentSettled { aborted } = event {
+            self.0.lock().unwrap().push(*aborted);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn aborting_response_retry_reports_an_aborted_settlement() {
+    use pi_rs_core::{Notification, RetryEvent};
+
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(0),
+        ..Fixture::default()
+    });
+    let hook = Arc::new(RetrySettlementHook::default());
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .extension(hook.clone())
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let controls = session.controls();
+    controls.set_retry_settings(RESPONSE_RETRY).unwrap();
+    let mut settlements = session.subscribe_run_settlement();
+    let result = session
+        .prompt_with_observer("cancel response retry", &mut |event| {
+            if matches!(event, Notification::Retry(RetryEvent::Start { .. })) {
+                controls.abort_retry().unwrap();
+            }
+        })
+        .await;
+
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(*hook.0.lock().unwrap(), [true]);
+    assert!(settlements.try_recv().unwrap().aborted);
+    assert_eq!(settlements.try_recv(), Err(TryRecvError::Empty));
+}
+
 #[tokio::test]
 async fn response_retry_attempt_is_cleared_when_overflow_starts_a_summary_retry() {
     let summary_gate = Arc::new(tokio::sync::Notify::new());
@@ -989,6 +1050,173 @@ async fn resume_after_summary_backoff_preserves_steering_and_response_retry() {
             "{format}"
         );
         assert!(journal.queued_inputs().is_empty(), "{format}");
+    }
+}
+
+#[tokio::test]
+async fn resume_after_summary_abort_finishes_only_the_saved_steering_batch() {
+    use pi_rs_core::{
+        AgentInput, InputKind, Message, Notification, QueueMode, QueuedInput, RetryEvent,
+    };
+
+    let limits = physical_retry_limits(64);
+    let settings = RetrySettings {
+        base_delay_ms: 100,
+        max_agent_delay_ms: 100,
+        ..RESPONSE_RETRY
+    };
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(2),
+        summary_failure: Some("temporary summary outage"),
+        stream_partial_before_failure: true,
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .limits(limits.clone())
+        .in_memory()
+        .unwrap();
+    session
+        .set_queue_mode(InputKind::Steer, QueueMode::All)
+        .unwrap();
+    let control = session.controls();
+    control.set_auto_compaction_enabled(true).unwrap();
+    control.set_retry_settings(settings).unwrap();
+    control
+        .set_compaction_tokens(CompactionTokens {
+            reserve_tokens: Some(0),
+            keep_recent_tokens: None,
+        })
+        .unwrap();
+    session.prompt("first history").await.unwrap();
+    session.prompt("second history").await.unwrap();
+
+    let mut compaction = session.subscribe_compaction();
+    let mut observe = |event: Notification<'_>| {
+        if matches!(
+            event,
+            Notification::Retry(RetryEvent::Start { attempt: 1, .. })
+        ) {
+            control
+                .set_compaction_tokens(CompactionTokens {
+                    reserve_tokens: Some(16_384),
+                    keep_recent_tokens: Some(0),
+                })
+                .unwrap();
+        }
+    };
+    let (answer, batch_ids) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            session.prompt_with_observer("retry after compaction", &mut observe),
+            async {
+                assert!(matches!(
+                    &*compaction.recv().await.unwrap(),
+                    CompactionEvent::Started {
+                        reason: CompactionTrigger::Threshold
+                    }
+                ));
+                assert!(matches!(
+                    &*compaction.recv().await.unwrap(),
+                    CompactionEvent::RetryScheduled {
+                        reason: CompactionTrigger::Threshold,
+                        ..
+                    }
+                ));
+                let first = control.steer("steer first").await.unwrap();
+                let second = control.steer("steer second").await.unwrap();
+                control.abort_compaction();
+                [first, second]
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+
+    let steering = |model: &Fixture, start: usize| {
+        model.turn_messages.lock().unwrap()[start..]
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::User { content } if content.starts_with("steer ") => {
+                            Some(content.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(steering(&model, 3), [vec!["steer first", "steer second"]]);
+
+    let records = session.journal().unwrap().records().to_vec();
+    let abort = threshold_abort_index(&records);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, last_delivered) in [("partial", batch_ids[0]), ("complete", batch_ids[1])] {
+        let cutoff = records
+            .iter()
+            .position(|record| matches!(record.event, Event::User { input_id: Some(id), .. } if id == last_delivered))
+            .unwrap();
+        assert!(cutoff > abort);
+        let run_id = records[cutoff].run_id;
+        let mut snapshot = Session::from_records(records[..=cutoff].to_vec()).unwrap();
+
+        // Simulate a later input journaled before the replacement process
+        // prepares the resend. This input belongs to the next turn.
+        let late_id = uuid::Uuid::new_v4();
+        AgentInput::Message(
+            QueuedInput {
+                id: late_id,
+                kind: InputKind::Steer,
+                content: "steer late".into(),
+            }
+            .into(),
+        )
+        .apply(&mut snapshot, &mut |_| {})
+        .unwrap();
+        let path = dir.path().join(format!("{name}.jsonl"));
+        snapshot.export_jsonl(&path).unwrap();
+
+        let model = Arc::new(Fixture::default());
+        let mut resumed = SessionBuilder::new(model.clone(), "fixture")
+            .limits(limits.clone())
+            .open(&path)
+            .unwrap();
+        resumed.controls().set_retry_settings(settings).unwrap();
+        let mut events = resumed.subscribe();
+        assert_eq!(resumed.resume().await.unwrap(), "response");
+        assert_eq!(
+            steering(&model, 0),
+            [
+                vec!["steer first", "steer second"],
+                vec!["steer first", "steer second", "steer late"],
+            ],
+            "{name}",
+        );
+        assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 0);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(
+                event,
+                SessionEvent::Retry(RetryEvent::Start { attempt: 1, .. })
+            )
+        }));
+
+        let journal = resumed.journal().unwrap();
+        let deliveries: Vec<_> = journal.records()[abort + 1..]
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::User {
+                    input_id: Some(id), ..
+                } if batch_ids.contains(&id) || id == late_id => {
+                    assert_eq!(record.run_id, run_id);
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deliveries, [batch_ids[0], batch_ids[1], late_id]);
+        assert!(journal.queued_inputs().is_empty());
     }
 }
 

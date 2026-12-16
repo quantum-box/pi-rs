@@ -949,8 +949,10 @@ An image prompt acknowledged as started remains in the conversation if
 extension migration fails. If abort or shutdown arrives during extension
 migration after RPC acknowledges a prompt as started, the conversation retains
 one copy of the prompt with any completed message edits and saved startup
-supplements. A concurrent migration error retains its diagnostic, and
-`agent_settled` reports `aborted: true`.
+supplements. An admitted extension image retained after a preflight migration
+failure appears between `agent_start` and `agent_end`, followed by
+`agent_settled`. The migration diagnostic is preserved. Settlement reports
+`aborted: true` when a run abort overlaps the failure.
 
 When resuming queued prompts, RPC delivers one steering batch if steering
 is pending, or one follow-up batch otherwise. RPC emits each message's start
@@ -2687,9 +2689,15 @@ SDK resume preserves the pending response retry number for both physical and
 virtual models, including when steering queued during backoff was delivered
 in the same run before the resend. Each automatic retry of model preparation
 or a provider response can accept one steering batch and leaves follow-ups
-queued. A retry resumed from the journal reuses any batch already delivered
-for that retry. Summary requests still count toward the run's request and
-output limits. An older physical-model skip
+queued. Before delivery, the journal records the queue entries selected for
+the retry. A resumed retry completes that batch from the entries still queued.
+Inputs accepted after the selection remain queued until the next request
+boundary. Journals written without a batch checkpoint retain their legacy
+replay behavior. Summary requests still count toward the run's request and
+output limits. Cancelling a response retry during backoff with `abort_retry`
+reports an aborted settlement to RPC, the SDK, and extension lifecycle hooks.
+
+An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary
 between a validated response retry marker and the skip. This covers a
 cancelled completion or a retryable completion with partial text and no
@@ -7668,6 +7676,10 @@ prompts and imported journal checkpoints. A handler can also add sections to
 an opaque SDK prompt.
 Returned custom messages enter the run after the initial message and next-turn
 messages queued by the end of preflight, including arrivals during handlers.
+If a custom message hook is interrupted during a fresh text prompt, the user
+message remains in the journal. The interrupted hook's message is not marked
+as delivered. Recovery of an already accepted input and image admission
+retain the saved preflight messages.
 The final prompt override applies after request context transforms. A recorded
 preparation plan retains the run-local prompt edits and deduplicates its appended
 messages when the run resumes before its first turn request is journaled.

@@ -2932,7 +2932,6 @@ async fn run_worker(
         // A resumed preflight can have committed its user message in an earlier
         // process. Use the selected branch to verify admission without replaying it.
         let committed_initial_input = !started
-            && cancel.is_cancelled()
             && rpc_preflight_input_id.is_some_and(|input_id| {
                 run_session.as_ref().is_some_and(|session| {
                     session.branch().iter().any(|record| {

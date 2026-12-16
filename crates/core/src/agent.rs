@@ -1911,8 +1911,48 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
+        let events = pending_input_events(session, include_followups, None).map(|(_, event)| event);
+        self.deliver_input_events(session, events, cancel, observer)
+            .await
+    }
+
+    async fn deliver_retry_inputs(
+        &self,
+        session: &mut Session,
+        recovered_batch: Option<HashSet<u64>>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let batch: Vec<_> =
+            pending_input_events(session, false, recovered_batch.as_ref()).collect();
+        if recovered_batch.is_none() {
+            // Checkpoint the selected queue entries before any delivery hook.
+            // Recovery looks up only these entries in the remaining queue.
+            let queue_entries: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
+            commit(
+                session,
+                Event::SourceEntry {
+                    format: RETRY_INPUT_BATCH_FORMAT.into(),
+                    entry: serde_json::json!({ "queueEntries": queue_entries }),
+                },
+                observer,
+            )?;
+        }
+        let events = batch.into_iter().map(|(_, event)| event);
+        self.deliver_input_events(session, events, cancel, observer)
+            .await?;
+        Ok(())
+    }
+
+    async fn deliver_input_events(
+        &self,
+        session: &mut Session,
+        events: impl Iterator<Item = Result<(Event, bool)>>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool> {
         let mut accepted = false;
-        for event in pending_input_events(session, include_followups) {
+        for event in events {
             if cancel.is_cancelled() {
                 break;
             }
@@ -2599,6 +2639,9 @@ impl<'agent> Agent<'agent> {
             Some(InitialPrompt::OriginalImages(input)) => (None, Some(input)),
             None => (None, None),
         };
+        // Only recovery can inherit a starting message from a previous attempt.
+        // A new text prompt may commit before its message hooks have finished.
+        let mut resumed_user_input = false;
         let (initial, mut effective_input, input_finalized) = match input {
             Some((content, images)) if !images.is_empty() => {
                 self.resolve_prior_turn_end(session, run_id, cancel, observer)
@@ -2638,11 +2681,8 @@ impl<'agent> Agent<'agent> {
             Some(input) => (Some(input.0.clone()), Some(input), false),
             None => {
                 let branch = session.branch();
-                let accepted = branch.iter().any(|record| {
-                    matches!(record.event, Event::User { input_id: Some(id), .. }
-                        | Event::UserWithImages { input_id: Some(id), .. } if id == run_id)
-                });
-                if !accepted
+                resumed_user_input = has_committed_starting_user_message(&branch, run_id);
+                if !resumed_user_input
                     && let Some(text) = branch.iter().find_map(|record| match &record.event {
                         Event::Run { initial, .. } if record.run_id == Some(run_id) => {
                             initial.clone()
@@ -2894,10 +2934,7 @@ impl<'agent> Agent<'agent> {
                     };
                     self.commit_starting_image_prompt(session, run_id, source, observer)
                         .await?;
-                    if image_admitted
-                        || prepared_image.is_some()
-                        || has_committed_starting_user_message(&session.branch(), run_id)
-                    {
+                    if image_admitted || prepared_image.is_some() || resumed_user_input {
                         self.retain_admitted_preflight_messages(session, plan, cancel, observer)
                             .await?;
                     }
@@ -3094,7 +3131,7 @@ impl<'agent> Agent<'agent> {
         }
         // Read the run token before entering the idle hook. Backoff uses its own
         // token, while a recovered boundary carries the saved abort in its result.
-        let aborted = run_cancellation.map_or(cancelled, CancellationToken::is_cancelled);
+        let aborted = cancelled || run_cancellation.is_some_and(CancellationToken::is_cancelled);
         if terminal {
             session.run_status.settle();
             let _ =
@@ -3782,9 +3819,6 @@ impl<'agent> Agent<'agent> {
                 if cancelled_text {
                     return Err(Error::Cancelled);
                 }
-                if cancelled_text {
-                    return Err(Error::Cancelled);
-                }
             } else {
                 let source = plan
                     .as_ref()
@@ -3848,10 +3882,20 @@ impl<'agent> Agent<'agent> {
         // boundary while keeping earlier inputs in the conversation.
         let queue_boundary = scheduled_retry.as_ref().map_or(0, |retry| {
             threshold_abort_checkpoint(&session.branch(), run_id)
+                .filter(|abort| {
+                    matches!(&abort.event, Event::SourceEntry { entry, .. }
+                        if entry["rebuildTurn"] != false)
+                })
                 .map_or(retry.marker_id, |abort| retry.marker_id.max(abort.id))
         });
-        let mut inputs_delivered =
-            resuming && has_unanswered_queue_delivery(session, &current_entries, queue_boundary);
+        let mut recovered_batch = if scheduled_retry.is_some() {
+            recorded_retry_input_batch(session, run_id, queue_boundary)?
+        } else {
+            None
+        };
+        let mut inputs_delivered = resuming
+            && recovered_batch.is_none()
+            && has_unanswered_queue_delivery(session, &current_entries, queue_boundary);
         let mut allow_followups = scheduled_retry.is_none()
             && (force_request
                 || (!recovering_compaction
@@ -4294,7 +4338,12 @@ impl<'agent> Agent<'agent> {
                 let max_output_tokens =
                     self.limits
                         .request_allowance(&active.limits, request_index, budget)?;
-                if !inputs_delivered {
+                if !inputs_delivered && retry_attempt > 0 {
+                    active
+                        .deliver_retry_inputs(session, recovered_batch.take(), cancel, observer)
+                        .await?;
+                    inputs_delivered = true;
+                } else if !inputs_delivered {
                     // Select one batch from the current journal after preparation
                     // and budget checks. Steering takes precedence over follow-ups.
                     inputs_delivered = active
@@ -8687,6 +8736,15 @@ impl<'agent> Agent<'agent> {
             .then(|| session.compaction_status.begin());
         let will_retry = scope.will_retry;
         let abort_checkpoint = scope.abort_checkpoint;
+        let run_id = session.current_run_id();
+        let turn_callback = run_id
+            .filter(|_| {
+                matches!(
+                    abort_checkpoint,
+                    Some(CompactionAbort::OptionalThreshold(_))
+                )
+            })
+            .and_then(|id| open_request_callback(session, id, RequestPurpose::Turn));
         let before_summary = session.records().len();
         let parent = scope.cancellation;
         let token = cancellation.token.clone();
@@ -8738,7 +8796,12 @@ impl<'agent> Agent<'agent> {
                             _ => None,
                         })
                         .collect();
-                    recovery.record(session, &summary_ids, observer)
+                    let rebuild_turn = !summary_ids.is_empty()
+                        || (matches!(recovery, CompactionAbort::OptionalThreshold(_))
+                            && run_id.and_then(|id| {
+                                open_request_callback(session, id, RequestPurpose::Turn)
+                            }) != turn_callback);
+                    recovery.record(session, &summary_ids, rebuild_turn, observer)
                 });
             if let Err(error) = resolution {
                 progress.failure = SummaryFailure::Checkpoint;
@@ -9691,6 +9754,7 @@ impl CompactionAbort<'_> {
         self,
         session: &mut Session,
         summary_ids: &[Uuid],
+        rebuild_turn: bool,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         let summary_id = summary_ids.last().copied();
@@ -9710,7 +9774,11 @@ impl CompactionAbort<'_> {
                 session,
                 Event::SourceEntry {
                     format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
-                    entry: serde_json::json!({ "route": route, "summaryRequestIds": summary_ids }),
+                    entry: serde_json::json!({
+                        "route": route,
+                        "summaryRequestIds": summary_ids,
+                        "rebuildTurn": rebuild_turn,
+                    }),
                 },
                 observer,
             ),
@@ -12065,6 +12133,9 @@ fn legacy_physical_threshold_summary(branch: &[&Record], run_id: Uuid) -> Option
                 | Event::InputQueueCleared { .. }
                 | Event::QueueModeSelected { .. }
                 | Event::SessionInfo { .. } => false,
+                Event::SourceEntry { ref format, .. } if format == RETRY_INPUT_BATCH_FORMAT => {
+                    false
+                }
                 Event::User { .. } | Event::UserWithImages { .. } => {
                     !is_delivered_retry_steering(branch, *index, run_id)
                 }
@@ -13264,10 +13335,34 @@ fn has_unanswered_queue_delivery(
     })
 }
 
+const RETRY_INPUT_BATCH_FORMAT: &str = "pi-rs:retry-input-batch-v1";
+
+fn recorded_retry_input_batch(
+    session: &Session,
+    run_id: Uuid,
+    boundary: u64,
+) -> Result<Option<HashSet<u64>>> {
+    session
+        .branch()
+        .into_iter()
+        .rev()
+        .take_while(|record| record.id > boundary)
+        .find_map(|record| match &record.event {
+            Event::SourceEntry { format, entry }
+                if record.run_id == Some(run_id) && format == RETRY_INPUT_BATCH_FORMAT =>
+            {
+                Some(serde_json::from_value(entry["queueEntries"].clone()).map_err(Error::from))
+            }
+            _ => None,
+        })
+        .transpose()
+}
+
 fn pending_input_events(
     session: &Session,
     include_followups: bool,
-) -> impl Iterator<Item = Result<(Event, bool)>> + use<> {
+    batch: Option<&HashSet<u64>>,
+) -> impl Iterator<Item = (u64, Result<(Event, bool)>)> + use<> {
     enum Pending {
         User(QueuedMessage, bool),
         Custom(crate::QueuedCustomMessage),
@@ -13276,10 +13371,13 @@ fn pending_input_events(
     let customs = session.queued_custom_messages();
     let mut pending = Vec::new();
     for record in session.branch() {
+        if batch.is_some_and(|entries| !entries.contains(&record.id)) {
+            continue;
+        }
         match &record.event {
             Event::InputQueued { input } => {
                 if let Some(message) = users.iter().find(|m| m.input.id == input.id) {
-                    pending.push(Pending::User(message.clone(), false));
+                    pending.push((record.id, Pending::User(message.clone(), false)));
                 }
             }
             Event::InputQueuedWithImages { input } => {
@@ -13289,12 +13387,12 @@ fn pending_input_events(
                         .and_then(|metadata| metadata.get(PREPARE_QUEUED_IMAGES))
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false);
-                    pending.push(Pending::User(message.clone(), prepare_images));
+                    pending.push((record.id, Pending::User(message.clone(), prepare_images)));
                 }
             }
             Event::CustomMessageQueued { input } => {
                 if let Some((_, message)) = customs.iter().find(|(_, m)| m.id == input.id) {
-                    pending.push(Pending::Custom(message.clone()));
+                    pending.push((record.id, Pending::Custom(message.clone())));
                 }
             }
             _ => {}
@@ -13303,7 +13401,9 @@ fn pending_input_events(
     let steer_mode = session.queue_mode(InputKind::Steer);
     let followup_mode = session.queue_mode(InputKind::FollowUp);
     let mut seen = HashSet::new();
-    pending.into_iter().filter_map(move |message| {
+    let select_batch = batch.is_none();
+    let pending = pending.into_iter();
+    pending.filter_map(move |(queue_entry, message)| {
         let kind = match &message {
             Pending::User(message, _) => message.input.kind,
             Pending::Custom(message) => match message.delivery {
@@ -13317,7 +13417,7 @@ fn pending_input_events(
         }
         let steering = kind == InputKind::Steer;
         let mode = if steering { steer_mode } else { followup_mode };
-        if mode == crate::QueueMode::OneAtATime && !seen.insert(steering) {
+        if select_batch && mode == crate::QueueMode::OneAtATime && !seen.insert(steering) {
             return None;
         }
         let (event, prepare_images) = match message {
@@ -13330,7 +13430,7 @@ fn pending_input_events(
             ),
             Pending::User(message, prepare_images) => {
                 if let Err(error) = message.validate() {
-                    return Some(Err(error));
+                    return Some((queue_entry, Err(error)));
                 }
                 let event = if message.images.is_empty() {
                     Event::User {
@@ -13347,7 +13447,7 @@ fn pending_input_events(
                 (event, prepare_images)
             }
         };
-        Some(Ok((event, prepare_images)))
+        Some((queue_entry, Ok((event, prepare_images))))
     })
 }
 
@@ -13357,7 +13457,7 @@ fn apply_inputs(
     observer: &mut Observer<'_>,
 ) -> Result<bool> {
     let mut accepted = false;
-    for event in pending_input_events(session, include_followups) {
+    for (_, event) in pending_input_events(session, include_followups, None) {
         commit(session, event?.0, observer)?;
         accepted = true;
     }

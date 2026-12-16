@@ -4830,6 +4830,12 @@ fn rpc_abort_during_prestart_compaction_migration_publishes_the_admitted_image()
 
 #[cfg(unix)]
 #[test]
+fn rpc_prestart_migration_failure_settles_the_admitted_image_without_abort() {
+    shutdown_during_run_hook("migrate_error_precompact_only", true);
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_aborts_resumed_preflight_with_ordered_supplements() {
     use pi_rs::{AgentInput, CustomMessage, CustomMessageDelivery, Event, QueuedCustomMessage};
     use std::os::unix::fs::PermissionsExt;
@@ -5042,9 +5048,10 @@ fn shutdown_during_run_hook(hook: &str, with_image: bool) {
     let script = root.join("hook.py");
     let journal = root.join("session.jsonl");
     let migrating = hook.starts_with("migrate");
+    let precompact_failure = hook.starts_with("migrate_error_precompact");
     let precompact_abort = hook == "migrate_error_precompact";
-    let extension_image = hook == "migrate_error_extension" || precompact_abort;
-    if precompact_abort {
+    let extension_image = hook == "migrate_error_extension" || precompact_failure;
+    if precompact_failure {
         use pi_rs::{Event, Session, Usage};
 
         std::fs::write(
@@ -5109,7 +5116,7 @@ def wait_for_release(name):
 
 result = None
 if request["type"] == "describe":
-    image_command = gate in ("migrate_error_extension", "migrate_error_precompact")
+    image_command = gate == "migrate_error_extension" or gate.startswith("migrate_error_precompact")
     result = {"id":"gate","dependencies":[],"commands":["ask"] if image_command else [],
               "command_effects":image_command,"tools":[],
               "before_agent_start_hook":gate == "before_agent_start" or (root / "send-supplement").exists(),
@@ -5118,7 +5125,7 @@ if request["type"] == "describe":
               "message_lifecycle_hook":gate == "message_end" or gate.startswith(("agent_start", "migrate")),
               "input_hook":True}
 elif request["type"] == "command_effects":
-    if gate == "migrate_error_precompact":
+    if gate.startswith("migrate_error_precompact"):
         (root / "precompact-input").touch()
     result = {"actions":[{"type":"send_user_message","message":{"content":[
         {"type":"text","text":"gated prompt"},
@@ -5182,7 +5189,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         journal.to_str().unwrap(),
     ];
     let mut fixture_args = [&args[..], &["--extension", script.to_str().unwrap()]].concat();
-    if precompact_abort {
+    if precompact_failure {
         fixture_args.extend(["--context-window", "4096"]);
     }
     let mut rpc = Rpc::start_inner(root, false, &fixture_args);
@@ -5205,7 +5212,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     }
     rpc.send(prompt);
     wait_for_callback_file(root, hook, "prompt-entered", Duration::from_secs(20));
-    if migrating && !precompact_abort {
+    if migrating && !precompact_failure {
         let reply = rpc.response("prompt");
         let disposition = if extension_image {
             "handled"
@@ -5226,9 +5233,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         }
     }
 
-    if precompact_abort {
-        rpc.send(json!({"type":"abort","id":"abort"}));
-        rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+    if precompact_failure {
+        if precompact_abort {
+            rpc.send(json!({"type":"abort","id":"abort"}));
+            rpc.send(json!({"type":"abort_retry","id":"barrier"}));
+        } else {
+            std::fs::write(root.join("release"), "").unwrap();
+        }
         let mut order = Vec::new();
         loop {
             let event = rpc.next();
@@ -5245,6 +5256,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                     std::fs::write(root.join("release"), "").unwrap();
                     "barrier"
                 }
+                Some("error") if !precompact_abort => {
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("fixture migration failed"),
+                        "{event}"
+                    );
+                    "migration_error"
+                }
                 Some(kind @ ("agent_start" | "turn_start")) => kind,
                 Some(kind @ ("message_start" | "message_end")) => {
                     assert_eq!(event["message"]["role"], "user", "{event}");
@@ -5259,7 +5280,11 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                     "agent_end"
                 }
                 Some("agent_settled") => {
-                    assert_eq!(event["aborted"], true, "{event}");
+                    assert_eq!(event["aborted"], precompact_abort, "{event}");
+                    if !precompact_abort {
+                        order.push("agent_settled".to_owned());
+                        break;
+                    }
                     "agent_settled"
                 }
                 Some("response") if event["id"] == "abort" => {
@@ -5274,7 +5299,11 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             order,
             [
                 "handled",
-                "barrier",
+                if precompact_abort {
+                    "barrier"
+                } else {
+                    "migration_error"
+                },
                 "agent_start",
                 "turn_start",
                 "message_start",
@@ -5565,7 +5594,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         model.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    if precompact_abort {
+    if precompact_failure {
         return;
     }
     model.set_nonblocking(false).unwrap();
